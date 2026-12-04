@@ -29,9 +29,19 @@ window__n2_angle <- function(parameter, angle = 0) {
     c(tau = prod(transmission * attenuation[-1L]), rho = effective[1L])
 }
 
+# Package-private memoization cache for pure SC -> N2 optics solves.
+.window_n2_optics_cache <- new.env(parent = emptyenv())
+
 # Reconstruct the positive-TYPE two-layer optical subroutine recovered from the
 # native binary. These are effective solar properties, not a SYS_WINDOW stack.
 window__n2_optics <- function(sc) {
+    cacheable <- is.numeric(sc) && length(sc) == 1L && is.finite(sc)
+    if (cacheable) {
+        key <- sprintf("%.17g", sc)
+        if (exists(key, envir = .window_n2_optics_cache, inherits = FALSE)) {
+            return(get(key, envir = .window_n2_optics_cache, inherits = FALSE))
+        }
+    }
     solve <- window__n2_angle
     # Match the native search bounds, initial trials and stopping rule. A target
     # above achievable transmission is retained as a bounded-fit diagnostic.
@@ -63,7 +73,7 @@ window__n2_optics <- function(sc) {
     parameter <- (left + right) / 2
     normal <- solve(parameter)
     diffuse <- solve(parameter, pi / 3)
-    c(
+    out <- c(
         tau = unname(normal[1L]),
         rho = unname(normal[2L]),
         diffuse_tau = unname(diffuse[1L]),
@@ -71,13 +81,17 @@ window__n2_optics <- function(sc) {
         parameter = parameter,
         nominal_tau = target
     )
+    if (cacheable && length(.window_n2_optics_cache) < 1024L) {
+        assign(key, out, envir = .window_n2_optics_cache)
+    }
+    out
 }
 
 # Source angle tables use the maintained Table:Lookup schema introduced in 9.2.
 # Only an actually emitted detailed N2 window raises the generation baseline;
 # unused catalogue types and explicit aggregate fallbacks do not require it.
 window__angle_generation_version <- function(dest, target) {
-    if (!DBI::dbExistsTable(dest, "WINDOW")) {
+    if (!"WINDOW" %in% db_list_tables(dest)) {
         return(NULL)
     }
     windows <- const__window_type_performance(dest)
@@ -228,7 +242,7 @@ window__effective_performance <- function(dest, value) {
         }
         available <- intersect(
             c("LAYER_NUM", "LIGHT_REFLECT_RATIO"),
-            DBI::dbListFields(dest, "WINDOW_TYPE_DATA")
+            db_list_fields(dest, "WINDOW_TYPE_DATA")
         )
         if (length(available)) {
             rows <- DBI::dbGetQuery(
@@ -250,7 +264,8 @@ window__effective_performance <- function(dest, value) {
             }
         }
         if (
-            DBI::dbExistsTable(dest, "SURFACE") &&
+            "SURFACE" %in%
+                db_list_tables(dest) &&
                 db_has_fields(dest, "SURFACE", c("SURFACE_ID", "BLACKNESS")) &&
                 db_has_fields(dest, "WINDOW", c("SIDE1", "SIDE2"))
         ) {

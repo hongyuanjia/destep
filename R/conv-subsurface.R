@@ -28,7 +28,7 @@ subsurface__clip_polygon <- function(
         host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
     }
 
-    xyz <- as.matrix(subsurface[, .(POINT_X, POINT_Y, POINT_Z)])
+    xyz <- geom__coordinates(subsurface)
     host_origin <- frame$coordinates[1L, ]
     plane_error <- abs(as.vector(sweep(xyz, 2L, host_origin, "-") %*% normal))
     if (any(plane_error > profile$planarity_distance)) {
@@ -62,15 +62,19 @@ subsurface__clip_polygon <- function(
         clip_start <- host_xy[edge_index, ]
         clip_end <- host_xy[host_next[[edge_index]], ]
         input <- value
-        value <- matrix(numeric(), nrow = 0L, ncol = 5L)
-        previous <- input[nrow(input), ]
+        n_in <- nrow(input)
+        # Clipping against one half-plane emits at most two vertices per input
+        # edge (one intersection plus the current vertex).
+        out_buf <- matrix(0.0, nrow = 2L * n_in, ncol = 5L)
+        out_n <- 0L
+        previous <- input[n_in, ]
         previous_inside <- geom__cross_2d(
             clip_start,
             clip_end,
             previous[4:5]
         ) >=
             -tolerance
-        for (index in seq_len(nrow(input))) {
+        for (index in seq_len(n_in)) {
             current <- input[index, ]
             current_inside <- geom__cross_2d(
                 clip_start,
@@ -80,30 +84,32 @@ subsurface__clip_polygon <- function(
                 -tolerance
             if (current_inside) {
                 if (!previous_inside) {
-                    value <- rbind(
-                        value,
-                        intersection(
-                            previous,
-                            current,
-                            clip_start,
-                            clip_end
-                        )
-                    )
-                }
-                value <- rbind(value, current)
-            } else if (previous_inside) {
-                value <- rbind(
-                    value,
-                    intersection(
+                    out_n <- out_n + 1L
+                    out_buf[out_n, ] <- intersection(
                         previous,
                         current,
                         clip_start,
                         clip_end
                     )
+                }
+                out_n <- out_n + 1L
+                out_buf[out_n, ] <- current
+            } else if (previous_inside) {
+                out_n <- out_n + 1L
+                out_buf[out_n, ] <- intersection(
+                    previous,
+                    current,
+                    clip_start,
+                    clip_end
                 )
             }
             previous <- current
             previous_inside <- current_inside
+        }
+        value <- if (out_n > 0L) {
+            out_buf[seq_len(out_n), , drop = FALSE]
+        } else {
+            matrix(numeric(), nrow = 0L, ncol = 5L)
         }
     }
     if (nrow(value) < 3L) {
@@ -116,9 +122,7 @@ subsurface__clip_polygon <- function(
     # the convex host centroid. The displacement is many orders below the
     # conversion coordinate tolerance; aggregate subsurface-area invariants remain
     # enforced.
-    host_centroid <- colMeans(as.matrix(
-        host[, .(POINT_X, POINT_Y, POINT_Z)]
-    ))
+    host_centroid <- colMeans(frame$coordinates)
     boundary <- vapply(
         seq_len(nrow(value)),
         function(index) {
@@ -173,9 +177,9 @@ subsurface__clip_polygon <- function(
     out <- data.table::data.table(
         POINT_X = value[, 1L],
         POINT_Y = value[, 2L],
-        POINT_Z = value[, 3L]
+        POINT_Z = value[, 3L],
+        POINT_NO = seq_len(nrow(value)) - 1L
     )
-    out[, POINT_NO := seq_len(.N) - 1L]
     if (
         !geom__polygon_frame(out, profile$normal_magnitude)$valid ||
             geom__polygon_area(out) <= profile$area
@@ -211,18 +215,41 @@ subsurface__split_by_surface <- function(
         subsurface[, PART := 1L]
     } else {
         coordinate_columns <- geom__coordinate_columns()
+        # Pre-index host rows by surface ID once to avoid O(N_open * N_surf)
+        # table scans inside the per-subsurface grouping loop.
+        g_surf <- if (nrow(surface) > 0L) {
+            collapse::GRP(surface$ID, sort = FALSE)
+        }
+        surf_ids <- if (!is.null(g_surf)) {
+            g_surf$groups[[1L]]
+        } else {
+            surface$ID[0L]
+        }
+        surf_rows <- if (!is.null(g_surf)) {
+            collapse::gsplit(seq_len(nrow(surface)), g_surf)
+        } else {
+            list()
+        }
         subsurface <- subsurface[,
             {
                 source <- data.table::copy(.SD)
-                host <- surface[ID == source$SURFACE_ID[[1L]]]
-                if (nrow(host) == 0L) {
+                host_idx <- collapse::fmatch(source$SURFACE_ID[[1L]], surf_ids)
+                if (is.na(host_idx)) {
                     stop(sprintf(
                         "Could not find the EnergyPlus host for DeST subsurface '%s'.",
                         source$ORIGINAL_NAME[[1L]]
                     ))
                 }
-                part <- lapply(unique(host$PART), function(part_id) {
-                    host_part <- host[PART == part_id]
+                host_row_ids <- surf_rows[[host_idx]]
+                g_part <- collapse::GRP(
+                    surface$PART[host_row_ids],
+                    sort = FALSE
+                )
+                part_ids <- g_part$groups[[1L]]
+                part_row_groups <- collapse::gsplit(host_row_ids, g_part)
+                part <- lapply(seq_along(part_ids), function(p_idx) {
+                    part_id <- part_ids[[p_idx]]
+                    host_part <- collapse::ss(surface, part_row_groups[[p_idx]])
                     clipped <- subsurface__clip_polygon(
                         source,
                         host_part,
@@ -317,10 +344,19 @@ subsurface__split_by_surface <- function(
         .(area = geom__polygon_area(.SD)),
         by = c("OUTPUT_ID", "PART", "SUBPART")
     ]
-    total <- pieces[, .(OUTPUT_AREA = sum(.SD[["area"]])), by = "OUTPUT_ID"]
-    checked <- merge(expected, total, by = "OUTPUT_ID", sort = FALSE)
-    lost <- abs(checked$SOURCE_AREA - checked$OUTPUT_AREA) >
-        pmax(profile$area, checked$SOURCE_AREA * 1e-8)
+    g_pieces <- collapse::GRP(pieces$OUTPUT_ID, sort = FALSE)
+    total_area <- collapse::fsum(
+        pieces$area,
+        g = g_pieces,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    )
+    output_area <- total_area[collapse::fmatch(
+        expected$OUTPUT_ID,
+        g_pieces$groups[[1L]]
+    )]
+    lost <- abs(expected$SOURCE_AREA - output_area) >
+        pmax(profile$area, expected$SOURCE_AREA * 1e-8)
     if (any(lost)) {
         row <- which(lost)[[1L]]
         stop(structure(
@@ -331,15 +367,15 @@ subsurface__split_by_surface <- function(
                         "source %.9g m2, output %.9g m2. Check source containment or host partition;",
                         "partial opening loss is not permitted."
                     ),
-                    checked$ORIGINAL_NAME[[row]],
-                    checked$SOURCE_ID[[row]],
-                    checked$SOURCE_AREA[[row]],
-                    checked$OUTPUT_AREA[[row]]
+                    expected$ORIGINAL_NAME[[row]],
+                    expected$SOURCE_ID[[row]],
+                    expected$SOURCE_AREA[[row]],
+                    output_area[[row]]
                 ),
                 call = NULL,
-                source_id = checked$SOURCE_ID[[row]],
-                source_area = checked$SOURCE_AREA[[row]],
-                output_area = checked$OUTPUT_AREA[[row]]
+                source_id = expected$SOURCE_ID[[row]],
+                source_area = expected$SOURCE_AREA[[row]],
+                output_area = output_area[[row]]
             ),
             class = c("destep_subsurface_coverage_loss", "error", "condition")
         ))

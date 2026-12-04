@@ -1,13 +1,17 @@
 # Read emitted positional values in IDD order. Only generated objects are
 # consumed; source results and research callbacks never enter saved controls.
 state_controls__rows <- function(model, class) {
-    table <- model$to_table()
-    selected <- which(table$class == class)
-    rows <- table[selected]
+    if (!class %in% model$class_name()) {
+        return(list())
+    }
+    rows <- model$to_table(class = class)
     if (!nrow(rows)) {
         return(list())
     }
-    lapply(split(rows, rows$id), function(row) {
+    # Sort groups explicitly by object id so output order is independent of any
+    # user-configured collapse sort option.
+    grouped <- collapse::rsplit(rows, rows$id, sort = TRUE)
+    lapply(grouped, function(row) {
         stats::setNames(as.list(row$value), as.character(row$index))
     })
 }
@@ -18,32 +22,62 @@ state_controls__add <- function(model, rows) {
     if (!length(rows)) {
         return(invisible(NULL))
     }
-    args <- lapply(rows, function(row) {
-        fields <- vapply(
-            seq_len(length(row) - 1L),
-            function(i) {
-                conv__idd_field_name(model, row[[1L]], i)
+    classes <- vapply(rows, `[[`, character(1L), 1L)
+    lengths <- vapply(rows, length, integer(1L)) - 1L
+    # Resolve positional IDD field names once per class up to the widest row
+    # instead of calling eplusr:::get_idd_field() per field per object.
+    field_cache <- new.env(parent = emptyenv())
+    for (cls in unique(classes)) {
+        max_len <- max(lengths[classes == cls])
+        assign(
+            cls,
+            if (max_len > 0L) {
+                conv__idd_field_names(model, cls, seq_len(max_len))
+            } else {
+                character()
             },
-            character(1L)
+            envir = field_cache
         )
+    }
+    args <- vector("list", length(rows))
+    for (idx in seq_along(rows)) {
+        row <- rows[[idx]]
+        cls <- classes[[idx]]
+        n_fields <- lengths[[idx]]
+        fields <- get(cls, envir = field_cache, inherits = FALSE)[seq_len(
+            n_fields
+        )]
         values <- as.list(row[-1L])
-        if (row[[1L]] == "Schedule:Constant") {
+        if (cls == "Schedule:Constant") {
             values[[3L]] <- as.numeric(values[[3L]])
         }
-        stats::setNames(values, fields)
-    })
-    names(args) <- vapply(rows, `[[`, character(1L), 1L)
+        args[[idx]] <- stats::setNames(values, fields)
+    }
+    names(args) <- classes
     invisible(do.call(model$add, args))
 }
 
 # Apply explicit target-state choices without changing shared walls, windows,
 # thermostat schedules, moisture companions, or independent fresh air.
 state_controls__apply <- function(model, options, hvac) {
-    vents <- state_controls__rows(model, "ZoneVentilation:DesignFlowRate")
-    if (options$ventilation_density == "standard") {
-        for (row in vents) {
-            model$object(row[["1"]])$set(density_basis = "Standard")
-        }
+    if (
+        options$ventilation_density == "standard" &&
+            "ZoneVentilation:DesignFlowRate" %in% model$class_name()
+    ) {
+        # Batch all density-basis updates into one model$set() call instead of
+        # mutating and revalidating each ventilation object individually.
+        ids <- paste0(
+            "..",
+            unname(model$object_id(
+                class = "ZoneVentilation:DesignFlowRate",
+                simplify = TRUE
+            ))
+        )
+        updates <- stats::setNames(
+            rep(list(list(density_basis = "Standard")), length(ids)),
+            ids
+        )
+        invisible(do.call(model$set, updates))
     }
     people <- if (options$occupant_sensible == "temperature_feedback") {
         state_controls__people(model)
@@ -97,9 +131,10 @@ state_controls__people <- function(model) {
         vapply(constants, `[[`, character(1L), "1")
     )
     registers <- list()
-    rows <- list()
-    updates <- list()
-    for (person in people) {
+    row_chunks <- vector("list", length(people))
+    updates <- vector("list", length(people))
+    for (idx in seq_along(people)) {
+        person <- people[[idx]]
         if (
             as.numeric(person[["9"]]) != 1 || is.null(levels[[person[["10"]]]])
         ) {
@@ -116,67 +151,64 @@ state_controls__people <- function(model) {
             p <- function(text) {
                 gsub("P_", paste0(prefix, "_"), text, fixed = TRUE)
             }
-            rows <- c(
-                rows,
-                list(
-                    c(
-                        "Schedule:Constant",
-                        activity,
-                        "",
-                        format(level, digits = 17)
-                    ),
-                    c(
-                        "EnergyManagementSystem:Sensor",
-                        p("P_T"),
-                        person[["2"]],
-                        "Zone Mean Air Temperature"
-                    ),
-                    c("EnergyManagementSystem:GlobalVariable", p("P_Last")),
-                    c(
-                        "EnergyManagementSystem:Actuator",
-                        p("P_Activity"),
-                        activity,
-                        "Schedule:Constant",
-                        "Schedule Value"
-                    ),
-                    c(
-                        "EnergyManagementSystem:Program",
-                        p("P_Init"),
-                        p("SET P_Last = 26")
-                    ),
-                    c(
-                        "EnergyManagementSystem:Program",
-                        p("P_Begin"),
-                        "IF TimeStepNum == 1",
-                        p(sprintf(
-                            "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
-                            level
-                        )),
-                        "ENDIF"
-                    ),
-                    c(
-                        "EnergyManagementSystem:Program",
-                        p("P_End"),
-                        p("SET P_Last = P_T")
-                    ),
-                    c(
-                        "EnergyManagementSystem:ProgramCallingManager",
-                        p("P_Init_Manager"),
-                        "BeginNewEnvironment",
-                        p("P_Init")
-                    ),
-                    c(
-                        "EnergyManagementSystem:ProgramCallingManager",
-                        p("P_Begin_Manager"),
-                        "BeginZoneTimestepBeforeInitHeatBalance",
-                        p("P_Begin")
-                    ),
-                    c(
-                        "EnergyManagementSystem:ProgramCallingManager",
-                        p("P_End_Manager"),
-                        "EndOfZoneTimestepAfterZoneReporting",
-                        p("P_End")
-                    )
+            row_chunks[[idx]] <- list(
+                c(
+                    "Schedule:Constant",
+                    activity,
+                    "",
+                    format(level, digits = 17)
+                ),
+                c(
+                    "EnergyManagementSystem:Sensor",
+                    p("P_T"),
+                    person[["2"]],
+                    "Zone Mean Air Temperature"
+                ),
+                c("EnergyManagementSystem:GlobalVariable", p("P_Last")),
+                c(
+                    "EnergyManagementSystem:Actuator",
+                    p("P_Activity"),
+                    activity,
+                    "Schedule:Constant",
+                    "Schedule Value"
+                ),
+                c(
+                    "EnergyManagementSystem:Program",
+                    p("P_Init"),
+                    p("SET P_Last = 26")
+                ),
+                c(
+                    "EnergyManagementSystem:Program",
+                    p("P_Begin"),
+                    "IF TimeStepNum == 1",
+                    p(sprintf(
+                        "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
+                        level
+                    )),
+                    "ENDIF"
+                ),
+                c(
+                    "EnergyManagementSystem:Program",
+                    p("P_End"),
+                    p("SET P_Last = P_T")
+                ),
+                c(
+                    "EnergyManagementSystem:ProgramCallingManager",
+                    p("P_Init_Manager"),
+                    "BeginNewEnvironment",
+                    p("P_Init")
+                ),
+                c(
+                    "EnergyManagementSystem:ProgramCallingManager",
+                    p("P_Begin_Manager"),
+                    "BeginZoneTimestepBeforeInitHeatBalance",
+                    p("P_Begin")
+                ),
+                c(
+                    "EnergyManagementSystem:ProgramCallingManager",
+                    p("P_End_Manager"),
+                    "EndOfZoneTimestepAfterZoneReporting",
+                    p("P_End")
                 )
             )
             registers[[key]] <- list(
@@ -185,11 +217,12 @@ state_controls__people <- function(model) {
                 schedule = activity
             )
         }
-        updates[[length(updates) + 1L]] <- list(
+        updates[[idx]] <- list(
             name = person[["1"]],
             activity = registers[[key]]$schedule
         )
     }
+    rows <- unlist(row_chunks, recursive = FALSE, use.names = FALSE)
     # eplusr validates references immediately: add schedules and their EMS
     # before pointing existing People at those new schedules.
     state_controls__add(model, rows)
@@ -218,14 +251,24 @@ state_controls__people <- function(model) {
 # zone-step delay; no DeST temperatures, loads, decisions or fitted factors.
 state_controls__ventilation <- function(model) {
     vents <- state_controls__rows(model, "ZoneVentilation:DesignFlowRate")
-    supplements <- Filter(
-        function(v) {
-            grepl("Documented Range Supplement", v[["1"]], fixed = TRUE)
-        },
-        vents
+    if (!length(vents)) {
+        return(list())
+    }
+    vent_names <- vapply(vents, `[[`, character(1L), "1")
+    is_supplement <- grepl(
+        "Documented Range Supplement",
+        vent_names,
+        fixed = TRUE
     )
+    supplements <- vents[is_supplement]
     if (!length(supplements)) {
         return(list())
+    }
+    base_vents <- vents[!is_supplement]
+    base_by_zone <- if (length(base_vents)) {
+        split(base_vents, vapply(base_vents, `[[`, character(1L), "2"))
+    } else {
+        list()
     }
     algorithms <- state_controls__rows(model, "ZoneAirHeatBalanceAlgorithm")
     if (
@@ -270,38 +313,47 @@ state_controls__ventilation <- function(model) {
     ideal <- state_controls__rows(model, "ZoneHVAC:IdealLoadsAirSystem")
     thermostats <- state_controls__rows(model, "ZoneControl:Thermostat")
     pairs <- state_controls__rows(model, "ThermostatSetpoint:DualSetpoint")
-    rows <- list()
-    registers <- list()
+    # Pre-index per-zone objects once so the supplement loop resolves each
+    # zone's controls in O(1) instead of rescanning every list via Filter().
+    zone_by_name <- if (length(zones)) {
+        stats::setNames(zones, vapply(zones, `[[`, character(1L), "1"))
+    } else {
+        list()
+    }
+    ideal_by_name <- if (length(ideal)) {
+        split(ideal, vapply(ideal, `[[`, character(1L), "1"))
+    } else {
+        list()
+    }
+    thermostats_by_zone <- if (length(thermostats)) {
+        split(thermostats, vapply(thermostats, `[[`, character(1L), "2"))
+    } else {
+        list()
+    }
+    pairs_by_name <- if (length(pairs)) {
+        split(pairs, vapply(pairs, `[[`, character(1L), "1"))
+    } else {
+        list()
+    }
+    row_chunks <- vector("list", length(supplements))
+    registers <- vector("list", length(supplements))
     for (i in seq_along(supplements)) {
         v <- supplements[[i]]
         zone <- v[["2"]]
-        z <- Filter(function(x) x[["1"]] == zone, zones)[[1L]]
-        system <- Filter(
-            function(x) x[["1"]] == paste(zone, "Ideal Loads"),
-            ideal
-        )
-        control <- Filter(function(x) x[["2"]] == zone, thermostats)
+        z <- zone_by_name[[zone]]
+        system <- ideal_by_name[[paste(zone, "Ideal Loads")]]
+        control <- thermostats_by_zone[[zone]]
         if (length(system) != 1L || length(control) != 1L) {
             stop("Cannot resolve prediction zone controls.")
         }
-        pair <- Filter(function(x) x[["1"]] == control[[1L]][["5"]], pairs)
+        pair <- pairs_by_name[[control[[1L]][["5"]]]]
         if (length(pair) != 1L) {
             stop("target_prediction requires ordinary DualSetpoint controls.")
         }
         volume <- as.numeric(z[["9"]])
         prefix <- paste0("DeST_Vent_Predict_", i)
         p <- function(text) gsub("P_", paste0(prefix, "_"), text, fixed = TRUE)
-        base <- Filter(
-            function(x) {
-                x[["2"]] == zone &&
-                    !grepl(
-                        "Documented Range Supplement",
-                        x[["1"]],
-                        fixed = TRUE
-                    )
-            },
-            vents
-        )
+        base <- base_by_zone[[zone]]
         sensors <- list(
             Tin = c(zone, "Zone Air Temperature"),
             Tav = c(zone, "Zone Mean Air Temperature"),
@@ -357,61 +409,52 @@ state_controls__ventilation <- function(model) {
             "D",
             "BB"
         )
-        rows <- c(
-            rows,
-            lapply(names(sensors), function(n) {
-                c(
-                    "EnergyManagementSystem:Sensor",
-                    p(paste0("P_", n)),
-                    sensors[[n]]
-                )
-            }),
-            list(
-                c(
-                    "EnergyManagementSystem:GlobalVariable",
-                    p(paste0("P_", globals))
-                ),
-                c(
-                    "EnergyManagementSystem:Actuator",
-                    p("P_FlowAct"),
-                    v[["1"]],
-                    "Zone Ventilation",
-                    "Air Exchange Flow Rate"
-                )
+        sensor_rows <- lapply(names(sensors), function(n) {
+            c(
+                "EnergyManagementSystem:Sensor",
+                p(paste0("P_", n)),
+                sensors[[n]]
+            )
+        })
+        header_rows <- list(
+            c(
+                "EnergyManagementSystem:GlobalVariable",
+                p(paste0("P_", globals))
+            ),
+            c(
+                "EnergyManagementSystem:Actuator",
+                p("P_FlowAct"),
+                v[["1"]],
+                "Zone Ventilation",
+                "Air Exchange Flow Rate"
             )
         )
         init <- p(paste0("SET P_", globals, " = 0"))
-        begin <- c(
-            p("SET P_Step = P_Step + 1"),
-            p("SET P_Flow = 0"),
-            p("SET P_Base = 0")
-        )
+        base_sensors <- vector("list", length(base))
+        base_lines <- character(length(base))
         for (b in seq_along(base)) {
             bv <- base[[b]]
             if (bv[["4"]] != "AirChanges/Hour") {
                 stop("Prediction supports generated ACH base flows only.")
             }
             sensor <- p(paste0("P_BaseSch", b))
-            rows <- c(
-                rows,
-                list(c(
-                    "EnergyManagementSystem:Sensor",
-                    sensor,
-                    bv[["3"]],
-                    "Schedule Value"
-                ))
+            base_sensors[[b]] <- c(
+                "EnergyManagementSystem:Sensor",
+                sensor,
+                bv[["3"]],
+                "Schedule Value"
             )
-            begin <- c(
-                begin,
-                p(sprintf(
-                    "SET P_Base = P_Base + %.17g * %s",
-                    volume * as.numeric(bv[["8"]]) / 3600,
-                    sensor
-                ))
-            )
+            base_lines[[b]] <- p(sprintf(
+                "SET P_Base = P_Base + %.17g * %s",
+                volume * as.numeric(bv[["8"]]) / 3600,
+                sensor
+            ))
         }
         begin <- c(
-            begin,
+            p("SET P_Step = P_Step + 1"),
+            p("SET P_Flow = 0"),
+            p("SET P_Base = 0"),
+            base_lines,
             p(sprintf(
                 "SET P_Limit = %.17g * P_Bound",
                 volume * as.numeric(v[["8"]]) / 3600
@@ -518,35 +561,37 @@ state_controls__ventilation <- function(model) {
             Capture = "AfterPredictorBeforeHVACManagers",
             End = "EndOfZoneTimestepAfterZoneReporting"
         )
-        for (n in names(programs)) {
-            rows <- c(
-                rows,
-                list(
-                    c(
-                        "EnergyManagementSystem:Program",
-                        p(paste0("P_", n)),
-                        programs[[n]]
-                    ),
-                    c(
-                        "EnergyManagementSystem:ProgramCallingManager",
-                        p(paste0("P_", n, "_Manager")),
-                        points[[n]],
-                        p(paste0("P_", n))
-                    )
-                )
+        program_names <- names(programs)
+        program_rows <- vector("list", 2L * length(program_names))
+        for (j in seq_along(program_names)) {
+            n <- program_names[[j]]
+            program_rows[[2L * j - 1L]] <- c(
+                "EnergyManagementSystem:Program",
+                p(paste0("P_", n)),
+                programs[[n]]
+            )
+            program_rows[[2L * j]] <- c(
+                "EnergyManagementSystem:ProgramCallingManager",
+                p(paste0("P_", n, "_Manager")),
+                points[[n]],
+                p(paste0("P_", n))
             )
         }
-        rows <- c(
-            rows,
-            list(c(
-                "EnergyManagementSystem:OutputVariable",
-                paste(prefix, "Supplement"),
-                p("P_Flow"),
-                "Averaged",
-                "ZoneTimestep",
-                "",
-                "m3/s"
-            ))
+        output_row <- list(c(
+            "EnergyManagementSystem:OutputVariable",
+            paste(prefix, "Supplement"),
+            p("P_Flow"),
+            "Averaged",
+            "ZoneTimestep",
+            "",
+            "m3/s"
+        ))
+        row_chunks[[i]] <- c(
+            sensor_rows,
+            header_rows,
+            base_sensors,
+            program_rows,
+            output_row
         )
         registers[[i]] <- list(
             zone = zone,
@@ -555,6 +600,7 @@ state_controls__ventilation <- function(model) {
             volume_m3 = volume
         )
     }
+    rows <- unlist(row_chunks, recursive = FALSE, use.names = FALSE)
     state_controls__add(model, rows)
     registers
 }

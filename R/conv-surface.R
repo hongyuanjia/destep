@@ -579,26 +579,66 @@ surface__energyplus_unclosed_rooms <- function(
     cleanup_cache = NULL
 ) {
     vertex_tolerance <- profile$closure_vertex_distance
+    rooms <- unique(surface$ROOM)
+    valid_rows <- which(
+        surface$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
+    )
+    filtered <- collapse::ss(surface, valid_rows)
+    filt_oid <- filtered$OUTPUT_ID
+    filt_x <- filtered$POINT_X
+    filt_y <- filtered$POINT_Y
+    filt_z <- filtered$POINT_Z
+    room_row_groups <- list()
+    room_group_match <- rep.int(NA_integer_, length(rooms))
+    if (nrow(filtered) > 0L) {
+        g_room <- collapse::GRP(filtered$ROOM, sort = FALSE)
+        room_row_groups <- collapse::gsplit(seq_len(nrow(filtered)), g_room)
+        room_group_match <- collapse::fmatch(rooms, g_room$groups[[1L]])
+    }
+
     # Private copies keep source junction vertices available to the later repair.
     # A face that collapses during cleanup must make its room fail this check,
     # rather than disappearing from the room's inventory without a diagnostic.
-    room_is_closed <- function(room) {
-        output_ids <- unique(room$OUTPUT_ID)
-        faces <- lapply(output_ids, function(output_id) {
-            face <- room[OUTPUT_ID == output_id, .(POINT_X, POINT_Y, POINT_Z)]
-            key <- paste(as.vector(t(as.matrix(face))), collapse = "/")
-            if (!is.null(cleanup_cache) && !is.null(cleanup_cache[[key]])) {
-                return(cleanup_cache[[key]])
+    room_is_closed <- function(row_idx) {
+        if (!length(row_idx)) {
+            return(list(
+                output_ids = filt_oid[0L],
+                points = NULL,
+                score = Inf,
+                defects = Inf,
+                first_defects = Inf
+            ))
+        }
+        g_oid <- collapse::GRP(filt_oid[row_idx], sort = FALSE)
+        output_ids <- g_oid$groups[[1L]]
+        face_row_groups <- collapse::gsplit(row_idx, g_oid)
+        faces <- lapply(face_row_groups, function(f_idx) {
+            px <- filt_x[f_idx]
+            py <- filt_y[f_idx]
+            pz <- filt_z[f_idx]
+            key <- paste(px, py, pz, sep = "/", collapse = "/")
+            if (!is.null(cleanup_cache)) {
+                cached <- cleanup_cache[[key]]
+                if (!is.null(cached)) {
+                    return(cached)
+                }
             }
-            cleaned <- as.matrix(surface__simplify_polygon(face, profile)[,
-                .(POINT_X, POINT_Y, POINT_Z)
-            ])
+            face <- data.table::data.table(
+                POINT_X = px,
+                POINT_Y = py,
+                POINT_Z = pz
+            )
+            cleaned <- geom__coordinates(surface__simplify_polygon(
+                face,
+                profile
+            ))
             if (!is.null(cleanup_cache)) {
                 cleanup_cache[[key]] <- cleaned
             }
             cleaned
         })
-        if (length(faces) == 0L || any(vapply(faces, nrow, integer(1L)) < 3L)) {
+        face_nrows <- vapply(faces, nrow, integer(1L))
+        if (length(faces) == 0L || any(face_nrows < 3L)) {
             return(list(
                 output_ids = output_ids,
                 points = do.call(rbind, faces),
@@ -610,46 +650,73 @@ surface__energyplus_unclosed_rooms <- function(
 
         # EnergyPlus keeps the first coordinate in traversal order as the
         # representative of every coordinate-wise 1 cm vertex cluster.
-        unique_vertices <- matrix(numeric(), nrow = 0L, ncol = 3L)
+        max_vertices <- sum(face_nrows)
+        ux <- numeric(max_vertices)
+        uy <- numeric(max_vertices)
+        uz <- numeric(max_vertices)
+        n_unique <- 0L
         vertex_cache <- new.env(hash = TRUE, parent = emptyenv())
-        vertex_index <- function(point) {
-            key <- paste(point, collapse = "/")
-            if (!is.null(vertex_cache[[key]])) {
-                return(vertex_cache[[key]])
+        vertex_index <- function(px, py, pz) {
+            key <- paste(px, py, pz, sep = "/")
+            cached <- vertex_cache[[key]]
+            if (!is.null(cached)) {
+                return(cached)
             }
-            if (nrow(unique_vertices) > 0L) {
+            if (n_unique > 0L) {
+                idx <- seq_len(n_unique)
                 close <- which(
-                    rowSums(
-                        abs(sweep(unique_vertices, 2L, point, "-")) >=
-                            vertex_tolerance
-                    ) ==
-                        0L
+                    abs(ux[idx] - px) < vertex_tolerance &
+                        abs(uy[idx] - py) < vertex_tolerance &
+                        abs(uz[idx] - pz) < vertex_tolerance
                 )
                 if (length(close) > 0L) {
                     vertex_cache[[key]] <- close[[1L]]
                     return(close[[1L]])
                 }
             }
-            unique_vertices <<- rbind(unique_vertices, point)
-            vertex_cache[[key]] <- nrow(unique_vertices)
-            vertex_cache[[key]]
+            n_unique <<- n_unique + 1L
+            ux[[n_unique]] <<- px
+            uy[[n_unique]] <<- py
+            uz[[n_unique]] <<- pz
+            vertex_cache[[key]] <- n_unique
+            n_unique
         }
         face_indices <- lapply(faces, function(face) {
-            apply(face, 1L, vertex_index)
+            nr <- nrow(face)
+            out <- integer(nr)
+            for (r in seq_len(nr)) {
+                out[[r]] <- vertex_index(face[r, 1L], face[r, 2L], face[r, 3L])
+            }
+            out
         })
-        count_edges <- function(indices) {
-            edge <- unlist(
+        edge_keys_all <- function(indices) {
+            starts <- unlist(indices, use.names = FALSE)
+            if (!length(starts)) {
+                return(character())
+            }
+            ends <- unlist(
                 lapply(indices, function(index) {
-                    following <- c(index[-1L], index[[1L]])
-                    geom__edge_key(index, following)
+                    if (!length(index)) {
+                        return(integer())
+                    }
+                    c(index[-1L], index[[1L]])
                 }),
                 use.names = FALSE
             )
-            table(edge)
+            geom__edge_key(starts, ends)
         }
 
-        first_count <- count_edges(face_indices)
-        if (length(first_count) > 0L && all(first_count == 2L)) {
+        first_edges <- edge_keys_all(face_indices)
+        first_sizes <- if (length(first_edges)) {
+            collapse::GRP(
+                first_edges,
+                sort = FALSE,
+                return.groups = FALSE
+            )$group.sizes
+        } else {
+            integer()
+        }
+        if (length(first_sizes) > 0L && collapse::allv(first_sizes, 2L)) {
             return(list(
                 output_ids = character(),
                 points = matrix(numeric(), 0L, 3L),
@@ -659,13 +726,21 @@ surface__energyplus_unclosed_rooms <- function(
             ))
         }
 
+        unique_vertices <- cbind(
+            ux[seq_len(n_unique)],
+            uy[seq_len(n_unique)],
+            uz[seq_len(n_unique)]
+        )
         # Only a failed first pass receives every near-collinear room vertex.
         # This mirrors EnergyPlus's computationally intensive fallback and
         # avoids creating new high-count edges in an already closed shell.
-        expanded_indices <- lapply(faces, function(face) {
-            expanded <- integer()
-            following <- seq_len(nrow(face)) %% nrow(face) + 1L
-            for (index in seq_len(nrow(face))) {
+        expanded_indices <- lapply(seq_along(faces), function(face_i) {
+            face <- faces[[face_i]]
+            f_idx <- face_indices[[face_i]]
+            nr <- nrow(face)
+            chunks <- vector("list", nr)
+            following <- seq_len(nr) %% nr + 1L
+            for (index in seq_len(nr)) {
                 start <- face[index, ]
                 end <- face[following[[index]], ]
                 direction <- end - start
@@ -714,12 +789,28 @@ surface__energyplus_unclosed_rooms <- function(
                         sum(direction^2)
                     candidate <- candidate[order(position)]
                 }
-                expanded <- c(expanded, vertex_index(start), candidate)
+                chunks[[index]] <- c(f_idx[[index]], candidate)
             }
-            expanded[c(TRUE, diff(expanded) != 0L)]
+            expanded <- unlist(chunks, use.names = FALSE)
+            if (length(expanded) > 1L) {
+                expanded[c(TRUE, diff(expanded) != 0L)]
+            } else {
+                expanded
+            }
         })
-        second_count <- count_edges(expanded_indices)
-        bad_edges <- names(second_count)[second_count != 2L]
+        second_edges <- edge_keys_all(expanded_indices)
+        second_grp <- if (length(second_edges)) {
+            collapse::GRP(second_edges, sort = FALSE)
+        }
+        bad_edges <- if (!is.null(second_grp)) {
+            second_grp$groups[[1L]][collapse::whichv(
+                second_grp$group.sizes,
+                2L,
+                invert = TRUE
+            )]
+        } else {
+            character()
+        }
         # T-junctions accepted by the engine's second pass require no repair.
         # First-pass edge differences are candidates only for a truly open room.
         if (!length(bad_edges)) {
@@ -731,10 +822,24 @@ surface__energyplus_unclosed_rooms <- function(
                 first_defects = 0
             ))
         }
-        first_bad <- names(first_count)[first_count != 2L]
+        first_grp <- if (length(first_edges)) {
+            collapse::GRP(first_edges, sort = FALSE)
+        }
+        first_bad <- if (!is.null(first_grp)) {
+            first_grp$groups[[1L]][collapse::whichv(
+                first_grp$group.sizes,
+                2L,
+                invert = TRUE
+            )]
+        } else {
+            character()
+        }
         first_bad_faces <- vapply(
             face_indices,
             function(index) {
+                if (!length(index)) {
+                    return(FALSE)
+                }
                 following <- c(index[-1L], index[[1L]])
                 any(geom__edge_key(index, following) %in% first_bad)
             },
@@ -743,6 +848,9 @@ surface__energyplus_unclosed_rooms <- function(
         bad_faces <- vapply(
             expanded_indices,
             function(index) {
+                if (!length(index)) {
+                    return(FALSE)
+                }
                 following <- c(index[-1L], index[[1L]])
                 any(geom__edge_key(index, following) %in% bad_edges)
             },
@@ -758,21 +866,18 @@ surface__energyplus_unclosed_rooms <- function(
             bad_output_ids = output_ids[bad_faces],
             points = unique_vertices[vertices, , drop = FALSE],
             defects = length(bad_edges),
-            first_defects = sum(first_count != 2L),
-            score = if (!length(bad_edges)) {
-                0
-            } else {
-                1000 * length(bad_edges) + sum(first_count != 2L)
-            }
+            first_defects = length(first_bad),
+            score = 1000 * length(bad_edges) + length(first_bad)
         )
     }
 
-    rooms <- unique(surface$ROOM)
-    diagnostic <- lapply(rooms, function(room_name) {
-        room_is_closed(surface[
-            ROOM == room_name &
-                TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
-        ])
+    diagnostic <- lapply(seq_along(rooms), function(i) {
+        grp_idx <- room_group_match[[i]]
+        if (is.na(grp_idx)) {
+            room_is_closed(integer())
+        } else {
+            room_is_closed(room_row_groups[[grp_idx]])
+        }
     })
     failed <- lengths(lapply(diagnostic, `[[`, "output_ids")) > 0L
     if (!details) {
@@ -819,11 +924,11 @@ surface__merge_convex_parts <- function(
     distance_tolerance = profile$coordinate_distance,
     planarity_tolerance = profile$planarity_distance
 ) {
-    surface <- data.table::copy(surface)
-    part_ids <- unique(surface$PART)
+    part_ids <- collapse::funique(surface$PART)
     if (length(part_ids) <= 1L) {
         return(surface)
     }
+    surface <- data.table::copy(surface)
 
     # Stable coordinate indices remove input-row order from adjacency and tie
     # breaking. The representative row supplies non-coordinate metadata only.
@@ -833,14 +938,14 @@ surface__merge_convex_parts <- function(
         surface$POINT_Y,
         surface$POINT_Z
     )
-    unique_key <- sort(unique(key))
-    vertex <- match(key, unique_key)
-    representative <- match(unique_key, key)
-    coordinates <- as.matrix(surface[
-        representative,
-        .(POINT_X, POINT_Y, POINT_Z)
-    ])
-    polygon <- lapply(part_ids, function(part) vertex[surface$PART == part])
+    unique_key <- sort(collapse::funique(key))
+    vertex <- collapse::fmatch(key, unique_key)
+    representative <- collapse::fmatch(unique_key, key)
+    coordinates <- geom__coordinates(collapse::ss(surface, representative))
+    polygon <- collapse::gsplit(
+        vertex,
+        collapse::GRP(surface$PART, sort = FALSE)
+    )
 
     # Canonical cycle starts make output part numbering reproducible without
     # reversing individual parts, because shared edges need opposite directions.
@@ -858,33 +963,39 @@ surface__merge_convex_parts <- function(
         start <- c(first, second)
         end <- c(first_next, second_next)
         edge <- geom__edge_key(start, end)
-        repeated <- names(which(table(edge) == 2L))
-        if (length(repeated) != 1L) {
+        g_edge <- collapse::GRP(edge, sort = FALSE)
+        repeated_idx <- collapse::whichv(g_edge$group.sizes, 2L)
+        if (length(repeated_idx) != 1L) {
             return(NULL)
         }
-        keep <- edge != repeated[[1L]]
+        keep <- edge != g_edge$groups[[1L]][[repeated_idx]]
         start <- start[keep]
         end <- end[keep]
 
-        boundary <- integer()
+        n_edges <- length(start)
+        boundary <- integer(n_edges)
+        used <- logical(n_edges)
+        count <- 0L
         current <- start[[1L]]
         origin <- current
         repeat {
-            outgoing <- which(start == current)
+            outgoing <- which(start == current & !used)
             if (length(outgoing) != 1L) {
                 return(NULL)
             }
             selected <- outgoing[[1L]]
-            boundary <- c(boundary, current)
+            count <- count + 1L
+            if (count > n_edges) {
+                return(NULL)
+            }
+            boundary[[count]] <- current
+            used[[selected]] <- TRUE
             current <- end[[selected]]
-            start <- start[-selected]
-            end <- end[-selected]
             if (current == origin) {
                 break
             }
-            if (length(boundary) > length(first) + length(second)) return(NULL)
         }
-        if (length(start) > 0L || length(boundary) < 3L) {
+        if (count != n_edges || count < 3L) {
             return(NULL)
         }
         canonical_cycle(boundary)
@@ -910,17 +1021,9 @@ surface__merge_convex_parts <- function(
         }
 
         xy <- frame$xy
-        turn <- vapply(
-            seq_len(nrow(xy)),
-            function(index) {
-                geom__cross_2d(
-                    xy[previous[[index]], ],
-                    xy[index, ],
-                    xy[following[[index]], ]
-                )
-            },
-            numeric(1L)
-        )
+        xy_in <- xy - xy[previous, , drop = FALSE]
+        xy_out <- xy[following, , drop = FALSE] - xy
+        turn <- xy_in[, 1L] * xy_out[, 2L] - xy_in[, 2L] * xy_out[, 1L]
         scale <- incoming_length * outgoing_length
         # Collinear boundary points do not require a real exported diagonal.
         turns <- turn[abs(turn) > sin(angle_tolerance) * scale]
@@ -934,32 +1037,36 @@ surface__merge_convex_parts <- function(
         if (length(polygon) < 2L) {
             break
         }
-        starts <- integer()
-        ends <- integer()
-        owners <- integer()
-        for (index in seq_along(polygon)) {
-            value <- polygon[[index]]
-            starts <- c(starts, value)
-            ends <- c(ends, c(value[-1L], value[[1L]]))
-            owners <- c(owners, rep(index, length(value)))
-        }
-        occurrence <- split(owners, geom__edge_key(starts, ends))
-        adjacent <- occurrence[vapply(
-            occurrence,
-            function(value) {
-                length(value) == 2L && value[[1L]] != value[[2L]]
-            },
-            logical(1L)
-        )]
-        if (length(adjacent) == 0L) {
+        starts <- unlist(polygon, use.names = FALSE)
+        ends <- unlist(
+            lapply(polygon, function(value) c(value[-1L], value[[1L]])),
+            use.names = FALSE
+        )
+        owners <- rep.int(seq_along(polygon), lengths(polygon))
+        g_occ <- collapse::GRP(geom__edge_key(starts, ends), sort = FALSE)
+        pair_groups <- collapse::whichv(g_occ$group.sizes, 2L)
+        if (!length(pair_groups)) {
             break
         }
+        occ_owners <- collapse::gsplit(owners, g_occ)
+        occ_edges <- g_occ$groups[[1L]]
 
-        candidate <- list()
-        for (edge in names(adjacent)) {
-            owner <- adjacent[[edge]]
-            first <- min(owner)
-            second <- max(owner)
+        n_pairs <- length(pair_groups)
+        candidate_first <- integer(n_pairs)
+        candidate_second <- integer(n_pairs)
+        candidate_boundary <- vector("list", n_pairs)
+        candidate_removed <- integer(n_pairs)
+        candidate_shared_length <- numeric(n_pairs)
+        candidate_area <- numeric(n_pairs)
+        candidate_key <- character(n_pairs)
+        n_cand <- 0L
+        for (grp_idx in pair_groups) {
+            owner <- occ_owners[[grp_idx]]
+            if (owner[[1L]] == owner[[2L]]) {
+                next
+            }
+            first <- min(owner[[1L]], owner[[2L]])
+            second <- max(owner[[1L]], owner[[2L]])
             boundary <- merge_boundary(polygon[[first]], polygon[[second]])
             if (is.null(boundary)) {
                 next
@@ -968,44 +1075,39 @@ surface__merge_convex_parts <- function(
             if (is.null(metric)) {
                 next
             }
-            endpoint <- as.integer(strsplit(edge, "/", fixed = TRUE)[[1L]])
+            endpoint <- as.integer(strsplit(
+                occ_edges[[grp_idx]],
+                "/",
+                fixed = TRUE
+            )[[1L]])
             shared_length <- sqrt(sum(
                 (coordinates[endpoint[[1L]], ] -
                     coordinates[endpoint[[2L]], ])^2
             ))
-            candidate[[length(candidate) + 1L]] <- list(
-                first = first,
-                second = second,
-                boundary = boundary,
-                removed = length(polygon[[first]]) +
-                    length(polygon[[second]]) -
-                    length(boundary),
-                shared_length = shared_length,
-                area = metric$area,
-                boundary_key = metric$key
-            )
+            n_cand <- n_cand + 1L
+            candidate_first[[n_cand]] <- first
+            candidate_second[[n_cand]] <- second
+            candidate_boundary[[n_cand]] <- boundary
+            candidate_removed[[n_cand]] <- length(polygon[[first]]) +
+                length(polygon[[second]]) -
+                length(boundary)
+            candidate_shared_length[[n_cand]] <- shared_length
+            candidate_area[[n_cand]] <- metric$area
+            candidate_key[[n_cand]] <- metric$key
         }
-        if (length(candidate) == 0L) {
+        if (n_cand == 0L) {
             break
         }
 
-        score <- data.table::rbindlist(lapply(candidate, function(value) {
-            data.table::data.table(
-                removed = value$removed,
-                shared_length = value$shared_length,
-                area = value$area,
-                boundary_key = value$boundary_key
-            )
-        }))
+        cand_idx <- seq_len(n_cand)
         selected <- order(
-            -score$removed,
-            -score$shared_length,
-            -score$area,
-            score$boundary_key
+            -candidate_removed[cand_idx],
+            -candidate_shared_length[cand_idx],
+            -candidate_area[cand_idx],
+            candidate_key[cand_idx]
         )[[1L]]
-        value <- candidate[[selected]]
-        polygon[[value$first]] <- value$boundary
-        polygon[[value$second]] <- NULL
+        polygon[[candidate_first[[selected]]]] <- candidate_boundary[[selected]]
+        polygon[[candidate_second[[selected]]]] <- NULL
         polygon <- polygon[order(vapply(polygon, polygon_key, character(1L)))]
     }
 
@@ -1079,6 +1181,14 @@ surface__normalize_topology <- function(
         },
         by = "PLANE"
     ]
+    empty_window <- window[0L]
+    window_by_plane <- if (nrow(window) > 0L) {
+        g_win <- collapse::GRP(window$PLANE, sort = FALSE)
+        list(
+            planes = g_win$groups[[1L]],
+            rows = collapse::gsplit(seq_len(nrow(window)), g_win)
+        )
+    }
     point <- point[,
         {
             concave <- !geom__polygon_is_convex(.SD, profile$angle)
@@ -1087,7 +1197,19 @@ surface__normalize_topology <- function(
                 # Prefer direct convex regions for shadow geometry. A protected
                 # point alone does not require this split: the later closure
                 # check decides which convex faces need junction repair.
-                avoid_points <- window[PLANE == .BY$PLANE]
+                avoid_points <- if (is.null(window_by_plane)) {
+                    empty_window
+                } else {
+                    win_idx <- collapse::fmatch(
+                        .BY$PLANE,
+                        window_by_plane$planes
+                    )
+                    if (is.na(win_idx)) {
+                        empty_window
+                    } else {
+                        collapse::ss(window, window_by_plane$rows[[win_idx]])
+                    }
+                }
                 surface__partition_polygon(.SD, avoid_points, profile)
             } else {
                 copy <- data.table::copy(.SD)
@@ -1099,7 +1221,34 @@ surface__normalize_topology <- function(
     ]
     # Delete only triangulation diagonals whose removal leaves a planar convex
     # face; both room-side copies inherit the same deterministic partition.
-    point <- point[, surface__merge_convex_parts(.SD, profile), by = "PLANE"]
+    # Skip single-part planes without entering per-plane merge overhead.
+    if (nrow(point) > 0L && !collapse::allv(point$PART, 1L)) {
+        g_plane <- collapse::GRP(point$PLANE, sort = FALSE)
+        part_counts <- collapse::fndistinct(
+            point$PART,
+            g_plane,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+        multi_idx <- which(part_counts > 1L)
+        if (length(multi_idx) > 0L) {
+            multi_planes <- g_plane$groups[[1L]][multi_idx]
+            is_multi <- !is.na(collapse::fmatch(point$PLANE, multi_planes))
+            single_part <- collapse::ss(
+                point,
+                collapse::whichv(is_multi, FALSE)
+            )
+            multi_part <- collapse::ss(point, collapse::whichv(is_multi, TRUE))
+            multi_part <- multi_part[,
+                surface__merge_convex_parts(.SD, profile),
+                by = "PLANE"
+            ]
+            point <- data.table::rbindlist(
+                list(single_part, multi_part),
+                use.names = TRUE
+            )
+        }
+    }
     point[, PART_COUNT := data.table::uniqueN(PART), by = "PLANE"]
 
     surface <- merge(metadata, point, by = "PLANE", allow.cartesian = TRUE)
@@ -1133,7 +1282,7 @@ surface__split_edges <- function(
     tolerance <- profile$plane_distance
     distance_tolerance <- profile$coordinate_distance
     surface <- data.table::copy(surface)
-    coordinates <- as.matrix(surface[, .(POINT_X, POINT_Y, POINT_Z)])
+    coordinates <- geom__coordinates(surface)
     candidates <- as.matrix(all_coordinates[, .(POINT_X, POINT_Y, POINT_Z)])
     output <- vector("list", nrow(surface))
 
@@ -1205,7 +1354,7 @@ surface__redundant_vertices <- function(
     n_vertex <- nrow(surface)
     previous <- c(n_vertex, seq_len(n_vertex - 1L))
     following <- c(seq.int(2L, n_vertex), 1L)
-    coordinates <- as.matrix(surface[, .(POINT_X, POINT_Y, POINT_Z)])
+    coordinates <- geom__coordinates(surface)
     incoming <- coordinates - coordinates[previous, , drop = FALSE]
     outgoing <- coordinates[following, , drop = FALSE] - coordinates
 
@@ -1536,7 +1685,7 @@ surface__simplify_polygon <- function(
 
     repeat {
         n_vertex <- nrow(surface)
-        coordinates <- as.matrix(surface[, .(POINT_X, POINT_Y, POINT_Z)])
+        coordinates <- geom__coordinates(surface)
         following <- seq_len(n_vertex) %% n_vertex + 1L
         short_edge <- which(
             sqrt(rowSums(

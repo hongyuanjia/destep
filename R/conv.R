@@ -174,6 +174,77 @@ MAP_ID_NAME <- list(
     WINDOW_TYPE_DATA = c(id = "ID", name = "NAME", prefix = "Window Type Data")
 )
 
+# Package-private registry mapping active DBIConnection pointer identities to
+# per-conversion cache environments. Keeping state keyed by external pointer
+# avoids mutating S4 connection objects while isolating concurrent or repeated
+# conversions.
+.conv_cache_registry <- new.env(parent = emptyenv())
+
+# Return a stable registry key for an S4 database connection with an external
+# pointer slot, or NULL when caching cannot be keyed safely.
+conv__cache_key <- function(dest) {
+    if (isS4(dest)) {
+        ptr <- attr(dest, "ptr", exact = TRUE)
+        if (typeof(ptr) == "externalptr") {
+            return(format(ptr))
+        }
+    }
+    NULL
+}
+
+# Return the active per-conversion cache environment for a connection, or NULL
+# when called outside a managed to_idf() run (e.g., standalone unit tests).
+conv__cache_env <- function(dest) {
+    key <- conv__cache_key(dest)
+    if (is.null(key)) {
+        return(NULL)
+    }
+    .conv_cache_registry[[key]]
+}
+
+# Initialize a fresh per-conversion cache environment for a read-only database
+# snapshot. Must be called only after tmpdb mutations have completed.
+conv__cache_init <- function(dest) {
+    key <- conv__cache_key(dest)
+    if (is.null(key)) {
+        return(invisible(NULL))
+    }
+    cache <- new.env(parent = emptyenv())
+    cache$db_tables <- DBI::dbListTables(dest)
+    cache$db_fields <- new.env(parent = emptyenv())
+    cache$db_has_rows <- new.env(parent = emptyenv())
+    .conv_cache_registry[[key]] <- cache
+    invisible(cache)
+}
+
+# Remove the per-conversion cache associated with a database connection.
+conv__cache_clear <- function(dest) {
+    key <- conv__cache_key(dest)
+    if (
+        !is.null(key) &&
+            exists(key, envir = .conv_cache_registry, inherits = FALSE)
+    ) {
+        rm(list = key, envir = .conv_cache_registry)
+    }
+    invisible(NULL)
+}
+
+# Retrieve or compute a cached value for the active conversion. Falls back to
+# calling compute() directly when no conversion cache is active so standalone
+# unit tests work without signature changes.
+conv__cache_get <- function(dest, key, compute) {
+    cache <- conv__cache_env(dest)
+    if (is.null(cache)) {
+        return(compute())
+    }
+    if (exists(key, envir = cache, inherits = FALSE)) {
+        return(get(key, envir = cache, inherits = FALSE))
+    }
+    value <- compute()
+    assign(key, value, envir = cache)
+    value
+}
+
 #' Convert a DeST model to EnergyPlus model
 #'
 #' @param dest A \[string or DBIConnection\] path to a DeST model file or a
@@ -354,6 +425,10 @@ to_idf <- function(
     } else {
         path_tmpdb <- tempfile("destep-tmp-", fileext = ".sql")
         tmpdb <- DBI::dbConnect(RSQLite::SQLite(), path_tmpdb)
+        # tmpdb is a disposable scratch copy removed on exit; disable disk
+        # fsync waits and keep transient CTE/sort tables in memory.
+        DBI::dbExecute(tmpdb, "PRAGMA synchronous = OFF")
+        DBI::dbExecute(tmpdb, "PRAGMA temp_store = MEMORY")
         RSQLite::sqliteCopyDatabase(dest, tmpdb)
         on.exit(
             {
@@ -408,6 +483,12 @@ to_idf <- function(
 
     # update object names and make sure all names are unique
     conv__update_names(tmpdb)
+
+    # tmpdb is read-only after window binding restoration and name updates.
+    # Cache schema metadata and repeated source queries for this conversion,
+    # clearing before tmpdb is disconnected on exit.
+    conv__cache_init(tmpdb)
+    on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
 
     # update Version comments
     ver <- conv__version_comment(tmpdb, ep)
@@ -675,16 +756,22 @@ conv__normalize_object_names <- function(ep) {
         return(invisible(ep))
     }
 
-    objects <- unique(ep$to_table()[!is.na(name), .(id, name)])
-    objects <- objects[grepl("[^\\x01-\\x7f]", name, perl = TRUE)]
-    if (nrow(objects) == 0L) {
+    # Read object identifiers and names directly from eplusr's object table
+    # instead of expanding every field across the entire IDF via ep$to_table().
+    objects <- eplusr::get_priv_env(ep)$idf_env()$object
+    non_ascii <- which(
+        !is.na(objects$object_name) &
+            grepl("[^\\x01-\\x7f]", objects$object_name, perl = TRUE)
+    )
+    if (length(non_ascii) == 0L) {
         return(invisible(ep))
     }
 
     # Object ids are deterministic within one converted model, remain short,
     # and avoid collisions between distinct source names after normalization.
-    replacements <- sprintf("DeST Object %d", objects$id)
-    arguments <- as.list(stats::setNames(objects$id, replacements))
+    ids <- objects$object_id[non_ascii]
+    replacements <- sprintf("DeST Object %d", ids)
+    arguments <- as.list(stats::setNames(ids, replacements))
     invisible(do.call(ep$rename, arguments))
     invisible(ep)
 }
@@ -842,12 +929,32 @@ conv__idd_field_name <- function(ep, class, field) {
     fields$field_name[[1L]]
 }
 
+# Resolve a vector of positional IDD field names for one class in a single
+# lookup to avoid per-field IDD queries when assembling many objects.
+conv__idd_field_names <- function(ep, class, fields) {
+    utils::getFromNamespace("get_idd_field", "eplusr")(
+        eplusr::get_priv_env(ep)$idd_env(),
+        class = class,
+        field = fields,
+        complete = FALSE
+    )$field_name
+}
+
+# Check whether the bundled SQLite engine supports UPDATE ... FROM (3.33+).
+conv__sqlite_supports_update_from <- function() {
+    numeric_version(RSQLite::rsqliteVersion()[["library"]]) >=
+        numeric_version("3.33.0")
+}
+
 # Resolve requested DeST name-bearing tables and enforce the dependency order
 # required by room and surface prefixes.
-conv__resolve_name_tables <- function(dest, tables) {
+conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
     if (is.null(tables)) {
+        if (is.null(existing_tables)) {
+            existing_tables <- DBI::dbListTables(dest)
+        }
         # It is possible that some supported tables are absent from a model.
-        tables <- MAP_ID_NAME[names(MAP_ID_NAME) %in% DBI::dbListTables(dest)]
+        tables <- MAP_ID_NAME[names(MAP_ID_NAME) %in% existing_tables]
     } else {
         if (!is_character(tables)) {
             stop(sprintf(
@@ -939,6 +1046,34 @@ conv__fill_missing_names <- function(dest, table, input) {
 # Prefix room names with their owning building when DeST contains more than one
 # building and bare room names would otherwise collide across the model.
 conv__prefix_room_names <- function(dest, input) {
+    if (conv__sqlite_supports_update_from()) {
+        DBI::dbExecute(
+            dest,
+            sprintf(
+                "
+            WITH TMP AS (
+                SELECT ROOM.`%s` AS _ROOM_ID, BUILDING.`%s` AS _BLDG_NAME
+                FROM ROOM
+                LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.`%s`
+                LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.`%s`
+            )
+            UPDATE ROOM
+            SET `%s` = TMP._BLDG_NAME || ' ' || ROOM.`%s`
+            FROM TMP
+            WHERE TMP._ROOM_ID = ROOM.`%s`
+            ",
+                input["id"],
+                MAP_ID_NAME$BUILDING["name"],
+                MAP_ID_NAME$STOREY["id"],
+                MAP_ID_NAME$BUILDING["id"],
+                input["name"],
+                input["name"],
+                input["id"]
+            )
+        )
+        return(invisible(NULL))
+    }
+
     DBI::dbExecute(
         dest,
         sprintf(
@@ -988,6 +1123,66 @@ conv__prefix_storey_names <- function(dest, input) {
 # Derive surface names from the adjacent room or boundary plus the DeST
 # enclosure kind, then fall back to the generic surface prefix.
 conv__prefix_surface_names <- function(dest, table, input) {
+    if (conv__sqlite_supports_update_from()) {
+        # Use UPDATE ... FROM to join the derived names in one pass instead of
+        # an O(N^2) correlated CTE lookup followed by a second fallback scan.
+        DBI::dbExecute(
+            dest,
+            sprintf(
+                "
+            WITH TMP AS (
+                SELECT
+                    S.`%s` AS _SURF_ID,
+                    COALESCE(
+                        ROOM.`%s`, OUTSIDE.`%s`, GROUND.`%s`, SHADING.`%s`
+                    ) || ' ' ||
+                    CASE
+                        WHEN E.KIND = 1 OR E.KIND = 2 THEN 'Wall'
+                        WHEN E.KIND = 3 OR E.KIND = 6 THEN 'Roof'
+                        WHEN E.KIND = 4 THEN 'Floor'
+                        WHEN E.KIND = 5 THEN 'Ceiling'
+                    END AS _NEW_NAME
+                FROM SURFACE S
+                LEFT JOIN (
+                    SELECT SIDE1 AS SIDE, KIND FROM MAIN_ENCLOSURE
+                    UNION
+                    SELECT SIDE2 AS SIDE, KIND FROM MAIN_ENCLOSURE
+                ) E
+                ON S.SURFACE_ID = E.SIDE
+                LEFT JOIN ROOM
+                ON S.OF_ROOM = ROOM.`%s`
+                LEFT JOIN OUTSIDE
+                ON S.TYPE = 1 AND S.OF_ROOM = OUTSIDE.`%s`
+                LEFT JOIN GROUND
+                ON S.TYPE = 2 AND S.OF_ROOM = GROUND.`%s`
+                LEFT JOIN SHADING
+                ON S.TYPE = 3 AND S.OF_ROOM = SHADING.`%s`
+            )
+            UPDATE SURFACE
+            SET `%s` = CASE
+                WHEN TMP._NEW_NAME IS NULL OR TMP._NEW_NAME = '.' THEN '%s'
+                ELSE TMP._NEW_NAME
+            END
+            FROM TMP
+            WHERE SURFACE.`%s` = TMP._SURF_ID
+            ",
+                input["id"],
+                MAP_ID_NAME$ROOM["name"],
+                MAP_ID_NAME$OUTSIDE["name"],
+                MAP_ID_NAME$GROUND["name"],
+                MAP_ID_NAME$SHADING["name"],
+                MAP_ID_NAME$ROOM["id"],
+                MAP_ID_NAME$OUTSIDE["id"],
+                MAP_ID_NAME$GROUND["id"],
+                MAP_ID_NAME$SHADING["id"],
+                input["name"],
+                input["prefix"],
+                input["id"]
+            )
+        )
+        return(invisible(NULL))
+    }
+
     DBI::dbExecute(
         dest,
         sprintf(
@@ -1111,6 +1306,43 @@ conv__prefix_contextual_names <- function(dest, table, input) {
 # Add stable numeric suffixes to duplicate names using each table's primary key
 # as the deterministic ordering column.
 conv__deduplicate_names <- function(dest, table, input) {
+    if (conv__sqlite_supports_update_from()) {
+        # Update only duplicated rows via UPDATE ... FROM to avoid an O(N^2)
+        # correlated CTE scan across every row in large tables such as SURFACE.
+        DBI::dbExecute(
+            dest,
+            sprintf(
+                "WITH TMP AS (
+                SELECT
+                    `%s` AS _ROW_ID,
+                    ' ' || CAST(SUFFIX - 1 AS TEXT) AS SUFFIX
+                FROM (
+                    SELECT
+                        `%s`,
+                        ROW_NUMBER() OVER (PARTITION BY `%s` ORDER BY `%s`) AS SUFFIX
+                    FROM `%s`
+                )
+                WHERE SUFFIX > 1
+            )
+            UPDATE `%s`
+            SET `%s` = `%s` || TMP.SUFFIX
+            FROM TMP
+            WHERE `%s`.`%s` = TMP._ROW_ID",
+                input["id"],
+                input["id"],
+                input["name"],
+                input["id"],
+                table,
+                table,
+                input["name"],
+                input["name"],
+                table,
+                input["id"]
+            )
+        )
+        return(invisible(NULL))
+    }
+
     DBI::dbExecute(
         dest,
         sprintf(
@@ -1171,26 +1403,31 @@ conv__deduplicate_names <- function(dest, table, input) {
 #'
 #' @keywords internal
 conv__update_names <- function(dest, tables = NULL) {
-    tables <- conv__resolve_name_tables(dest, tables)
+    existing_tables <- DBI::dbListTables(dest)
+    tables <- conv__resolve_name_tables(dest, tables, existing_tables)
     if (length(tables) == 0L) {
         message("No matched table name found. Skip.")
         return(dest)
     }
 
-    for (i in seq_along(tables)) {
-        table <- names(tables)[[i]]
-        input <- tables[[i]]
+    # Wrap all name updates in a single transaction instead of one commit per
+    # table, and reuse existing_tables to avoid per-table dbListTables() calls.
+    DBI::dbWithTransaction(dest, {
+        for (i in seq_along(tables)) {
+            table <- names(tables)[[i]]
+            input <- tables[[i]]
 
-        DBI::dbWithTransaction(dest, {
-            # in case of unhandled errors, rollback the transaction
-            on.exit(
-                if (RSQLite::sqliteIsTransacting(dest)) DBI::dbRollback(dest),
-                add = TRUE
-            )
-
-            # skip empty table
-            if (!db_has_rows(dest, table)) {
-                DBI::dbBreak()
+            if (!table %in% existing_tables) {
+                next
+            }
+            quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
+            has_rows <- nrow(DBI::dbGetQuery(
+                dest,
+                paste0("SELECT 1 FROM ", quoted, " LIMIT 1")
+            )) >
+                0L
+            if (!has_rows) {
+                next
             }
 
             conv__fill_missing_names(dest, table, input)
@@ -1198,8 +1435,8 @@ conv__update_names <- function(dest, tables = NULL) {
             conv__prefix_contextual_names(dest, table, input)
 
             conv__deduplicate_names(dest, table, input)
-        })
-    }
+        }
+    })
 
     dest
 }

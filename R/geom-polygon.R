@@ -53,7 +53,11 @@ geom__coordinates <- function(value) {
     if (!all(coordinate_columns %in% names(value))) {
         stop("A polygon must contain POINT_X, POINT_Y, and POINT_Z columns.")
     }
-    as.matrix(as.data.frame(value)[coordinate_columns])
+    cbind(
+        POINT_X = as.double(.subset2(value, "POINT_X")),
+        POINT_Y = as.double(.subset2(value, "POINT_Y")),
+        POINT_Z = as.double(.subset2(value, "POINT_Z"))
+    )
 }
 
 # Calculate the unnormalised Newell vector for an ordered 3-D polygon. Returning
@@ -168,11 +172,10 @@ geom__polygon_area <- function(value) {
 
 # Create a deterministic undirected key for each edge endpoint pair.
 geom__edge_key <- function(start, end) {
-    ifelse(
-        start < end,
-        paste(start, end, sep = "/"),
-        paste(end, start, sep = "/")
-    )
+    if (!length(start)) {
+        return(character())
+    }
+    paste(pmin(start, end), pmax(start, end), sep = "/")
 }
 
 # Return the standard coordinate columns copied between geometry and metadata.
@@ -294,17 +297,8 @@ geom__polygon_is_convex <- function(value, angle_tolerance = 1e-6) {
     following <- c(seq.int(2L, nrow(xy)), 1L)
     incoming <- xy - xy[previous, , drop = FALSE]
     outgoing <- xy[following, , drop = FALSE] - xy
-    turn <- vapply(
-        seq_len(nrow(xy)),
-        function(index) {
-            geom__cross_2d(
-                xy[previous[[index]], ],
-                xy[index, ],
-                xy[following[[index]], ]
-            )
-        },
-        numeric(1L)
-    )
+    # (b - a) x (c - a) equals incoming x outgoing, avoiding per-vertex R loops.
+    turn <- incoming[, 1L] * outgoing[, 2L] - incoming[, 2L] * outgoing[, 1L]
     scale <- sqrt(rowSums(incoming^2)) * sqrt(rowSums(outgoing^2))
     turn <- turn[abs(turn) > sin(angle_tolerance) * scale]
     length(turn) > 0L && (all(turn > 0.0) || all(turn < 0.0))

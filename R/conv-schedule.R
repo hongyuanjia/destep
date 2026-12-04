@@ -1,3 +1,13 @@
+# Precomputed 2001 non-leap calendar labels for Schedule:Compact serialization.
+SCHEDULE_THROUGH_DATES <- paste0(
+    "Through: ",
+    format(
+        seq.Date(as.Date("2001-01-01"), as.Date("2001-12-31"), by = "day"),
+        "%m/%d"
+    )
+)
+SCHEDULE_UNTIL_HOURS <- sprintf("Until: %02d:00", 1:24)
+
 # List every source field that references SCHEDULE_YEAR, including AC_SYS
 # supply-temperature fields whose legacy names omit the word SCHEDULE.
 schedule__reference_fields <- function(dest, table) {
@@ -49,34 +59,37 @@ schedule__convert <- function(
     ids_ref <- unique(un_list(
         recursive = TRUE,
         lapply(tbls[tbls != "SCHEDULE_YEAR"], function(tbl) {
-            # get the number of rows in the table
-            n <- DBI::dbGetQuery(
-                dest,
-                sprintf("SELECT COUNT(*) as n FROM '%s'", tbl)
-            )$n
-            if (n > 0L) {
-                # get the column names that reference schedules
-                col_ref <- schedule__reference_fields(dest, tbl)
-                # RH is selected from effective room controls below; legacy
-                # group fields and unused catalogue rows do not own those units.
-                if (tbl %in% c("ROOM_GROUP", "ROOM_TYPE_DATA")) {
-                    col_ref <- setdiff(
-                        col_ref,
-                        c("SET_RH_MIN_SCHEDULE", "SET_RH_MAX_SCHEDULE")
-                    )
-                }
-                if (length(col_ref) > 0L) {
-                    # get the distinct values of the referenced schedules
-                    DBI::dbGetQuery(
-                        dest,
-                        sprintf(
-                            "SELECT DISTINCT %s FROM '%s'",
-                            paste(col_ref, collapse = ", "),
-                            tbl
-                        )
-                    )
-                }
+            # Check reference columns first so non-schedule tables skip row
+            # existence queries altogether.
+            col_ref <- schedule__reference_fields(dest, tbl)
+            # RH is selected from effective room controls below; legacy
+            # group fields and unused catalogue rows do not own those units.
+            if (tbl %in% c("ROOM_GROUP", "ROOM_TYPE_DATA")) {
+                col_ref <- setdiff(
+                    col_ref,
+                    c("SET_RH_MIN_SCHEDULE", "SET_RH_MAX_SCHEDULE")
+                )
             }
+            if (length(col_ref) == 0L) {
+                return(NULL)
+            }
+            has_row <- nrow(DBI::dbGetQuery(
+                dest,
+                sprintf("SELECT 1 FROM '%s' LIMIT 1", tbl)
+            )) >
+                0L
+            if (!has_row) {
+                return(NULL)
+            }
+            # get the distinct values of the referenced schedules
+            DBI::dbGetQuery(
+                dest,
+                sprintf(
+                    "SELECT DISTINCT %s FROM '%s'",
+                    paste(col_ref, collapse = ", "),
+                    tbl
+                )
+            )
         })
     ))
     # NULL means that the optional reference is not assigned, while zero is
@@ -387,30 +400,39 @@ schedule__validate <- function(schedule) {
 # Encode exact runs of equal daily profiles and equal hourly values. Comparison
 # uses the original doubles, without rounded hashes or tolerance-based merging.
 schedule__compact_values <- function(values, name, limits) {
-    days <- matrix(values, nrow = 24L)
+    days <- matrix(values, nrow = 24L, ncol = 365L)
     changed <- colSums(
         days[, -1L, drop = FALSE] != days[, -365L, drop = FALSE]
     ) !=
         0L
     starts <- c(1L, which(changed) + 1L)
     ends <- c(starts[-1L] - 1L, 365L)
-    dates <- format(as.Date("2001-01-01") + ends - 1L, "%m/%d")
-    # Each date block has variable length; allocate its slots once, then flatten.
-    blocks <- lapply(seq_along(starts), function(i) {
-        day <- days[, starts[[i]]]
-        until <- c(which(day[-24L] != day[-1L]), 24L)
-        pairs <- as.vector(rbind(
-            sprintf("Until: %02d:00", until),
-            sprintf("%.17g", day[until])
-        ))
-        c(
-            paste0("Through: ", dates[[i]]),
-            "For: AllDays",
-            "Interpolate: No",
-            pairs
-        )
-    })
-    c(name, limits, unlist(blocks, use.names = FALSE))
+    k <- length(starts)
+
+    # Locate all hourly run endpoints across the k unique day blocks at once,
+    # format numeric strings in one vectorized sprintf() call, and scatter into
+    # a single preallocated output vector without per-day lapply/rbind.
+    rep_days <- days[, starts, drop = FALSE]
+    is_end <- rbind(
+        rep_days[-24L, , drop = FALSE] != rep_days[-1L, , drop = FALSE],
+        TRUE
+    )
+    end_pos <- which(is_end)
+    n_end <- as.integer(colSums(is_end))
+    block_sizes <- 3L + 2L * n_end
+    block_offsets <- cumsum(c(2L, block_sizes[-k]))
+    block_id <- rep.int(seq_len(k), n_end)
+    until_slot <- block_offsets[block_id] + 4L + 2L * (sequence(n_end) - 1L)
+
+    out <- character(2L + 3L * k + 2L * length(end_pos))
+    out[1L] <- name
+    out[2L] <- limits
+    out[block_offsets + 1L] <- SCHEDULE_THROUGH_DATES[ends]
+    out[block_offsets + 2L] <- "For: AllDays"
+    out[block_offsets + 3L] <- "Interpolate: No"
+    out[until_slot] <- SCHEDULE_UNTIL_HOURS[((end_pos - 1L) %% 24L) + 1L]
+    out[until_slot + 1L] <- sprintf("%.17g", rep_days[end_pos])
+    out
 }
 
 # Write one persistent CSV, with one column per schedule and no header. Decimal
@@ -522,35 +544,49 @@ schedule__relative_humidity_ids <- function(dest) {
 
 # Collect every schedule reference except the two humidity-limit fields.
 schedule__nonhumidity_reference_ids <- function(dest) {
-    ids <- un_list(
-        recursive = TRUE,
-        lapply(
-            setdiff(DBI::dbListTables(dest), "SCHEDULE_YEAR"),
-            function(table) {
-                if (!db_has_rows(dest, table)) {
-                    return(NULL)
-                }
-                fields <- schedule__reference_fields(dest, table)
-                fields <- setdiff(
-                    fields,
-                    c("SET_RH_MIN_SCHEDULE", "SET_RH_MAX_SCHEDULE")
-                )
-                if (length(fields) == 0L) {
-                    return(NULL)
-                }
-                DBI::dbGetQuery(
-                    dest,
-                    sprintf(
-                        "SELECT DISTINCT %s FROM `%s`",
-                        paste(sprintf("`%s`", fields), collapse = ", "),
-                        table
+    conv__cache_get(dest, "schedule_nonhumidity_reference_ids", function() {
+        # List tables once and inspect schema fields before testing for rows,
+        # avoiding repeated dbListTables() and COUNT(*) scans inside the loop.
+        tables <- setdiff(DBI::dbListTables(dest), "SCHEDULE_YEAR")
+        ids <- un_list(
+            recursive = TRUE,
+            lapply(
+                tables,
+                function(table) {
+                    fields <- schedule__reference_fields(dest, table)
+                    fields <- setdiff(
+                        fields,
+                        c("SET_RH_MIN_SCHEDULE", "SET_RH_MAX_SCHEDULE")
                     )
-                )
-            }
+                    if (length(fields) == 0L) {
+                        return(NULL)
+                    }
+                    quoted_table <- as.character(DBI::dbQuoteIdentifier(
+                        dest,
+                        table
+                    ))
+                    has_row <- nrow(DBI::dbGetQuery(
+                        dest,
+                        paste0("SELECT 1 FROM ", quoted_table, " LIMIT 1")
+                    )) >
+                        0L
+                    if (!has_row) {
+                        return(NULL)
+                    }
+                    DBI::dbGetQuery(
+                        dest,
+                        sprintf(
+                            "SELECT DISTINCT %s FROM %s",
+                            paste(sprintf("`%s`", fields), collapse = ", "),
+                            quoted_table
+                        )
+                    )
+                }
+            )
         )
-    )
 
-    unique(ids[!is.na(ids) & ids != 0L])
+        unique(ids[!is.na(ids) & ids != 0L])
+    })
 }
 
 # Return humidity schedules that also need to retain their original unit use.

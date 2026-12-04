@@ -3,11 +3,11 @@ is_scalar <- function(x) {
 }
 
 is_integerish <- function(x) {
-    (is.integer(x) || (is.double(x) && all(x %% 1 == 0))) && all(!is.na(x))
+    (is.integer(x) || (is.double(x) && all(x %% 1 == 0))) && !anyNA(x)
 }
 
 is_character <- function(x) {
-    is.character(x) && all(!is.na(x))
+    is.character(x) && !anyNA(x)
 }
 
 is_string <- function(x) {
@@ -18,23 +18,82 @@ is_flag <- function(x) {
     is_scalar(x) && is.logical(x) && !is.na(x)
 }
 
+# Return database table names, reusing the active per-conversion cache when
+# available so repeated schema checks avoid redundant SQLite metadata queries.
+db_list_tables <- function(dest) {
+    cache <- conv__cache_env(dest)
+    if (!is.null(cache)) {
+        return(cache$db_tables)
+    }
+    DBI::dbListTables(dest)
+}
+
+# Return column names for one DeST table, caching per table during an active
+# read-only conversion pass.
+db_list_fields <- function(dest, table) {
+    cache <- conv__cache_env(dest)
+    if (is.null(cache) || !nzchar(table)) {
+        return(DBI::dbListFields(dest, table))
+    }
+    if (exists(table, envir = cache$db_fields, inherits = FALSE)) {
+        return(get(table, envir = cache$db_fields, inherits = FALSE))
+    }
+    fields <- DBI::dbListFields(dest, table)
+    assign(table, fields, envir = cache$db_fields)
+    fields
+}
+
 # Test whether a DeST table exists and contains at least one row without
 # exposing SQL identifier construction to individual converters.
 db_has_rows <- function(dest, table) {
+    cache <- conv__cache_env(dest)
+    if (!is.null(cache) && nzchar(table)) {
+        if (exists(table, envir = cache$db_has_rows, inherits = FALSE)) {
+            return(get(table, envir = cache$db_has_rows, inherits = FALSE))
+        }
+        if (!table %in% cache$db_tables) {
+            assign(table, FALSE, envir = cache$db_has_rows)
+            return(FALSE)
+        }
+        quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
+        has_rows <- if (inherits(dest, "SQLiteConnection")) {
+            nrow(DBI::dbGetQuery(
+                dest,
+                paste0("SELECT 1 FROM ", quoted, " LIMIT 1")
+            )) >
+                0L
+        } else {
+            DBI::dbGetQuery(
+                dest,
+                paste0("SELECT COUNT(*) AS N FROM ", quoted)
+            )$N[[1L]] >
+                0L
+        }
+        assign(table, has_rows, envir = cache$db_has_rows)
+        return(has_rows)
+    }
     if (!table %in% DBI::dbListTables(dest)) {
         return(FALSE)
     }
-    table <- as.character(DBI::dbQuoteIdentifier(dest, table))
-    DBI::dbGetQuery(
-        dest,
-        paste0("SELECT COUNT(*) AS N FROM ", table)
-    )$N[[1L]] >
-        0L
+    quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    if (inherits(dest, "SQLiteConnection")) {
+        nrow(DBI::dbGetQuery(
+            dest,
+            paste0("SELECT 1 FROM ", quoted, " LIMIT 1")
+        )) >
+            0L
+    } else {
+        DBI::dbGetQuery(
+            dest,
+            paste0("SELECT COUNT(*) AS N FROM ", quoted)
+        )$N[[1L]] >
+            0L
+    }
 }
 
 # Check optional DeST schema fields before a converter builds dependent SQL.
 db_has_fields <- function(dest, table, fields) {
-    all(fields %in% DBI::dbListFields(dest, table))
+    all(fields %in% db_list_fields(dest, table))
 }
 
 # Normalize driver-dependent numeric column types in place for data.table
@@ -112,8 +171,6 @@ utils::globalVariables(c(
     ":=",
     "J",
     "..dimensions",
-    "..pair_columns",
-    "..required",
     "ACTIVE",
     "ACTIVITY_LEVEL",
     "ACTIVITY_SCHEDULE_NAME",

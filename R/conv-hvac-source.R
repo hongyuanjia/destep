@@ -25,7 +25,7 @@ hvac__assert_source_table <- function(
     source,
     allow_empty = FALSE
 ) {
-    present <- table %in% DBI::dbListTables(dest)
+    present <- table %in% db_list_tables(dest)
     if (
         !present ||
             !db_has_fields(dest, table, fields) ||
@@ -77,7 +77,9 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
     if (!db_has_fields(dest, "AHU", "EXT_PROPERTY")) {
         return(empty)
     }
-    handlers <- DBI::dbGetQuery(dest, "SELECT AHU_ID, EXT_PROPERTY FROM AHU")
+    handlers <- conv__cache_get(dest, "hvac_ahu_handlers", function() {
+        DBI::dbGetQuery(dest, "SELECT AHU_ID, EXT_PROPERTY FROM AHU")
+    })
     if (!is.null(ahu_ids)) {
         checkmate::assert_integerish(
             ahu_ids,
@@ -99,119 +101,159 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
     if (!any(active)) {
         return(empty)
     }
-    hvac__assert_source_table(
-        dest,
-        "EXT_PROPERTY",
-        c(
-            "PROPERTY_ID",
-            "NEXT_PROPERTY",
-            "NAME",
-            "TYPE",
-            "DATA_LONG",
-            "DATA_DOUBLE"
-        ),
-        "The DeST model"
-    )
-    properties <- DBI::dbGetQuery(
-        dest,
-        "SELECT PROPERTY_ID, NEXT_PROPERTY, NAME, TYPE, DATA_LONG, DATA_DOUBLE FROM EXT_PROPERTY"
-    )
-    ids <- properties$PROPERTY_ID
-    duplicates <- unique(ids[duplicated(ids)])
+    # Cache EXT_PROPERTY and precompute next-node row indices once per
+    # conversion so every AHU chain walks pointers in O(chain length).
+    ext_index <- conv__cache_get(dest, "hvac_ext_property_index", function() {
+        hvac__assert_source_table(
+            dest,
+            "EXT_PROPERTY",
+            c(
+                "PROPERTY_ID",
+                "NEXT_PROPERTY",
+                "NAME",
+                "TYPE",
+                "DATA_LONG",
+                "DATA_DOUBLE"
+            ),
+            "The DeST model"
+        )
+        properties <- DBI::dbGetQuery(
+            dest,
+            "SELECT PROPERTY_ID, NEXT_PROPERTY, NAME, TYPE, DATA_LONG, DATA_DOUBLE FROM EXT_PROPERTY"
+        )
+        ids <- properties$PROPERTY_ID
+        duplicates <- unique(ids[collapse::fduplicated(ids)])
+        is_dup <- if (length(duplicates)) {
+            !is.na(collapse::fmatch(ids, duplicates))
+        } else {
+            rep(FALSE, length(ids))
+        }
+        next_row <- collapse::fmatch(properties$NEXT_PROPERTY, ids)
+        list(
+            properties = properties,
+            ids = ids,
+            is_dup = is_dup,
+            next_row = next_row
+        )
+    })
+    properties <- ext_index$properties
+    ids <- ext_index$ids
+    is_dup <- ext_index$is_dup
+    next_row <- ext_index$next_row
     active_rows <- which(active)
     pieces <- vector("list", length(active_rows))
-    # Linked-list traversal depends on the preceding pointer. Allocate once per
-    # chain and stop on cycles, dangling pointers or ambiguous reachable keys.
+    # Cache each validated AHU property chain individually so multi-AHU and
+    # per-AHU callers reuse work without ever touching unreferenced AHUs.
     for (i in seq_along(pieces)) {
         row <- active_rows[[i]]
-        pointer <- roots[[row]]
-        indices <- integer(nrow(properties))
-        visited <- rep(FALSE, nrow(properties))
-        count <- 0L
-        while (pointer != 0L) {
-            index <- match(pointer, ids)
-            if (is.na(index) || pointer %in% duplicates || visited[[index]]) {
-                abort(
-                    paste0(
-                        "AHU ",
-                        handlers$AHU_ID[[row]],
-                        " has a missing, duplicate or cyclic EXT_PROPERTY reference: ",
-                        pointer,
-                        "."
-                    ),
-                    class = "destep_unresolved_hvac_property"
+        ahu_id <- as.integer(handlers$AHU_ID[[row]])
+        pieces[[i]] <- conv__cache_get(
+            dest,
+            paste0("hvac_ahu_property:", ahu_id),
+            function() {
+                pointer <- roots[[row]]
+                index <- collapse::fmatch(pointer, ids)
+                indices <- integer(nrow(properties))
+                visited <- rep(FALSE, nrow(properties))
+                count <- 0L
+                while (pointer != 0L) {
+                    if (is.na(index) || is_dup[[index]] || visited[[index]]) {
+                        abort(
+                            paste0(
+                                "AHU ",
+                                handlers$AHU_ID[[row]],
+                                " has a missing, duplicate or cyclic EXT_PROPERTY reference: ",
+                                pointer,
+                                "."
+                            ),
+                            class = "destep_unresolved_hvac_property"
+                        )
+                    }
+                    visited[[index]] <- TRUE
+                    count <- count + 1L
+                    indices[[count]] <- index
+                    pointer <- properties$NEXT_PROPERTY[[index]]
+                    if (is.na(pointer)) {
+                        abort(
+                            "EXT_PROPERTY.NEXT_PROPERTY must end with zero, not NA.",
+                            class = "destep_unresolved_hvac_property"
+                        )
+                    }
+                    if (pointer != 0L) {
+                        index <- next_row[[index]]
+                    }
+                }
+                selected <- properties[indices[seq_len(count)], , drop = FALSE]
+                if (anyNA(selected$NAME) || anyDuplicated(selected$NAME)) {
+                    abort(
+                        "An AHU property chain must contain unique non-missing names.",
+                        class = "destep_unresolved_hvac_property"
+                    )
+                }
+                piece <- data.table::data.table(
+                    ahu_id = ahu_id,
+                    property_id = as.integer(selected$PROPERTY_ID),
+                    property_order = seq_len(count),
+                    name = as.character(selected$NAME),
+                    declared_type = as.integer(selected$TYPE),
+                    data_long = as.numeric(selected$DATA_LONG),
+                    data_double = as.numeric(selected$DATA_DOUBLE),
+                    fan_power_w = rep(NA_real_, count),
+                    schedule_id = rep(NA_integer_, count)
                 )
-            }
-            visited[[index]] <- TRUE
-            count <- count + 1L
-            indices[[count]] <- index
-            pointer <- properties$NEXT_PROPERTY[[index]]
-            if (is.na(pointer)) {
-                abort(
-                    "EXT_PROPERTY.NEXT_PROPERTY must end with zero, not NA.",
-                    class = "destep_unresolved_hvac_property"
+                power <- which(
+                    piece$name %in%
+                        c(
+                            "AHU_POWER_OF_SUPPLY_FAN",
+                            "AHU_POWER_OF_RETURN_FAN"
+                        )
                 )
+                checkmate::assert_numeric(
+                    piece$data_double[power],
+                    any.missing = FALSE,
+                    finite = TRUE,
+                    lower = 0
+                )
+                # GUI fan inputs use kW. Normalize the raw power only; its
+                # electrical, shaft-work and airstream-heat roles are not
+                # universally established.
+                if (length(power)) {
+                    data.table::set(
+                        piece,
+                        power,
+                        "fan_power_w",
+                        piece$data_double[power] * 1000
+                    )
+                }
+                schedule <- which(
+                    piece$name %in%
+                        c(
+                            "AHU_TWO_PIPE_WATER_SCH",
+                            "AHU_FOUR_PIPE_COLD_WATER_SCH",
+                            "AHU_FOUR_PIPE_HOT_WATER_SCH"
+                        )
+                )
+                checkmate::assert_integerish(
+                    piece$data_long[schedule],
+                    tol = 0,
+                    any.missing = FALSE,
+                    lower = 0,
+                    upper = .Machine$integer.max,
+                    .var.name = "AHU water schedule references"
+                )
+                if (length(schedule)) {
+                    data.table::set(
+                        piece,
+                        schedule,
+                        "schedule_id",
+                        as.integer(piece$data_long[schedule])
+                    )
+                }
+                piece
             }
-        }
-        selected <- properties[indices[seq_len(count)], , drop = FALSE]
-        if (anyNA(selected$NAME) || anyDuplicated(selected$NAME)) {
-            abort(
-                "An AHU property chain must contain unique non-missing names.",
-                class = "destep_unresolved_hvac_property"
-            )
-        }
-        pieces[[i]] <- data.table::data.table(
-            ahu_id = as.integer(handlers$AHU_ID[[row]]),
-            property_id = as.integer(selected$PROPERTY_ID),
-            property_order = seq_len(count),
-            name = as.character(selected$NAME),
-            declared_type = as.integer(selected$TYPE),
-            data_long = as.numeric(selected$DATA_LONG),
-            data_double = as.numeric(selected$DATA_DOUBLE)
         )
     }
-    out <- data.table::rbindlist(pieces)
-    data.table::set(out, NULL, "fan_power_w", rep(NA_real_, nrow(out)))
-    data.table::set(out, NULL, "schedule_id", rep(NA_integer_, nrow(out)))
-    power <- which(
-        out$name %in%
-            c(
-                "AHU_POWER_OF_SUPPLY_FAN",
-                "AHU_POWER_OF_RETURN_FAN"
-            )
-    )
-    checkmate::assert_numeric(
-        out$data_double[power],
-        any.missing = FALSE,
-        finite = TRUE,
-        lower = 0
-    )
-    # GUI fan inputs use kW. Normalize the raw power only; its electrical,
-    # shaft-work and airstream-heat roles are not universally established.
-    data.table::set(out, power, "fan_power_w", out$data_double[power] * 1000)
-    schedule <- which(
-        out$name %in%
-            c(
-                "AHU_TWO_PIPE_WATER_SCH",
-                "AHU_FOUR_PIPE_COLD_WATER_SCH",
-                "AHU_FOUR_PIPE_HOT_WATER_SCH"
-            )
-    )
-    checkmate::assert_integerish(
-        out$data_long[schedule],
-        tol = 0,
-        any.missing = FALSE,
-        lower = 0,
-        upper = .Machine$integer.max,
-        .var.name = "AHU water schedule references"
-    )
-    data.table::set(
-        out,
-        schedule,
-        "schedule_id",
-        as.integer(out$data_long[schedule])
-    )
-    out
+    data.table::rbindlist(pieces)
 }
 
 # Count model-local component records separately from embedded catalogue rows.
@@ -219,7 +261,7 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
 # ownership by the converted air system; later stages must resolve references.
 hvac__source_component_counts <- function(
     dest,
-    tables = DBI::dbListTables(dest)
+    tables = db_list_tables(dest)
 ) {
     names <- c(
         "CHILLER",
@@ -283,7 +325,7 @@ hvac__plant_product_table <- function(
     library_id,
     fields
 ) {
-    tables <- DBI::dbListTables(dest)
+    tables <- db_list_tables(dest)
     if (!model_table %in% tables) {
         return(data.table::data.table())
     }
@@ -456,7 +498,7 @@ hvac__source_inventory <- function(dest) {
         ROOM_GROUP = c("ROOM_GROUP_ID", "IS_AC_ROOM", "OF_AC_SYS"),
         ROOM_TYPE_DATA = c("ID", "AC_SCHEDULE_ID")
     )
-    tables <- DBI::dbListTables(dest)
+    tables <- db_list_tables(dest)
     for (table in names(required)) {
         if (
             !table %in% tables || !db_has_fields(dest, table, required[[table]])

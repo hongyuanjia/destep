@@ -142,27 +142,29 @@ epw__climate_data <- function(dest) {
     climate
 }
 
+# Cache version-matched eplusr EPW missing codes across to_epw() calls.
+.epw_cache <- new.env(parent = emptyenv())
+
 # Expand the six-hourly wind observations stored by DeST Access models using
 # the same zero-initialized last-observation rule found in DeST's solver input.
 epw__expand_sparse_wind <- function(climate) {
-    missing <- vapply(
-        c("WS", "WD"),
-        function(field) {
-            sum(is.na(climate[[field]]))
-        },
-        integer(1L)
-    )
-    for (field in names(missing)) {
+    fields <- c("WS", "WD")
+    missing <- integer(length(fields))
+    names(missing) <- fields
+    for (field in fields) {
         value <- climate[[field]]
-        previous <- 0
-        for (index in seq_along(value)) {
-            if (is.na(value[[index]])) {
-                value[[index]] <- previous
-            } else {
-                previous <- value[[index]]
+        n_missing <- length(value) - collapse::fnobs(value)
+        missing[[field]] <- n_missing
+        if (n_missing > 0L) {
+            # na_locf(set = FALSE) returns a copy; leading NAs (including the
+            # all-NA case) remain NA and are zero-filled via copyv() so caller-
+            # owned vectors are never mutated in place.
+            filled <- collapse::na_locf(value)
+            if (is.na(filled[[1L]])) {
+                filled <- collapse::copyv(filled, NA, 0)
             }
+            data.table::set(climate, NULL, field, filled)
         }
-        data.table::set(climate, NULL, field, value)
     }
     attr(climate, "destep_wind_audit") <- list(
         wind_speed_filled_hours = unname(missing[["WS"]]),
@@ -196,7 +198,7 @@ epw__select_climate_id <- function(dest) {
         dest,
         "SELECT DISTINCT ID FROM CLIMATE_DATA ORDER BY ID"
     )$ID
-    ids <- ids[!is.na(ids)]
+    ids <- collapse::na_rm(ids)
     if (length(ids) == 1L) {
         return(ids[[1L]])
     }
@@ -234,7 +236,7 @@ epw__resolved_city_climate_ids <- function(dest) {
             "WHERE C.CLIMATE_ID IS NOT NULL ORDER BY C.CLIMATE_ID"
         )
     )$ID
-    ids[!is.na(ids)]
+    collapse::na_rm(ids)
 }
 
 # Reject incomplete or physically unsupported weather before EPW serialization.
@@ -251,7 +253,7 @@ epw__validate_climate <- function(climate, climate_id) {
         issues <- c(issues, "HOUR contains missing values")
     } else {
         missing_hour <- setdiff(0:8759, hour)
-        duplicate_hour <- unique(hour[duplicated(hour)])
+        duplicate_hour <- unique(hour[collapse::fduplicated(hour)])
         unexpected_hour <- setdiff(hour, 0:8759)
         if (length(missing_hour)) {
             issues <- c(
@@ -471,24 +473,40 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
 }
 
 # Approximate the sine of solar altitude at each DeST HOUR timestamp using the
-# NOAA fractional-year equations and local standard time.
-epw__solar_sine_altitude <- function(hour, latitude, longitude, time_zone) {
+# NOAA fractional-year equations and local standard time. Optional precomputed
+# sin_lat/cos_lat avoid repeating constant site trig calls across sub-hour steps.
+epw__solar_sine_altitude <- function(
+    hour,
+    latitude,
+    longitude,
+    time_zone,
+    sin_lat = NULL,
+    cos_lat = NULL
+) {
     day <- hour %/% 24L + 1L
     local_hour <- hour %% 24L
     gamma <- 2 * pi / 365 * (day - 1 + (local_hour - 12) / 24)
+    cos_gamma <- cos(gamma)
+    sin_gamma <- sin(gamma)
+    gamma2 <- 2 * gamma
+    cos_2gamma <- cos(gamma2)
+    sin_2gamma <- sin(gamma2)
+    gamma3 <- 3 * gamma
     equation_of_time <- 229.18 *
         (0.000075 +
-            0.001868 * cos(gamma) -
-            0.032077 * sin(gamma) -
-            0.014615 * cos(2 * gamma) -
-            0.040849 * sin(2 * gamma))
+            0.001868 * cos_gamma -
+            0.032077 * sin_gamma -
+            0.014615 * cos_2gamma -
+            0.040849 * sin_2gamma)
     declination <- 0.006918 -
-        0.399912 * cos(gamma) +
-        0.070257 * sin(gamma) -
-        0.006758 * cos(2 * gamma) +
-        0.000907 * sin(2 * gamma) -
-        0.002697 * cos(3 * gamma) +
-        0.00148 * sin(3 * gamma)
+        0.399912 * cos_gamma +
+        0.070257 * sin_gamma -
+        0.006758 * cos_2gamma +
+        0.000907 * sin_2gamma -
+        0.002697 * cos(gamma3) +
+        0.00148 * sin(gamma3)
+    # Preserve exact left-to-right addition/subtraction order for bit-for-bit
+    # parity with the baseline NOAA true-solar-time calculation.
     true_solar_minutes <- (local_hour *
         60 +
         equation_of_time +
@@ -496,10 +514,14 @@ epw__solar_sine_altitude <- function(hour, latitude, longitude, time_zone) {
         60 * time_zone) %%
         1440
     hour_angle <- (true_solar_minutes / 4 - 180) * pi / 180
-    latitude <- latitude * pi / 180
-    sin(latitude) *
+    if (is.null(sin_lat) || is.null(cos_lat)) {
+        latitude <- latitude * pi / 180
+        sin_lat <- sin(latitude)
+        cos_lat <- cos(latitude)
+    }
+    sin_lat *
         sin(declination) +
-        cos(latitude) * cos(declination) * cos(hour_angle)
+        cos_lat * cos(declination) * cos(hour_angle)
 }
 
 # Average positive solar altitude over the hourly support centered on the
@@ -522,22 +544,30 @@ epw__solar_interval_sine <- function(
     }
     samples <- as.integer(samples)
     offsets <- (seq_len(samples) - 0.5) / samples - 0.5
-    sine_altitude <- vapply(
-        offsets,
-        function(offset) {
-            epw__solar_sine_altitude(
-                hour + offset,
-                latitude,
-                longitude,
-                time_zone
-            )
-        },
-        numeric(length(hour))
-    )
-    dim(sine_altitude) <- c(length(hour), samples)
-    sunlit_samples <- rowSums(sine_altitude > 0)
-    mean_sunlit_sine <- rowSums(pmax(sine_altitude, 0)) /
-        pmax(sunlit_samples, 1L)
+    n <- length(hour)
+    # Hoist constant site trig terms and accumulate sunlit counts/sines across
+    # minute offsets to avoid allocating three n x samples matrices.
+    lat_rad <- latitude * pi / 180
+    sin_lat <- sin(lat_rad)
+    cos_lat <- cos(lat_rad)
+    sunlit_samples <- numeric(n)
+    sunlit_sine_sum <- numeric(n)
+    for (offset in offsets) {
+        sine <- epw__solar_sine_altitude(
+            hour + offset,
+            latitude,
+            longitude,
+            time_zone,
+            sin_lat = sin_lat,
+            cos_lat = cos_lat
+        )
+        pos <- sine > 0
+        if (any(pos)) {
+            sunlit_samples[pos] <- sunlit_samples[pos] + 1
+            sunlit_sine_sum[pos] <- sunlit_sine_sum[pos] + sine[pos]
+        }
+    }
+    mean_sunlit_sine <- sunlit_sine_sum / pmax(sunlit_samples, 1L)
     list(
         mean_sunlit_sine = mean_sunlit_sine,
         daylight = sunlit_samples > 0L,
@@ -853,15 +883,22 @@ epw__data <- function(
 
 # Convert the DeST 16-point wind code to degrees clockwise from north.
 epw__wind_direction <- function(wind_direction) {
-    ifelse(wind_direction == 0, 0, (wind_direction - 1) * 22.5)
+    data.table::fifelse(wind_direction == 0, 0, (wind_direction - 1) * 22.5)
 }
 
-# Ask eplusr for its version-matched EPW missing-code table.
+# Ask eplusr for its version-matched EPW missing-code table and cache it per
+# eplusr version so to_epw() avoids writing and parsing a placeholder EPW.
 epw__missing_codes <- function() {
+    key <- as.character(utils::packageVersion("eplusr"))
+    if (exists(key, envir = .epw_cache, inherits = FALSE)) {
+        return(get(key, envir = .epw_cache, inherits = FALSE))
+    }
     path <- tempfile("destep-missing-code-", fileext = ".epw")
     on.exit(unlink(path), add = TRUE)
     epw__write_missing_template(path)
-    suppressWarnings(eplusr::read_epw(path)$missing_code())
+    codes <- suppressWarnings(eplusr::read_epw(path)$missing_code())
+    assign(key, codes, envir = .epw_cache)
+    codes
 }
 
 # Write a valid placeholder year used only to initialize missing-code lookup.

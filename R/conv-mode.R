@@ -358,12 +358,16 @@ conv__conversion_options <- function(options) {
 
 # Inventory necessary moisture EMS programs. Unknown programs stay unclassified.
 conv__mode_audit <- function(ep, options) {
-    # Some supported eplusr versions reject a class filter when no instance
-    # exists. Select from the complete table so genuinely EMS-free models work.
-    table <- ep$to_table()
-    programs <- as.character(table$value[
-        table$class == "EnergyManagementSystem:Program" & table$index == 1L
-    ])
+    # Guard class presence before querying object names so EMS-free models work
+    # across all eplusr versions without materializing the full IDF table.
+    programs <- if ("EnergyManagementSystem:Program" %in% ep$class_name()) {
+        unname(as.character(ep$object_name(
+            class = "EnergyManagementSystem:Program",
+            simplify = TRUE
+        )))
+    } else {
+        character()
+    }
     purpose <- rep("unclassified", length(programs))
     requirement <- rep("unclassified", length(programs))
     moisture <- startsWith(programs, "DeST_Moisture_")

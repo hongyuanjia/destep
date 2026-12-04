@@ -1395,20 +1395,36 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
     model$object(connection_id)$set(
         zone_air_exhaust_node_or_nodelist_name = exhaust_node_name
     )
-    hvac__normalize_loop_volumes(model)
     invisible(model)
 }
 
+# Read Zone object ids and names directly without expanding all Zone fields
+# into a wide table on every HVAC system pass.
+hvac__zone_lookup <- function(model) {
+    ids <- model$object_id(class = "Zone", simplify = TRUE)
+    list(
+        id = as.integer(unname(ids)),
+        name = as.character(unname(model$object_name(
+            class = "Zone",
+            simplify = TRUE
+        )))
+    )
+}
+
 # Refresh one single-zone source name after model-wide ASCII normalization.
-hvac__refresh_single_zone_name <- function(model, source, zone_id) {
+hvac__refresh_single_zone_name <- function(
+    model,
+    source,
+    zone_id,
+    zones = NULL
+) {
     checkmate::assert_class(model, "Idf")
     checkmate::assert_data_table(source, nrows = 1L)
     checkmate::assert_int(zone_id, lower = 1L)
-    zones <- data.table::as.data.table(model$to_table(
-        class = "Zone",
-        wide = TRUE
-    ))
-    normalized_name <- zones[id == zone_id, Name]
+    if (is.null(zones)) {
+        zones <- hvac__zone_lookup(model)
+    }
+    normalized_name <- zones$name[match(zone_id, zones$id)]
     checkmate::assert_string(
         normalized_name,
         min.chars = 1L,
@@ -1419,7 +1435,7 @@ hvac__refresh_single_zone_name <- function(model, source, zone_id) {
 }
 
 # Resolve stable Zone object identifiers before 9.0.1 name normalization.
-hvac__zone_object_ids <- function(model, zone_names) {
+hvac__zone_object_ids <- function(model, zone_names, zones = NULL) {
     checkmate::assert_class(model, "Idf")
     checkmate::assert_character(
         zone_names,
@@ -1428,11 +1444,10 @@ hvac__zone_object_ids <- function(model, zone_names) {
         any.missing = FALSE,
         unique = TRUE
     )
-    zones <- data.table::as.data.table(model$to_table(
-        class = "Zone",
-        wide = TRUE
-    ))
-    zone_ids <- zones$id[match(zone_names, zones$Name)]
+    if (is.null(zones)) {
+        zones <- hvac__zone_lookup(model)
+    }
+    zone_ids <- zones$id[match(zone_names, zones$name)]
     checkmate::assert_integerish(
         zone_ids,
         len = length(zone_names),
@@ -1445,7 +1460,7 @@ hvac__zone_object_ids <- function(model, zone_names) {
 }
 
 # Refresh source zone names after the model-wide ASCII normalization pass.
-hvac__refresh_zone_names <- function(model, source, zone_ids) {
+hvac__refresh_zone_names <- function(model, source, zone_ids, zones = NULL) {
     checkmate::assert_class(model, "Idf")
     checkmate::assert_list(source, names = "unique")
     checkmate::assert_integerish(
@@ -1455,11 +1470,10 @@ hvac__refresh_zone_names <- function(model, source, zone_ids) {
         any.missing = FALSE,
         unique = TRUE
     )
-    zones <- data.table::as.data.table(model$to_table(
-        class = "Zone",
-        wide = TRUE
-    ))
-    normalized_names <- zones$Name[match(zone_ids, zones$id)]
+    if (is.null(zones)) {
+        zones <- hvac__zone_lookup(model)
+    }
+    normalized_names <- zones$name[match(zone_ids, zones$id)]
     checkmate::assert_character(
         normalized_names,
         len = length(zone_ids),
@@ -1708,7 +1722,6 @@ hvac__refine_multizone_airside <- function(model, source, options) {
         )
     }
 
-    hvac__normalize_loop_volumes(model)
     invisible(model)
 }
 
@@ -1978,6 +1991,7 @@ hvac__convert <- function(dest, model, options) {
         integer(1L)
     )
     zone_ids <- vector("list", length(sources))
+    zones_before <- hvac__zone_lookup(model)
 
     for (index in seq_along(sources)) {
         descriptor <- sources[[index]]
@@ -1993,7 +2007,8 @@ hvac__convert <- function(dest, model, options) {
             )
             zone_ids[[index]] <- hvac__zone_object_ids(
                 model,
-                source$zone_name
+                source$zone_name,
+                zones = zones_before
             )
         } else {
             hvac__add_multizone_airside_template(
@@ -2004,7 +2019,8 @@ hvac__convert <- function(dest, model, options) {
             )
             zone_ids[[index]] <- hvac__zone_object_ids(
                 model,
-                source$zones$zone_name
+                source$zones$zone_name,
+                zones = zones_before
             )
         }
         hvac__configure_recovery_template(
@@ -2026,18 +2042,21 @@ hvac__convert <- function(dest, model, options) {
         }
         model$object(id)$name()
     })
+    zones_after <- hvac__zone_lookup(model)
     for (index in seq_along(sources)) {
         if (sources[[index]]$path == "single_zone_cav") {
             sources[[index]]$source <- hvac__refresh_single_zone_name(
                 model,
                 sources[[index]]$source,
-                zone_ids[[index]][[1L]]
+                zone_ids[[index]][[1L]],
+                zones = zones_after
             )
         } else {
             sources[[index]]$source <- hvac__refresh_zone_names(
                 model,
                 sources[[index]]$source,
-                zone_ids[[index]]
+                zone_ids[[index]],
+                zones = zones_after
             )
         }
     }

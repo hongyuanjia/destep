@@ -2,198 +2,212 @@
 # The returned table is shared by construction and fenestration conversion so
 # both paths apply exactly the same validity checks.
 const__window_type_performance <- function(dest) {
-    window <- DBI::dbGetQuery(
+    data.table::copy(conv__cache_get(
         dest,
-        "SELECT ID AS WINDOW_ID, TYPE AS TYPE_ID,
-                WINDOW_CONSTRUCTION AS DETAILED_CONSTRUCTION_ID
-         FROM WINDOW"
-    )
-    data.table::setDT(window)
-    if (nrow(window) == 0L) {
-        # Preserve a stable schema so models without windows can pass through
-        # the same downstream construction code without special-case branches.
-        window[, `:=`(
-            TYPE_NAME = character(),
-            K = double(),
-            SC = double(),
-            LIGHT_TRANS_RATIO = double(),
-            SOURCE_LIGHT_TRANS_RATIO = double(),
-            TYPE_RECORD_FOUND = logical(),
-            SHGC = double(),
-            TYPE_DATA_VALID = logical(),
-            SIMPLE_GLAZING_NAME = character(),
-            TYPE_CONSTRUCTION_NAME = character(),
-            FALLBACK_REASON = character()
-        )]
-        return(window__effective_performance(dest, window))
-    }
-
-    # A zero construction reference means DeST expects the matching default.
-    # Resolve it here because invalid type records must fall back to the same
-    # detailed construction that the original window would have used.
-    if (
-        "DEFAULT_SETTING" %in%
-            DBI::dbListTables(dest) &&
-            db_has_fields(
+        "const_window_type_performance",
+        function() {
+            window <- DBI::dbGetQuery(
                 dest,
-                "DEFAULT_SETTING",
-                c("TABLE_NAME", "FIELD_NAME", "TYPE", "LONG")
+                "SELECT ID AS WINDOW_ID, TYPE AS TYPE_ID,
+                        WINDOW_CONSTRUCTION AS DETAILED_CONSTRUCTION_ID
+                 FROM WINDOW"
             )
-    ) {
-        default <- DBI::dbGetQuery(
-            dest,
-            "SELECT DISTINCT LONG
-             FROM DEFAULT_SETTING
-             WHERE TABLE_NAME = 'WINDOW'
-               AND FIELD_NAME = 'WINDOW_CONSTRUCTION'
-               AND TYPE = 2
-               AND LONG IS NOT NULL"
-        )$LONG
-        if (length(default) > 1L) {
-            stop("Multiple default DeST window constructions were found.")
-        }
-        if (length(default) == 1L) {
-            window[
-                DETAILED_CONSTRUCTION_ID == 0L,
-                DETAILED_CONSTRUCTION_ID := default[[1L]]
-            ]
-        }
-    }
+            data.table::setDT(window)
+            if (nrow(window) == 0L) {
+                # Preserve a stable schema so models without windows can pass through
+                # the same downstream construction code without special-case branches.
+                window[, `:=`(
+                    TYPE_NAME = character(),
+                    K = double(),
+                    SC = double(),
+                    LIGHT_TRANS_RATIO = double(),
+                    SOURCE_LIGHT_TRANS_RATIO = double(),
+                    TYPE_RECORD_FOUND = logical(),
+                    SHGC = double(),
+                    TYPE_DATA_VALID = logical(),
+                    SIMPLE_GLAZING_NAME = character(),
+                    TYPE_CONSTRUCTION_NAME = character(),
+                    FALLBACK_REASON = character()
+                )]
+                return(window__effective_performance(dest, window))
+            }
 
-    # The verified positive TYPE N2 consumers use SC rather than the stored
-    # visible fields. Their absence must not make an otherwise complete type
-    # disappear; unsupported branches retain their explicit VT approximation.
-    required <- c("ID", "NAME", "K", "SC")
-    has_type_data <- "WINDOW_TYPE_DATA" %in%
-        DBI::dbListTables(dest) &&
-        db_has_fields(dest, "WINDOW_TYPE_DATA", required)
-    if (has_type_data) {
-        visible <- if (
-            db_has_fields(dest, "WINDOW_TYPE_DATA", "LIGHT_TRANS_RATIO")
-        ) {
-            "LIGHT_TRANS_RATIO"
-        } else {
-            "NULL AS LIGHT_TRANS_RATIO"
-        }
-        type <- DBI::dbGetQuery(
-            dest,
-            paste0(
-                "SELECT ID AS TYPE_ID, NAME AS TYPE_NAME, K, SC, ",
-                visible,
-                " FROM WINDOW_TYPE_DATA"
-            )
-        )
-        data.table::setDT(type)
-        duplicate <- type[
-            duplicated(TYPE_ID) | duplicated(TYPE_ID, fromLast = TRUE)
-        ]
-        if (nrow(duplicate)) {
-            stop(
-                sprintf(
-                    "Duplicate WINDOW_TYPE_DATA.ID reference(s): %s.",
-                    paste(unique(duplicate$TYPE_ID), collapse = ", ")
-                ),
-                call. = FALSE
-            )
-        }
-        type[, TYPE_RECORD_FOUND := TRUE]
-        window <- merge(
-            window,
-            type,
-            by = "TYPE_ID",
-            all.x = TRUE,
-            sort = FALSE
-        )
-        window[is.na(TYPE_RECORD_FOUND), TYPE_RECORD_FOUND := FALSE]
-    } else {
-        window[, `:=`(
-            TYPE_NAME = NA_character_,
-            K = NA_real_,
-            SC = NA_real_,
-            LIGHT_TRANS_RATIO = NA_real_,
-            TYPE_RECORD_FOUND = FALSE
-        )]
-    }
+            tables <- db_list_tables(dest)
+            # A zero construction reference means DeST expects the matching default.
+            # Resolve it here because invalid type records must fall back to the same
+            # detailed construction that the original window would have used.
+            if (
+                "DEFAULT_SETTING" %in%
+                    tables &&
+                    db_has_fields(
+                        dest,
+                        "DEFAULT_SETTING",
+                        c("TABLE_NAME", "FIELD_NAME", "TYPE", "LONG")
+                    )
+            ) {
+                default <- DBI::dbGetQuery(
+                    dest,
+                    "SELECT DISTINCT LONG
+                     FROM DEFAULT_SETTING
+                     WHERE TABLE_NAME = 'WINDOW'
+                       AND FIELD_NAME = 'WINDOW_CONSTRUCTION'
+                       AND TYPE = 2
+                       AND LONG IS NOT NULL"
+                )$LONG
+                if (length(default) > 1L) {
+                    stop(
+                        "Multiple default DeST window constructions were found."
+                    )
+                }
+                if (length(default) == 1L) {
+                    window[
+                        DETAILED_CONSTRUCTION_ID == 0L,
+                        DETAILED_CONSTRUCTION_ID := default[[1L]]
+                    ]
+                }
+            }
 
-    # SQLite/Access drivers can expose numeric columns using different R
-    # storage modes, so normalize them before applying physical bounds.
-    for (column in c("K", "SC", "LIGHT_TRANS_RATIO")) {
-        data.table::set(window, NULL, column, as.double(window[[column]]))
-    }
-    # Keep the original placeholder, including invalid or absent values, before
-    # sanitizing the legacy fallback VT. Effective SC-derived VT is separate.
-    data.table::set(
-        window,
-        NULL,
-        "SOURCE_LIGHT_TRANS_RATIO",
-        window$LIGHT_TRANS_RATIO
-    )
-    window[, SHGC := 0.87 * SC]
-    window[,
-        TYPE_DATA_VALID := is.finite(K) &
-            K > 0.0 &
-            is.finite(SHGC) &
-            SHGC > 0.0 &
-            SHGC <= 1.0
-    ]
-    window[
-        !is.finite(LIGHT_TRANS_RATIO) |
-            LIGHT_TRANS_RATIO <= 0.0 |
-            LIGHT_TRANS_RATIO > 1.0,
-        LIGHT_TRANS_RATIO := NA_real_
-    ]
-
-    # EnergyPlus object names are derived from the stable, normalized DeST
-    # type name. The suffixes also keep them distinct from SYS_WINDOW objects.
-    window[
-        is.na(TYPE_NAME) | !nzchar(TYPE_NAME),
-        TYPE_NAME := sprintf("Window Type Data %s", TYPE_ID)
-    ]
-    window[, `:=`(
-        SIMPLE_GLAZING_NAME = sprintf("%s Simple Glazing", TYPE_NAME),
-        TYPE_CONSTRUCTION_NAME = sprintf(
-            "%s Simple Glazing Construction",
-            TYPE_NAME
-        )
-    )]
-    if (!has_type_data) {
-        window[,
-            FALLBACK_REASON := "missing WINDOW_TYPE_DATA table or required fields"
-        ]
-    } else {
-        window[,
-            FALLBACK_REASON := data.table::fcase(
-                !TYPE_RECORD_FOUND                          ,
-                "missing WINDOW_TYPE_DATA record"           ,
-                !is.finite(K) | K <= 0.0                    ,
-                "invalid K value"                           ,
-                !is.finite(SHGC) | SHGC <= 0.0 | SHGC > 1.0 ,
-                "invalid SC value"                          ,
-                default = NA_character_
-            )
-        ]
-    }
-    # A missing or invalid active type cannot be repaired with an unverified
-    # SYS_WINDOW stack. Report the source window and type before object creation.
-    invalid <- window[TYPE_DATA_VALID == FALSE]
-    if (nrow(invalid)) {
-        stop(
-            sprintf(
-                "Cannot convert DeST window type input: %s.",
-                paste(
-                    sprintf(
-                        "WINDOW.ID=%s TYPE=%s (%s)",
-                        invalid$WINDOW_ID,
-                        invalid$TYPE_ID,
-                        invalid$FALLBACK_REASON
-                    ),
-                    collapse = "; "
+            # The verified positive TYPE N2 consumers use SC rather than the stored
+            # visible fields. Their absence must not make an otherwise complete type
+            # disappear; unsupported branches retain their explicit VT approximation.
+            required <- c("ID", "NAME", "K", "SC")
+            has_type_data <- "WINDOW_TYPE_DATA" %in%
+                tables &&
+                db_has_fields(dest, "WINDOW_TYPE_DATA", required)
+            if (has_type_data) {
+                visible <- if (
+                    db_has_fields(dest, "WINDOW_TYPE_DATA", "LIGHT_TRANS_RATIO")
+                ) {
+                    "LIGHT_TRANS_RATIO"
+                } else {
+                    "NULL AS LIGHT_TRANS_RATIO"
+                }
+                type <- DBI::dbGetQuery(
+                    dest,
+                    paste0(
+                        "SELECT ID AS TYPE_ID, NAME AS TYPE_NAME, K, SC, ",
+                        visible,
+                        " FROM WINDOW_TYPE_DATA"
+                    )
                 )
-            ),
-            call. = FALSE
-        )
-    }
-    window__effective_performance(dest, window)
+                data.table::setDT(type)
+                duplicate <- type[
+                    duplicated(TYPE_ID) | duplicated(TYPE_ID, fromLast = TRUE)
+                ]
+                if (nrow(duplicate)) {
+                    stop(
+                        sprintf(
+                            "Duplicate WINDOW_TYPE_DATA.ID reference(s): %s.",
+                            paste(unique(duplicate$TYPE_ID), collapse = ", ")
+                        ),
+                        call. = FALSE
+                    )
+                }
+                type[, TYPE_RECORD_FOUND := TRUE]
+                window <- merge(
+                    window,
+                    type,
+                    by = "TYPE_ID",
+                    all.x = TRUE,
+                    sort = FALSE
+                )
+                window[is.na(TYPE_RECORD_FOUND), TYPE_RECORD_FOUND := FALSE]
+            } else {
+                window[, `:=`(
+                    TYPE_NAME = NA_character_,
+                    K = NA_real_,
+                    SC = NA_real_,
+                    LIGHT_TRANS_RATIO = NA_real_,
+                    TYPE_RECORD_FOUND = FALSE
+                )]
+            }
+
+            # SQLite/Access drivers can expose numeric columns using different R
+            # storage modes, so normalize them before applying physical bounds.
+            for (column in c("K", "SC", "LIGHT_TRANS_RATIO")) {
+                data.table::set(
+                    window,
+                    NULL,
+                    column,
+                    as.double(window[[column]])
+                )
+            }
+            # Keep the original placeholder, including invalid or absent values, before
+            # sanitizing the legacy fallback VT. Effective SC-derived VT is separate.
+            data.table::set(
+                window,
+                NULL,
+                "SOURCE_LIGHT_TRANS_RATIO",
+                window$LIGHT_TRANS_RATIO
+            )
+            window[, SHGC := 0.87 * SC]
+            window[,
+                TYPE_DATA_VALID := is.finite(K) &
+                    K > 0.0 &
+                    is.finite(SHGC) &
+                    SHGC > 0.0 &
+                    SHGC <= 1.0
+            ]
+            window[
+                !is.finite(LIGHT_TRANS_RATIO) |
+                    LIGHT_TRANS_RATIO <= 0.0 |
+                    LIGHT_TRANS_RATIO > 1.0,
+                LIGHT_TRANS_RATIO := NA_real_
+            ]
+
+            # EnergyPlus object names are derived from the stable, normalized DeST
+            # type name. The suffixes also keep them distinct from SYS_WINDOW objects.
+            window[
+                is.na(TYPE_NAME) | !nzchar(TYPE_NAME),
+                TYPE_NAME := sprintf("Window Type Data %s", TYPE_ID)
+            ]
+            window[, `:=`(
+                SIMPLE_GLAZING_NAME = sprintf("%s Simple Glazing", TYPE_NAME),
+                TYPE_CONSTRUCTION_NAME = sprintf(
+                    "%s Simple Glazing Construction",
+                    TYPE_NAME
+                )
+            )]
+            if (!has_type_data) {
+                window[,
+                    FALLBACK_REASON := "missing WINDOW_TYPE_DATA table or required fields"
+                ]
+            } else {
+                window[,
+                    FALLBACK_REASON := data.table::fcase(
+                        !TYPE_RECORD_FOUND                          ,
+                        "missing WINDOW_TYPE_DATA record"           ,
+                        !is.finite(K) | K <= 0.0                    ,
+                        "invalid K value"                           ,
+                        !is.finite(SHGC) | SHGC <= 0.0 | SHGC > 1.0 ,
+                        "invalid SC value"                          ,
+                        default = NA_character_
+                    )
+                ]
+            }
+            # A missing or invalid active type cannot be repaired with an unverified
+            # SYS_WINDOW stack. Report the source window and type before object creation.
+            invalid <- window[TYPE_DATA_VALID == FALSE]
+            if (nrow(invalid)) {
+                stop(
+                    sprintf(
+                        "Cannot convert DeST window type input: %s.",
+                        paste(
+                            sprintf(
+                                "WINDOW.ID=%s TYPE=%s (%s)",
+                                invalid$WINDOW_ID,
+                                invalid$TYPE_ID,
+                                invalid$FALLBACK_REASON
+                            ),
+                            collapse = "; "
+                        )
+                    ),
+                    call. = FALSE
+                )
+            }
+            window__effective_performance(dest, window)
+        }
+    ))
 }
 
 # Preserve the physical window-face inputs that SimpleGlazing cannot express,

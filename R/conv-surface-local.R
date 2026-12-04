@@ -169,7 +169,7 @@ surface__apply_local_cut <- function(surface, id, parts) {
         "]"
     )
     object_index <- match(value$NAME, renamed$NAME)
-    rows <- which(!is.na(object_index))
+    rows <- collapse::whichNA(object_index, invert = TRUE)
     data.table::set(
         value,
         i = rows,
@@ -177,7 +177,7 @@ surface__apply_local_cut <- function(surface, id, parts) {
         value = names_new[object_index[rows]]
     )
     peer_index <- match(value$BOUNDARY_OBJECT, renamed$NAME)
-    rows <- which(!is.na(peer_index))
+    rows <- collapse::whichNA(peer_index, invert = TRUE)
     data.table::set(
         value,
         i = rows,
@@ -432,38 +432,56 @@ surface__restore_local_cuts <- function(
     profile,
     cleanup_cache
 ) {
-    planes <- unique(original$PLANE)
-    priority <- vapply(
-        planes,
-        function(plane) {
-            role <- original$TYPE[match(plane, original$PLANE)]
-            match(role, c("Roof", "Floor", "Ceiling", "Wall"))
-        },
-        integer(1L)
+    if (!length(history)) {
+        return(value)
+    }
+    # Only planes touched by accepted local cuts can have fewer pieces in
+    # original than in value; avoid scanning untouched planes across the model.
+    affected_planes <- collapse::funique(unlist(
+        lapply(history, function(item) item$PLANE[[1L]]),
+        use.names = FALSE
+    ))
+    affected_rows <- collapse::whichNA(
+        collapse::fmatch(original$PLANE, affected_planes),
+        invert = TRUE
     )
+    original_affected <- collapse::ss(original, affected_rows)
+    g_orig <- collapse::GRP(original_affected$PLANE, sort = FALSE)
+    orig_row_groups <- collapse::gsplit(
+        seq_len(nrow(original_affected)),
+        g_orig
+    )
+    roles <- original_affected$TYPE[g_orig$group.starts]
+    priority <- match(roles, c("Roof", "Floor", "Ceiling", "Wall"))
     replacements <- c(
-        lapply(planes[order(priority)], function(plane) {
-            original[original$PLANE == plane, ]
+        lapply(orig_row_groups[order(priority)], function(idx) {
+            collapse::ss(original_affected, idx)
         }),
         rev(history)
     )
     for (replacement in replacements) {
         plane <- replacement$PLANE[[1L]]
-        current <- value[value$PLANE == plane, ]
+        plane_rows <- collapse::whichv(value$PLANE, plane)
+        current <- collapse::ss(value, plane_rows)
         if (
-            length(unique(replacement$OUTPUT_ID)) >=
-                length(unique(current$OUTPUT_ID))
+            collapse::fnunique(replacement$OUTPUT_ID) >=
+                collapse::fnunique(current$OUTPUT_ID)
         ) {
             next
         }
+        other_rows <- collapse::whichv(value$PLANE, plane, invert = TRUE)
         candidate <- data.table::rbindlist(
-            list(value[value$PLANE != plane, ], replacement),
+            list(collapse::ss(value, other_rows), replacement),
             fill = TRUE
         )
-        rooms <- unique(current$ROOM)
+        rooms <- collapse::funique(current$ROOM)
+        room_rows <- collapse::whichNA(
+            collapse::fmatch(candidate$ROOM, rooms),
+            invert = TRUE
+        )
         if (
             !length(surface__energyplus_unclosed_rooms(
-                candidate[candidate$ROOM %in% rooms, ],
+                collapse::ss(candidate, room_rows),
                 profile,
                 cleanup_cache = cleanup_cache
             ))
