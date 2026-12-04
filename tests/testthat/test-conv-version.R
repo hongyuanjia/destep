@@ -118,21 +118,13 @@ test_that("optional blank equipment fractions use the documented unchanged defau
         path
     )
     ep <- eplusr::read_idf(path)
-    # Some installed parser versions already accept optional blanks. Exercise
-    # completion where needed and verify a valid input is otherwise unchanged.
-    before <- ep$to_table()
-    incomplete <- nrow(ep$validate()$incomplete_extensible) > 0L
     normalized <- conv__complete_equipment_lists(ep)
     expect_equal(nrow(normalized$validate()$incomplete_extensible), 0L)
-    if (incomplete) {
-        schedule <- normalized$to_table(class = "Schedule:Constant")
-        expect_equal(
-            as.numeric(schedule$value[schedule$field == "Hourly Value"]),
-            1
-        )
-    } else {
-        expect_identical(normalized$to_table(), before)
-    }
+    schedule <- normalized$to_table(class = "Schedule:Constant")
+    expect_equal(
+        as.numeric(schedule$value[schedule$field == "Hourly Value"]),
+        1
+    )
     lists <- normalized$to_table(class = "ZoneHVAC:EquipmentList")
     expect_equal(
         lists$value[lists$field == "Zone Equipment 1 Cooling Sequence"],
@@ -143,6 +135,26 @@ test_that("optional blank equipment fractions use the documented unchanged defau
             lists$field == "Zone Equipment 1 Heating or No-Load Sequence"
         ],
         "1"
+    )
+    expect_equal(
+        lists$value[
+            lists$field ==
+                "Zone Equipment 1 Sequential Cooling Fraction Schedule Name"
+        ],
+        "destep Sequential Fraction One"
+    )
+    expect_equal(
+        lists$value[
+            lists$field ==
+                "Zone Equipment 1 Sequential Heating Fraction Schedule Name"
+        ],
+        "destep Sequential Fraction One"
+    )
+    # Re-running on an already complete equipment list is a no-op.
+    after <- normalized$to_table()
+    expect_identical(
+        conv__complete_equipment_lists(normalized)$to_table(),
+        after
     )
     normalized$save(path, overwrite = TRUE)
     expect_true(eplusr::read_idf(path)$is_valid())
@@ -157,15 +169,13 @@ test_that("transition default completion preserves existing fractions and source
             "Building,Transition fixture;",
             "GlobalGeometryRules,UpperLeftCorner,Counterclockwise,Relative;",
             "Schedule:Constant,Cooling half,,.5;",
-            "Schedule:Constant,destep Sequential Fraction One,,.25;",
+            "Schedule:Constant,DESTEP SEQUENTIAL FRACTION ONE,,.25;",
             "ZoneHVAC:IdealLoadsAirSystem,Ideal,,Supply;",
             "ZoneHVAC:EquipmentList,List,SequentialLoad,ZoneHVAC:IdealLoadsAirSystem,Ideal,1,1,Cooling half;"
         ),
         path
     )
     source <- eplusr::read_idf(path)
-    before <- source$to_table()
-    incomplete <- nrow(source$validate()$incomplete_extensible) > 0L
     ep <- conv__complete_equipment_lists(source)
     fields <- ep$to_table(class = "ZoneHVAC:EquipmentList")
     expect_equal(
@@ -175,21 +185,17 @@ test_that("transition default completion preserves existing fractions and source
         ],
         "Cooling half"
     )
-    if (incomplete) {
-        expect_equal(
-            fields$value[
-                fields$field ==
-                    "Zone Equipment 1 Sequential Heating Fraction Schedule Name"
-            ],
-            "destep Sequential Fraction One 1"
-        )
-    } else {
-        expect_identical(ep$to_table(), before)
-    }
+    expect_equal(
+        fields$value[
+            fields$field ==
+                "Zone Equipment 1 Sequential Heating Fraction Schedule Name"
+        ],
+        "destep Sequential Fraction One 1"
+    )
     schedule <- ep$to_table(class = "Schedule:Constant")
     expect_equal(
         as.numeric(schedule$value[
-            schedule$name == "destep Sequential Fraction One" &
+            schedule$name == "DESTEP SEQUENTIAL FRACTION ONE" &
                 schedule$field == "Hourly Value"
         ]),
         .25

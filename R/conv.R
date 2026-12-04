@@ -303,7 +303,6 @@ MAP_ID_NAME <- list(
 #' }
 #'
 #' @export
-# TODO: How about STOREY_GROUP?
 to_idf <- function(
     dest,
     ver = "latest",
@@ -832,18 +831,6 @@ conv__load <- function(dest, ep, ..., .env = parent.frame()) {
     )
 }
 
-conv__field <- function(dest, ep, class, num_fields) {
-    fields <- utils::getFromNamespace("get_idd_field", "eplusr")(
-        eplusr::get_priv_env(ep)$idd_env(),
-        class = rep(class, length(num_fields)),
-        field = num_fields,
-        complete = TRUE
-    )
-    fields <- collapse::ss(fields, j = c("rleid", "class_name", "field_index"))
-    data.table::setnames(fields, c("id", "class", "index"))
-    fields
-}
-
 conv__idd_field_name <- function(ep, class, field) {
     fields <- utils::getFromNamespace("get_idd_field", "eplusr")(
         eplusr::get_priv_env(ep)$idd_env(),
@@ -1165,13 +1152,15 @@ conv__deduplicate_names <- function(dest, table, input) {
 #' In EnergyPlus, object names have to be unique in the scope of their belonging
 #' class. However, in DeST, 'NAME' column is likely empty or '.' for most table.
 #' This function can be called before actual conversion starts to update the
-#' values in 'NAME' column and make sure the follow EnergyPlus requirements.
+#' values in 'NAME' column and make sure they follow EnergyPlus requirements.
 #'
-#' The updating process consists of two steps:
+#' The updating process consists of three steps:
 #'
 #' 1. Fill empty name column with a prefix if the name is empty or '.'. The
 #'    prefix is based on the table name.
-#' 1. Add suffix to the names if there are duplicated names.
+#' 2. Add contextual parent prefixes for dependent tables (such as storey
+#'    prefixes on rooms and room prefixes on surfaces).
+#' 3. Add suffix to the names if there are duplicated names.
 #'
 #' @param dest \[DBIConnection\] A SQLite database connection to the DeST model.
 #'

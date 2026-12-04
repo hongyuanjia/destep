@@ -164,11 +164,7 @@ solar__comments <- function(audit) {
         return(character())
     }
     c(
-        if (isTRUE(audit$prepared)) {
-            "destep N2 prepared sources: raw DeST weights applied to EnergyPlus own transmitted solar; preserve the weather-bound source schedule dependencies."
-        } else {
-            "destep solar approximation: target uses EnergyPlus solar distribution; saved DeST weights are audit-only."
-        },
+        "destep solar approximation: target uses EnergyPlus solar distribution; saved DeST weights are audit-only.",
         vapply(
             seq_len(nrow(audit$bindings)),
             function(i) {

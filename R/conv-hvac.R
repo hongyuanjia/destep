@@ -1333,13 +1333,9 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
     heating_coil <- model$object(paste(system_name, "Heating Coil"))
     heating_coil$set(
         air_inlet_node_name = paste(system_name, "Mixed Air Outlet"),
-        air_outlet_node_name = paste(system_name, "Heating Coil Outlet")
+        air_outlet_node_name = paste(system_name, "Heating Coil Outlet"),
+        rated_ratio_for_air_and_water_convection = options$heating_coil_rated_air_water_convection_ratio
     )
-    if (options$heating_coil_type == "HotWater") {
-        heating_coil$set(
-            rated_ratio_for_air_and_water_convection = options$heating_coil_rated_air_water_convection_ratio
-        )
-    }
     model$object(paste(system_name, "Cooling Coil"))$set(
         design_air_flow_rate = supply_flow,
         air_inlet_node_name = paste(system_name, "Heating Coil Outlet"),
@@ -1362,25 +1358,21 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         fan_inlet_node_name = paste(system_name, "Cooling Coil Outlet"),
         setpoint_node_or_nodelist_name = paste(system_name, "Mixed Air Nodes")
     )
-    if (options$heating_coil_type == "HotWater") {
-        model$object(paste(system_name, "Controllers"))$set(
-            controller_1_name = paste(system_name, "Heating Coil Controller"),
-            controller_2_name = paste(system_name, "Cooling Coil Controller")
+    model$object(paste(system_name, "Controllers"))$set(
+        controller_1_name = paste(system_name, "Heating Coil Controller"),
+        controller_2_name = paste(system_name, "Cooling Coil Controller")
+    )
+    # Both native feedback managers respect the actual source air bounds,
+    # rather than the unrelated template defaults of 12 C and 36 C.
+    for (role in c("Heating", "Cooling")) {
+        model$object(paste(
+            system_name,
+            role,
+            "Supply Air Temp Manager"
+        ))$set(
+            minimum_supply_air_temperature = options$cooling_coil_design_setpoint_c,
+            maximum_supply_air_temperature = options$heating_coil_design_setpoint_c
         )
-    }
-    if (isTRUE(options$water_boundary)) {
-        # Both native feedback managers respect the actual source air bounds,
-        # rather than the unrelated template defaults of 12 C and 36 C.
-        for (role in c("Heating", "Cooling")) {
-            model$object(paste(
-                system_name,
-                role,
-                "Supply Air Temp Manager"
-            ))$set(
-                minimum_supply_air_temperature = options$cooling_coil_design_setpoint_c,
-                maximum_supply_air_temperature = options$heating_coil_design_setpoint_c
-            )
-        }
     }
 
     # Set every source-backed economizer field explicitly after expansion.
@@ -1514,6 +1506,7 @@ hvac__replace_multizone_constant_volume_fans <- function(
             air_outlet_node_name = paste(system_name, "Return Fan Outlet")
         )
     )
+    inlet <- paste(system_name, "Heating Coil Outlet")
     model$add(
         `Fan:ConstantVolume` = list(
             name = supply_fan_name,
@@ -1523,43 +1516,23 @@ hvac__replace_multizone_constant_volume_fans <- function(
             maximum_flow_rate = system$maximum_supply_flow_m3_s[[1L]],
             motor_efficiency = options$supply_fan_motor_efficiency,
             motor_in_airstream_fraction = options$supply_fan_motor_in_air_fraction,
-            air_inlet_node_name = paste(system_name, "Cooling Coil Outlet"),
+            air_inlet_node_name = inlet,
             air_outlet_node_name = paste(system_name, "Supply Fan Outlet")
         )
     )
-    # Replace both fan type references atomically. Adding a main water heating
-    # stage shifts the supply fan to slot 5; an intermediate stale fan type
-    # would make the whole branch invalid after deleting variable-volume fans.
-    arguments <- list(
+    # Replace both fan type references atomically. The main water heating stage
+    # places the supply fan in slot 5; an intermediate stale fan type would make
+    # the whole branch invalid after deleting variable-volume fans.
+    model$object(main_branch_name)$set(
         component_1_object_type = "Fan:ConstantVolume",
         component_1_name = return_fan_name,
         component_1_inlet_node_name = paste(system_name, "Air Loop Inlet"),
-        component_1_outlet_node_name = paste(system_name, "Return Fan Outlet")
+        component_1_outlet_node_name = paste(system_name, "Return Fan Outlet"),
+        component_5_object_type = "Fan:ConstantVolume",
+        component_5_name = supply_fan_name,
+        component_5_inlet_node_name = inlet,
+        component_5_outlet_node_name = paste(system_name, "Supply Fan Outlet")
     )
-    inlet <- paste(
-        system_name,
-        if (isTRUE(options$water_boundary)) {
-            "Heating Coil Outlet"
-        } else {
-            "Cooling Coil Outlet"
-        }
-    )
-    model$object(supply_fan_name)$set(air_inlet_node_name = inlet)
-    slot <- if (isTRUE(options$water_boundary)) 5L else 4L
-    supply_fields <- stats::setNames(
-        list(
-            "Fan:ConstantVolume",
-            supply_fan_name,
-            inlet,
-            paste(system_name, "Supply Fan Outlet")
-        ),
-        paste0(
-            "component_",
-            slot,
-            c("_object_type", "_name", "_inlet_node_name", "_outlet_node_name")
-        )
-    )
-    do.call(model$object(main_branch_name)$set, c(arguments, supply_fields))
     invisible(model)
 }
 
@@ -1778,12 +1751,11 @@ hvac__system_sources <- function(dest, options = NULL) {
                     class = "destep_unsupported_hvac_terminal_type"
                 )
             }
-            if (!isTRUE(options$water_boundary)) {
-                hvac__assert_heater_source(
-                    source$source_heater_id[[1L]],
-                    system_id
-                )
-            }
+            effective <- hvac__boundary_system_options(
+                source,
+                path,
+                options$overrides
+            )
         } else {
             path <- if (system_type == 0L) {
                 "multizone_cav"
@@ -1791,43 +1763,35 @@ hvac__system_sources <- function(dest, options = NULL) {
                 "multizone_vav"
             }
             source <- hvac__multizone_airside_source(dest, system_id)
-            effective <- if (isTRUE(options$water_boundary)) {
-                hvac__boundary_system_options(source, path, options$overrides)
-            } else {
-                options
-            }
+            effective <- hvac__boundary_system_options(
+                source,
+                path,
+                options$overrides
+            )
             source <- hvac__validate_terminal_options(effective, source)
         }
-        effective <- if (isTRUE(options$water_boundary)) {
-            hvac__boundary_system_options(source, path, options$overrides)
+        system_source <- if (path == "single_zone_cav") {
+            source
         } else {
-            options
+            source$system
         }
-        water <- NULL
-        if (isTRUE(options$water_boundary)) {
-            system_source <- if (path == "single_zone_cav") {
-                source
-            } else {
-                source$system
-            }
-            if (
-                is.na(system_source$source_heater_id[[1L]]) ||
-                    system_source$source_heater_id[[1L]] > 0L
-            ) {
-                abort(
-                    "Selected independent AHU heater product is not yet mapped.",
-                    class = "destep_unsupported_hvac_heater_state"
-                )
-            }
-            water <- hvac__water_boundary_source(
-                dest,
-                system_source$ahu_id[[1L]]
+        if (
+            is.na(system_source$source_heater_id[[1L]]) ||
+                system_source$source_heater_id[[1L]] > 0L
+        ) {
+            abort(
+                "Selected independent AHU heater product is not yet mapped.",
+                class = "destep_unsupported_hvac_heater_state"
             )
-            if (path == "single_zone_cav") {
-                bounds <- hvac__single_supply_bounds(dest, system_id)
-                effective$cooling_coil_design_setpoint_c <- bounds[[1L]]
-                effective$heating_coil_design_setpoint_c <- bounds[[2L]]
-            }
+        }
+        water <- hvac__water_boundary_source(
+            dest,
+            system_source$ahu_id[[1L]]
+        )
+        if (path == "single_zone_cav") {
+            bounds <- hvac__single_supply_bounds(dest, system_id)
+            effective$cooling_coil_design_setpoint_c <- bounds[[1L]]
+            effective$heating_coil_design_setpoint_c <- bounds[[2L]]
         }
         list(
             system_id = system_id,
@@ -2196,10 +2160,6 @@ hvac__convert <- function(dest, model, options) {
     )
     attr(direct, "hvac_water") <- water
     attr(direct, "hvac_air_treatment") <- treatment
-    direct$objects_in_class("Version")[[1L]]$comment(
-        hvac__air_treatment_comments(treatment),
-        append = TRUE
-    )
     attr(direct, "hvac_effective_options") <- lapply(sources, function(item) {
         origins <- stats::setNames(
             rep("target_representation_default", length(item$options)),

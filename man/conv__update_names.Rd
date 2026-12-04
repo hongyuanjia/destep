@@ -22,12 +22,14 @@ Update NAME column in DeST tables
 In EnergyPlus, object names have to be unique in the scope of their belonging
 class. However, in DeST, 'NAME' column is likely empty or '.' for most table.
 This function can be called before actual conversion starts to update the
-values in 'NAME' column and make sure the follow EnergyPlus requirements.
+values in 'NAME' column and make sure they follow EnergyPlus requirements.
 
-The updating process consists of two steps:
+The updating process consists of three steps:
 \enumerate{
 \item Fill empty name column with a prefix if the name is empty or '.'. The
 prefix is based on the table name.
+\item Add contextual parent prefixes for dependent tables (such as storey
+prefixes on rooms and room prefixes on surfaces).
 \item Add suffix to the names if there are duplicated names.
 }
 }

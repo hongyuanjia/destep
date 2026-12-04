@@ -420,51 +420,6 @@ const__opaque_layers <- function(dest) {
     )
 }
 
-# Read detailed window construction layers used when aggregate type performance
-# is missing or physically invalid.
-const__window_layers <- function(dest) {
-    # WINDOW -> SYS_WINDOW -> SYS_WINDOW_MATERIAL -> SYS_APP_MATERIAL
-    # TODO: handle 'SHADING' in 'WINDOW' table
-    DBI::dbGetQuery(
-        dest,
-        "
-        WITH WIN AS (
-            SELECT DISTINCT WINDOW_CONSTRUCTION FROM WINDOW WHERE WINDOW_CONSTRUCTION != 0
-            UNION
-            SELECT D.LONG AS WINDOW_CONSTRUCTION
-            FROM WINDOW W
-            LEFT JOIN DEFAULT_SETTING D
-            ON W.WINDOW_CONSTRUCTION = 0 AND
-               D.TABLE_NAME = 'WINDOW' AND D.FIELD_NAME = 'WINDOW_CONSTRUCTION' AND D.TYPE = 2
-            WHERE D.LONG IS NOT NULL
-        )
-        SELECT
-            S.WINDOW_ID           AS ID,
-            S.CNAME               AS NAME,
-            -- use KIND = -1 to indicate that the construction is a window
-            -1                    AS KIND,
-            SM.LAYER_NO           AS LAYER_NO,
-            SM.LENGTH             AS LENGTH,
-            SM.MATERIAL_ID        AS MATERIAL_ID,
-            M.CNAME               AS MATERIAL_NAME,
-            M.CONDUCTIVITY        AS MATERIAL_CONDUCTIVITY,
-            M.DENSITY             AS MATERIAL_DENSITY,
-            M.SPECIFIC_HEAT       AS MATERIAL_SPECIFIC_HEAT,
-            M.GROUP_ID            AS MATERIAL_GROUP,
-            M.EX_COEF             AS MATERIAL_EXTINCTION_COEFFICIENT,
-            M.RF_COEF             AS MATERIAL_REFRACTIVE_INDEX,
-            M.EMISSIVITY          AS MATERIAL_EMISSIVITY
-        FROM WIN W
-        LEFT JOIN SYS_WINDOW S
-        ON W.WINDOW_CONSTRUCTION = S.WINDOW_ID
-        LEFT JOIN SYS_WINDOW_MATERIAL SM
-        ON S.WINDOW_ID = SM.WINDOW_ID
-        LEFT JOIN SYS_APP_MATERIAL M
-        ON SM.MATERIAL_ID = M.APP_MATERIAL_ID
-        "
-    )
-}
-
 # Append the soil layer that DeST adds automatically when serializing a
 # ground-floor construction for Calload. Source ACCDB construction tables omit
 # this layer, so it must be restored before normal/reverse stacks are derived.
@@ -543,7 +498,6 @@ const__prepare_layers <- function(dest) {
     # Detailed SYS_WINDOW records are not proven to replace an invalid active
     # WINDOW_TYPE_DATA row. Never load them as an implicit fallback.
     window_type <- const__window_type_performance(dest)
-    window <- data.table::data.table()
 
     # DOOR -> SYS_DOOR -> SYS_MATERIAL
     # TODO: GlazedDoor or Door?
@@ -554,24 +508,14 @@ const__prepare_layers <- function(dest) {
     door <- const__door_layers(dest)
 
     assert_unique_name(const$NAME[const$LAYER_NO == 0L], "construction")
-    assert_unique_name(window$NAME[window$LAYER_NO == 0L], "window")
     assert_unique_name(door$NAME[door$LAYER_NO == 0L], "door")
 
     data.table::setDT(const)
-    data.table::setDT(window)
     data.table::setDT(door)
     # Layer order is semantic, so make it deterministic before building both
     # the source-direction and reversed EnergyPlus construction stacks.
     data.table::setorderv(const, c("ID", "KIND", "LAYER_NO"))
-    if (nrow(window)) {
-        data.table::setorderv(window, c("ID", "LAYER_NO"))
-    }
     data.table::setorderv(door, c("ID", "LAYER_NO"))
-
-    # check if there are air layer in window constructions
-    if (any(is_air <- window$MATERIAL_ID == 0L)) {
-        data.table::set(window, which(is_air), "MATERIAL_NAME", "Air")
-    }
 
     # NOTE: Here we append thickness to material names. This is because the
     # same material can be used with different thicknesses. But in EnergyPlus,
@@ -587,16 +531,8 @@ const__prepare_layers <- function(dest) {
             with(const, paste0(MATERIAL_NAME, " ", round(LENGTH), "mm"))
         )
     }
-    if (nrow(window) > 0L) {
-        data.table::set(
-            window,
-            NULL,
-            "MATERIAL_NAME",
-            with(window, paste0(MATERIAL_NAME, " ", round(LENGTH), "mm"))
-        )
-    }
     # Door body and glazing materials can also vary by thickness, so apply the
-    # same stable suffix used for opaque and window materials.
+    # same stable suffix used for opaque materials.
     if (nrow(door) > 0L) {
         data.table::set(
             door,
@@ -608,7 +544,6 @@ const__prepare_layers <- function(dest) {
 
     list(
         const = const,
-        window = window,
         window_type = window_type,
         door = door
     )
@@ -805,11 +740,6 @@ const__object_tables <- function(source) {
         source$const,
         c("ID", "KIND")
     )
-    window_const <- const__layered_constructions(
-        source$window,
-        "ID",
-        kind = -1L
-    )
     window_type <- const__window_type_objects(source$window_type)
     door <- const__door_objects(source$door)
 
@@ -817,7 +747,6 @@ const__object_tables <- function(source) {
         data.table::rbindlist(
             list(
                 opaque_const,
-                window_const,
                 window_type$construction,
                 door$construction
             ),
@@ -846,33 +775,12 @@ const__object_tables <- function(source) {
             VISIBLE_ABSORPTANCE = 0.7
         )]
     }
-    dt_glaze <- unique(
-        data.table::rbindlist(
-            list(
-                const__material_table(
-                    source$window,
-                    source$window$MATERIAL_ID != 0L
-                ),
-                door$glazing
-            ),
-            use.names = TRUE,
-            fill = TRUE
-        ),
-        by = c("MATERIAL_ID", "LENGTH")
-    )
-    dt_air <- const__material_table(
-        source$window,
-        source$window$MATERIAL_ID == 0L
-    )
-    if (nrow(dt_air) > 0L) {
-        dt_air <- unique(dt_air, by = "LENGTH")
-    }
 
     list(
         construction = dt_const,
         material = dt_mat,
-        glazing = dt_glaze,
-        air = dt_air,
+        glazing = door$glazing,
+        air = data.table::data.table(),
         simple_glazing = window_type$glazing[
             !window_type$glazing$DETAILED_EQUIVALENT
         ],
@@ -1184,7 +1092,6 @@ const__convert <- function(
     attr(out, "table") <- data.table::rbindlist(
         list(
             source$const,
-            source$window,
             object$simple_glazing,
             source$door
         ),

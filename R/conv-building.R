@@ -6,22 +6,26 @@ building__convert <- function(dest, ep, which = NULL) {
     data.table::setDT(bld)
 
     if (!is.null(which)) {
-        if (is_integerish(which)) {
-            # check if the index is out of bound
-            if (any(which < 1L) || any(which > nrow(bld))) {
+        if (length(which) == 0L) {
+            stop("'which' should be a non-empty integer or character vector.")
+        } else if (is_integerish(which)) {
+            # check if any index is out of bound
+            out_of_bound <- which[which < 1L | which > nrow(bld)]
+            if (length(out_of_bound) > 0L) {
                 stop(sprintf(
-                    "'which' out of bound. Should be in [1, %i], but found '%i'.",
+                    "'which' out of bound. Should be in [1, %i], but found: %s.",
                     nrow(bld),
-                    which
+                    paste(unique(out_of_bound), collapse = ", ")
                 ))
             }
             bld <- bld[unique(which)]
         } else if (is_character(which)) {
-            # check if which is valid building name
-            if (any(!which %in% bld$NAME)) {
+            # check if all requested building names exist
+            invalid <- setdiff(which, bld$NAME)
+            if (length(invalid) > 0L) {
                 stop(sprintf(
-                    "'%s' is not a valid building name in current DeST model. Available names: %s",
-                    which,
+                    "Invalid building name(s) in current DeST model: %s. Available names: %s",
+                    paste(sprintf("'%s'", invalid), collapse = ", "),
                     paste(unique(bld$NAME), collapse = ", ")
                 ))
             }

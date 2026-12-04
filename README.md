@@ -72,26 +72,26 @@ idf
 #> └─ [001<O>] Class: <Site:GroundReflectance>
 #>
 #> Group: <Schedules>
-#> ├─ [004<O>] Class: <ScheduleTypeLimits>
-#> │─ [178<O>] Class: <Schedule:Compact>
-#> └─ [058<O>] Class: <Schedule:Constant>
+#> ├─ [003<O>] Class: <ScheduleTypeLimits>
+#> │─ [130<O>] Class: <Schedule:Compact>
+#> └─ [005<O>] Class: <Schedule:Constant>
 #>
 #> Group: <Surface Construction Elements>
 #> ├─ [021<O>] Class: <Material>
-#> │─ [001<O>] Class: <WindowMaterial:SimpleGlazingSystem>
-#> └─ [022<O>] Class: <Construction>
+#> │─ [002<O>] Class: <WindowMaterial:Glazing>
+#> └─ [023<O>] Class: <Construction>
 #>
 #> Group: <Thermal Zones and Surfaces>
 #> ├─ [001<O>] Class: <GlobalGeometryRules>
 #> │─ [036<O>] Class: <Zone>
 #> │─ [003<O>] Class: <ZoneList>
 #> │─ [003<O>] Class: <ZoneGroup>
-#> │─ [666<O>] Class: <BuildingSurface:Detailed>
-#> │─ [092<O>] Class: <FenestrationSurface:Detailed>
+#> │─ [373<O>] Class: <BuildingSurface:Detailed>
+#> │─ [045<O>] Class: <FenestrationSurface:Detailed>
 #> └─ [032<O>] Class: <InternalMass>
 #>
 #> Group: <Advanced Construction, Surface, Zone Concepts>
-#> └─ [790<O>] Class: <SurfaceProperty:ConvectionCoefficients>
+#> └─ [450<O>] Class: <SurfaceProperty:ConvectionCoefficients>
 #>
 #> Group: <Internal Gains>
 #> ├─ [027<O>] Class: <People>
@@ -100,7 +100,7 @@ idf
 #> └─ [054<O>] Class: <OtherEquipment>
 #>
 #> Group: <Zone Airflow>
-#> └─ [056<O>] Class: <ZoneVentilation:DesignFlowRate>
+#> └─ [051<O>] Class: <ZoneVentilation:DesignFlowRate>
 #>
 #> Group: <HVAC Design Objects>
 #> └─ [027<O>] Class: <DesignSpecification:OutdoorAir>
@@ -123,6 +123,11 @@ idf
 #> │─ [027<O>] Class: <EnergyManagementSystem:ProgramCallingManager>
 #> │─ [027<O>] Class: <EnergyManagementSystem:Program>
 #> └─ [027<O>] Class: <EnergyManagementSystem:InternalVariable>
+#>
+#> Group: <Performance Tables>
+#> ├─ [002<O>] Class: <Table:IndependentVariable>
+#> │─ [001<O>] Class: <Table:IndependentVariableList>
+#> └─ [003<O>] Class: <Table:Lookup>
 
 epw <- to_epw(dest)
 epw

@@ -52,6 +52,7 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     converted <- epw__data(climate, environment, missing, radiation_time)
 
     path <- tempfile("destep-", fileext = ".epw")
+    on.exit(unlink(path), add = TRUE)
     epw__write(
         path,
         converted$data,
@@ -60,6 +61,10 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
         radiation_time
     )
     epw <- suppressWarnings(eplusr::read_epw(path))
+    # Detach the deleted temporary backing path so the returned in-memory Epw
+    # does not carry a dangling file path; callers persist via $save().
+    private <- eplusr::get_priv_env(epw)
+    private$m_path <- NULL
     attr(epw, "destep_audit") <- converted$audit
     epw
 }
@@ -854,6 +859,7 @@ epw__wind_direction <- function(wind_direction) {
 # Ask eplusr for its version-matched EPW missing-code table.
 epw__missing_codes <- function() {
     path <- tempfile("destep-missing-code-", fileext = ".epw")
+    on.exit(unlink(path), add = TRUE)
     epw__write_missing_template(path)
     suppressWarnings(eplusr::read_epw(path)$missing_code())
 }

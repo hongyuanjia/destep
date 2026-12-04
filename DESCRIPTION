@@ -1,11 +1,13 @@
 Package: destep
-Title: A toolkit to convert 'DeST' models to 'EnergyPlus' models
+Title: Convert 'DeST' Building Energy Models to 'EnergyPlus' Models
 Version: 0.0.0.9000
 Authors@R: 
     person("Hongyuan", "Jia", , "hongyuanjia@cqust.edu.cn", role = c("aut", "cre"),
            comment = c(ORCID = "0000-0002-0075-8183"))
 Description: A toolkit to convert 'DeST' models to 'EnergyPlus' models.
 License: MIT + file LICENSE
+URL: https://github.com/hongyuanjia/destep
+BugReports: https://github.com/hongyuanjia/destep/issues
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 SystemRequirements: mdbtools (<https://github.com/mdbtools/mdbtools>, required
@@ -13,7 +15,7 @@ SystemRequirements: mdbtools (<https://github.com/mdbtools/mdbtools>, required
 Imports: 
     checkmate,
     cli,
-    collapse(>= 2.1.0),
+    collapse (>= 2.1.0),
     data.table,
     DBI,
     eplusr,

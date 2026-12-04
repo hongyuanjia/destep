@@ -1,13 +1,9 @@
-ensure_dest_test_file <- function(clean = FALSE) {
+ensure_dest_test_file <- function() {
     p <- destep_test_fixture_file(
         "CoA_Chongqin_2015.accdb",
         "DESTEP_TEST_ACCDB"
     )
 
-    # directly return the path if the file exists
-    if (!clean && file.exists(p)) {
-        return(p)
-    }
     if (file.exists(p)) {
         return(p)
     }

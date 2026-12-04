@@ -78,12 +78,9 @@ people__convert <- function(dest, ep) {
             END                AS MIN_PEOPLE_PER_AREA,
             T.O_HEAT_PER_PERSON AS ACTIVITY_LEVEL,
             T.O_DAMP_PER_PERSON AS MOISTURE_GRAMS_PER_HOUR,
-            T.O_HEAT_PER_PERSON AS BASE_SENSIBLE_HEAT,
             1.0                AS SENSIBLE_HEAT_FRACTION,
             1.0 - DM.DIST_AIR
-                               AS FRACTION_RADIANT,
-            T.O_MIN_REQUIRE_FRESH_AIR
-                               AS MIN_FRESH_AIR
+                               AS FRACTION_RADIANT
         FROM ROOM R
         LEFT JOIN ROOM_TYPE_DATA T
         ON R.TYPE = T.ID
@@ -108,11 +105,9 @@ people__convert <- function(dest, ep) {
             "MIN_NUMBER_OF_PEOPLE",
             "MIN_PEOPLE_PER_AREA",
             "ACTIVITY_LEVEL",
-            "BASE_SENSIBLE_HEAT",
             "MOISTURE_GRAMS_PER_HOUR",
             "SENSIBLE_HEAT_FRACTION",
-            "FRACTION_RADIANT",
-            "MIN_FRESH_AIR"
+            "FRACTION_RADIANT"
         )
     )
     data.table::set(
