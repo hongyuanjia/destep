@@ -27,28 +27,78 @@ state_controls__rows <- function(model, class) {
 # Read emitted IDF objects for one class keyed by normalized lowercase IDD
 # field name, eliminating fragile integer positional indices across versions.
 state_controls__objects <- function(model, class) {
-    if (!class %in% model$class_name()) {
+    priv <- eplusr::get_priv_env(model)
+    idd_env <- priv$idd_env()
+    idf_env <- priv$idf_env()
+
+    cls_pos <- collapse::fmatch(class, idd_env$class$class_name)
+    if (is.na(cls_pos)) {
         return(list())
     }
-    rows <- model$to_table(class = class)
-    if (!nrow(rows)) {
+    cls_id <- idd_env$class$class_id[[cls_pos]]
+    obj_rows <- collapse::whichv(idf_env$object$class_id, cls_id)
+    if (length(obj_rows) == 0L) {
         return(list())
     }
-    grouped <- collapse::rsplit(rows, rows$id, sort = TRUE)
-    lapply(grouped, function(row) {
-        stats::setNames(as.list(row$value), tolower(row$field))
-    })
+
+    obj_ids <- idf_env$object$object_id[obj_rows]
+    if (is.unsorted(obj_ids)) {
+        obj_ids <- sort(obj_ids)
+    }
+
+    pos <- collapse::fmatch(idf_env$value$object_id, obj_ids)
+    val_rows <- collapse::whichNA(pos, invert = TRUE)
+    if (length(val_rows) == 0L) {
+        return(list())
+    }
+
+    # Resolve lowercase IDD field names once per class instead of calling
+    # model$to_table() and tolower() across every object row.
+    cls_frows <- collapse::whichv(idd_env$field$class_id, cls_id)
+    cls_fids <- idd_env$field$field_id[cls_frows]
+    cls_fidx <- idd_env$field$field_index[cls_frows]
+    cls_fnames <- tolower(idd_env$field$field_name[cls_frows])
+
+    val_fmatch <- collapse::fmatch(idf_env$value$field_id[val_rows], cls_fids)
+    val_grp <- pos[val_rows]
+    val_fidx <- cls_fidx[val_fmatch]
+    ord <- collapse::radixorder(val_grp, val_fidx)
+    val_rows <- val_rows[ord]
+    val_grp <- val_grp[ord]
+    val_fnames <- cls_fnames[val_fmatch[ord]]
+    val_chr <- idf_env$value$value_chr[val_rows]
+
+    grp <- collapse::GRP(
+        val_grp,
+        sort = FALSE,
+        return.groups = TRUE,
+        return.order = FALSE
+    )
+    vals_split <- collapse::gsplit(val_chr, grp, use.g.names = FALSE)
+    fnames_split <- collapse::gsplit(val_fnames, grp, use.g.names = FALSE)
+    out <- Map(
+        function(v, n) stats::setNames(as.list(v), n),
+        vals_split,
+        fnames_split
+    )
+    names(out) <- as.character(obj_ids[grp$groups[[1L]]])
+    out
 }
 
 # Look up the first matching canonical lowercase EnergyPlus field name from an
 # object record returned by state_controls__objects().
 state_controls__field <- function(obj, fields, default = NULL) {
-    idx <- match(fields, names(obj), nomatch = 0L)
-    hit <- idx[idx > 0L]
-    if (length(hit) == 0L) {
-        return(default)
+    if (length(fields) == 1L) {
+        val <- obj[[fields, exact = TRUE]]
+        return(if (is.null(val)) default else val)
     }
-    obj[[hit[[1L]]]]
+    for (field in fields) {
+        val <- obj[[field, exact = TRUE]]
+        if (!is.null(val)) {
+            return(val)
+        }
+    }
+    default
 }
 
 # Apply explicit target-state choices without changing shared walls, windows,
@@ -224,6 +274,7 @@ state_controls__people <- function(model) {
             )
         }
         updates[[idx]] <- list(
+            id = names(people)[[idx]],
             name = person_name,
             activity = registers[[key]]$schedule
         )
@@ -232,22 +283,30 @@ state_controls__people <- function(model) {
     # eplusr validates references immediately: add schedules and their EMS
     # before pointing existing People at those new schedules.
     ems__add_to_model(model, specs)
-    for (update in updates) {
-        model$object(update$name)$set(
-            activity_level_schedule_name = update$activity
+    if (length(updates) > 0L) {
+        # Batch all People activity-schedule rebinds into one model$set() call
+        # instead of triggering per-object IDD lookup and validation in a loop.
+        set_updates <- stats::setNames(
+            lapply(updates, function(u) {
+                list(activity_level_schedule_name = u$activity)
+            }),
+            paste0("..", vapply(updates, `[[`, character(1L), "id"))
         )
-        comments <- model$object(update$name)$comment()
-        comments <- comments[
-            !grepl(
-                "temperature feedback is not reproduced",
+        invisible(do.call(model$set, set_updates))
+        for (update in updates) {
+            comments <- model$object(update$name)$comment()
+            comments <- comments[
+                !grepl(
+                    "temperature feedback is not reproduced",
+                    comments,
+                    fixed = TRUE
+                )
+            ]
+            model$object(update$name)$comment(c(
                 comments,
-                fixed = TRUE
-            )
-        ]
-        model$object(update$name)$comment(c(
-            comments,
-            "Standalone EMS sensible feedback uses own previous-hour endpoint approximation; moisture remains nominal."
-        ))
+                "Standalone EMS sensible feedback uses own previous-hour endpoint approximation; moisture remains nominal."
+            ))
+        }
     }
     unname(registers)
 }
@@ -548,11 +607,11 @@ state_controls__ventilation <- function(model) {
                 bv,
                 "air changes per hour"
             ))
-            base_lines[[b]] <- sub(sprintf(
+            base_lines[[b]] <- sprintf(
                 "SET P_Base = P_Base + %.17g * %s",
                 volume * base_ach / 3600,
                 sensor
-            ))
+            )
         }
         names(base_sensors) <- rep(
             "EnergyManagementSystem:Sensor",
@@ -562,71 +621,65 @@ state_controls__ventilation <- function(model) {
             v,
             "air changes per hour"
         ))
-        begin <- c(
-            sub("SET P_Step = P_Step + 1"),
-            sub("SET P_Flow = 0"),
-            sub("SET P_Base = 0"),
+        begin <- sub(c(
+            "SET P_Step = P_Step + 1",
+            "SET P_Flow = 0",
+            "SET P_Base = 0",
             base_lines,
-            sub(sprintf(
+            sprintf(
                 "SET P_Limit = %.17g * P_Bound",
                 volume * supplement_ach / 3600
-            )),
-            sub(sprintf(
+            ),
+            sprintf(
                 "SET P_RhoStd = @RhoAirFnPbTdbW %.17g 20 0",
                 standard_pressure
-            )),
+            ),
             # Use the verified psychrometric equation directly: older target
             # releases spell the Cp Erl function differently, and transition
             # does not rewrite a function embedded in a program string.
-            sub("SET P_WoutCp = @MAX P_Wout 0.00001"),
-            sub("SET P_Cv = (1004.84 + 1858.95 * P_WoutCp) * P_RhoStd"),
-            sub("SET P_RhoRoom = @RhoAirFnPbTdbW P_Pressure P_Tin P_Win"),
-            sub("SET P_WinCp = @MAX P_Win 0.00001"),
-            sub("SET P_CpRoom = 1004.84 + 1858.95 * P_WinCp"),
-            sub(sprintf(
+            "SET P_WoutCp = @MAX P_Wout 0.00001",
+            "SET P_Cv = (1004.84 + 1858.95 * P_WoutCp) * P_RhoStd",
+            "SET P_RhoRoom = @RhoAirFnPbTdbW P_Pressure P_Tin P_Win",
+            "SET P_WinCp = @MAX P_Win 0.00001",
+            "SET P_CpRoom = 1004.84 + 1858.95 * P_WinCp",
+            sprintf(
                 "SET P_C = %.17g * P_RhoRoom * P_CpRoom / (ZoneTimeStep * 3600)",
                 volume
-            )),
-            sub("SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3"),
-            sub("SET P_Target = (3 * P_Heat + P_Cool) / 4"),
-            sub("IF P_Available <= 0.5"),
-            sub("SET P_Active = 0"),
-            "ENDIF",
-            sub("SET P_Gate = 0"),
-            sub("IF (P_Ready == 1) && (P_Count >= 3) && (P_Cool > P_Heat)"),
-            sub("SET P_A = 11 * P_C / 6 + P_K + P_Cv * P_Base"),
-            sub("SET P_B = P_C * P_History + P_S + P_Cv * P_Base * P_Tout"),
-            sub("IF (P_A > 0) && (P_Limit > 0)"),
-            sub("SET P_Plo = P_B / P_A"),
-            sub(
-                "SET P_Phi = (P_B + P_Cv * P_Limit * P_Tout) / (P_A + P_Cv * P_Limit)"
             ),
-            sub("IF (P_Phi < P_Plo) && (P_Tout < P_Plo)"),
-            sub("SET P_Gate = 1"),
+            "SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3",
+            "SET P_Target = (3 * P_Heat + P_Cool) / 4",
+            "IF P_Available <= 0.5",
+            "SET P_Active = 0",
+            "ENDIF",
+            "SET P_Gate = 0",
+            "IF (P_Ready == 1) && (P_Count >= 3) && (P_Cool > P_Heat)",
+            "SET P_A = 11 * P_C / 6 + P_K + P_Cv * P_Base",
+            "SET P_B = P_C * P_History + P_S + P_Cv * P_Base * P_Tout",
+            "IF (P_A > 0) && (P_Limit > 0)",
+            "SET P_Plo = P_B / P_A",
+            "SET P_Phi = (P_B + P_Cv * P_Limit * P_Tout) / (P_A + P_Cv * P_Limit)",
+            "IF (P_Phi < P_Plo) && (P_Tout < P_Plo)",
+            "SET P_Gate = 1",
             "ENDIF",
             "ENDIF",
             "ENDIF",
             # Flatten the eligibility checks: Erl limits IF nesting to five.
-            sub("IF P_Gate == 1"),
-            sub("IF (P_Available <= 0.5) && (P_Tout >= P_Heat)"),
-            sub("SET P_Flow = P_Limit"),
-            sub("ELSEIF P_Available > 0.5"),
-            sub(
-                "SET P_Eligible = ((P_Mode == 1) && (P_Phi <= P_Cool)) || ((P_Active == 0) && (P_Plo >= P_Heat) && (P_Phi <= P_Cool))"
-            ),
-            sub("IF (P_Eligible == 1) && (P_Target <= P_Phi)"),
-            sub("SET P_Flow = P_Limit"),
-            sub("ELSEIF (P_Eligible == 1) && (P_Tout <= P_Heat)"),
-            sub(
-                "SET P_Candidate = (P_Target * P_A - P_B) / (P_Cv * (P_Tout - P_Target))"
-            ),
-            sub("SET P_Flow = @MAX 0 P_Candidate"),
-            sub("SET P_Flow = @MIN P_Limit P_Flow"),
+            "IF P_Gate == 1",
+            "IF (P_Available <= 0.5) && (P_Tout >= P_Heat)",
+            "SET P_Flow = P_Limit",
+            "ELSEIF P_Available > 0.5",
+            "SET P_Eligible = ((P_Mode == 1) && (P_Phi <= P_Cool)) || ((P_Active == 0) && (P_Plo >= P_Heat) && (P_Phi <= P_Cool))",
+            "IF (P_Eligible == 1) && (P_Target <= P_Phi)",
+            "SET P_Flow = P_Limit",
+            "ELSEIF (P_Eligible == 1) && (P_Tout <= P_Heat)",
+            "SET P_Candidate = (P_Target * P_A - P_B) / (P_Cv * (P_Tout - P_Target))",
+            "SET P_Flow = @MAX 0 P_Candidate",
+            "SET P_Flow = @MIN P_Limit P_Flow",
             "ENDIF",
             "ENDIF",
             "ENDIF",
-            sub("SET P_FlowAct = P_Flow")
-        )
+            "SET P_FlowAct = P_Flow"
+        ))
         capture <- sub(c(
             "IF (SystemTimeStep == ZoneTimeStep) && (P_Seen <> P_Step)",
             "SET P_Seen = P_Step",

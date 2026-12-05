@@ -1,185 +1,3 @@
-# Clip one planar subsurface polygon against one convex host part. Intersections are
-# interpolated in 3-D so the result stays on the original DeST middle plane even
-# when the stable clipping projection omits a non-constant coordinate.
-subsurface__clip_polygon <- function(
-    subsurface,
-    host,
-    profile = eplus_geom__profile()
-) {
-    tolerance <- profile$intersection
-    distance_tolerance <- profile$coordinate_distance
-    boundary_inset <- profile$boundary_inset_distance
-    frame <- geom__polygon_frame(host, profile$normal_magnitude)
-    if (!frame$valid) {
-        geom__unit_normal(host, profile$normal_magnitude)
-    }
-    if (
-        frame$planarity_error > profile$planarity_distance ||
-            !geom__polygon_is_convex(host, profile$angle)
-    ) {
-        stop(
-            "A converted EnergyPlus subsurface host must be planar and convex."
-        )
-    }
-    normal <- frame$normal
-    projection <- frame$projection
-    host_xy <- frame$xy
-    if (frame$signed_area < 0.0) {
-        host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
-    }
-
-    xyz <- geom__coordinates(subsurface)
-    host_origin <- frame$coordinates[1L, ]
-    plane_error <- abs(as.vector(sweep(xyz, 2L, host_origin, "-") %*% normal))
-    if (any(plane_error > profile$planarity_distance)) {
-        stop(
-            "A DeST subsurface polygon is not coplanar with its converted host."
-        )
-    }
-    value <- cbind(xyz, xyz[, projection, drop = FALSE])
-    intersection <- function(start, end, clip_start, clip_end) {
-        edge <- clip_end - clip_start
-        segment <- end[4:5] - start[4:5]
-        denominator <- edge[[1L]] * segment[[2L]] - edge[[2L]] * segment[[1L]]
-        if (abs(denominator) <= tolerance) {
-            return(start)
-        }
-        relative <- start[4:5] - clip_start
-        position <- -(edge[[1L]] *
-            relative[[2L]] -
-            edge[[2L]] * relative[[1L]]) /
-            denominator
-        start + position * (end - start)
-    }
-
-    # Sutherland-Hodgman clipping is valid here because every host part passed
-    # by surface conversion is either one convex face or one triangle.
-    host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
-    for (edge_index in seq_len(nrow(host_xy))) {
-        if (nrow(value) == 0L) {
-            break
-        }
-        clip_start <- host_xy[edge_index, ]
-        clip_end <- host_xy[host_next[[edge_index]], ]
-        input <- value
-        n_in <- nrow(input)
-        # Clipping against one half-plane emits at most two vertices per input
-        # edge (one intersection plus the current vertex).
-        out_buf <- matrix(0.0, nrow = 2L * n_in, ncol = 5L)
-        out_n <- 0L
-        previous <- input[n_in, ]
-        previous_inside <- geom__cross_2d(
-            clip_start,
-            clip_end,
-            previous[4:5]
-        ) >=
-            -tolerance
-        for (index in seq_len(n_in)) {
-            current <- input[index, ]
-            current_inside <- geom__cross_2d(
-                clip_start,
-                clip_end,
-                current[4:5]
-            ) >=
-                -tolerance
-            if (current_inside) {
-                if (!previous_inside) {
-                    out_n <- out_n + 1L
-                    out_buf[out_n, ] <- intersection(
-                        previous,
-                        current,
-                        clip_start,
-                        clip_end
-                    )
-                }
-                out_n <- out_n + 1L
-                out_buf[out_n, ] <- current
-            } else if (previous_inside) {
-                out_n <- out_n + 1L
-                out_buf[out_n, ] <- intersection(
-                    previous,
-                    current,
-                    clip_start,
-                    clip_end
-                )
-            }
-            previous <- current
-            previous_inside <- current_inside
-        }
-        value <- if (out_n > 0L) {
-            out_buf[seq_len(out_n), , drop = FALSE]
-        } else {
-            matrix(numeric(), nrow = 0L, ncol = 5L)
-        }
-    }
-    if (nrow(value) < 3L) {
-        return(NULL)
-    }
-
-    # The reference EnergyPlus profile's CHKSBS test treats some vertices on
-    # a triangulated host boundary as outside even when the analytical distance
-    # is zero. Move only exact-boundary vertices an infinitesimal distance toward
-    # the convex host centroid. The displacement is many orders below the
-    # conversion coordinate tolerance; aggregate subsurface-area invariants remain
-    # enforced.
-    host_centroid <- colMeans(frame$coordinates)
-    boundary <- vapply(
-        seq_len(nrow(value)),
-        function(index) {
-            any(vapply(
-                seq_len(nrow(host_xy)),
-                function(edge_index) {
-                    edge_end <- host_xy[host_next[[edge_index]], ]
-                    edge <- edge_end - host_xy[edge_index, ]
-                    abs(geom__cross_2d(
-                        host_xy[edge_index, ],
-                        edge_end,
-                        value[index, 4:5]
-                    )) /
-                        sqrt(sum(edge^2)) <=
-                        tolerance
-                },
-                logical(1L)
-            ))
-        },
-        logical(1L)
-    )
-    if (any(boundary)) {
-        for (index in which(boundary)) {
-            direction <- host_centroid - value[index, 1:3]
-            value[index, 1:3] <- value[index, 1:3] +
-                boundary_inset * direction / sqrt(sum(direction^2))
-        }
-        value[, 4:5] <- value[, projection, drop = FALSE]
-    }
-
-    # Remove numerical duplicates introduced when a subsurface corner lies exactly
-    # on a host diagonal. Sub-centimetre slivers cannot survive EnergyPlus input
-    # processing and are rejected instead of becoming degenerate windows.
-    keep <- geom__collapse_short_edges(
-        value[, 1:3, drop = FALSE],
-        distance_tolerance
-    )
-    if (length(keep) == 0L) {
-        return(NULL)
-    }
-    value <- value[keep, , drop = FALSE]
-
-    out <- data.table::data.table(
-        POINT_X = value[, 1L],
-        POINT_Y = value[, 2L],
-        POINT_Z = value[, 3L],
-        POINT_NO = seq_len(nrow(value)) - 1L
-    )
-    if (
-        !geom__polygon_frame(out, profile$normal_magnitude)$valid ||
-            geom__polygon_area(out) <= profile$area
-    ) {
-        return(NULL)
-    }
-    out
-}
-
 # Split windows with the exact host parts produced by surface conversion. The
 # same deterministic part number is used on both sides of an interzone opening,
 # allowing reciprocal FenestrationSurface references after clipping.
@@ -241,7 +59,7 @@ subsurface__split_by_surface <- function(
                 part <- lapply(seq_along(part_ids), function(p_idx) {
                     part_id <- part_ids[[p_idx]]
                     host_part <- collapse::ss(surface, part_row_groups[[p_idx]])
-                    clipped <- subsurface__clip_polygon(
+                    clipped <- geom__clip_polygon(
                         source,
                         host_part,
                         profile
@@ -601,7 +419,7 @@ window__source_table <- function(dest) {
 
     # The referenced active type must be valid. A SYS_WINDOW reference is not
     # a verified replacement for missing or invalid WINDOW_TYPE_DATA inputs.
-    window_type <- const__window_type_performance(dest)
+    window_type <- window__type_performance(dest)
     if (nrow(window_type) > 0L) {
         idx <- collapse::fmatch(window$ID, window_type$WINDOW_ID)
         matched <- collapse::whichNA(idx, invert = TRUE)
@@ -802,7 +620,7 @@ subsurface__convert <- function(
 
     # Apply the parent-surface direction metadata before and after clipping so
     # every emitted piece faces away from its owning EnergyPlus zone.
-    south_direction <- geom__south_direction(dest)
+    south_direction <- building__south_direction(dest)
     subsurface <- subsurface[,
         geom__orient_surface_polygon(
             .SD,

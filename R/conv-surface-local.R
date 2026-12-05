@@ -400,7 +400,7 @@ surface__cut_preserves_openings <- function(parts, window, profile) {
                 parts,
                 function(part) {
                     clipped <- tryCatch(
-                        subsurface__clip_polygon(original, part, profile),
+                        geom__clip_polygon(original, part, profile),
                         error = function(e) NULL
                     )
                     if (is.null(clipped)) 0 else geom__polygon_area(clipped)

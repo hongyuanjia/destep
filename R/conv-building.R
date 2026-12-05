@@ -1,3 +1,35 @@
+# Return the drawing-space south direction used to interpret DeST surface
+# azimuths. Legacy databases without ENVIRONMENT use DeST's standard direction.
+building__south_direction <- function(dest) {
+    if (
+        !"ENVIRONMENT" %in% DBI::dbListTables(dest) ||
+            !db_has_fields(dest, "ENVIRONMENT", "SOUTH_DIRECTION")
+    ) {
+        return(270.0)
+    }
+
+    direction <- DBI::dbGetQuery(
+        dest,
+        "SELECT DISTINCT SOUTH_DIRECTION FROM ENVIRONMENT WHERE SOUTH_DIRECTION IS NOT NULL"
+    )$SOUTH_DIRECTION
+    if (length(direction) == 0L) {
+        return(270.0)
+    }
+    if (length(direction) > 1L) {
+        # One EnergyPlus Building object cannot represent several drawing axes.
+        stop(
+            "Multiple DeST south directions cannot be represented in one EnergyPlus model."
+        )
+    }
+    as.double(direction[[1L]]) %% 360.0
+}
+
+# Translate the DeST south-vector angle to EnergyPlus's clockwise rotation from
+# true north to the model's positive Y axis.
+building__north_axis <- function(dest) {
+    (building__south_direction(dest) + 90.0) %% 360.0
+}
+
 # BUILDING -> Building
 # TODO: one IDF per BUILDING?
 building__convert <- function(dest, ep, which = NULL) {
@@ -38,7 +70,7 @@ building__convert <- function(dest, ep, which = NULL) {
     # EnergyPlus measures Building North Axis clockwise from true north to the
     # model +Y axis. DeST stores the drawing-space south-vector angle from +X,
     # which gives the equivalent rotation after a 90-degree offset.
-    north_axis <- geom__north_axis(dest)
+    north_axis <- building__north_axis(dest)
     out <- conv__add(
         dest,
         ep,

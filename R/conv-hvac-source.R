@@ -16,6 +16,178 @@ hvac__length_mm_to_m <- function(value) {
     as.numeric(value) / 1000
 }
 
+# Identify non-zero source duct-network references in AHU.AHURES.
+hvac__has_duct_network <- function(ahures) {
+    !is.na(ahures) & ahures > 0L
+}
+
+# Reject central AHU reheat across both water-boundary and multizone paths;
+# central reheat is independent of room terminals and is not yet mapped.
+hvac__assert_no_central_reheat <- function(reheat_type, system_id = NULL) {
+    if (!is.na(reheat_type) && reheat_type == 0L) {
+        return(invisible(TRUE))
+    }
+    message <- if (is.null(system_id)) {
+        "Central AHU reheat is not yet mapped separately from the main water coil."
+    } else {
+        sprintf(
+            "AC_SYS %s has AHU.REHEAT_TYPE=%s; central AHU reheat is not yet mapped and cannot be substituted with room terminals.",
+            system_id,
+            reheat_type
+        )
+    }
+    abort(message, class = "destep_unsupported_hvac_reheat_type")
+}
+
+# The independent heater field must not decide main water-coil technology.
+# Zero and an unselected product (-1) add no independent heater; selected
+# products need a separate mapping and cannot be silently replaced.
+hvac__assert_heater_source <- function(heater_id, system_id) {
+    checkmate::assert_number(system_id, finite = TRUE)
+    if (!is.na(heater_id) && heater_id <= 0L) {
+        return(invisible(TRUE))
+    }
+    abort(
+        sprintf(
+            "AC_SYS %s has an unresolved independent AHU.HEATER=%s product.",
+            system_id,
+            heater_id
+        ),
+        class = "destep_unsupported_hvac_heater_state"
+    )
+}
+
+# Validate that a DeST AC_SYS.AC_SYS_TYPE code belongs to the allowed subset.
+hvac__assert_ac_sys_type <- function(
+    system_type,
+    allowed = DEST_AC_SYS_TYPE$supported,
+    system_id = NULL,
+    context = "Physical HVAC conversion"
+) {
+    if (!is.na(system_type) && system_type %in% allowed) {
+        return(invisible(TRUE))
+    }
+    suffix <- if (is.null(system_id)) "" else paste0(" for AC_SYS ", system_id)
+    stop(
+        paste0(
+            context,
+            " supports DeST AC_SYS_TYPE value(s) ",
+            paste(allowed, collapse = ", "),
+            "; found ",
+            system_type,
+            suffix,
+            "."
+        ),
+        call. = FALSE
+    )
+}
+
+# Validate that a DeST AC_SYS.FRESH_AIR_TYPE code is in the verified subset.
+hvac__assert_fresh_air_type <- function(fresh_air_type, system_id = NULL) {
+    if (
+        !is.na(fresh_air_type) &&
+            fresh_air_type %in% DEST_FRESH_AIR_TYPE$supported
+    ) {
+        return(invisible(TRUE))
+    }
+    suffix <- if (is.null(system_id)) "" else paste0(" for AC_SYS ", system_id)
+    stop(
+        paste0(
+            "Physical HVAC conversion supports the verified DeST FRESH_AIR_TYPE values ",
+            paste(DEST_FRESH_AIR_TYPE$supported, collapse = ", "),
+            "; found ",
+            fresh_air_type,
+            suffix,
+            "."
+        ),
+        call. = FALSE
+    )
+}
+
+# Map verified DeST outdoor-air control codes to EnergyPlus economizers.
+hvac__economizer_type <- function(outdoor_air_control_type) {
+    control_types <- stats::setNames(
+        c("NoEconomizer", "DifferentialDryBulb", "DifferentialEnthalpy"),
+        as.character(c(
+            DEST_FRESH_AIR_TYPE$fixed,
+            DEST_FRESH_AIR_TYPE$econ_temp,
+            DEST_FRESH_AIR_TYPE$econ_enthalpy
+        ))
+    )
+    source_code <- as.character(outdoor_air_control_type)
+    checkmate::assert_choice(
+        source_code,
+        names(control_types),
+        .var.name = "DeST FRESH_AIR_TYPE"
+    )
+    unname(control_types[[source_code]])
+}
+
+# Select the active controller maximum while retaining source capacity.
+hvac__maximum_outdoor_air_flow <- function(source) {
+    checkmate::assert_data_table(source, nrows = 1L)
+    if (source$economizer_type[[1L]] == "NoEconomizer") {
+        return(source$outdoor_air_flow_m3_s[[1L]])
+    }
+    source$outdoor_air_capacity_m3_s[[1L]]
+}
+
+# Read and validate the conditioned-room ownership records used by physical HVAC.
+hvac__conditioned_controls <- function(dest) {
+    controls <- control__room_table(dest)
+    controls <- controls[
+        !is.na(controls$IS_AC_ROOM) &
+            controls$IS_AC_ROOM != 0L &
+            !is.na(controls$OF_AC_SYS) &
+            controls$OF_AC_SYS != 0L
+    ]
+    checkmate::assert_data_table(
+        controls,
+        min.rows = 1L,
+        .var.name = "conditioned DeST room controls"
+    )
+    control__assert_schedules(controls)
+    data.table::setorderv(controls, c("OF_AC_SYS", "ROOM_ID"))
+    controls
+}
+
+# Check only AHUs owned by the systems being converted. Library or unused
+# system records must not block another system; selected networks still cannot
+# be replaced by target fan defaults while their topology is unsupported.
+hvac__assert_supported_fan_networks <- function(dest, system_ids) {
+    if (!length(system_ids) || !db_has_fields(dest, "AHU", "AHURES")) {
+        return(invisible(NULL))
+    }
+    handlers <- DBI::dbGetQuery(
+        dest,
+        "SELECT AHU_ID, OF_AC_SYS, AHURES FROM AHU"
+    )
+    selected <- handlers[
+        handlers$OF_AC_SYS %in%
+            system_ids &
+            hvac__has_duct_network(handlers$AHURES),
+        ,
+        drop = FALSE
+    ]
+    if (!nrow(selected)) {
+        return(invisible(NULL))
+    }
+    detail <- sprintf(
+        "AC_SYS=%s, AHU=%s, DUCTNET=%s",
+        selected$OF_AC_SYS,
+        selected$AHU_ID,
+        selected$AHURES
+    )
+    abort(
+        paste0(
+            "Selected source duct-network/fan inputs are not yet mapped: ",
+            paste(detail, collapse = "; "),
+            ". Target fan defaults cannot replace these source inputs."
+        ),
+        class = "destep_unsupported_hvac_fan_mapping"
+    )
+}
+
 # Require source table schemas while permitting optional component tables to be
 # empty; the relation checks below determine whether selected records exist.
 hvac__assert_source_table <- function(
@@ -261,6 +433,67 @@ hvac__read_supply_temp_schedules <- function(dest, system) {
         max_name = schedules$NAME[[schedule_rows[[2L]]]],
         min_values = decoded[[schedule_rows[[1L]]]],
         max_values = decoded[[schedule_rows[[2L]]]]
+    )
+}
+
+# Constant source supply-air bounds constrain native zone-feedback managers.
+# Varying bounds need a separate verified control representation; replacing
+# them with annual extrema would lose operational input semantics.
+hvac__single_supply_bounds <- function(dest, system_id) {
+    schedules <- hvac__read_supply_temp_schedules(dest, system_id)
+    values <- vapply(
+        list(schedules$min_values, schedules$max_values),
+        function(hours) {
+            if (!collapse::allv(hours, hours[[1L]])) {
+                abort(
+                    "Varying single-zone supply-air bounds are not yet mapped.",
+                    class = "destep_unsupported_hvac_supply_temperature_schedule"
+                )
+            }
+            hours[[1L]]
+        },
+        numeric(1L)
+    )
+    if (values[[1L]] > values[[2L]]) {
+        abort(
+            "Source minimum supply-air temperature exceeds its maximum.",
+            class = "destep_invalid_hvac_supply_temperature_schedule"
+        )
+    }
+    values
+}
+
+# Resolve the DeST minimum and maximum supply-temperature schedules used by a
+# physical air system and reduce their common cooling trajectory to one sizing
+# temperature. Distinct trajectories require a control model that is not yet
+# represented by the current EnergyPlus HVAC path.
+hvac__supply_temperature_source <- function(dest, system) {
+    checkmate::assert_data_table(system, nrows = 1L)
+    schedules <- hvac__read_supply_temp_schedules(dest, system)
+    if (
+        !isTRUE(all.equal(
+            schedules$min_values,
+            schedules$max_values,
+            tolerance = 1e-8
+        ))
+    ) {
+        abort(
+            paste0(
+                "The current multizone physical HVAC path requires AC_SYS ",
+                "SUPPLY_T_MIN and SUPPLY_T_MAX to define the same hourly ",
+                "temperature trajectory."
+            ),
+            class = "destep_unsupported_hvac_supply_temperature_range"
+        )
+    }
+
+    data.table::data.table(
+        supply_temperature_schedule_id = schedules$min_id,
+        supply_temperature_schedule = schedules$min_name,
+        cooling_design_supply_temperature_c = collapse::fmin(
+            schedules$min_values,
+            na.rm = FALSE
+        )
     )
 }
 
@@ -836,6 +1069,50 @@ hvac__source_inventory <- function(dest) {
         systems = systems,
         components = hvac__source_component_counts(dest, tables),
         state = overall
+    )
+}
+
+# Stop conversion before unsupported DeST HVAC families can be silently
+# represented by an unrelated EnergyPlus system.
+hvac__assert_supported_system_types <- function(dest, inventory = NULL) {
+    if (is.null(inventory)) {
+        inventory <- hvac__source_inventory(dest)
+    }
+    unsupported <- inventory$systems[
+        inventory$systems$SYSTEM_STATE == "unsupported_type"
+    ]
+    if (!nrow(unsupported)) {
+        return(invisible(TRUE))
+    }
+
+    # Include source identifiers and names so users can locate every rejected
+    # system directly in DeST instead of receiving only an opaque type code.
+    details <- sprintf(
+        "%s (NAME=%s, AC_SYS_TYPE=%s)",
+        data.table::fifelse(
+            is.na(unsupported$AC_SYS_ID),
+            "NA",
+            as.character(unsupported$AC_SYS_ID)
+        ),
+        data.table::fifelse(
+            is.na(unsupported$NAME),
+            "NA",
+            as.character(unsupported$NAME)
+        ),
+        data.table::fifelse(
+            is.na(unsupported$AC_SYS_TYPE),
+            "NA",
+            as.character(unsupported$AC_SYS_TYPE)
+        )
+    )
+    abort(
+        paste0(
+            "Unsupported DeST air-conditioning system type detected. ",
+            "destep currently supports AC_SYS_TYPE values 0 and 1 only: ",
+            paste(details, collapse = "; "),
+            "."
+        ),
+        class = "destep_unsupported_hvac_system_type"
     )
 }
 

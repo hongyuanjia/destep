@@ -421,3 +421,83 @@ test_that("return fan power overrides do not alter the supply fan", {
         rep(0.2, sum(returned))
     )
 })
+
+# Unified descriptor accessors and zone-name refresh must handle both
+# single-zone CAV and multizone CAV/VAV descriptors without shape drift.
+test_that("descriptor accessors and zone-name refresh handle single-zone and multizone shapes", {
+    single <- list(
+        system_id = 1L,
+        path = "single_zone_cav",
+        source = data.table::data.table(
+            ac_system_id = 1L,
+            ahu_id = 10L,
+            room_id = 101L,
+            zone_name = "Room_1"
+        )
+    )
+    multi <- list(
+        system_id = 2L,
+        path = "multizone_vav",
+        source = list(
+            system = data.table::data.table(
+                ac_system_id = 2L,
+                ahu_id = 20L
+            ),
+            zones = data.table::data.table(
+                room_id = c(201L, 202L),
+                zone_name = c("Room_A", "Room_B")
+            )
+        )
+    )
+
+    expect_identical(hvac__descriptor_system(single), single$source)
+    expect_identical(hvac__descriptor_zones(single), single$source)
+    expect_identical(hvac__descriptor_zone_names(single), "Room_1")
+
+    expect_identical(hvac__descriptor_system(multi), multi$source$system)
+    expect_identical(hvac__descriptor_zones(multi), multi$source$zones)
+    expect_identical(hvac__descriptor_zone_names(multi), c("Room_A", "Room_B"))
+
+    ep <- eplusr::empty_idf("9.1")
+    ep$add(
+        Zone = list(name = "Room_1"),
+        Zone = list(name = "Room_A"),
+        Zone = list(name = "Room_B")
+    )
+    single_ids <- hvac__zone_object_ids(ep, hvac__descriptor_zone_names(single))
+    multi_ids <- hvac__zone_object_ids(ep, hvac__descriptor_zone_names(multi))
+
+    ep$object(single_ids[[1L]])$set(name = "Zone_1_ASCII")
+    ep$object(multi_ids[[1L]])$set(name = "Zone_A_ASCII")
+    ep$object(multi_ids[[2L]])$set(name = "Zone_B_ASCII")
+
+    single <- hvac__refresh_system_zone_names(ep, single, single_ids)
+    multi <- hvac__refresh_system_zone_names(ep, multi, multi_ids)
+
+    expect_identical(hvac__descriptor_zone_names(single), "Zone_1_ASCII")
+    expect_identical(single$source$zone_name, "Zone_1_ASCII")
+    expect_identical(
+        hvac__descriptor_zone_names(multi),
+        c("Zone_A_ASCII", "Zone_B_ASCII")
+    )
+    expect_identical(
+        multi$source$zones$zone_name,
+        c("Zone_A_ASCII", "Zone_B_ASCII")
+    )
+
+    expect_invisible(hvac__refine_heat_recovery(
+        ep,
+        2L,
+        list(type = "None"),
+        hvac__descriptor_zone_names(multi)
+    ))
+    expect_error(
+        hvac__refine_heat_recovery(
+            ep,
+            2L,
+            list(type = "Sensible", sensible_effectiveness = 0.7),
+            hvac__descriptor_zone_names(multi)
+        ),
+        "single-zone heat-recovery exhaust zone name"
+    )
+})

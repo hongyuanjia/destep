@@ -95,81 +95,112 @@ ems__resolve_specs <- function(ep, specs) {
     }
 
     # Resolve extensible IDD field names once up to the widest spec per class
-    # instead of calling eplusr:::get_idd_field() per object.
-    max_lines <- 0L
-    max_vars <- 0L
-    max_progs <- 0L
-    for (i in seq_along(specs)) {
-        cls <- classes[[i]]
-        spec <- specs[[i]]
-        if (
-            cls == "EnergyManagementSystem:Program" && "lines" %in% names(spec)
-        ) {
-            max_lines <- max(max_lines, length(spec$lines))
-        } else if (
-            cls == "EnergyManagementSystem:GlobalVariable" &&
-                "variables" %in% names(spec)
-        ) {
-            max_vars <- max(max_vars, length(spec$variables))
-        } else if (
-            cls == "EnergyManagementSystem:ProgramCallingManager" &&
-                "programs" %in% names(spec)
-        ) {
-            max_progs <- max(max_progs, length(spec$programs))
+    # instead of calling eplusr:::get_idd_field() per object, and touch only
+    # the three extensible EMS classes rather than re-scanning every sensor.
+    resolved <- specs
+
+    prog_idx <- collapse::whichv(classes, "EnergyManagementSystem:Program")
+    if (length(prog_idx) > 0L) {
+        prog_idx <- prog_idx[vapply(
+            specs[prog_idx],
+            function(s) "lines" %in% names(s),
+            logical(1L)
+        )]
+        if (length(prog_idx) > 0L) {
+            max_lines <- max(vapply(
+                specs[prog_idx],
+                function(s) length(s$lines),
+                integer(1L)
+            ))
+            line_fields <- if (max_lines > 0L) {
+                conv__idd_field_names(
+                    ep,
+                    "EnergyManagementSystem:Program",
+                    seq_len(max_lines) + 1L
+                )
+            }
+            for (i in prog_idx) {
+                spec <- specs[[i]]
+                resolved[[i]] <- ems__program_fields(
+                    ep,
+                    spec$name,
+                    spec$lines,
+                    line_fields
+                )
+            }
         }
     }
 
-    line_fields <- if (max_lines > 0L) {
-        conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:Program",
-            seq_len(max_lines) + 1L
-        )
-    }
-    var_fields <- if (max_vars > 0L) {
-        conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:GlobalVariable",
-            seq_len(max_vars)
-        )
-    }
-    prog_fields <- if (max_progs > 0L) {
-        conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:ProgramCallingManager",
-            seq_len(max_progs) + 2L
-        )
-    }
-
-    resolved <- vector("list", length(specs))
-    for (i in seq_along(specs)) {
-        cls <- classes[[i]]
-        spec <- specs[[i]]
-        resolved[[i]] <- if (
-            cls == "EnergyManagementSystem:Program" && "lines" %in% names(spec)
-        ) {
-            ems__program_fields(ep, spec$name, spec$lines, line_fields)
-        } else if (
-            cls == "EnergyManagementSystem:GlobalVariable" &&
-                "variables" %in% names(spec)
-        ) {
-            ems__global_variable_fields(ep, spec$variables, var_fields)
-        } else if (
-            cls == "EnergyManagementSystem:ProgramCallingManager" &&
-                "programs" %in% names(spec)
-        ) {
-            ems__calling_manager_fields(
-                ep,
-                spec$name,
-                spec$energyplus_model_calling_point,
-                spec$programs,
-                prog_fields
-            )
-        } else {
-            spec
+    var_idx <- collapse::whichv(
+        classes,
+        "EnergyManagementSystem:GlobalVariable"
+    )
+    if (length(var_idx) > 0L) {
+        var_idx <- var_idx[vapply(
+            specs[var_idx],
+            function(s) "variables" %in% names(s),
+            logical(1L)
+        )]
+        if (length(var_idx) > 0L) {
+            max_vars <- max(vapply(
+                specs[var_idx],
+                function(s) length(s$variables),
+                integer(1L)
+            ))
+            var_fields <- if (max_vars > 0L) {
+                conv__idd_field_names(
+                    ep,
+                    "EnergyManagementSystem:GlobalVariable",
+                    seq_len(max_vars)
+                )
+            }
+            for (i in var_idx) {
+                spec <- specs[[i]]
+                resolved[[i]] <- ems__global_variable_fields(
+                    ep,
+                    spec$variables,
+                    var_fields
+                )
+            }
         }
     }
-    names(resolved) <- classes
+
+    mgr_idx <- collapse::whichv(
+        classes,
+        "EnergyManagementSystem:ProgramCallingManager"
+    )
+    if (length(mgr_idx) > 0L) {
+        mgr_idx <- mgr_idx[vapply(
+            specs[mgr_idx],
+            function(s) "programs" %in% names(s),
+            logical(1L)
+        )]
+        if (length(mgr_idx) > 0L) {
+            max_progs <- max(vapply(
+                specs[mgr_idx],
+                function(s) length(s$programs),
+                integer(1L)
+            ))
+            prog_fields <- if (max_progs > 0L) {
+                conv__idd_field_names(
+                    ep,
+                    "EnergyManagementSystem:ProgramCallingManager",
+                    seq_len(max_progs) + 2L
+                )
+            }
+            for (i in mgr_idx) {
+                spec <- specs[[i]]
+                resolved[[i]] <- ems__calling_manager_fields(
+                    ep,
+                    spec$name,
+                    spec$energyplus_model_calling_point,
+                    spec$programs,
+                    prog_fields
+                )
+            }
+        }
+    }
+
     resolved
 }
 
@@ -184,7 +215,8 @@ ems__add_to_model <- function(model, specs, .default = TRUE) {
 }
 
 # Expand a batch of EMS (and companion) object specifications through the
-# pre-load conv__add_objects() pipeline, grouping objects by class order.
+# pre-load conv__add() pipeline in one call, preserving deterministic class and
+# input order without per-class expansion overhead.
 ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
     resolved <- ems__resolve_specs(ep, specs)
     if (length(resolved) == 0L) {
@@ -196,12 +228,13 @@ ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
     } else {
         class_order
     }
-    parts <- lapply(ordered_classes, function(cls) {
-        idx <- collapse::whichv(classes, cls)
-        if (length(idx) == 0L) {
-            return(NULL)
-        }
-        conv__add_objects(dest, ep, cls, unname(resolved[idx]))
-    })
-    conv__combine_outputs(parts)
+    cls_rank <- collapse::fmatch(classes, ordered_classes)
+    keep <- collapse::whichNA(cls_rank, invert = TRUE)
+    if (length(keep) == 0L) {
+        return(NULL)
+    }
+    # Radix ordering preserves original within-class order while grouping
+    # specs by ordered_classes for a single expand_idf_dots_value() pass.
+    ord <- keep[collapse::radixorder(cls_rank[keep])]
+    do.call(conv__add, c(list(dest, ep), resolved[ord]))
 }

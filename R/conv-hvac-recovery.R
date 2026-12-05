@@ -112,6 +112,11 @@ hvac__refine_heat_recovery <- function(model, system_id, recovery, zone_name) {
     if (recovery$type == "None") {
         return(invisible(model))
     }
+    checkmate::assert_string(
+        zone_name,
+        min.chars = 1L,
+        .var.name = "single-zone heat-recovery exhaust zone name"
+    )
     system_name <- hvac__system_name(system_id)
     name <- hvac__component_name(system_name, "Heat Recovery")
     exchanger <- model$object(name)
