@@ -1,103 +1,54 @@
 # ROOM.TYPE -> ROOM_TYPE_DATA lighting fields -> Lights.
-light__convert <- function(dest, ep) {
-    if (!internal_gains__has_room_type_data(dest)) {
-        return(NULL)
-    }
-
-    lights <- DBI::dbGetQuery(
+light__convert <- function(dest, ep, emit_always_on = TRUE) {
+    lights <- internal_gains__query_family(
         dest,
-        "
-        SELECT
-            R.ID             AS ID,
-            R.NAME || ' Lights' AS NAME,
-            R.ID             AS ROOM_ID,
-            R.NAME           AS ROOM_NAME,
-            R.TYPE           AS ROOM_TYPE_ID,
-            T.ID             AS ROOM_TYPE_DATA_ID,
-            R.AREA           AS ROOM_AREA,
-            T.L_SCHEDULE     AS SCHEDULE_ID,
-            S.NAME           AS SCHEDULE_NAME,
-            T.L_DIST_MODE    AS DIST_MODE_ID,
-            T.L_PER_AREA     AS CALCULATION_BASIS,
-            CASE WHEN T.L_MAXPOWER != 0 OR T.L_MINPOWER != 0
-                THEN 1 ELSE 0 END AS ACTIVE,
-            CASE
-                WHEN T.L_PER_AREA = 1 THEN 'Watts/Area'
-                ELSE 'LightingLevel'
-            END              AS METHOD,
-            CASE
-                WHEN T.L_PER_AREA != 1 THEN T.L_MAXPOWER
-                ELSE NULL
-            END              AS LIGHTING_LEVEL,
-            CASE
-                WHEN T.L_PER_AREA = 1 THEN T.L_MAXPOWER
-                ELSE NULL
-            END              AS WATTS_PER_AREA,
-            CASE
-                WHEN T.L_PER_AREA != 1 THEN T.L_MINPOWER
-                ELSE NULL
-            END              AS MIN_LIGHTING_LEVEL,
-            CASE
-                WHEN T.L_PER_AREA = 1 THEN T.L_MINPOWER
-                ELSE NULL
-            END              AS MIN_WATTS_PER_AREA,
-            1.0 - DM.DIST_AIR
-                             AS FRACTION_RADIANT,
-            T.L_HEAT_RATE    AS HEAT_TO_ELECTRIC_RATIO
-        FROM ROOM R
-        LEFT JOIN ROOM_TYPE_DATA T
-        ON R.TYPE = T.ID
-        LEFT JOIN SCHEDULE_YEAR S
-        ON T.L_SCHEDULE = S.SCHEDULE_ID
-        LEFT JOIN DIST_MODE DM
-        ON T.L_DIST_MODE = DM.DIST_MODE_ID
-        ORDER BY R.ID
-        "
-    )
-    data.table::setDT(lights)
-    internal_gains__assert_references(lights, "lighting")
-    lights <- lights[ACTIVE != 0L]
-    if (nrow(lights) == 0L) {
-        return(NULL)
-    }
-    dt_force_numeric(
-        lights,
-        c(
-            "LIGHTING_LEVEL",
-            "WATTS_PER_AREA",
-            "MIN_LIGHTING_LEVEL",
-            "MIN_WATTS_PER_AREA",
-            "ROOM_AREA",
-            "FRACTION_RADIANT",
-            "HEAT_TO_ELECTRIC_RATIO"
+        list(
+            prefix = "L",
+            suffix = "Lights",
+            label = "lighting",
+            max_col = "L_MAXPOWER",
+            min_col = "L_MINPOWER",
+            total_method = "LightingLevel",
+            per_area_method = "Watts/Area",
+            total_col = "LIGHTING_LEVEL",
+            area_col = "WATTS_PER_AREA",
+            min_total_col = "MIN_LIGHTING_LEVEL",
+            min_area_col = "MIN_WATTS_PER_AREA",
+            extra_select = c(
+                "R.AREA AS ROOM_AREA",
+                "T.L_HEAT_RATE AS HEAT_TO_ELECTRIC_RATIO"
+            ),
+            extra_numeric = c("ROOM_AREA", "HEAT_TO_ELECTRIC_RATIO")
         )
     )
-    watts_per_area_field <- conv__idd_field_name(ep, "Lights", 6L)
-    has_min <- any(
-        internal_gains__has_positive_minimum(lights$MIN_LIGHTING_LEVEL) |
-            internal_gains__has_positive_minimum(lights$MIN_WATTS_PER_AREA)
-    )
+    if (is.null(lights)) {
+        return(NULL)
+    }
 
+    watts_per_area_field <- conv__idd_field_name(ep, "Lights", 6L)
     # DeST light gains use the same min + schedule * (max - min) pattern as
     # people. Use a constant minimum Lights object plus a scheduled variable
     # object when MINPOWER is non-zero.
-    always_on <- "Always On - DeST Minimum Lights"
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     zone_field_name <- internal_gains__zone_field_name(ep, "Lights")
     # Retain each room's minimum/variable pair for its heat-ratio correction;
     # rebuilding those objects would repeat both validation and allocation.
-    light_by_room <- lapply(seq_len(nrow(lights)), function(i) {
-        light__values(
-            lights,
-            i,
-            watts_per_area_field,
-            always_on,
-            zone_field_name
-        )
-    })
-    light_objects <- unlist(light_by_room, recursive = FALSE)
+    built <- internal_gains__build_family_values(
+        lights,
+        c("MIN_LIGHTING_LEVEL", "MIN_WATTS_PER_AREA"),
+        function(gain, i) {
+            light__values(
+                gain,
+                i,
+                watts_per_area_field,
+                always_on,
+                zone_field_name
+            )
+        }
+    )
 
     parts <- list()
-    if (has_min) {
+    if (emit_always_on && built$has_min) {
         parts$minimum_schedule <- internal_gains__always_on(
             dest,
             ep,
@@ -105,7 +56,7 @@ light__convert <- function(dest, ep) {
         )
     }
 
-    parts$lights <- conv__add_objects(dest, ep, "Lights", light_objects)
+    parts$lights <- conv__add_objects(dest, ep, "Lights", built$objects)
     # Native lighting heat equals scheduled electrical power times HEAT_RATE.
     # Keep Lights electricity unchanged and apply the thermal difference with
     # an unmetered source following the exact same minimum/variable schedules.
@@ -121,7 +72,7 @@ light__convert <- function(dest, ep) {
             light__ratio_values(
                 lights,
                 i,
-                light_by_room[[i]],
+                built$by_room[[i]],
                 watts_per_area_field,
                 correction_zone_field
             )
@@ -138,6 +89,7 @@ light__convert <- function(dest, ep) {
     }
 
     out <- conv__combine_outputs(parts, table = lights)
+    attr(out, "has_minimum") <- built$has_min
     out
 }
 

@@ -1,8 +1,24 @@
 .Rproj.user
 .Rhistory
 .RData
+.DS_Store
 
 *.accdb
 *.laccdb
 *.sql
-docs
+
+# Large presentation drafts
+docs/presentations/
+
+# Generated pkgdown site artifacts (keep authored docs/*.md, docs/adr/, docs/agents/, docs/specs/)
+docs/*.html
+docs/articles/
+docs/deps/
+docs/link.svg
+docs/news/
+docs/pkgdown.js
+docs/pkgdown.yml
+docs/reference/
+docs/robots.txt
+docs/search.json
+docs/sitemap.xml

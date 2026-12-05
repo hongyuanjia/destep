@@ -358,26 +358,30 @@ conv__conversion_options <- function(options) {
 
 # Inventory necessary moisture EMS programs. Unknown programs stay unclassified.
 conv__mode_audit <- function(ep, options) {
-    # Some supported eplusr versions reject a class filter when no instance
-    # exists. Select from the complete table so genuinely EMS-free models work.
-    table <- ep$to_table()
-    programs <- as.character(table$value[
-        table$class == "EnergyManagementSystem:Program" & table$index == 1L
-    ])
+    # Guard class presence before querying object names so EMS-free models work
+    # across all eplusr versions without materializing the full IDF table.
+    programs <- if ("EnergyManagementSystem:Program" %in% ep$class_name()) {
+        unname(as.character(ep$object_name(
+            class = "EnergyManagementSystem:Program",
+            simplify = TRUE
+        )))
+    } else {
+        character()
+    }
     purpose <- rep("unclassified", length(programs))
     requirement <- rep("unclassified", length(programs))
-    moisture <- startsWith(programs, "DeST_Moisture_")
-    people_moisture <- startsWith(programs, "DeST_People_Moisture_")
+    moisture <- startsWith(programs, EP_EMS_PREFIXES$moisture)
+    people_moisture <- startsWith(programs, EP_EMS_PREFIXES$people_moisture)
     purpose[moisture] <- "equipment_moisture"
     purpose[people_moisture] <- "people_moisture"
     requirement[moisture | people_moisture] <- "source_input"
     # Supply-RH coordinate conversion is source-input EMS owned by HVAC.
     # Keep unrelated caller programs unclassified rather than inferring intent.
-    supply_humidity <- startsWith(programs, "DeST_Supply_RH_")
+    supply_humidity <- startsWith(programs, EP_EMS_PREFIXES$supply_rh)
     purpose[supply_humidity] <- "supply_humidity"
     requirement[supply_humidity] <- "source_input"
-    people_feedback <- startsWith(programs, "DeST_People_Feedback_")
-    prediction <- startsWith(programs, "DeST_Vent_Predict_")
+    people_feedback <- startsWith(programs, EP_EMS_PREFIXES$people_feedback)
+    prediction <- startsWith(programs, EP_EMS_PREFIXES$vent_predict)
     purpose[people_feedback] <- "people_sensible_temperature_feedback"
     purpose[prediction] <- "natural_ventilation_target_prediction"
     requirement[

@@ -296,14 +296,14 @@ test_that("window clipping rejects invalid host-plane geometry", {
         POINT_Z = c(1, 1, 3, 3)
     )
     expect_error(
-        subsurface__clip_polygon(window, host),
+        geom__clip_polygon(window, host),
         "host must be planar and convex"
     )
 
     host[, POINT_Y := 0]
     window[, POINT_Y := 0.001]
     expect_error(
-        subsurface__clip_polygon(window, host),
+        geom__clip_polygon(window, host),
         "not coplanar"
     )
 })
@@ -564,7 +564,7 @@ test_that("only emitted N2 source angle tables require the newer table schema", 
         window__angle_generation_version(db, "9.1"),
         class = "destep_unsupported_window_angle_target"
     )
-    glazing <- const__window_type_objects(const__window_type_performance(
+    glazing <- const__window_type_objects(window__type_performance(
         db
     ))$glazing
     expect_error(
@@ -594,7 +594,7 @@ test_that("source angle table order and references survive EnergyPlus serializat
     converted <- window__equivalent_objects(
         db,
         ep,
-        const__window_type_objects(const__window_type_performance(db))$glazing
+        const__window_type_objects(window__type_performance(db))$glazing
     )
     table <- conv__combine_outputs(list(converted))
     # Add all related classes together, so the IDD validates every named curve
@@ -657,7 +657,7 @@ test_that("source angle table order and references survive EnergyPlus serializat
 test_that("row K and ordered emissivities prevent incorrect same-type merging", {
     db <- window_test__performance_db()
     on.exit(DBI::dbDisconnect(db))
-    source <- const__window_type_performance(db)
+    source <- window__type_performance(db)
     source <- source[order(source$WINDOW_ID)]
     expect_true(all(source$DETAILED_EQUIVALENT))
     expect_equal(
@@ -696,7 +696,7 @@ test_that("row K and ordered emissivities prevent incorrect same-type merging", 
         converted$object$class_name == "WindowMaterial:SimpleGlazingSystem"
     ))
     DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=.84 WHERE SURFACE_ID=3")
-    shared <- const__window_type_performance(db)
+    shared <- window__type_performance(db)
     expect_equal(length(unique(shared$TYPE_CONSTRUCTION_NAME)), 2L)
 })
 
@@ -709,14 +709,14 @@ test_that("invalid saved row factors and emissivities are refused", {
             paste0("UPDATE WINDOW SET K=", invalid, " WHERE ID=2")
         )
         expect_error(
-            const__window_type_performance(db),
+            window__type_performance(db),
             class = "destep_invalid_window_factor"
         )
     }
     DBI::dbExecute(db, "UPDATE WINDOW SET K=2 WHERE ID=2")
     DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=1.2 WHERE SURFACE_ID=3")
     expect_error(
-        const__window_type_performance(db),
+        window__type_performance(db),
         class = "destep_invalid_window_emissivity"
     )
 })
@@ -725,7 +725,7 @@ test_that("other layer counts remain an explicit aggregate approximation", {
     db <- window_test__performance_db()
     on.exit(DBI::dbDisconnect(db))
     DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=3")
-    source <- const__window_type_performance(db)
+    source <- window__type_performance(db)
     expect_false(any(source$DETAILED_EQUIVALENT))
     expect_equal(length(unique(source$TYPE_CONSTRUCTION_NAME)), 2L)
     expect_equal(
@@ -747,7 +747,7 @@ test_that("saved visible fields do not control the verified positive N2 optics",
             "LIGHT_TRANS_RATIO=.78, LIGHT_REFLECT_RATIO=.8"
         )
     )
-    source <- const__window_type_performance(db)
+    source <- window__type_performance(db)
     expect_true(all(source$DETAILED_EQUIVALENT))
     expect_equal(source$SOURCE_LIGHT_TRANS_RATIO, rep(.78, 3L))
     expect_equal(source$SOURCE_LIGHT_REFLECT_RATIO, rep(.8, 3L))
@@ -786,7 +786,7 @@ test_that("saved visible fields do not control the verified positive N2 optics",
         db,
         "UPDATE WINDOW_TYPE_DATA SET LIGHT_TRANS_RATIO=-2, LIGHT_REFLECT_RATIO=10"
     )
-    changed <- const__window_type_performance(db)
+    changed <- window__type_performance(db)
     expect_equal(changed$NORMAL_VISIBLE_TAU, source$NORMAL_VISIBLE_TAU)
     expect_equal(changed$NORMAL_VISIBLE_RHO, source$NORMAL_VISIBLE_RHO)
     expect_equal(changed$GLASS_RESISTANCE, source$GLASS_RESISTANCE)
@@ -805,7 +805,7 @@ test_that("absent saved visible fields cannot block a complete positive N2 type"
         db,
         "ALTER TABLE WINDOW_TYPE_DATA DROP COLUMN LIGHT_REFLECT_RATIO"
     )
-    source <- const__window_type_performance(db)
+    source <- window__type_performance(db)
     expect_true(all(source$DETAILED_EQUIVALENT))
     expect_true(all(is.na(source$SOURCE_LIGHT_TRANS_RATIO)))
     expect_true(all(is.na(source$SOURCE_LIGHT_REFLECT_RATIO)))
@@ -817,7 +817,7 @@ test_that("positive N2 aggregate fallback retains SC-derived visible transmissio
     db <- window_test__performance_db()
     on.exit(DBI::dbDisconnect(db))
     DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=0")
-    source <- const__window_type_performance(db)
+    source <- window__type_performance(db)
     expect_false(any(source$DETAILED_EQUIVALENT))
     # Losing a target emissivity representation does not change the native
     # thermal branch. Its exact film constant still applies to the fallback.
@@ -834,7 +834,7 @@ test_that("positive N2 aggregate fallback retains SC-derived visible transmissio
     expect_true(all(is.na(source$NORMAL_SOLAR_TAU)))
     # Only the verified two-layer branch substitutes the saved visible input.
     DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=3")
-    other <- const__window_type_performance(db)
+    other <- window__type_performance(db)
     expect_equal(other$LIGHT_TRANS_RATIO, rep(.703, 3L))
     expect_true(all(is.na(other$NORMAL_VISIBLE_TAU)))
     expect_true(all(
@@ -842,7 +842,7 @@ test_that("positive N2 aggregate fallback retains SC-derived visible transmissio
     ))
     DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET ID=-46, LAYER_NUM=2")
     DBI::dbExecute(db, "UPDATE WINDOW SET TYPE=-46")
-    negative <- const__window_type_performance(db)
+    negative <- window__type_performance(db)
     expect_false(any(negative$DETAILED_EQUIVALENT))
     expect_equal(negative$LIGHT_TRANS_RATIO, rep(.703, 3L))
     expect_true(all(is.na(negative$NORMAL_VISIBLE_TAU)))
@@ -853,13 +853,13 @@ test_that("missing active window types cannot create an unverified stack fallbac
     on.exit(DBI::dbDisconnect(db))
     DBI::dbExecute(db, "DROP TABLE WINDOW_TYPE_DATA")
     expect_error(
-        const__window_type_performance(db),
+        window__type_performance(db),
         "missing WINDOW_TYPE_DATA table or required fields"
     )
     # A different saved construction cannot silently replace active K/SC data.
     DBI::dbExecute(db, "UPDATE WINDOW SET WINDOW_CONSTRUCTION=100")
     expect_error(
-        const__window_type_performance(db),
+        window__type_performance(db),
         "missing WINDOW_TYPE_DATA table or required fields"
     )
 })

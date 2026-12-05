@@ -15,8 +15,12 @@
 ^[Rr]esearch($|/)
 ^[Tt][Mm][Pp]($|/)
 ^inst/validation($|/)
-^\.uvr$
 ^\.scratch($|/)
+
+^AGENTS\.md$
+^GLOSSARY\.md$
+^man/figures/logo\.drawio$
+(^|/)\.DS_Store$
 
 ^tests/testthat/fixture/.*[.]accdb$
 ^tests/testthat/fixture/.*[.]laccdb$

@@ -16,21 +16,17 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
             class = "destep_unsupported_hvac_water_coil"
         )
     }
-    if (is.na(handler$REHEAT_TYPE) || handler$REHEAT_TYPE != 0L) {
-        abort(
-            "Central AHU reheat is not yet mapped separately from the main water coil.",
-            class = "destep_unsupported_hvac_reheat_type"
-        )
-    }
+    hvac__assert_no_central_reheat(handler$REHEAT_TYPE[[1L]])
     properties <- hvac__read_ahu_properties(dest, ahu_id)
     water_type <- properties$data_long[properties$name == "AHU_WATER_TYPE"]
-    if (length(water_type) != 1L || !water_type %in% c(1L, 2L)) {
+    valid_water_types <- unlist(DEST_AHU_WATER_TYPE, use.names = FALSE)
+    if (length(water_type) != 1L || !water_type %in% valid_water_types) {
         abort(
             "AHU water type must resolve to two-pipe (1) or four-pipe (2).",
             class = "destep_unresolved_hvac_water_boundary"
         )
     }
-    keys <- if (water_type == 1L) {
+    keys <- if (water_type == DEST_AHU_WATER_TYPE$two_pipe) {
         rep("AHU_TWO_PIPE_WATER_SCH", 2L)
     } else {
         c("AHU_FOUR_PIPE_COLD_WATER_SCH", "AHU_FOUR_PIPE_HOT_WATER_SCH")
@@ -48,7 +44,10 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
             "SELECT SCHEDULE_ID, NAME, DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
             params = list(ids)
         )
-        if (nrow(schedule) != 1L || length(schedule$DATA[[1L]]) != 8760L * 8L) {
+        if (
+            nrow(schedule) != 1L ||
+                length(schedule$DATA[[1L]]) != DEST_HOURS_PER_YEAR * 8L
+        ) {
             abort(
                 paste("Invalid annual source water schedule", ids),
                 class = "destep_unresolved_hvac_water_boundary"
@@ -57,18 +56,19 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
         values <- schedule__decode(schedule$DATA[[1L]], schedule$NAME[[1L]])
         checkmate::assert_numeric(
             values,
-            len = 8760L,
+            len = DEST_HOURS_PER_YEAR,
             finite = TRUE,
             any.missing = FALSE,
             lower = 0.1,
             upper = 99.9,
             .var.name = paste("water temperature", ids)
         )
+        bounds <- collapse::frange(values, na.rm = FALSE)
         list(
             schedule_id = ids,
             schedule_name = schedule$NAME[[1L]],
-            minimum_c = min(values),
-            maximum_c = max(values)
+            minimum_c = bounds[[1L]],
+            maximum_c = bounds[[2L]]
         )
     })
     data.table::data.table(
@@ -82,196 +82,12 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
     )
 }
 
-# Constant source supply-air bounds constrain native zone-feedback managers.
-# Varying bounds need a separate verified control representation; replacing
-# them with annual extrema would lose operational input semantics.
-hvac__single_supply_bounds <- function(dest, system_id) {
-    system <- DBI::dbGetQuery(
-        dest,
-        "SELECT SUPPLY_T_MIN, SUPPLY_T_MAX FROM AC_SYS WHERE AC_SYS_ID=?",
-        params = list(system_id)
-    )
-    checkmate::assert_data_frame(system, nrows = 1L)
-    # Validate raw foreign keys before coercion can truncate a fractional ID.
-    ids <- unlist(system, use.names = FALSE)
-    checkmate::assert_integerish(
-        ids,
-        tol = 0,
-        len = 2L,
-        lower = 1L,
-        upper = .Machine$integer.max,
-        any.missing = FALSE,
-        .var.name = "AC_SYS SUPPLY_T_MIN/MAX references"
-    )
-    ids <- as.integer(ids)
-    values <- vapply(
-        ids,
-        function(id) {
-            row <- DBI::dbGetQuery(
-                dest,
-                "SELECT DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-                params = list(id)
-            )
-            checkmate::assert_data_frame(row, nrows = 1L)
-            hours <- schedule__decode(row$DATA[[1L]], as.character(id))
-            checkmate::assert_numeric(
-                hours,
-                len = 8760L,
-                finite = TRUE,
-                any.missing = FALSE
-            )
-            if (any(hours != hours[[1L]])) {
-                abort(
-                    "Varying single-zone supply-air bounds are not yet mapped.",
-                    class = "destep_unsupported_hvac_supply_temperature_schedule"
-                )
-            }
-            hours[[1L]]
-        },
-        numeric(1L)
-    )
-    if (values[[1L]] > values[[2L]]) {
-        abort(
-            "Source minimum supply-air temperature exceeds its maximum.",
-            class = "destep_invalid_hvac_supply_temperature_schedule"
-        )
-    }
-    values
-}
-
-# Supply target representation defaults only after checking that no selected
-# source plant would be lost. These are explicit EnergyPlus template defaults,
-# not inferred DeST fan powers or source equipment ratings.
-hvac__boundary_options <- function(dest, overrides = NULL) {
-    selected <- hvac__read_model_plant(dest)
-    if (any(vapply(selected, nrow, integer(1L)) > 0L)) {
-        abort(
-            "Selected source plant needs a verified ownership and equipment mapping; it cannot be replaced by a prescribed water boundary.",
-            class = "destep_unsupported_hvac_plant_mapping"
-        )
-    }
-    forbidden <- c(
-        "chiller_type",
-        "chiller_nominal_cop",
-        "tower_type",
-        "boiler_type",
-        "boiler_efficiency",
-        "boiler_fuel_type",
-        "condenser_water_design_setpoint_c",
-        "chilled_water_design_setpoint_c",
-        "hot_water_design_setpoint_c",
-        "heating_coil_type",
-        "cooling_coil_type",
-        "preheat_coil_type",
-        "preheat_coil_design_setpoint_c",
-        "cooling_coil_design_setpoint_c",
-        "heating_coil_design_setpoint_c",
-        "reheat_coil_type",
-        "water_boundary"
-    )
-    if (is.null(overrides)) {
-        overrides <- list()
-    }
-    checkmate::assert_list(overrides, names = "unique")
-    if (any(names(overrides) %in% forbidden)) {
-        abort(
-            paste(
-                "Source HVAC topology and water schedules cannot be overridden with:",
-                paste(intersect(names(overrides), forbidden), collapse = ", ")
-            ),
-            class = "destep_conflicting_hvac_equipment_option"
-        )
-    }
-    list(overrides = overrides, water_boundary = TRUE)
-}
-
-# Check only AHUs owned by the systems being converted. Library or unused
-# system records must not block another system; selected networks still cannot
-# be replaced by target fan defaults while their topology is unsupported.
-hvac__assert_supported_fan_networks <- function(dest, system_ids) {
-    if (!length(system_ids) || !db_has_fields(dest, "AHU", "AHURES")) {
-        return(invisible(NULL))
-    }
-    handlers <- DBI::dbGetQuery(
-        dest,
-        "SELECT AHU_ID, OF_AC_SYS, AHURES FROM AHU"
-    )
-    selected <- handlers[
-        handlers$OF_AC_SYS %in%
-            system_ids &
-            !is.na(handlers$AHURES) &
-            handlers$AHURES > 0L,
-        ,
-        drop = FALSE
-    ]
-    if (!nrow(selected)) {
-        return(invisible(NULL))
-    }
-    detail <- sprintf(
-        "AC_SYS=%s, AHU=%s, DUCTNET=%s",
-        selected$OF_AC_SYS,
-        selected$AHU_ID,
-        selected$AHURES
-    )
-    abort(
-        paste0(
-            "Selected source duct-network/fan inputs are not yet mapped: ",
-            paste(detail, collapse = "; "),
-            ". Target fan defaults cannot replace these source inputs."
-        ),
-        class = "destep_unsupported_hvac_fan_mapping"
-    )
-}
-
-# Resolve defaults per system: a CAV system must not inherit VAV fan pressure.
-# Zero-head balancing paths introduce no invented fan/pump electricity. Their
-# representation is retained separately from actual selected equipment.
-hvac__boundary_system_options <- function(source, path, overrides = list()) {
-    variable <- path == "multizone_vav"
-    defaults <- list(
-        supply_fan_total_efficiency = 0.7,
-        supply_fan_delta_pressure_pa = if (variable) 1000 else 600,
-        supply_fan_motor_efficiency = 0.9,
-        supply_fan_motor_in_air_fraction = 1,
-        return_fan_total_efficiency = 0.7,
-        return_fan_delta_pressure_pa = if (variable) 500 else 300,
-        return_fan_motor_efficiency = 0.9,
-        return_fan_motor_in_air_fraction = 1,
-        return_fan_power_coefficient_1 = 0.35071223,
-        return_fan_power_coefficient_2 = 0.30850535,
-        return_fan_power_coefficient_3 = -0.54137364,
-        return_fan_power_coefficient_4 = 0.87198823,
-        return_fan_power_coefficient_5 = 0,
-        zone_exhaust_fan_total_efficiency = 0.7,
-        zone_exhaust_fan_pressure_rise_pa = 0,
-        heating_coil_rated_air_water_convection_ratio = 0.5
-    )
-    if (length(overrides)) {
-        checkmate::assert_names(
-            names(overrides),
-            subset.of = c(names(defaults), "zone_outdoor_air_flow_m3_s")
-        )
-    }
-    effective <- utils::modifyList(defaults, overrides)
-    effective$water_boundary <- TRUE
-    effective$heating_coil_type <- "HotWater"
-    effective$cooling_coil_type <- "ChilledWater"
-    effective$preheat_coil_type <- "None"
-    # Design water temperatures size the equivalent coils; operational values
-    # always come from source schedules and may differ throughout the year.
-    effective$chilled_water_design_setpoint_c <- 7
-    effective$hot_water_design_setpoint_c <- 60
-    effective$cooling_coil_design_setpoint_c <- 13
-    effective$heating_coil_design_setpoint_c <- 35
-    effective
-}
-
 # Generate only water-loop scaffolding, with temporary district objects that
 # ExpandObjects can wire without fabricating a chiller, boiler or tower.
 hvac__add_boundary_plants <- function(model, options) {
     model$add(
         `HVACTemplate:Plant:ChilledWaterLoop` = list(
-            name = "DeST Chilled Water Loop",
+            name = hvac__plant_loop_name("cooling", expanded = FALSE),
             pump_control_type = "Intermittent",
             chilled_water_design_setpoint = options$chilled_water_design_setpoint_c,
             chilled_water_pump_configuration = "ConstantPrimaryNoSecondary",
@@ -287,7 +103,7 @@ hvac__add_boundary_plants <- function(model, options) {
             nominal_cop = 1
         ),
         `HVACTemplate:Plant:HotWaterLoop` = list(
-            name = "DeST Hot Water Loop",
+            name = hvac__plant_loop_name("heating", expanded = FALSE),
             pump_control_type = "Intermittent",
             hot_water_design_setpoint = options$hot_water_design_setpoint_c,
             hot_water_pump_configuration = "ConstantFlow",
@@ -313,7 +129,7 @@ hvac__water_comments <- function(water, effective) {
     c(
         "destep water coil: equivalent native cooling/heating stages; target autosizing is approximate, not DeST coil performance",
         "destep water plant: scheduled temperature boundary; no inferred chiller/boiler/tower or associated electricity/fuel",
-        if (any(water$water_type == 1L)) {
+        if (any(water$water_type == DEST_AHU_WATER_TYPE$two_pipe)) {
             "destep two-pipe stages: native coil and loop availability derived from water strictly outside source supply-air bounds; no inferred calendar season"
         },
         sprintf(
@@ -352,10 +168,10 @@ hvac__replace_boundary_plants <- function(model, water) {
     for (index in seq_len(nrow(water))) {
         cold <- water$role[[index]] == "cooling"
         class <- if (cold) "DistrictCooling" else "DistrictHeating"
-        objects <- data.table::as.data.table(model$to_table(
+        objects <- model$to_table(
             class = class,
             wide = TRUE
-        ))
+        )
         checkmate::assert_data_table(objects, nrows = 1L)
         name <- objects$Name[[1L]]
         inlet <- objects$`Chilled Water Inlet Node Name`[[1L]]
@@ -390,11 +206,7 @@ hvac__replace_boundary_plants <- function(model, water) {
                 )
             )
         }
-        loop_name <- if (cold) {
-            "DeST Chilled Water Loop Chilled Water Loop"
-        } else {
-            "DeST Hot Water Loop Hot Water Loop"
-        }
+        loop_name <- hvac__plant_loop_name(water$role[[index]], expanded = TRUE)
         loop <- model$object(loop_name)
         # Two-pipe schedules can deliver cold water to either equivalent
         # stage. The template's 10 C heating-loop floor must not clip them.
@@ -402,11 +214,7 @@ hvac__replace_boundary_plants <- function(model, water) {
             minimum_loop_temperature = 0.1,
             maximum_loop_temperature = 99.9
         )
-        manager_name <- if (cold) {
-            "DeST Chilled Water Loop ChW Temp Manager"
-        } else {
-            "DeST Hot Water Loop HW Temp Manager"
-        }
+        manager_name <- hvac__plant_temp_manager_name(water$role[[index]])
         model$object(manager_name)$set(
             schedule_name = water$schedule_name[[index]]
         )
@@ -418,35 +226,27 @@ hvac__replace_boundary_plants <- function(model, water) {
 # unambiguous without a season threshold or a DeST control algorithm. Water
 # inside the interval needs a different verified equivalent representation.
 hvac__two_pipe_phase <- function(dest, system_id, water) {
-    if (water$water_type[[1L]] != 1L) {
+    if (water$water_type[[1L]] != DEST_AHU_WATER_TYPE$two_pipe) {
         return(NULL)
     }
-    system <- DBI::dbGetQuery(
+    supply <- hvac__read_supply_temp_schedules(dest, system_id)
+    water_id <- water$schedule_id[[1L]]
+    row <- DBI::dbGetQuery(
         dest,
-        "SELECT SUPPLY_T_MIN, SUPPLY_T_MAX FROM AC_SYS WHERE AC_SYS_ID=?",
-        params = list(system_id)
+        "SELECT DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
+        params = list(water_id)
     )
-    checkmate::assert_data_frame(system, nrows = 1L)
-    ids <- c(water$schedule_id[[1L]], unlist(system, use.names = FALSE))
-    values <- lapply(ids, function(id) {
-        row <- DBI::dbGetQuery(
-            dest,
-            "SELECT DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-            params = list(id)
-        )
-        checkmate::assert_data_frame(row, nrows = 1L)
-        value <- schedule__decode(row$DATA[[1L]], as.character(id))
-        checkmate::assert_numeric(
-            value,
-            len = 8760L,
-            finite = TRUE,
-            any.missing = FALSE
-        )
-        value
-    })
-    cold <- values[[1L]] < values[[2L]]
-    hot <- values[[1L]] > values[[3L]]
-    if (any(values[[2L]] > values[[3L]]) || any(cold == hot)) {
+    checkmate::assert_data_frame(row, nrows = 1L)
+    water_values <- schedule__decode(row$DATA[[1L]], as.character(water_id))
+    checkmate::assert_numeric(
+        water_values,
+        len = DEST_HOURS_PER_YEAR,
+        finite = TRUE,
+        any.missing = FALSE
+    )
+    cold <- water_values < supply$min_values
+    hot <- water_values > supply$max_values
+    if (any(supply$min_values > supply$max_values) || any(cold == hot)) {
         abort(
             sprintf(
                 paste(
@@ -503,16 +303,15 @@ hvac__apply_water_phase <- function(model, sources) {
                 availability_manager_1_name = manager
             )
         )
-        loop <- if (role == "cooling") {
-            "DeST Chilled Water Loop Chilled Water Loop"
-        } else {
-            "DeST Hot Water Loop Hot Water Loop"
-        }
+        loop <- hvac__plant_loop_name(role, expanded = TRUE)
         model$object(loop)$set(
             availability_manager_list_name = paste(manager, "List")
         )
         for (source in sources) {
-            coil <- paste("DeST AC_SYS", source$system_id, label, "Coil")
+            coil <- hvac__component_name(
+                hvac__system_name(source$system_id),
+                paste(label, "Coil")
+            )
             model$object(coil)$set(availability_schedule_name = name)
         }
         model$object(name)$comment(

@@ -222,7 +222,7 @@ test_that("to_epw() records an explicit interval without moving source rows", {
         centered$data()$direct_normal_radiation
     ))
     expect_equal(attr(following, "destep_audit")$radiation_time, "hour_start")
-    expect_match(readLines(following$path(), n = 8L)[[7L]], "hour_start")
+    expect_match(following$comment2(), "hour_start")
     expect_error(to_epw(dest, radiation_time = "automatic"), "arg.*should be")
 })
 
@@ -433,9 +433,8 @@ test_that("to_epw() propagates automatic selection and preserves weather values"
     explicit <- to_epw(dest, "hour_start")
     expect_equal(automatic$data(), explicit$data())
     expect_equal(attr(automatic, "destep_audit")$radiation_time, "hour_start")
-    header <- readLines(automatic$path(), n = 8L)[[7L]]
     expect_match(
-        header,
+        automatic$comment2(),
         "radiation_time=hour_start; requested=auto",
         fixed = TRUE
     )
@@ -460,7 +459,11 @@ test_that("to_epw() writes hour-ending minute 60", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     epw <- to_epw(dest)
-    first_data_line <- readLines(epw$path(), n = 9L, warn = FALSE)[[9L]]
+    expect_null(epw$path())
+    out <- tempfile(fileext = ".epw")
+    on.exit(unlink(out), add = TRUE)
+    epw$save(out, overwrite = TRUE)
+    first_data_line <- readLines(out, n = 9L, warn = FALSE)[[9L]]
     fields <- strsplit(first_data_line, ",", fixed = TRUE)[[1L]]
 
     expect_equal(fields[[4L]], "1")

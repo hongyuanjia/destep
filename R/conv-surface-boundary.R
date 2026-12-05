@@ -25,22 +25,19 @@ surface__validate_source_references <- function(dest) {
     if (nrow(references) == 0L) {
         return(invisible(NULL))
     }
-    stop(structure(
-        list(
-            message = paste(
-                sprintf(
-                    "MAIN_ENCLOSURE %s has missing %s reference (%s).",
-                    references$enclosure_id,
-                    references$field,
-                    references$reference
-                ),
-                collapse = " "
+    abort(
+        paste(
+            sprintf(
+                "MAIN_ENCLOSURE %s has missing %s reference (%s).",
+                references$enclosure_id,
+                references$field,
+                references$reference
             ),
-            call = NULL,
-            references = references
+            collapse = " "
         ),
-        class = c("destep_invalid_surface_references", "error", "condition")
-    ))
+        class = "destep_invalid_surface_references",
+        references = references
+    )
 }
 
 # Preserve the saved representative-zone boundary graph independently of storey
@@ -79,8 +76,8 @@ surface__validate_peer_references <- function(surface) {
         c("NAME", "BOUNDARY", "BOUNDARY_OBJECT"),
         with = FALSE
     ])
-    peer <- match(reference$BOUNDARY_OBJECT, reference$NAME)
-    interior <- which(reference$BOUNDARY == "Surface")
+    peer <- collapse::fmatch(reference$BOUNDARY_OBJECT, reference$NAME)
+    interior <- collapse::whichv(reference$BOUNDARY, "Surface")
     back <- reference$BOUNDARY_OBJECT[peer[interior]]
     if (
         anyNA(peer[interior]) ||
@@ -110,7 +107,7 @@ surface__multiplier_pairs <- function(surface) {
         "BOUNDARY_OBJECT"
     )
     object <- unique(surface[, columns, with = FALSE], by = "NAME")
-    peer <- match(object$BOUNDARY_OBJECT, object$NAME)
+    peer <- collapse::fmatch(object$BOUNDARY_OBJECT, object$NAME)
     row <- which(
         object$BOUNDARY == "Surface" &
             !is.na(peer) &
