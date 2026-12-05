@@ -279,11 +279,11 @@ test_that("rejects invalid active window types instead of using SYS_WINDOW", {
     )
 
     expect_error(
-        const__window_type_performance(dest),
+        window__type_performance(dest),
         "WINDOW.ID=2 TYPE=20 \\(invalid K value\\).*WINDOW.ID=4 TYPE=40 \\(missing WINDOW_TYPE_DATA record\\)"
     )
     DBI::dbExecute(dest, "UPDATE WINDOW SET TYPE = 10 WHERE ID IN (2, 4)")
-    type <- const__window_type_performance(dest)
+    type <- window__type_performance(dest)
     expect_equal(type[WINDOW_ID == 1L, SHGC], 0.517, tolerance = 1e-7)
     expect_true(type[WINDOW_ID == 1L, TYPE_DATA_VALID])
     expect_equal(type[WINDOW_ID == 2L, DETAILED_CONSTRUCTION_ID], 9L)
@@ -292,7 +292,7 @@ test_that("rejects invalid active window types instead of using SYS_WINDOW", {
     DBI::dbExecute(dest, "UPDATE WINDOW SET TYPE = 30 WHERE ID = 4")
     DBI::dbExecute(dest, "UPDATE WINDOW_TYPE_DATA SET SC = 0 WHERE ID = 30")
     expect_error(
-        const__window_type_performance(dest),
+        window__type_performance(dest),
         "WINDOW.ID=3 TYPE=30 \\(invalid SC value\\)"
     )
     DBI::dbExecute(dest, "DELETE FROM WINDOW_TYPE_DATA WHERE ID = 30")
@@ -309,7 +309,7 @@ test_that("rejects invalid active window types instead of using SYS_WINDOW", {
         append = TRUE
     )
     expect_error(
-        const__window_type_performance(dest),
+        window__type_performance(dest),
         "Duplicate WINDOW_TYPE_DATA.ID reference\\(s\\): 10"
     )
 })
@@ -375,7 +375,7 @@ test_that("returns a stable aggregate window type schema without windows", {
         )
     )
 
-    type <- const__window_type_performance(dest)
+    type <- window__type_performance(dest)
     expect_equal(nrow(type), 0L)
     expect_equal(nrow(const__window_diagnostics(dest, type)), 0L)
     expect_true(all(

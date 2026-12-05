@@ -72,7 +72,7 @@ consider installing one of the following:
 \item Commercial drivers: \verb{Actual Technologies} (macOS, read-only),
 \verb{Easysoft ODBC-Access} (Linux/UNIX, read-write),
 \verb{Devart ODBC Driver for Microsoft Access} (Windows/macOS/Linux, read-write),
-or \verb{CData ODBC Driver for Microsoft Access} (Windows/macOS/Linux, read-write)'
+or \verb{CData ODBC Driver for Microsoft Access} (Windows/macOS/Linux, read-write)
 }
 }
 \note{

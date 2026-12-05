@@ -1,13 +1,32 @@
 # Collect nominal room-type gains without reproducing DeST solver feedback.
+# Emit the shared constant-1 minimum schedule once across People, Lights, and
+# ElectricEquipment when any family defines a positive minimum gain.
 internal_gains__convert <- function(dest, ep) {
-    conv <- Filter(
+    families <- Filter(
         Negate(is.null),
         list(
-            PEOPLE = people__convert(dest, ep),
-            LIGHTS = light__convert(dest, ep),
-            EQUIPMENT = equipment__convert(dest, ep)
+            PEOPLE = people__convert(dest, ep, emit_always_on = FALSE),
+            LIGHTS = light__convert(dest, ep, emit_always_on = FALSE),
+            EQUIPMENT = equipment__convert(dest, ep, emit_always_on = FALSE)
         )
     )
+    if (length(families) == 0L) {
+        return(NULL)
+    }
+
+    has_min <- any(vapply(
+        families,
+        function(item) isTRUE(attr(item, "has_minimum")),
+        logical(1L)
+    ))
+    conv <- if (has_min) {
+        c(
+            list(MINIMUM_SCHEDULE = internal_gains__always_on(dest, ep)),
+            families
+        )
+    } else {
+        families
+    }
 
     out <- conv__combine_outputs(conv)
     if (is.null(out)) {
@@ -124,6 +143,185 @@ internal_gains__warn_surface_distribution <- function(dest) {
 # template; per-room drawing objects are not the authoritative numeric source.
 internal_gains__has_room_type_data <- function(dest) {
     db_has_rows(dest, "ROOM") && db_has_rows(dest, "ROOM_TYPE_DATA")
+}
+
+# Detect whether any referenced room-type record satisfies a moisture-presence
+# SQL predicate before selecting generation syntax.
+internal_gains__has_moisture <- function(dest, where_clause) {
+    if (!internal_gains__has_room_type_data(dest)) {
+        return(FALSE)
+    }
+    nrow(DBI::dbGetQuery(
+        dest,
+        paste(
+            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
+            "WHERE",
+            where_clause,
+            "LIMIT 1"
+        )
+    )) >
+        0L
+}
+
+# Query, validate references, filter active rows, and coerce numeric columns for
+# one ROOM_TYPE_DATA internal-gain family (occupants, lighting, or equipment).
+internal_gains__query_family <- function(dest, spec) {
+    if (!internal_gains__has_room_type_data(dest)) {
+        return(NULL)
+    }
+
+    active_expr <- sprintf("T.%s != 0 OR T.%s != 0", spec$max_col, spec$min_col)
+    if (!is.null(spec$active_extra) && nzchar(spec$active_extra)) {
+        active_expr <- paste(active_expr, "OR", spec$active_extra)
+    }
+
+    select_cols <- c(
+        "R.ID AS ID",
+        sprintf("R.NAME || ' %s' AS NAME", spec$suffix),
+        "R.ID AS ROOM_ID",
+        "R.NAME AS ROOM_NAME",
+        "R.TYPE AS ROOM_TYPE_ID",
+        "T.ID AS ROOM_TYPE_DATA_ID",
+        sprintf("T.%s_SCHEDULE AS SCHEDULE_ID", spec$prefix),
+        "S.NAME AS SCHEDULE_NAME",
+        sprintf("T.%s_DIST_MODE AS DIST_MODE_ID", spec$prefix),
+        sprintf("T.%s_PER_AREA AS CALCULATION_BASIS", spec$prefix),
+        sprintf("CASE WHEN %s THEN 1 ELSE 0 END AS ACTIVE", active_expr),
+        sprintf(
+            "CASE WHEN T.%s_PER_AREA = 1 THEN '%s' ELSE '%s' END AS METHOD",
+            spec$prefix,
+            spec$per_area_method,
+            spec$total_method
+        ),
+        sprintf(
+            "CASE WHEN T.%s_PER_AREA != 1 THEN T.%s ELSE NULL END AS %s",
+            spec$prefix,
+            spec$max_col,
+            spec$total_col
+        ),
+        sprintf(
+            "CASE WHEN T.%s_PER_AREA = 1 THEN T.%s ELSE NULL END AS %s",
+            spec$prefix,
+            spec$max_col,
+            spec$area_col
+        ),
+        sprintf(
+            "CASE WHEN T.%s_PER_AREA != 1 THEN T.%s ELSE NULL END AS %s",
+            spec$prefix,
+            spec$min_col,
+            spec$min_total_col
+        ),
+        sprintf(
+            "CASE WHEN T.%s_PER_AREA = 1 THEN T.%s ELSE NULL END AS %s",
+            spec$prefix,
+            spec$min_col,
+            spec$min_area_col
+        ),
+        "1.0 - DM.DIST_AIR AS FRACTION_RADIANT",
+        spec$extra_select
+    )
+
+    sql <- sprintf(
+        paste(
+            "SELECT %s",
+            "FROM ROOM R",
+            "LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID",
+            "LEFT JOIN SCHEDULE_YEAR S ON T.%s_SCHEDULE = S.SCHEDULE_ID",
+            "LEFT JOIN DIST_MODE DM ON T.%s_DIST_MODE = DM.DIST_MODE_ID",
+            "ORDER BY R.ID"
+        ),
+        paste(select_cols, collapse = ", "),
+        spec$prefix,
+        spec$prefix
+    )
+
+    gain <- data.table::setDT(DBI::dbGetQuery(dest, sql))
+    internal_gains__assert_references(gain, spec$label)
+    gain <- gain[gain$ACTIVE != 0L]
+    if (nrow(gain) == 0L) {
+        return(NULL)
+    }
+
+    dt_force_numeric(
+        gain,
+        c(
+            spec$total_col,
+            spec$area_col,
+            spec$min_total_col,
+            spec$min_area_col,
+            "FRACTION_RADIANT",
+            spec$extra_numeric
+        )
+    )
+    gain
+}
+
+# Build per-room minimum/variable value bundles and track whether any row in the
+# family requires the shared constant-1 always-on schedule.
+internal_gains__build_family_values <- function(gain, min_cols, row_factory) {
+    has_min <- any(
+        internal_gains__has_positive_minimum(gain[[min_cols[[1L]]]]) |
+            internal_gains__has_positive_minimum(gain[[min_cols[[2L]]]])
+    )
+    by_room <- lapply(seq_len(nrow(gain)), function(i) {
+        row_factory(gain, i)
+    })
+    list(
+        has_min = has_min,
+        by_room = by_room,
+        objects = unlist(by_room, recursive = FALSE)
+    )
+}
+
+# Validate nonnegative finite moisture source parameters (either a single rate
+# vector for occupants or a MIN_HUM/MAX_HUM pair for equipment). Access NULL
+# retains the established zero-source convention while NaN remains an error.
+internal_gains__assert_moisture_values <- function(
+    names,
+    max_values,
+    min_values = NULL,
+    error_prefix
+) {
+    max_val <- max_values
+    max_val[is.na(max_val) & !is.nan(max_val)] <- 0
+    if (is.null(min_values)) {
+        invalid <- !is.finite(max_val) | max_val < 0
+        if (any(invalid)) {
+            stop(
+                sprintf(
+                    "%s: %s",
+                    error_prefix,
+                    paste(names[invalid], collapse = "; ")
+                ),
+                call. = FALSE
+            )
+        }
+        return(invisible(max_val))
+    }
+
+    min_val <- min_values
+    min_val[is.na(min_val) & !is.nan(min_val)] <- 0
+    invalid <- !is.finite(max_val) |
+        !is.finite(min_val) |
+        max_val < 0 |
+        min_val < 0 |
+        min_val > max_val
+    if (any(invalid)) {
+        detail <- paste(
+            sprintf(
+                "%s: MIN_HUM=%s, MAX_HUM=%s",
+                names[invalid],
+                min_values[invalid],
+                max_values[invalid]
+            ),
+            collapse = "; "
+        )
+        stop(
+            sprintf("%s: %s", error_prefix, detail),
+            call. = FALSE
+        )
+    }
+    invisible(list(max = max_val, min = min_val))
 }
 
 # Fail on dangling room-type, schedule, or distribution references before an
@@ -262,8 +460,12 @@ internal_gains__zero_if_na <- function(x) {
     if (is.na(x)) 0 else x
 }
 
-# Create the constant schedule shared by minimum gain components.
-internal_gains__always_on <- function(dest, ep, name) {
+# Create the constant-1 schedule shared by minimum gain components.
+internal_gains__always_on <- function(
+    dest,
+    ep,
+    name = DEST_INTERNAL_GAIN_ALWAYS_ON
+) {
     conv__add(
         dest,
         ep,

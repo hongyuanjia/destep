@@ -28,7 +28,24 @@ simulation__shadow_fields <- function(fields) {
 # Read actual singleton fields, resolving omitted fields through the target's
 # own IDD. This audit never adds default objects or changes their field values.
 simulation__audit <- function(ep) {
-    table <- ep$to_table()
+    # Restrict table extraction to the three singleton simulation classes so
+    # auditing never materializes the full building model.
+    classes <- intersect(
+        c("Building", "ShadowCalculation", "Timestep"),
+        ep$class_name()
+    )
+    table <- if (length(classes)) {
+        ep$to_table(class = classes)
+    } else {
+        data.table::data.table(
+            id = integer(),
+            name = character(),
+            class = character(),
+            index = integer(),
+            field = character(),
+            value = character()
+        )
+    }
     read_field <- function(class, field) {
         definition <- ep$definition(class)
         index <- definition$field_index(field)

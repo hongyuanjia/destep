@@ -8,14 +8,23 @@ read__normalize_tables <- function(tables) {
         )
     }
 
-    tables <- setdiff(unique(tables), c(
-        "MSysAccessStorage",          "MSysAccessXML",
-        "MSysACEs",                   "MSysComplexColumns",
-        "MSysNavPaneGroupCategories", "MSysNavPaneGroups",
-        "MSysNavPaneGroupToObjects",  "MSysNavPaneObjectIDs",
-        "MSysObjects",                "MSysQueries",
-        "MSysRelationships",          "MSysResources"
-    ))
+    tables <- setdiff(
+        unique(tables),
+        c(
+            "MSysAccessStorage",
+            "MSysAccessXML",
+            "MSysACEs",
+            "MSysComplexColumns",
+            "MSysNavPaneGroupCategories",
+            "MSysNavPaneGroups",
+            "MSysNavPaneGroupToObjects",
+            "MSysNavPaneObjectIDs",
+            "MSysObjects",
+            "MSysQueries",
+            "MSysRelationships",
+            "MSysResources"
+        )
+    )
     if (length(tables) == 0L) {
         abort("No tables to convert", "error_no_tables_to_convert")
     }
@@ -27,11 +36,14 @@ read__normalize_tables <- function(tables) {
 read__with_sqlite_target <- function(sqlite, convert) {
     conn <- DBI::dbConnect(RSQLite::SQLite(), sqlite)
     succeeded <- FALSE
-    on.exit({
-        if (!succeeded && DBI::dbIsValid(conn)) {
-            DBI::dbDisconnect(conn)
-        }
-    }, add = TRUE)
+    on.exit(
+        {
+            if (!succeeded && DBI::dbIsValid(conn)) {
+                DBI::dbDisconnect(conn)
+            }
+        },
+        add = TRUE
+    )
 
     convert(conn)
     succeeded <- TRUE
@@ -91,18 +103,30 @@ read__with_sqlite_target <- function(sqlite, convert) {
 #' - Commercial drivers: `Actual Technologies` (macOS, read-only),
 #'   `Easysoft ODBC-Access` (Linux/UNIX, read-write),
 #'   `Devart ODBC Driver for Microsoft Access` (Windows/macOS/Linux, read-write),
-#'   or `CData ODBC Driver for Microsoft Access` (Windows/macOS/Linux, read-write)'
+#'   or `CData ODBC Driver for Microsoft Access` (Windows/macOS/Linux, read-write)
 #'
 #' @export
-read_dest <- function(accdb, tables = NULL, sqlite = ":memory:", verbose = FALSE, drop = TRUE) {
+read_dest <- function(
+    accdb,
+    tables = NULL,
+    sqlite = ":memory:",
+    verbose = FALSE,
+    drop = TRUE
+) {
     # TODO: support DBIConnection input
     if (!is_string(accdb)) {
-        abort("'accdb' should be a single file path string", "error_invalid_accdb_path")
+        abort(
+            "'accdb' should be a single file path string",
+            "error_invalid_accdb_path"
+        )
     }
 
     # make sure that the file exists before attempting to connect
     if (!file.exists(accdb)) {
-        abort(sprintf("Input 'accdb' file '%s' did not exist", accdb), "error_accdb_file_not_found")
+        abort(
+            sprintf("Input 'accdb' file '%s' did not exist", accdb),
+            "error_accdb_file_not_found"
+        )
     }
 
     if (!is.null(tables) && !is_character(tables)) {
@@ -110,11 +134,17 @@ read_dest <- function(accdb, tables = NULL, sqlite = ":memory:", verbose = FALSE
     }
 
     if (!is_flag(drop)) {
-        abort("'drop' should be a single logical value of 'TRUE' or 'FALSE'", "error_invalid_argument")
+        abort(
+            "'drop' should be a single logical value of 'TRUE' or 'FALSE'",
+            "error_invalid_argument"
+        )
     }
 
     if (!is_flag(verbose)) {
-        abort("'verbose' should be a single logical value of 'TRUE' or 'FALSE'", "error_invalid_argument")
+        abort(
+            "'verbose' should be a single logical value of 'TRUE' or 'FALSE'",
+            "error_invalid_argument"
+        )
     }
 
     # Try to use ODBC first
@@ -125,10 +155,21 @@ read_dest <- function(accdb, tables = NULL, sqlite = ":memory:", verbose = FALSE
         # On non-Windows, we try ODBC first, then MDBTools
         fall_back <- function(e) {
             if (verbose) {
-                cli::cli_alert_warning(paste0("ODBC connection failed with error: ", e$message))
-                cli::cli_alert_info("Falling back to MDBTools command-line utilities...")
+                cli::cli_alert_warning(paste0(
+                    "ODBC connection failed with error: ",
+                    e$message
+                ))
+                cli::cli_alert_info(
+                    "Falling back to MDBTools command-line utilities..."
+                )
             }
-            read__access_to_sqlite_mdbtools(accdb, sqlite, tables, drop, verbose)
+            read__access_to_sqlite_mdbtools(
+                accdb,
+                sqlite,
+                tables,
+                drop,
+                verbose
+            )
         }
         tryCatch(
             read__access_to_sqlite_odbc(accdb, sqlite, tables, drop, verbose),
@@ -145,7 +186,13 @@ read_dest <- function(accdb, tables = NULL, sqlite = ":memory:", verbose = FALSE
 #' @inheritParams read_dest
 #'
 #' @keywords internal
-read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NULL, drop = TRUE, verbose = FALSE) {
+read__access_to_sqlite_odbc <- function(
+    accdb,
+    sqlite = ":memory:",
+    tables = NULL,
+    drop = TRUE,
+    verbose = FALSE
+) {
     # check for available ODBC drivers
     odbc_drivers <- odbc::odbcListDrivers()
 
@@ -172,26 +219,43 @@ read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NUL
     if (length(driver) == 0L) {
         msg <- "No suitable ODBC driver for Access found."
         if (.Platform$OS.type == "windows") {
-            msg <- paste(msg, "Please install Microsoft Access or another Access-compatible ODBC driver.")
+            msg <- paste(
+                msg,
+                "Please install Microsoft Access or another Access-compatible ODBC driver."
+            )
         } else {
-            msg <- paste(msg, "Please install mdbtools or another Access-compatible ODBC driver.")
+            msg <- paste(
+                msg,
+                "Please install mdbtools or another Access-compatible ODBC driver."
+            )
             if (Sys.info()["sysname"] == "Darwin") {
                 msg <- paste(
-                    msg, "You can also install 'mdbtools' with ODBC driver support via 'brew':\n",
+                    msg,
+                    "You can also install 'mdbtools' with ODBC driver support via 'brew':\n",
                     "    brew install hongyuanjia/mdbtools-odbc/mdbtools"
                 )
             } else {
-                msg <- paste(msg, "You can also install 'mdbtools' ODBC driver via your package manager.")
-                msg <- paste(msg, "For Debian/Ubuntu:\n    sudo apt-get install odbc-mdbtools")
+                msg <- paste(
+                    msg,
+                    "You can also install 'mdbtools' ODBC driver via your package manager."
+                )
+                msg <- paste(
+                    msg,
+                    "For Debian/Ubuntu:\n    sudo apt-get install odbc-mdbtools"
+                )
             }
         }
         abort(msg, "error_odbc_driver_missing")
     }
 
-    if (verbose) cli::cli_alert_info(sprintf("Using ODBC driver: '%s'", driver[1L]))
+    if (verbose) {
+        cli::cli_alert_info(sprintf("Using ODBC driver: '%s'", driver[1L]))
+    }
 
     # connect to the Access database
-    if (verbose) cli::cli_progress_step("Connecting to the Access database")
+    if (verbose) {
+        cli::cli_progress_step("Connecting to the Access database")
+    }
     conn_accdb <- tryCatch(
         DBI::dbConnect(odbc::odbc(), driver = driver[1L], dbq = accdb),
         error = function(e) {
@@ -209,7 +273,10 @@ read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NUL
             DBI::dbListTables(conn_accdb),
             error = function(e) {
                 abort(
-                    paste0("Failed to list tables from Access database: ", e$message),
+                    paste0(
+                        "Failed to list tables from Access database: ",
+                        e$message
+                    ),
                     class = "error_list_tables_failed"
                 )
             }
@@ -232,11 +299,23 @@ read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NUL
                 }
                 for (tbl in tables) {
                     # drop table if exists
-                    if (drop) DBI::dbExecute(conn_sql, sprintf("DROP TABLE IF EXISTS `%s`", tbl))
+                    if (drop) {
+                        DBI::dbExecute(
+                            conn_sql,
+                            paste0(
+                                "DROP TABLE IF EXISTS ",
+                                DBI::dbQuoteIdentifier(conn_sql, tbl)
+                            )
+                        )
+                    }
 
                     # TODO: get the schema
 
-                    DBI::dbWriteTable(conn_sql, tbl, DBI::dbReadTable(conn_accdb, tbl))
+                    DBI::dbWriteTable(
+                        conn_sql,
+                        tbl,
+                        DBI::dbReadTable(conn_accdb, tbl)
+                    )
                     if (verbose) {
                         i <- i + 1L
                         cli::cli_progress_update(id = step)
@@ -246,7 +325,10 @@ read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NUL
             error = function(e) {
                 if (grepl("Invalid attribute/option identifier", e$message)) {
                     abort(
-                        sprintf("Failed to convert Microsoft Access database to SQLite: %s", e$message),
+                        sprintf(
+                            "Failed to convert Microsoft Access database to SQLite: %s",
+                            e$message
+                        ),
                         "error_invalid_attribute_option_identifier"
                     )
                 } else {
@@ -266,18 +348,31 @@ read__access_to_sqlite_odbc <- function(accdb, sqlite = ":memory:", tables = NUL
 #'       [read__access_to_sqlite_odbc()] instead.
 #'
 #' @keywords internal
-read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables = NULL, drop = TRUE, verbose = FALSE) {
+read__access_to_sqlite_mdbtools <- function(
+    accdb,
+    sqlite = ":memory:",
+    tables = NULL,
+    drop = TRUE,
+    verbose = FALSE
+) {
     # use mdbtools on macOS and Linux
-    mdbtools <- c(Sys.which("mdb-tables"), Sys.which("mdb-schema"), Sys.which("mdb-export"))
+    mdbtools <- c(
+        Sys.which("mdb-tables"),
+        Sys.which("mdb-schema"),
+        Sys.which("mdb-export")
+    )
 
     if (any(miss <- mdbtools == "")) {
-        abort(sprintf(
-            paste(
-                "'%s' executable was not found on system PATH.",
-                "Please install 'mdbtools' and try again."
+        abort(
+            sprintf(
+                paste(
+                    "'%s' executable was not found on system PATH.",
+                    "Please install 'mdbtools' and try again."
+                ),
+                names(miss)[miss][[1L]]
             ),
-            names(miss)[miss][[1L]]
-        ), "error_mdbtools_not_found")
+            "error_mdbtools_not_found"
+        )
     }
 
     # NOTE: In mdbtools v1.0.1, index and primary key output to the SQLite
@@ -285,11 +380,24 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
     # complex the schema extraction logic. So here we explicitly disable the
     # feature.
     # See: https://github.com/mdbtools/mdbtools/pull/402
-    mdb_schema_ver <- system2(mdbtools["mdb-schema"], "--version", stdout = TRUE, stderr = TRUE)
+    mdb_schema_ver <- system2(
+        mdbtools["mdb-schema"],
+        "--version",
+        stdout = TRUE,
+        stderr = TRUE
+    )
     if (!is.null(attr(mdb_schema_ver, "status"))) {
-        abort("Failed to get the version of 'mdb-schema'.", "error_mdbtools_schema_version_failed")
+        abort(
+            "Failed to get the version of 'mdb-schema'.",
+            "error_mdbtools_schema_version_failed"
+        )
     }
-    mdb_schema_ver <- numeric_version(sub("mdbtools v", "", mdb_schema_ver, fixed = TRUE))
+    mdb_schema_ver <- numeric_version(sub(
+        "mdbtools v",
+        "",
+        mdb_schema_ver,
+        fixed = TRUE
+    ))
     if (mdb_schema_ver > "1.0.0") {
         mdb_schema_args <- c(
             "--no-drop-table",
@@ -311,15 +419,23 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
     }
 
     if (is.null(tables)) {
-        if (verbose) cli::cli_progress_message("Listing tables from Microsoft Access database...")
+        if (verbose) {
+            cli::cli_progress_message(
+                "Listing tables from Microsoft Access database..."
+            )
+        }
         tables <- system2(
             mdbtools["mdb-tables"],
             args = c("-1", shQuote(accdb)),
-            stdout = TRUE, stderr = TRUE
+            stdout = TRUE,
+            stderr = TRUE
         )
 
         if (!is.null(attr(tables, "status"))) {
-            abort(sprintf("Failed to list tables from '%s': %s", accdb, tables), "error_mdb_tables_failed")
+            abort(
+                sprintf("Failed to list tables from '%s': %s", accdb, tables),
+                "error_mdb_tables_failed"
+            )
         }
     }
     tables <- read__normalize_tables(tables)
@@ -348,16 +464,37 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
                 }
 
                 # drop table if exists
-                if (drop) DBI::dbExecute(conn, sprintf("DROP TABLE IF EXISTS `%s`", tbl))
+                if (drop) {
+                    DBI::dbExecute(
+                        conn,
+                        paste0(
+                            "DROP TABLE IF EXISTS ",
+                            DBI::dbQuoteIdentifier(conn, tbl)
+                        )
+                    )
+                }
 
                 # dump the table schema in SQLite format
                 schema <- system2(
-                    mdbtools["mdb-schema"], c(mdb_schema_args, "-T", shQuote(tbl), shQuote(accdb), "sqlite"),
-                    stdout = TRUE, stderr = TRUE
+                    mdbtools["mdb-schema"],
+                    c(
+                        mdb_schema_args,
+                        "-T",
+                        shQuote(tbl),
+                        shQuote(accdb),
+                        "sqlite"
+                    ),
+                    stdout = TRUE,
+                    stderr = TRUE
                 )
                 if (!is.null(attr(schema, "status"))) {
                     abort(
-                        sprintf("Failed to dump schema of table '%s' from '%s': %s", tbl, accdb, schema),
+                        sprintf(
+                            "Failed to dump schema of table '%s' from '%s': %s",
+                            tbl,
+                            accdb,
+                            schema
+                        ),
                         "error_mdb_schema_failed"
                     )
                 }
@@ -370,18 +507,37 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
                 # export table data in SQLite format
                 data <- system2(
                     mdbtools["mdb-export"],
-                    c("-I", "sqlite", "-b", "hex", "-D", "%F", "-T", shQuote("%F %H:%M:%S"), shQuote(accdb), shQuote(tbl)),
-                    stdout = TRUE, stderr = TRUE
+                    c(
+                        "-I",
+                        "sqlite",
+                        "-b",
+                        "hex",
+                        "-D",
+                        "%F",
+                        "-T",
+                        shQuote("%F %H:%M:%S"),
+                        shQuote(accdb),
+                        shQuote(tbl)
+                    ),
+                    stdout = TRUE,
+                    stderr = TRUE
                 )
                 if (!is.null(attr(data, "status"))) {
                     abort(
-                        sprintf("Failed to export data of table '%s' from '%s': %s", tbl, accdb, data),
+                        sprintf(
+                            "Failed to export data of table '%s' from '%s': %s",
+                            tbl,
+                            accdb,
+                            data
+                        ),
                         "error_mdb_export_failed"
                     )
                 }
 
                 # skip if empty table
-                if (length(data) == 0L) next()
+                if (length(data) == 0L) {
+                    next()
+                }
 
                 # NOTE: 'mdb-export' trunks the data by 1000. 'dbExecute()'
                 #       could not handle multiple statements.
@@ -393,8 +549,10 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
                 #       string and then split
                 data <- unlist(lapply(
                     strsplit(
-                        paste0(data, collapse = ""), ";INSERT INTO",
-                        fixed = TRUE, useBytes = TRUE
+                        paste0(data, collapse = ""),
+                        ";INSERT INTO",
+                        fixed = TRUE,
+                        useBytes = TRUE
                     ),
                     function(stmt) {
                         if ((len <- length(stmt)) > 1L) {
@@ -407,7 +565,9 @@ read__access_to_sqlite_mdbtools <- function(accdb, sqlite = ":memory:", tables =
                 ))
 
                 # insert data to the table if not empty
-                for (d in data) DBI::dbExecute(conn, paste0(d, collapse = "\n"))
+                for (d in data) {
+                    DBI::dbExecute(conn, paste0(d, collapse = "\n"))
+                }
             }
         })
     })

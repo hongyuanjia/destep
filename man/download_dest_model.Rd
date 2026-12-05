@@ -14,7 +14,7 @@ download_dest_model(building_type, location, year, dir = ".")
 \item{year}{[integer] Year of the building model.}
 
 \item{dir}{[string] Directory to save the file. Default is the current
-workding directory.}
+working directory.}
 }
 \value{
 [character] Path to the downloaded file.
@@ -23,7 +23,7 @@ workding directory.}
 Download a typical building model from the DeST website
 }
 \details{
-The downloaded \verb{7z} file will be unachieved using the \code{{archive}} package.
+The downloaded \verb{7z} file will be unarchived using the \code{{archive}} package.
 }
 \note{
 Information about all available models can be retrieved by sending a
@@ -31,7 +31,7 @@ Information about all available models can be retrieved by sending a
 }
 \examples{
 \dontrun{
-download_typical_dest("Commerical office A", "Chongqin", 2015)
+download_dest_model("Commercial office A", "Chongqin", 2015)
 }
 
 }

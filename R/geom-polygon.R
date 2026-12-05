@@ -1,12 +1,12 @@
 # Return the EnergyPlus geometry tolerances used by one conversion. Keeping the
 # compatibility profile versioned prevents surface and subsurface algorithms
 # from silently drifting to different numerical assumptions.
-eplus_geom__profile <- function(version = "23.1") {
+eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
     version <- numeric_version(as.character(version))
     if (length(version) != 1L || is.na(version)) {
         stop("An EnergyPlus geometry profile needs exactly one valid version.")
     }
-    reference_version <- numeric_version("23.1")
+    reference_version <- numeric_version(EP_VERSIONS$geom_default)
     validated <- isTRUE(version == reference_version)
     if (!validated) {
         warning(
@@ -53,7 +53,11 @@ geom__coordinates <- function(value) {
     if (!all(coordinate_columns %in% names(value))) {
         stop("A polygon must contain POINT_X, POINT_Y, and POINT_Z columns.")
     }
-    as.matrix(as.data.frame(value)[coordinate_columns])
+    cbind(
+        POINT_X = as.double(.subset2(value, "POINT_X")),
+        POINT_Y = as.double(.subset2(value, "POINT_Y")),
+        POINT_Z = as.double(.subset2(value, "POINT_Z"))
+    )
 }
 
 # Calculate the unnormalised Newell vector for an ordered 3-D polygon. Returning
@@ -99,6 +103,48 @@ geom__cross_2d <- function(a, b, c) {
     (b[[1L]] - a[[1L]]) *
         (c[[2L]] - a[[2L]]) -
         (b[[2L]] - a[[2L]]) * (c[[1L]] - a[[1L]])
+}
+
+# Test whether two-dimensional segments AB and CD properly cross each other
+# (strictly straddling both lines beyond the intersection tolerance).
+geom__segments_properly_cross <- function(a, b, c, d, tolerance = 1e-10) {
+    c1 <- geom__cross_2d(a, b, c)
+    c2 <- geom__cross_2d(a, b, d)
+    c3 <- geom__cross_2d(c, d, a)
+    c4 <- geom__cross_2d(c, d, b)
+    c1 * c2 < -tolerance && c3 * c4 < -tolerance
+}
+
+# Build stable fixed-precision coordinate keys used for deterministic vertex
+# indexing and canonical polygon cycle starts.
+geom__coord_key <- function(x, y, z) {
+    sprintf("%.12f|%.12f|%.12f", x, y, z)
+}
+
+# Iteratively collapse polygon edges shorter than distance_tolerance by dropping
+# the trailing endpoint of the first short edge. Returns surviving row indices
+# into `coords`, or integer() if the polygon collapses to a degenerate triangle.
+geom__collapse_short_edges <- function(coords, distance_tolerance) {
+    keep <- seq_len(nrow(coords))
+    repeat {
+        n <- length(keep)
+        if (n == 0L) {
+            return(integer())
+        }
+        cur <- coords[keep, , drop = FALSE]
+        following <- seq_len(n) %% n + 1L
+        short <- which(
+            sqrt(rowSums((cur - cur[following, , drop = FALSE])^2)) <
+                distance_tolerance
+        )
+        if (length(short) == 0L) {
+            return(keep)
+        }
+        if (n <= 3L) {
+            return(integer())
+        }
+        keep <- keep[-following[[short[[1L]]]]]
+    }
 }
 
 # Derive the reusable geometric frame of one polygon: raw and unit normals,
@@ -168,11 +214,10 @@ geom__polygon_area <- function(value) {
 
 # Create a deterministic undirected key for each edge endpoint pair.
 geom__edge_key <- function(start, end) {
-    ifelse(
-        start < end,
-        paste(start, end, sep = "/"),
-        paste(end, start, sep = "/")
-    )
+    if (!length(start)) {
+        return(character())
+    }
+    paste(pmin(start, end), pmax(start, end), sep = "/")
 }
 
 # Return the standard coordinate columns copied between geometry and metadata.
@@ -192,12 +237,7 @@ geom__canonicalize_polygon <- function(value, normal_tolerance = 1e-12) {
     if (frame$signed_area < 0.0) {
         value <- value[nrow(value):1L]
     }
-    key <- sprintf(
-        "%.12f|%.12f|%.12f",
-        value$POINT_X,
-        value$POINT_Y,
-        value$POINT_Z
-    )
+    key <- geom__coord_key(value$POINT_X, value$POINT_Y, value$POINT_Z)
     first <- order(key)[[1L]]
     order <- c(seq.int(first, nrow(value)), seq_len(first - 1L))
     value <- value[order]
@@ -283,8 +323,14 @@ geom__polygon_is_rectangle <- function(
 
 # Return whether all non-collinear turns of a planar polygon share one direction.
 # The stable projection makes the predicate valid for any DeST surface tilt.
-geom__polygon_is_convex <- function(value, angle_tolerance = 1e-6) {
-    frame <- geom__polygon_frame(value)
+geom__polygon_is_convex <- function(
+    value,
+    angle_tolerance = 1e-6,
+    frame = NULL
+) {
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(value)
+    }
     if (!frame$valid) {
         geom__unit_normal(value)
     }
@@ -294,17 +340,8 @@ geom__polygon_is_convex <- function(value, angle_tolerance = 1e-6) {
     following <- c(seq.int(2L, nrow(xy)), 1L)
     incoming <- xy - xy[previous, , drop = FALSE]
     outgoing <- xy[following, , drop = FALSE] - xy
-    turn <- vapply(
-        seq_len(nrow(xy)),
-        function(index) {
-            geom__cross_2d(
-                xy[previous[[index]], ],
-                xy[index, ],
-                xy[following[[index]], ]
-            )
-        },
-        numeric(1L)
-    )
+    # (b - a) x (c - a) equals incoming x outgoing, avoiding per-vertex R loops.
+    turn <- incoming[, 1L] * outgoing[, 2L] - incoming[, 2L] * outgoing[, 1L]
     scale <- sqrt(rowSums(incoming^2)) * sqrt(rowSums(outgoing^2))
     turn <- turn[abs(turn) > sin(angle_tolerance) * scale]
     length(turn) > 0L && (all(turn > 0.0) || all(turn < 0.0))
@@ -315,38 +352,6 @@ geom__eplus_vertex_values <- function(value) {
     value <- value[order(value$POINT_NO)]
     coordinate <- geom__coordinates(value)
     as.list(as.double(t(coordinate)))
-}
-
-# Return the drawing-space south direction used to interpret DeST surface
-# azimuths. Legacy databases without ENVIRONMENT use DeST's standard direction.
-geom__south_direction <- function(dest) {
-    if (
-        !"ENVIRONMENT" %in% DBI::dbListTables(dest) ||
-            !db_has_fields(dest, "ENVIRONMENT", "SOUTH_DIRECTION")
-    ) {
-        return(270.0)
-    }
-
-    direction <- DBI::dbGetQuery(
-        dest,
-        "SELECT DISTINCT SOUTH_DIRECTION FROM ENVIRONMENT WHERE SOUTH_DIRECTION IS NOT NULL"
-    )$SOUTH_DIRECTION
-    if (length(direction) == 0L) {
-        return(270.0)
-    }
-    if (length(direction) > 1L) {
-        # One EnergyPlus Building object cannot represent several drawing axes.
-        stop(
-            "Multiple DeST south directions cannot be represented in one EnergyPlus model."
-        )
-    }
-    as.double(direction[[1L]]) %% 360.0
-}
-
-# Translate the DeST south-vector angle to EnergyPlus's clockwise rotation from
-# true north to the model's positive Y axis.
-geom__north_axis <- function(dest) {
-    (geom__south_direction(dest) + 90.0) %% 360.0
 }
 
 # Convert DeST azimuth and tilt metadata into one drawing-coordinate unit normal.
@@ -362,10 +367,10 @@ geom__expected_surface_normal <- function(azimuth, tilt, south_direction) {
         )
     }
     # DeST uses sentinel azimuths for downward and upward horizontal faces.
-    if (azimuth == 999.0) {
+    if (azimuth == DEST_AZIMUTH_SENTINEL$floor_down) {
         return(c(0.0, 0.0, -1.0))
     }
-    if (azimuth == -999.0) {
+    if (azimuth == DEST_AZIMUTH_SENTINEL$roof_up) {
         return(c(0.0, 0.0, 1.0))
     }
 
@@ -408,4 +413,186 @@ geom__orient_surface_polygon <- function(
         profile$normal_magnitude,
         profile$plane_distance
     )
+}
+
+# Clip one planar subsurface polygon against one convex host part. Intersections are
+# interpolated in 3-D so the result stays on the original DeST middle plane even
+# when the stable clipping projection omits a non-constant coordinate.
+geom__clip_polygon <- function(
+    subsurface,
+    host,
+    profile = eplus_geom__profile()
+) {
+    tolerance <- profile$intersection
+    distance_tolerance <- profile$coordinate_distance
+    boundary_inset <- profile$boundary_inset_distance
+    frame <- geom__polygon_frame(host, profile$normal_magnitude)
+    if (!frame$valid) {
+        geom__unit_normal(host, profile$normal_magnitude)
+    }
+    if (
+        frame$planarity_error > profile$planarity_distance ||
+            !geom__polygon_is_convex(host, profile$angle)
+    ) {
+        stop(
+            "A converted EnergyPlus subsurface host must be planar and convex."
+        )
+    }
+    normal <- frame$normal
+    projection <- frame$projection
+    host_xy <- frame$xy
+    if (frame$signed_area < 0.0) {
+        host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
+    }
+
+    xyz <- geom__coordinates(subsurface)
+    host_origin <- frame$coordinates[1L, ]
+    plane_error <- abs(as.vector(sweep(xyz, 2L, host_origin, "-") %*% normal))
+    if (any(plane_error > profile$planarity_distance)) {
+        stop(
+            "A DeST subsurface polygon is not coplanar with its converted host."
+        )
+    }
+    value <- cbind(xyz, xyz[, projection, drop = FALSE])
+    intersection <- function(start, end, clip_start, clip_end) {
+        edge <- clip_end - clip_start
+        segment <- end[4:5] - start[4:5]
+        denominator <- edge[[1L]] * segment[[2L]] - edge[[2L]] * segment[[1L]]
+        if (abs(denominator) <= tolerance) {
+            return(start)
+        }
+        relative <- start[4:5] - clip_start
+        position <- -(edge[[1L]] *
+            relative[[2L]] -
+            edge[[2L]] * relative[[1L]]) /
+            denominator
+        start + position * (end - start)
+    }
+
+    # Sutherland-Hodgman clipping is valid here because every host part passed
+    # by surface conversion is either one convex face or one triangle.
+    host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
+    for (edge_index in seq_len(nrow(host_xy))) {
+        if (nrow(value) == 0L) {
+            break
+        }
+        clip_start <- host_xy[edge_index, ]
+        clip_end <- host_xy[host_next[[edge_index]], ]
+        input <- value
+        n_in <- nrow(input)
+        # Clipping against one half-plane emits at most two vertices per input
+        # edge (one intersection plus the current vertex).
+        out_buf <- matrix(0.0, nrow = 2L * n_in, ncol = 5L)
+        out_n <- 0L
+        previous <- input[n_in, ]
+        previous_inside <- geom__cross_2d(
+            clip_start,
+            clip_end,
+            previous[4:5]
+        ) >=
+            -tolerance
+        for (index in seq_len(n_in)) {
+            current <- input[index, ]
+            current_inside <- geom__cross_2d(
+                clip_start,
+                clip_end,
+                current[4:5]
+            ) >=
+                -tolerance
+            if (current_inside) {
+                if (!previous_inside) {
+                    out_n <- out_n + 1L
+                    out_buf[out_n, ] <- intersection(
+                        previous,
+                        current,
+                        clip_start,
+                        clip_end
+                    )
+                }
+                out_n <- out_n + 1L
+                out_buf[out_n, ] <- current
+            } else if (previous_inside) {
+                out_n <- out_n + 1L
+                out_buf[out_n, ] <- intersection(
+                    previous,
+                    current,
+                    clip_start,
+                    clip_end
+                )
+            }
+            previous <- current
+            previous_inside <- current_inside
+        }
+        value <- if (out_n > 0L) {
+            out_buf[seq_len(out_n), , drop = FALSE]
+        } else {
+            matrix(numeric(), nrow = 0L, ncol = 5L)
+        }
+    }
+    if (nrow(value) < 3L) {
+        return(NULL)
+    }
+
+    # The reference EnergyPlus profile's CHKSBS test treats some vertices on
+    # a triangulated host boundary as outside even when the analytical distance
+    # is zero. Move only exact-boundary vertices an infinitesimal distance toward
+    # the convex host centroid. The displacement is many orders below the
+    # conversion coordinate tolerance; aggregate subsurface-area invariants remain
+    # enforced.
+    host_centroid <- colMeans(frame$coordinates)
+    boundary <- vapply(
+        seq_len(nrow(value)),
+        function(index) {
+            any(vapply(
+                seq_len(nrow(host_xy)),
+                function(edge_index) {
+                    edge_end <- host_xy[host_next[[edge_index]], ]
+                    edge <- edge_end - host_xy[edge_index, ]
+                    abs(geom__cross_2d(
+                        host_xy[edge_index, ],
+                        edge_end,
+                        value[index, 4:5]
+                    )) /
+                        sqrt(sum(edge^2)) <=
+                        tolerance
+                },
+                logical(1L)
+            ))
+        },
+        logical(1L)
+    )
+    if (any(boundary)) {
+        for (index in which(boundary)) {
+            direction <- host_centroid - value[index, 1:3]
+            value[index, 1:3] <- value[index, 1:3] +
+                boundary_inset * direction / sqrt(sum(direction^2))
+        }
+        value[, 4:5] <- value[, projection, drop = FALSE]
+    }
+
+    # Remove numerical duplicates introduced when a subsurface corner lies exactly
+    # on a host diagonal. Sub-centimetre slivers cannot survive EnergyPlus input
+    # processing and are rejected instead of becoming degenerate windows.
+    keep <- geom__collapse_short_edges(
+        value[, 1:3, drop = FALSE],
+        distance_tolerance
+    )
+    if (length(keep) == 0L) {
+        return(NULL)
+    }
+    value <- value[keep, , drop = FALSE]
+
+    out <- data.table::data.table(
+        POINT_X = value[, 1L],
+        POINT_Y = value[, 2L],
+        POINT_Z = value[, 3L],
+        POINT_NO = seq_len(nrow(value)) - 1L
+    )
+    if (
+        !geom__polygon_frame(out, profile$normal_magnitude)$valid ||
+            geom__polygon_area(out) <= profile$area
+    ) {
+        return(NULL)
+    }
+    out
 }

@@ -4,14 +4,24 @@
 # values are converted once here and reused by IdealLoads.
 outdoor_air__convert <- function(dest, ep) {
     outdoor_air <- outdoor_air__occupant_table(dest)
-    if (nrow(outdoor_air) == 0L) return(NULL)
+    if (nrow(outdoor_air) == 0L) {
+        return(NULL)
+    }
 
-    values <- lapply(seq_len(nrow(outdoor_air)), function(i) {
-        outdoor_air__value(outdoor_air, i)
-    })
-
-    out <- conv__add_objects(
-        dest, ep, "DesignSpecification:OutdoorAir", values
+    # Flow/Person lets EnergyPlus multiply the per-person requirement by zone
+    # occupancy without repeating per-room list construction.
+    out <- conv__add(
+        dest,
+        ep,
+        "DesignSpecification:OutdoorAir" := list(
+            name = outdoor_air$ENERGYPLUS_OUTDOOR_AIR_NAME,
+            outdoor_air_method = "Flow/Person",
+            outdoor_air_flow_per_person = outdoor_air$OUTDOOR_AIR_FLOW_PER_PERSON,
+            outdoor_air_flow_per_zone_floor_area = 0,
+            outdoor_air_flow_per_zone = 0,
+            outdoor_air_flow_air_changes_per_hour = 0,
+            outdoor_air_schedule_name = NULL
+        )
     )
     attr(out, "table") <- outdoor_air
 
@@ -23,9 +33,13 @@ outdoor_air__convert <- function(dest, ep) {
 # rather than from the per-room OCCUPANT_GAINS drawing marker.
 outdoor_air__occupant_table <- function(dest) {
     cols <- c(
-        "ROOM_ID", "ROOM_NAME", "ROOM_TYPE_ID", "ROOM_TYPE_DATA_ID",
+        "ROOM_ID",
+        "ROOM_NAME",
+        "ROOM_TYPE_ID",
+        "ROOM_TYPE_DATA_ID",
         "MIN_REQUIRE_FRESH_AIR",
-        "OUTDOOR_AIR_FLOW_PER_PERSON", "ENERGYPLUS_OUTDOOR_AIR_NAME"
+        "OUTDOOR_AIR_FLOW_PER_PERSON",
+        "ENERGYPLUS_OUTDOOR_AIR_NAME"
     )
     empty <- data.table::data.table(
         ROOM_ID = integer(),
@@ -58,22 +72,31 @@ outdoor_air__occupant_table <- function(dest) {
         "
     )
     data.table::setDT(outdoor_air)
-    if (nrow(outdoor_air) == 0L) return(empty)
+    if (nrow(outdoor_air) == 0L) {
+        return(empty)
+    }
 
     outdoor_air__assert_room_types(outdoor_air)
     outdoor_air <- outdoor_air[
-        !is.na(MIN_REQUIRE_FRESH_AIR) & MIN_REQUIRE_FRESH_AIR > 0
+        !is.na(outdoor_air$MIN_REQUIRE_FRESH_AIR) &
+            outdoor_air$MIN_REQUIRE_FRESH_AIR > 0
     ]
-    if (nrow(outdoor_air) == 0L) return(empty)
+    if (nrow(outdoor_air) == 0L) {
+        return(empty)
+    }
     dt_force_numeric(outdoor_air, "MIN_REQUIRE_FRESH_AIR")
 
     # Convert from DeST's m3/h-person to EnergyPlus' m3/s-person.
     data.table::set(
-        outdoor_air, NULL, "OUTDOOR_AIR_FLOW_PER_PERSON",
+        outdoor_air,
+        NULL,
+        "OUTDOOR_AIR_FLOW_PER_PERSON",
         outdoor_air$MIN_REQUIRE_FRESH_AIR / 3600
     )
     data.table::set(
-        outdoor_air, NULL, "ENERGYPLUS_OUTDOOR_AIR_NAME",
+        outdoor_air,
+        NULL,
+        "ENERGYPLUS_OUTDOOR_AIR_NAME",
         make_unique_name(paste(outdoor_air$ROOM_NAME, "Outdoor Air"))
     )
     data.table::setcolorder(outdoor_air, cols)
@@ -89,28 +112,20 @@ outdoor_air__assert_room_types <- function(outdoor_air) {
         return(invisible(NULL))
     }
 
-    detail <- paste(sprintf(
-        "ROOM_ID=%s TYPE=%s",
-        outdoor_air$ROOM_ID[unresolved],
-        outdoor_air$ROOM_TYPE_ID[unresolved]
-    ), collapse = "; ")
+    detail <- paste(
+        sprintf(
+            "ROOM_ID=%s TYPE=%s",
+            outdoor_air$ROOM_ID[unresolved],
+            outdoor_air$ROOM_TYPE_ID[unresolved]
+        ),
+        collapse = "; "
+    )
 
-    stop(sprintf(
-        "Cannot resolve ROOM.TYPE outdoor-air reference(s) in ROOM_TYPE_DATA: %s",
-        detail
-    ), call. = FALSE)
-}
-
-# Build one DesignSpecification:OutdoorAir value list using the Flow/Person
-# method so EnergyPlus multiplies the requirement by zone occupancy.
-outdoor_air__value <- function(outdoor_air, i) {
-    list(
-        name = outdoor_air$ENERGYPLUS_OUTDOOR_AIR_NAME[[i]],
-        outdoor_air_method = "Flow/Person",
-        outdoor_air_flow_per_person = outdoor_air$OUTDOOR_AIR_FLOW_PER_PERSON[[i]],
-        outdoor_air_flow_per_zone_floor_area = 0,
-        outdoor_air_flow_per_zone = 0,
-        outdoor_air_flow_air_changes_per_hour = 0,
-        outdoor_air_schedule_name = NULL
+    stop(
+        sprintf(
+            "Cannot resolve ROOM.TYPE outdoor-air reference(s) in ROOM_TYPE_DATA: %s",
+            detail
+        ),
+        call. = FALSE
     )
 }

@@ -1,7 +1,11 @@
 #!/usr/bin/env Rscript
 
 args <- commandArgs(trailingOnly = TRUE)
-sqlite <- if (length(args)) args[[1L]] else Sys.getenv("DESTEP_SCHEMA_SQLITE", "")
+sqlite <- if (length(args)) {
+    args[[1L]]
+} else {
+    Sys.getenv("DESTEP_SCHEMA_SQLITE", "")
+}
 
 if (!nzchar(sqlite) || !file.exists(sqlite)) {
     stop(
@@ -22,7 +26,7 @@ if (!all(file.exists(required_files))) {
 
 schema_env <- new.env(parent = globalenv())
 source(file.path("R", "schema.R"), local = schema_env)
-schema_env$destep_schema_path <- function(file = NULL) {
+schema_env$schema__path <- function(file = NULL) {
     if (is.null(file)) {
         return(file.path("inst", "schema"))
     }
@@ -31,7 +35,9 @@ schema_env$destep_schema_path <- function(file = NULL) {
 }
 
 write_field_groups <- function(title, x) {
-    if (!nrow(x)) return(invisible())
+    if (!nrow(x)) {
+        return(invisible())
+    }
 
     cat("\n", title, ":\n", sep = "")
     fields_by_table <- split(x$field, x$table)
@@ -58,7 +64,12 @@ missing_fields <- fields[fields$in_catalog & !fields$in_database, ]
 new_fields <- fields[fields$in_database & !fields$in_catalog, ]
 
 cat("Database tables:  ", sum(tables$in_database), "\n", sep = "")
-cat("Non-empty tables: ", sum(tables$in_database & tables$is_non_empty), "\n", sep = "")
+cat(
+    "Non-empty tables: ",
+    sum(tables$in_database & tables$is_non_empty),
+    "\n",
+    sep = ""
+)
 cat("Catalog tables:   ", sum(tables$in_catalog), "\n", sep = "")
 cat("Catalog fields:   ", sum(fields$in_catalog), "\n", sep = "")
 

@@ -27,7 +27,7 @@ window__restore_bindings <- function(dest) {
     )
     # -1 is the observed unbound sentinel. NULL or another invalid reference
     # is not evidence for this normalization and must not be guessed.
-    missing <- which(surfaces$OF_ROOM == -1L)
+    missing <- collapse::whichv(surfaces$OF_ROOM, DEST_UNBOUND_ROOM_ID)
     if (length(missing) == 0L) {
         return(audit)
     }
@@ -91,7 +91,11 @@ window__restore_bindings <- function(dest) {
                 "an affected window has an unresolved opposite side"
             )
         }
-        bound <- which(surfaces$OF_ROOM[face] != -1L)
+        bound <- collapse::whichv(
+            surfaces$OF_ROOM[face],
+            DEST_UNBOUND_ROOM_ID,
+            invert = TRUE
+        )
         if (
             anyNA(surfaces$TYPE[face[bound]]) ||
                 anyNA(surfaces$OF_ROOM[host[bound]]) ||
@@ -125,7 +129,12 @@ window__restore_bindings <- function(dest) {
 
     owner <- surfaces$OF_ROOM[host_rows]
     type <- surfaces$TYPE[host_rows]
-    if (anyNA(owner) || any(owner < 0L) || any(!type %in% 0:2)) {
+    valid_host_types <- c(
+        DEST_SURFACE_TYPE$room,
+        DEST_SURFACE_TYPE$outdoors,
+        DEST_SURFACE_TYPE$ground
+    )
+    if (anyNA(owner) || any(owner < 0L) || any(!type %in% valid_host_types)) {
         window__binding_error(
             "the host must have a valid room, outdoor or ground binding",
             surfaces$SURFACE_ID[missing]
@@ -146,7 +155,7 @@ window__restore_bindings <- function(dest) {
             owners,
             paste0(owner_tables[index], ".", owner_keys[index])
         )
-        selected <- which(type == boundary)
+        selected <- collapse::whichv(type, boundary)
         if (any(!owner[selected] %in% owners)) {
             window__binding_error(
                 "the host owner does not exist in its declared boundary table",
@@ -183,10 +192,11 @@ window__restore_bindings <- function(dest) {
                 "UPDATE SURFACE SET OF_ROOM =
                 (SELECT restored_of_room FROM %s WHERE surface_id = SURFACE.SURFACE_ID),
                 TYPE = (SELECT restored_type FROM %s WHERE surface_id = SURFACE.SURFACE_ID)
-             WHERE SURFACE_ID IN (SELECT surface_id FROM %s) AND OF_ROOM = -1",
+             WHERE SURFACE_ID IN (SELECT surface_id FROM %s) AND OF_ROOM = %d",
                 quoted,
                 quoted,
-                quoted
+                quoted,
+                DEST_UNBOUND_ROOM_ID
             )
         )
         if (affected != nrow(audit)) {
@@ -210,12 +220,12 @@ window__restore_bindings <- function(dest) {
 # Read only the relationship columns required for a deterministic restoration.
 # Missing schema is a diagnostic, never permission to infer an owner geometrically.
 window__binding_source <- function(dest, table, columns) {
-    if (
-        !DBI::dbExistsTable(dest, table) ||
-            !all(columns %in% DBI::dbListFields(dest, table))
-    ) {
-        window__binding_error(paste0("missing required fields in ", table))
-    }
+    db_assert_schema(
+        dest,
+        stats::setNames(list(columns), table),
+        context = "Cannot restore DeST window-side bindings",
+        class = "destep_invalid_window_bindings"
+    )
     DBI::dbGetQuery(
         dest,
         paste0(

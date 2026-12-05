@@ -1,28 +1,16 @@
 # Detect an effective nominal people mass source before choosing IDF syntax.
 # Unreferenced room types and zero-occupancy rows cannot raise the baseline.
 people__has_moisture <- function(dest) {
-    if (!internal_gains__has_room_type_data(dest)) {
-        return(FALSE)
-    }
-    nrow(DBI::dbGetQuery(
+    internal_gains__has_moisture(
         dest,
-        paste(
-            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
-            "WHERE (T.O_MAXNUMBER > 0 OR T.O_MINNUMBER > 0)",
-            "AND T.O_DAMP_PER_PERSON > 0 LIMIT 1"
-        )
-    )) >
-        0L
+        "(T.O_MAXNUMBER > 0 OR T.O_MINNUMBER > 0) AND T.O_DAMP_PER_PERSON > 0"
+    )
 }
 
 # Resolve the version-specific People design-level fields from the target IDD.
 people__field_names <- function(ep) {
     stats::setNames(
-        vapply(
-            5:7,
-            function(field) conv__idd_field_name(ep, "People", field),
-            character(1L)
-        ),
+        conv__idd_field_names(ep, "People", 5:7),
         c("number", "per_area", "area_per_person")
     )
 }
@@ -30,91 +18,42 @@ people__field_names <- function(ep) {
 # ROOM.TYPE -> ROOM_TYPE_DATA occupant fields -> People. The outdoor-air field
 # is handled separately by outdoor_air__convert() so People remains focused on
 # internal sensible and latent heat gains.
-people__convert <- function(dest, ep) {
-    if (!internal_gains__has_room_type_data(dest)) {
-        return(NULL)
-    }
-
+people__convert <- function(dest, ep, emit_always_on = TRUE) {
     # O_DAMP_PER_PERSON is g/h/person in the serialized native inputs, despite
     # old Access comments saying kg/h. It is a nominal input: native bshell's
     # --const_occupant preserves it, while default occupant moisture varies
     # with temperature. Convert the nominal source without that algorithm.
     # A fixed 2500 kJ/kg conversion changes the effective water source in E+.
-    people <- DBI::dbGetQuery(
+    people <- internal_gains__query_family(
         dest,
-        "
-        SELECT
-            R.ID               AS ID,
-            R.NAME || ' People' AS NAME,
-            R.ID               AS ROOM_ID,
-            R.NAME             AS ROOM_NAME,
-            R.TYPE             AS ROOM_TYPE_ID,
-            T.ID               AS ROOM_TYPE_DATA_ID,
-            T.O_SCHEDULE       AS SCHEDULE_ID,
-            S.NAME             AS SCHEDULE_NAME,
-            T.O_DIST_MODE      AS DIST_MODE_ID,
-            T.O_PER_AREA       AS CALCULATION_BASIS,
-            CASE WHEN T.O_MAXNUMBER != 0 OR T.O_MINNUMBER != 0
-                THEN 1 ELSE 0 END AS ACTIVE,
-            CASE
-                WHEN T.O_PER_AREA = 1 THEN 'People/Area'
-                ELSE 'People'
-            END                AS METHOD,
-            CASE
-                WHEN T.O_PER_AREA != 1 THEN T.O_MAXNUMBER
-                ELSE NULL
-            END                AS NUMBER_OF_PEOPLE,
-            CASE
-                WHEN T.O_PER_AREA = 1 THEN T.O_MAXNUMBER
-                ELSE NULL
-            END                AS PEOPLE_PER_AREA,
-            CASE
-                WHEN T.O_PER_AREA != 1 THEN T.O_MINNUMBER
-                ELSE NULL
-            END                AS MIN_NUMBER_OF_PEOPLE,
-            CASE
-                WHEN T.O_PER_AREA = 1 THEN T.O_MINNUMBER
-                ELSE NULL
-            END                AS MIN_PEOPLE_PER_AREA,
-            T.O_HEAT_PER_PERSON AS ACTIVITY_LEVEL,
-            T.O_DAMP_PER_PERSON AS MOISTURE_GRAMS_PER_HOUR,
-            T.O_HEAT_PER_PERSON AS BASE_SENSIBLE_HEAT,
-            1.0                AS SENSIBLE_HEAT_FRACTION,
-            1.0 - DM.DIST_AIR
-                               AS FRACTION_RADIANT,
-            T.O_MIN_REQUIRE_FRESH_AIR
-                               AS MIN_FRESH_AIR
-        FROM ROOM R
-        LEFT JOIN ROOM_TYPE_DATA T
-        ON R.TYPE = T.ID
-        LEFT JOIN SCHEDULE_YEAR S
-        ON T.O_SCHEDULE = S.SCHEDULE_ID
-        LEFT JOIN DIST_MODE DM
-        ON T.O_DIST_MODE = DM.DIST_MODE_ID
-        ORDER BY R.ID
-        "
-    )
-    data.table::setDT(people)
-    internal_gains__assert_references(people, "occupant")
-    people <- people[ACTIVE != 0L]
-    if (nrow(people) == 0L) {
-        return(NULL)
-    }
-    dt_force_numeric(
-        people,
-        c(
-            "NUMBER_OF_PEOPLE",
-            "PEOPLE_PER_AREA",
-            "MIN_NUMBER_OF_PEOPLE",
-            "MIN_PEOPLE_PER_AREA",
-            "ACTIVITY_LEVEL",
-            "BASE_SENSIBLE_HEAT",
-            "MOISTURE_GRAMS_PER_HOUR",
-            "SENSIBLE_HEAT_FRACTION",
-            "FRACTION_RADIANT",
-            "MIN_FRESH_AIR"
+        list(
+            prefix = "O",
+            suffix = "People",
+            label = "occupant",
+            max_col = "O_MAXNUMBER",
+            min_col = "O_MINNUMBER",
+            total_method = "People",
+            per_area_method = "People/Area",
+            total_col = "NUMBER_OF_PEOPLE",
+            area_col = "PEOPLE_PER_AREA",
+            min_total_col = "MIN_NUMBER_OF_PEOPLE",
+            min_area_col = "MIN_PEOPLE_PER_AREA",
+            extra_select = c(
+                "T.O_HEAT_PER_PERSON AS ACTIVITY_LEVEL",
+                "T.O_DAMP_PER_PERSON AS MOISTURE_GRAMS_PER_HOUR",
+                "1.0 AS SENSIBLE_HEAT_FRACTION"
+            ),
+            extra_numeric = c(
+                "ACTIVITY_LEVEL",
+                "MOISTURE_GRAMS_PER_HOUR",
+                "SENSIBLE_HEAT_FRACTION"
+            )
         )
     )
+    if (is.null(people)) {
+        return(NULL)
+    }
+
     data.table::set(
         people,
         NULL,
@@ -122,11 +61,10 @@ people__convert <- function(dest, ep) {
         sprintf("People Sensible Heat %.17g W", people$ACTIVITY_LEVEL)
     )
 
-    activity <- unique(people[, .(ACTIVITY_SCHEDULE_NAME, ACTIVITY_LEVEL)])
-    has_min <- any(
-        internal_gains__has_positive_minimum(people$MIN_NUMBER_OF_PEOPLE) |
-            internal_gains__has_positive_minimum(people$MIN_PEOPLE_PER_AREA)
-    )
+    activity <- unique(people[,
+        c("ACTIVITY_SCHEDULE_NAME", "ACTIVITY_LEVEL"),
+        with = FALSE
+    ])
 
     # NOTE: In DeST, the actual people number is calculated via:
     # min_val + sch_val * (max_val - min_val)
@@ -134,20 +72,21 @@ people__convert <- function(dest, ep) {
     # EnergyPlus People objects multiply the design level by a schedule. When
     # the DeST minimum is non-zero, represent the same profile with two People
     # objects: a constant minimum object plus a scheduled (max - min) object.
-    always_on <- "Always On - DeST Minimum People"
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     zone_field_name <- internal_gains__zone_field_name(ep, "People")
     field_names <- people__field_names(ep)
-    people_objects <- unlist(
-        lapply(seq_len(nrow(people)), function(i) {
+    built <- internal_gains__build_family_values(
+        people,
+        c("MIN_NUMBER_OF_PEOPLE", "MIN_PEOPLE_PER_AREA"),
+        function(gain, i) {
             people__values(
-                people,
+                gain,
                 i,
                 always_on,
                 zone_field_name,
                 field_names
             )
-        }),
-        recursive = FALSE
+        }
     )
 
     parts <- list(
@@ -164,7 +103,7 @@ people__convert <- function(dest, ep) {
         )
     )
 
-    if (has_min) {
+    if (emit_always_on && built$has_min) {
         parts$minimum_schedule <- internal_gains__always_on(
             dest,
             ep,
@@ -175,7 +114,7 @@ people__convert <- function(dest, ep) {
     # NOTE: In EnergyPlus, the people activity level can be changed via
     # schedules. However, in DeST, it is a fixed value. So here we create a
     # constant activity-level schedule for each distinct activity level.
-    parts$people <- conv__add_objects(dest, ep, "People", people_objects)
+    parts$people <- conv__add_objects(dest, ep, "People", built$objects)
     # Preserve nominal source inputs independently of the DeST execution mode.
     # Keep this boundary visible when the generated IDF is saved or shared.
     data.table::set(
@@ -194,6 +133,7 @@ people__convert <- function(dest, ep) {
     )
     parts$moisture <- people__moisture_objects(dest, ep, people)
     out <- conv__combine_outputs(parts, table = people)
+    attr(out, "has_minimum") <- built$has_min
     out
 }
 
@@ -269,18 +209,11 @@ people__value <- function(
 # preserves prescribed water input without a second sensible or electric source.
 # This is not a reproduction of DeST's temperature-dependent occupant model.
 people__moisture_objects <- function(dest, ep, people) {
-    damp <- people$MOISTURE_GRAMS_PER_HOUR
-    damp[is.na(damp) & !is.nan(damp)] <- 0
-    invalid <- !is.finite(damp) | damp < 0
-    if (any(invalid)) {
-        stop(
-            sprintf(
-                "Invalid O_DAMP_PER_PERSON (require finite nonnegative g/h/person): %s",
-                paste(people$NAME[invalid], collapse = "; ")
-            ),
-            call. = FALSE
-        )
-    }
+    damp <- internal_gains__assert_moisture_values(
+        people$NAME,
+        people$MOISTURE_GRAMS_PER_HOUR,
+        error_prefix = "Invalid O_DAMP_PER_PERSON (require finite nonnegative g/h/person)"
+    )
     per_area <- people$CALCULATION_BASIS == 1L
     maximum <- data.table::fifelse(
         per_area,
@@ -301,5 +234,11 @@ people__moisture_objects <- function(dest, ep, people) {
         MAX_HUM = maximum * damp / 1000,
         MIN_HUM = minimum * damp / 1000
     )
-    moisture__objects(dest, ep, source, "DeST_People_Moisture_", "People")
+    moisture__objects(
+        dest,
+        ep,
+        source,
+        EP_EMS_PREFIXES$people_moisture,
+        "People"
+    )
 }
