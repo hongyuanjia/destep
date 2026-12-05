@@ -13,16 +13,24 @@ hvac__assert_supported_system_types <- function(dest, inventory = NULL) {
 
     # Include source identifiers and names so users can locate every rejected
     # system directly in DeST instead of receiving only an opaque type code.
-    details <- unsupported[, sprintf(
+    details <- sprintf(
         "%s (NAME=%s, AC_SYS_TYPE=%s)",
-        data.table::fifelse(is.na(AC_SYS_ID), "NA", as.character(AC_SYS_ID)),
-        data.table::fifelse(is.na(NAME), "NA", as.character(NAME)),
         data.table::fifelse(
-            is.na(AC_SYS_TYPE),
+            is.na(unsupported$AC_SYS_ID),
             "NA",
-            as.character(AC_SYS_TYPE)
+            as.character(unsupported$AC_SYS_ID)
+        ),
+        data.table::fifelse(
+            is.na(unsupported$NAME),
+            "NA",
+            as.character(unsupported$NAME)
+        ),
+        data.table::fifelse(
+            is.na(unsupported$AC_SYS_TYPE),
+            "NA",
+            as.character(unsupported$AC_SYS_TYPE)
         )
-    )]
+    )
     abort(
         paste0(
             "Unsupported DeST air-conditioning system type detected. ",
@@ -242,7 +250,7 @@ hvac__supply_temperature_source <- function(dest, system) {
         .var.name = "AC_SYS SUPPLY_T_MIN/MAX references"
     )
     schedule_ids <- as.integer(schedule_ids)
-    schedules <- data.table::as.data.table(DBI::dbGetQuery(
+    schedules <- data.table::setDT(DBI::dbGetQuery(
         dest,
         sprintf(
             paste(
@@ -264,10 +272,11 @@ hvac__supply_temperature_source <- function(dest, system) {
         )
     }
 
-    values <- lapply(schedule_ids, function(schedule_id) {
-        raw_data <- schedules[SCHEDULE_ID == schedule_id, DATA][[1L]]
+    schedule_rows <- collapse::fmatch(schedule_ids, schedules$SCHEDULE_ID)
+    values <- lapply(seq_along(schedule_ids), function(i) {
+        raw_data <- schedules$DATA[[schedule_rows[[i]]]]
         # Share binary length and endianness checks with all source schedules.
-        schedule__decode(raw_data, as.character(schedule_id))
+        schedule__decode(raw_data, as.character(schedule_ids[[i]]))
     })
     for (index in seq_along(values)) {
         checkmate::assert_numeric(
@@ -292,12 +301,15 @@ hvac__supply_temperature_source <- function(dest, system) {
         )
     }
 
-    minimum_row <- schedules[SCHEDULE_ID == schedule_ids[[1L]]]
+    minimum_row <- schedules[schedules$SCHEDULE_ID == schedule_ids[[1L]]]
     checkmate::assert_data_table(minimum_row, nrows = 1L)
     data.table::data.table(
         supply_temperature_schedule_id = schedule_ids[[1L]],
         supply_temperature_schedule = minimum_row$NAME[[1L]],
-        cooling_design_supply_temperature_c = min(values[[1L]])
+        cooling_design_supply_temperature_c = collapse::fmin(
+            values[[1L]],
+            na.rm = FALSE
+        )
     )
 }
 
@@ -305,10 +317,10 @@ hvac__supply_temperature_source <- function(dest, system) {
 hvac__conditioned_controls <- function(dest) {
     controls <- control__room_table(dest)
     controls <- controls[
-        !is.na(IS_AC_ROOM) &
-            IS_AC_ROOM != 0L &
-            !is.na(OF_AC_SYS) &
-            OF_AC_SYS != 0L
+        !is.na(controls$IS_AC_ROOM) &
+            controls$IS_AC_ROOM != 0L &
+            !is.na(controls$OF_AC_SYS) &
+            controls$OF_AC_SYS != 0L
     ]
     checkmate::assert_data_table(
         controls,
@@ -362,23 +374,23 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
     }
 
     controls <- hvac__conditioned_controls(dest)
-    controls <- controls[OF_AC_SYS == system_id]
+    controls <- controls[controls$OF_AC_SYS == system_id]
     checkmate::assert_data_table(
         controls,
         nrows = 1L,
         .var.name = paste("one conditioned room for AC_SYS", system_id)
     )
 
-    rooms <- data.table::as.data.table(DBI::dbReadTable(dest, "ROOM"))
-    rooms <- rooms[ID == controls$ROOM_ID[[1L]]]
+    rooms <- data.table::setDT(DBI::dbReadTable(dest, "ROOM"))
+    rooms <- rooms[rooms$ID == controls$ROOM_ID[[1L]]]
     checkmate::assert_data_table(
         rooms,
         nrows = 1L,
         .var.name = "one physical-HVAC ROOM"
     )
 
-    systems <- data.table::as.data.table(DBI::dbReadTable(dest, "AC_SYS"))
-    systems <- systems[AC_SYS_ID == system_id]
+    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
+    systems <- systems[systems$AC_SYS_ID == system_id]
     checkmate::assert_data_table(
         systems,
         nrows = 1L,
@@ -411,8 +423,8 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         )
     }
 
-    air_handlers <- data.table::as.data.table(DBI::dbReadTable(dest, "AHU"))
-    air_handlers <- air_handlers[OF_AC_SYS == system_id]
+    air_handlers <- data.table::setDT(DBI::dbReadTable(dest, "AHU"))
+    air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
     checkmate::assert_data_table(
         air_handlers,
         nrows = 1L,
@@ -672,15 +684,15 @@ hvac__multizone_airside_source <- function(dest, system_id) {
     }
 
     controls <- hvac__conditioned_controls(dest)
-    controls <- controls[OF_AC_SYS == system_id]
+    controls <- controls[controls$OF_AC_SYS == system_id]
     checkmate::assert_data_table(
         controls,
         min.rows = 1L,
         .var.name = paste("conditioned rooms for AC_SYS", system_id)
     )
 
-    systems <- data.table::as.data.table(DBI::dbReadTable(dest, "AC_SYS"))
-    systems <- systems[AC_SYS_ID == system_id]
+    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
+    systems <- systems[systems$AC_SYS_ID == system_id]
     checkmate::assert_data_table(
         systems,
         nrows = 1L,
@@ -711,16 +723,16 @@ hvac__multizone_airside_source <- function(dest, system_id) {
 
     supply_temperature <- hvac__supply_temperature_source(dest, systems)
 
-    air_handlers <- data.table::as.data.table(DBI::dbReadTable(dest, "AHU"))
-    air_handlers <- air_handlers[OF_AC_SYS == system_id]
+    air_handlers <- data.table::setDT(DBI::dbReadTable(dest, "AHU"))
+    air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
     checkmate::assert_data_table(
         air_handlers,
         nrows = 1L,
         .var.name = "one multizone physical-HVAC AHU"
     )
 
-    rooms <- data.table::as.data.table(DBI::dbReadTable(dest, "ROOM"))
-    room_index <- match(controls$ROOM_ID, rooms$ID)
+    rooms <- data.table::setDT(DBI::dbReadTable(dest, "ROOM"))
+    room_index <- collapse::fmatch(controls$ROOM_ID, rooms$ID)
     checkmate::assert_integerish(
         room_index,
         len = nrow(controls),
@@ -747,16 +759,18 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         data.table::set(zones, NULL, field, terminals[[field]])
     }
     data.table::setorderv(zones, "room_id")
-    zones[,
-        source_minimum_supply_flow_m3_s := minimum_air_changes_per_hour *
-            volume_m3 /
-            3600
-    ]
-    zones[,
-        maximum_supply_flow_m3_s := maximum_air_changes_per_hour *
-            volume_m3 /
-            3600
-    ]
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_supply_flow_m3_s",
+        zones$minimum_air_changes_per_hour * zones$volume_m3 / 3600
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "maximum_supply_flow_m3_s",
+        zones$maximum_air_changes_per_hour * zones$volume_m3 / 3600
+    )
     checkmate::assert_numeric(
         zones$source_minimum_supply_flow_m3_s,
         len = nrow(zones),
@@ -782,11 +796,19 @@ hvac__multizone_airside_source <- function(dest, system_id) {
     # Type 0 operates each terminal at its design flow; the stored ROOM minimum
     # does not describe the constant-flow operating limit observed in AE300.
     if (systems$AC_SYS_TYPE[[1L]] == 0L) {
-        zones[, minimum_supply_flow_m3_s := maximum_supply_flow_m3_s]
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            zones$maximum_supply_flow_m3_s
+        )
     } else {
-        zones[,
-            minimum_supply_flow_m3_s := source_minimum_supply_flow_m3_s
-        ]
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            zones$source_minimum_supply_flow_m3_s
+        )
     }
     availability <- unique(zones$availability_schedule)
     checkmate::assert_character(
@@ -812,12 +834,15 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         .var.name = "AC_SYS maximum outdoor-air flow"
     )
     if (systems$AC_SYS_TYPE[[1L]] == 1L) {
-        zones[,
-            minimum_supply_flow_m3_s := hvac__reconcile_minimum_supply_flows(
-                minimum_supply_flow_m3_s,
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            hvac__reconcile_minimum_supply_flows(
+                zones$minimum_supply_flow_m3_s,
                 outdoor_minimum
             )
-        ]
+        )
     }
     checkmate::assert_true(
         all(
@@ -1028,26 +1053,43 @@ hvac__add_multizone_airside_template <- function(
         )
     )
 
-    for (index in seq_len(nrow(zones))) {
-        thermostat_name <- paste0(
+    # Batch thermostat and VAV zone template additions once per system instead
+    # of validating and mutating the IDF twice per zone. Add all thermostats
+    # first so every template_thermostat_name reference resolves immediately.
+    n_zones <- nrow(zones)
+    if (n_zones > 0L) {
+        thermostat_names <- paste0(
             "DeST ROOM ",
-            zones$room_id[[index]],
+            zones$room_id,
             " HVAC Thermostat"
         )
-        model$add(
-            `HVACTemplate:Thermostat` = list(
-                name = thermostat_name,
+        reheat_types <- data.table::fifelse(
+            zones$terminal_has_reheat,
+            "Electric",
+            "None"
+        )
+        cooling_design_t <- system$cooling_design_supply_temperature_c[[1L]]
+        thermostats <- lapply(seq_len(n_zones), function(index) {
+            list(
+                name = thermostat_names[[index]],
                 heating_setpoint_schedule_name = zones$heating_schedule[[
                     index
                 ]],
                 cooling_setpoint_schedule_name = zones$cooling_schedule[[index]]
             )
+        })
+        do.call(
+            model$add,
+            stats::setNames(
+                thermostats,
+                rep("HVACTemplate:Thermostat", n_zones)
+            )
         )
-        model$add(
-            `HVACTemplate:Zone:VAV` = list(
+        vav_zones <- lapply(seq_len(n_zones), function(index) {
+            list(
                 zone_name = zones$zone_name[[index]],
                 template_vav_system_name = system_name,
-                template_thermostat_name = thermostat_name,
+                template_thermostat_name = thermostat_names[[index]],
                 supply_air_maximum_flow_rate = zones$maximum_supply_flow_m3_s[[
                     index
                 ]],
@@ -1059,19 +1101,17 @@ hvac__add_multizone_airside_template <- function(
                 outdoor_air_flow_rate_per_zone = zones$outdoor_air_flow_m3_s[[
                     index
                 ]],
-                reheat_coil_type = if (zones$terminal_has_reheat[[index]]) {
-                    "Electric"
-                } else {
-                    "None"
-                },
+                reheat_coil_type = reheat_types[[index]],
                 reheat_coil_availability_schedule_name = availability,
                 damper_heating_action = "Reverse",
                 baseboard_heating_type = "None",
                 zone_cooling_design_supply_air_temperature_input_method = "SupplyAirTemperature",
-                zone_cooling_design_supply_air_temperature = system$cooling_design_supply_temperature_c[[
-                    1L
-                ]]
+                zone_cooling_design_supply_air_temperature = cooling_design_t
             )
+        })
+        do.call(
+            model$add,
+            stats::setNames(vav_zones, rep("HVACTemplate:Zone:VAV", n_zones))
         )
     }
 
@@ -1191,11 +1231,11 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         min.chars = 1L,
         .var.name = "normalized physical-HVAC zone name"
     )
-    connections <- data.table::as.data.table(model$to_table(
+    connections <- model$to_table(
         class = "ZoneHVAC:EquipmentConnections",
         wide = TRUE
-    ))
-    connection <- connections[`Zone Name` == zone_name]
+    )
+    connection <- connections[connections[["Zone Name"]] == zone_name]
     checkmate::assert_data_table(
         connection,
         nrows = 1L,
@@ -1215,12 +1255,13 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
     )
     exhaust_fan_name <- paste(zone_name, "Exhaust Fan")
     exhaust_node_name <- paste(zone_name, "Exhaust Node")
-    equipment_lists <- data.table::as.data.table(model$to_table(
+    equipment_lists <- model$to_table(
         class = "ZoneHVAC:EquipmentList",
         wide = TRUE
-    ))
+    )
     equipment_list <- equipment_lists[
-        Name == connection$`Zone Conditioning Equipment List Name`[[1L]]
+        equipment_lists[["Name"]] ==
+            connection[["Zone Conditioning Equipment List Name"]][[1L]]
     ]
     checkmate::assert_data_table(
         equipment_list,
@@ -1250,11 +1291,11 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
             .var.name = paste(zone_name, "constant-volume terminal type")
         )
     }
-    terminals <- data.table::as.data.table(model$to_table(
+    terminals <- model$to_table(
         class = terminal_type,
         wide = TRUE
-    ))
-    terminal <- terminals[Name == terminal_name]
+    )
+    terminal <- terminals[terminals[["Name"]] == terminal_name]
     checkmate::assert_data_table(
         terminal,
         nrows = 1L,
@@ -1424,13 +1465,13 @@ hvac__refresh_single_zone_name <- function(
     if (is.null(zones)) {
         zones <- hvac__zone_lookup(model)
     }
-    normalized_name <- zones$name[match(zone_id, zones$id)]
+    normalized_name <- zones$name[collapse::fmatch(zone_id, zones$id)]
     checkmate::assert_string(
         normalized_name,
         min.chars = 1L,
         .var.name = "normalized single-zone physical-HVAC name"
     )
-    source[, zone_name := normalized_name]
+    data.table::set(source, NULL, "zone_name", normalized_name)
     source
 }
 
@@ -1447,7 +1488,7 @@ hvac__zone_object_ids <- function(model, zone_names, zones = NULL) {
     if (is.null(zones)) {
         zones <- hvac__zone_lookup(model)
     }
-    zone_ids <- zones$id[match(zone_names, zones$name)]
+    zone_ids <- zones$id[collapse::fmatch(zone_names, zones$name)]
     checkmate::assert_integerish(
         zone_ids,
         len = length(zone_names),
@@ -1473,7 +1514,7 @@ hvac__refresh_zone_names <- function(model, source, zone_ids, zones = NULL) {
     if (is.null(zones)) {
         zones <- hvac__zone_lookup(model)
     }
-    normalized_names <- zones$name[match(zone_ids, zones$id)]
+    normalized_names <- zones$name[collapse::fmatch(zone_ids, zones$id)]
     checkmate::assert_character(
         normalized_names,
         len = length(zone_ids),
@@ -1482,7 +1523,7 @@ hvac__refresh_zone_names <- function(model, source, zone_ids, zones = NULL) {
         unique = TRUE,
         .var.name = "normalized physical-HVAC zone names"
     )
-    source$zones[, zone_name := normalized_names]
+    data.table::set(source$zones, NULL, "zone_name", normalized_names)
     source
 }
 
@@ -1615,14 +1656,14 @@ hvac__refine_multizone_airside <- function(model, source, options) {
         minimum_limit_type = "FixedMinimum"
     )
 
-    connections <- data.table::as.data.table(model$to_table(
+    connections <- model$to_table(
         class = "ZoneHVAC:EquipmentConnections",
         wide = TRUE
-    ))
-    equipment_lists <- data.table::as.data.table(model$to_table(
+    )
+    equipment_lists <- model$to_table(
         class = "ZoneHVAC:EquipmentList",
         wide = TRUE
-    ))
+    )
     # Terminal classes vary per ROOM; an AHU code cannot select one class
     # for all zones. Resolve both classes before updating each named terminal.
     terminal_suffixes <- data.table::fifelse(
@@ -1645,81 +1686,167 @@ hvac__refine_multizone_airside <- function(model, source, options) {
         fill = TRUE
     )
     # Restrict generated objects to this AC_SYS before checking cardinality.
-    connections <- connections[`Zone Name` %in% zones$zone_name]
-    equipment_names <- connections$`Zone Conditioning Equipment List Name`
-    equipment_lists <- equipment_lists[Name %in% equipment_names]
+    n_zones <- nrow(zones)
+    connections <- connections[connections[["Zone Name"]] %in% zones$zone_name]
+    equipment_names <- connections[["Zone Conditioning Equipment List Name"]]
+    equipment_lists <- equipment_lists[
+        equipment_lists[["Name"]] %in% equipment_names
+    ]
     terminal_names <- paste(zones$zone_name, terminal_suffixes)
-    terminals <- terminals[Name %in% terminal_names]
-    checkmate::assert_data_table(connections, nrows = nrow(zones))
-    checkmate::assert_data_table(equipment_lists, nrows = nrow(zones))
-    checkmate::assert_data_table(terminals, nrows = nrow(zones))
+    terminals <- terminals[terminals[["Name"]] %in% terminal_names]
+    checkmate::assert_data_table(connections, nrows = n_zones)
+    checkmate::assert_data_table(equipment_lists, nrows = n_zones)
+    checkmate::assert_data_table(terminals, nrows = n_zones)
 
-    for (index in seq_len(nrow(zones))) {
-        zone_name <- zones$zone_name[[index]]
-        terminal_name <- terminal_names[[index]]
-        terminal_id <- terminals$id[match(terminal_name, terminals$Name)]
-        checkmate::assert_int(
-            terminal_id,
+    # Pre-index per-zone objects once via hash matching and batch additions and
+    # updates instead of scanning tables and mutating the IDF per zone.
+    if (n_zones > 0L) {
+        terminal_rows <- collapse::fmatch(terminal_names, terminals[["Name"]])
+        terminal_ids <- terminals$id[terminal_rows]
+        checkmate::assert_integerish(
+            terminal_ids,
+            len = n_zones,
             lower = 1L,
-            .var.name = paste(zone_name, "VAV terminal")
+            any.missing = FALSE,
+            unique = TRUE,
+            .var.name = "VAV terminals"
         )
-        model$object(terminal_id)$set(
-            maximum_air_flow_rate = zones$maximum_supply_flow_m3_s[[index]],
-            zone_minimum_air_flow_input_method = "FixedFlowRate",
-            fixed_minimum_air_flow_rate = zones$minimum_supply_flow_m3_s[[
-                index
-            ]]
+        connection_rows <- collapse::fmatch(
+            zones$zone_name,
+            connections[["Zone Name"]]
         )
+        checkmate::assert_integerish(
+            connection_rows,
+            len = n_zones,
+            lower = 1L,
+            any.missing = FALSE,
+            unique = TRUE,
+            .var.name = "zone equipment connections"
+        )
+        connection_ids <- connections$id[connection_rows]
+        equipment_list_names <- connections[[
+            "Zone Conditioning Equipment List Name"
+        ]][connection_rows]
+        equipment_list_rows <- collapse::fmatch(
+            equipment_list_names,
+            equipment_lists[["Name"]]
+        )
+        checkmate::assert_integerish(
+            equipment_list_rows,
+            len = n_zones,
+            lower = 1L,
+            any.missing = FALSE,
+            unique = TRUE,
+            .var.name = "zone equipment lists"
+        )
+        equipment_list_ids <- equipment_lists$id[equipment_list_rows]
 
-        if (zones$terminal_has_reheat[[index]]) {
-            # Source watts are the coil's actual nominal ceiling, not an
-            # autosizing hint or a power density multiplied by zone area.
-            terminal_row <- match(terminal_id, terminals$id)
-            coil_name <- terminals$`Reheat Coil Name`[[terminal_row]]
-            checkmate::assert_string(coil_name, min.chars = 1L)
-            model$object(coil_name)$set(
-                nominal_capacity = zones$terminal_capacity_w[[index]]
-            )
-        }
-
-        connection <- connections[`Zone Name` == zone_name]
-        checkmate::assert_data_table(
-            connection,
-            nrows = 1L,
-            .var.name = paste(zone_name, "equipment connection")
-        )
-        equipment_list <- equipment_lists[
-            Name == connection$`Zone Conditioning Equipment List Name`[[1L]]
-        ]
-        checkmate::assert_data_table(
-            equipment_list,
-            nrows = 1L,
-            .var.name = paste(zone_name, "equipment list")
-        )
-
-        exhaust_fan_name <- paste(zone_name, "Exhaust Fan")
-        exhaust_node_name <- paste(zone_name, "Exhaust Node")
-        model$add(
-            `Fan:ZoneExhaust` = list(
-                name = exhaust_fan_name,
+        exhaust_fan_names <- paste(zones$zone_name, "Exhaust Fan")
+        exhaust_node_names <- paste(zones$zone_name, "Exhaust Node")
+        exhaust_outlet_names <- paste(zones$zone_name, "Exhaust Fan Outlet")
+        exhaust_fans <- lapply(seq_len(n_zones), function(index) {
+            list(
+                name = exhaust_fan_names[[index]],
                 availability_schedule_name = availability,
                 fan_total_efficiency = options$zone_exhaust_fan_total_efficiency,
                 pressure_rise = options$zone_exhaust_fan_pressure_rise_pa,
                 maximum_flow_rate = zones$outdoor_air_flow_m3_s[[index]],
-                air_inlet_node_name = exhaust_node_name,
-                air_outlet_node_name = paste(zone_name, "Exhaust Fan Outlet"),
+                air_inlet_node_name = exhaust_node_names[[index]],
+                air_outlet_node_name = exhaust_outlet_names[[index]],
                 end_use_subcategory = "General"
             )
+        })
+        do.call(
+            model$add,
+            stats::setNames(exhaust_fans, rep("Fan:ZoneExhaust", n_zones))
         )
-        model$object(equipment_list$id[[1L]])$set(
-            zone_equipment_2_object_type = "Fan:ZoneExhaust",
-            zone_equipment_2_name = exhaust_fan_name,
-            zone_equipment_2_cooling_sequence = 2,
-            zone_equipment_2_heating_or_no_load_sequence = 2
+
+        terminal_updates <- stats::setNames(
+            lapply(seq_len(n_zones), function(index) {
+                list(
+                    maximum_air_flow_rate = zones$maximum_supply_flow_m3_s[[
+                        index
+                    ]],
+                    zone_minimum_air_flow_input_method = "FixedFlowRate",
+                    fixed_minimum_air_flow_rate = zones$minimum_supply_flow_m3_s[[
+                        index
+                    ]]
+                )
+            }),
+            paste0("..", terminal_ids)
         )
-        model$object(connection$id[[1L]])$set(
-            zone_air_exhaust_node_or_nodelist_name = exhaust_node_name
+
+        coil_updates <- list()
+        reheat_indices <- collapse::whichv(zones$terminal_has_reheat, TRUE)
+        if (length(reheat_indices)) {
+            # Source watts are the coil's actual nominal ceiling, not an
+            # autosizing hint or a power density multiplied by zone area.
+            coil_names <- terminals[["Reheat Coil Name"]][
+                terminal_rows[reheat_indices]
+            ]
+            checkmate::assert_character(
+                coil_names,
+                len = length(reheat_indices),
+                min.chars = 1L,
+                any.missing = FALSE
+            )
+            coil_lookup_ids <- unname(model$object_id(
+                class = "Coil:Heating:Electric",
+                simplify = TRUE
+            ))
+            coil_lookup_names <- unname(model$object_name(
+                class = "Coil:Heating:Electric",
+                simplify = TRUE
+            ))
+            coil_rows <- collapse::fmatch(
+                tolower(coil_names),
+                tolower(coil_lookup_names)
+            )
+            checkmate::assert_integerish(
+                coil_rows,
+                len = length(reheat_indices),
+                lower = 1L,
+                any.missing = FALSE
+            )
+            coil_updates <- stats::setNames(
+                lapply(
+                    zones$terminal_capacity_w[reheat_indices],
+                    function(capacity) list(nominal_capacity = capacity)
+                ),
+                paste0("..", coil_lookup_ids[coil_rows])
+            )
+        }
+
+        equipment_list_updates <- stats::setNames(
+            lapply(seq_len(n_zones), function(index) {
+                list(
+                    zone_equipment_2_object_type = "Fan:ZoneExhaust",
+                    zone_equipment_2_name = exhaust_fan_names[[index]],
+                    zone_equipment_2_cooling_sequence = 2,
+                    zone_equipment_2_heating_or_no_load_sequence = 2
+                )
+            }),
+            paste0("..", equipment_list_ids)
         )
+        connection_updates <- stats::setNames(
+            lapply(seq_len(n_zones), function(index) {
+                list(
+                    zone_air_exhaust_node_or_nodelist_name = exhaust_node_names[[
+                        index
+                    ]]
+                )
+            }),
+            paste0("..", connection_ids)
+        )
+        invisible(do.call(
+            model$set,
+            c(
+                terminal_updates,
+                coil_updates,
+                equipment_list_updates,
+                connection_updates
+            )
+        ))
     }
 
     invisible(model)
@@ -1731,18 +1858,18 @@ hvac__system_sources <- function(dest, options = NULL) {
         options <- hvac__boundary_options(dest, options)
     }
     controls <- hvac__conditioned_controls(dest)
-    systems <- data.table::as.data.table(DBI::dbReadTable(dest, "AC_SYS"))
+    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
     system_ids <- sort(unique(controls$OF_AC_SYS))
     hvac__assert_supported_fan_networks(dest, system_ids)
     sources <- lapply(system_ids, function(system_id) {
         terminal <- NULL
-        system <- systems[AC_SYS_ID == system_id]
+        system <- systems[systems$AC_SYS_ID == system_id]
         checkmate::assert_data_table(
             system,
             nrows = 1L,
             .var.name = paste("one referenced AC_SYS", system_id)
         )
-        room_count <- controls[OF_AC_SYS == system_id, .N]
+        room_count <- length(collapse::whichv(controls$OF_AC_SYS, system_id))
         system_type <- system$AC_SYS_TYPE[[1L]]
         checkmate::assert_choice(
             as.character(system_type),
@@ -1971,10 +2098,11 @@ hvac__convert <- function(dest, model, options) {
     # Do not attach different AHU water schedules to one shared loop.
     if (
         any(
-            vapply(
-                split(water$schedule_id, water$role),
-                function(ids) length(unique(ids)),
-                integer(1L)
+            collapse::fndistinct(
+                water$schedule_id,
+                water$role,
+                na.rm = FALSE,
+                use.g.names = FALSE
             ) !=
                 1L
         )

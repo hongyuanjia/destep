@@ -42,7 +42,7 @@ shading__source_table <- function(dest) {
     } else {
         "NULL"
     }
-    shading <- data.table::as.data.table(DBI::dbGetQuery(
+    shading <- data.table::setDT(DBI::dbGetQuery(
         dest,
         sprintf(
             "
@@ -82,8 +82,7 @@ shading__source_table <- function(dest) {
         return(shading)
     }
 
-    duplicate <- shading[, .N, by = "WINDOW_ID"][N != 1L, WINDOW_ID]
-    if (length(duplicate) > 0L) {
+    if (collapse::any_duplicated(shading$WINDOW_ID)) {
         stop(
             "A DeST window must resolve to exactly one active shading definition."
         )
@@ -113,8 +112,8 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
         rows <- which(unsupported_type)
         group <- shading$SHADING_GROUP[rows]
         type <- rep("unknown shading type", length(rows))
-        type[which(group == 1)] <- "horizontal louvers"
-        type[which(group == 2)] <- "vertical louvers"
+        type[collapse::whichv(group, 1)] <- "horizontal louvers"
+        type[collapse::whichv(group, 2)] <- "vertical louvers"
         diagnostic <- data.frame(
             window_id = shading$WINDOW_ID[rows],
             window_name = shading$WINDOW_NAME[rows],
@@ -158,11 +157,11 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
             call. = FALSE
         )
     }
-    unsupported_angle <- apply(
-        abs(as.matrix(shading[, .(DEG, DEGL, DEGR)])) > tolerance,
-        1L,
-        any
-    )
+    unsupported_angle <- rowSums(
+        abs(collapse::qM(shading[, c("DEG", "DEGL", "DEGR"), with = FALSE])) >
+            tolerance
+    ) >
+        0L
     non_opaque <- abs(shading$TAO) > tolerance
     nonzero_header_fin <- abs(shading$HF) > tolerance
     asymmetric <- abs(shading$B1 - shading$B2) > tolerance |
@@ -181,7 +180,10 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
         "HR",
         "WR"
     )
-    negative <- apply(as.matrix(shading[, ..dimensions]) < -tolerance, 1L, any)
+    negative <- rowSums(
+        collapse::qM(shading[, dimensions, with = FALSE]) < -tolerance
+    ) >
+        0L
     inconsistent_fin <- xor(
         shading$HL > tolerance,
         shading$WL > tolerance
@@ -239,7 +241,9 @@ shading__object_values <- function(name, base_surface, vertices) {
 # one final, unsplit exterior window.
 shading__window_objects <- function(window, parameter, profile) {
     tolerance <- profile$intersection
-    coordinates <- as.matrix(window[, .(POINT_X, POINT_Y, POINT_Z)])
+    coordinates <- collapse::qM(
+        window[, c("POINT_X", "POINT_Y", "POINT_Z"), with = FALSE]
+    )
     spreads <- apply(coordinates[, 1:2, drop = FALSE], 2L, function(x) {
         diff(range(x))
     })
@@ -333,17 +337,22 @@ shading__window_objects <- function(window, parameter, profile) {
 # reflectance. No glazed/specular fraction or visible reflectance is inferred;
 # reflection calculations are still selected by the Building solar method.
 shading__reflectance_objects <- function(dest, ep, provenance, shading) {
-    reflectance <- shading$ROU[match(provenance$WINDOW_ID, shading$WINDOW_ID)]
-    values <- lapply(seq_len(nrow(provenance)), function(i) {
-        list(
-            shading_surface_name = provenance$SHADING_NAME[[i]],
-            diffuse_solar_reflectance_of_unglazed_part_of_shading_surface = reflectance[[
-                i
-            ]],
+    if (nrow(provenance) == 0L) {
+        return(NULL)
+    }
+    reflectance <- shading$ROU[collapse::fmatch(
+        provenance$WINDOW_ID,
+        shading$WINDOW_ID
+    )]
+    conv__add(
+        dest,
+        ep,
+        "ShadingProperty:Reflectance" := list(
+            shading_surface_name = provenance$SHADING_NAME,
+            diffuse_solar_reflectance_of_unglazed_part_of_shading_surface = reflectance,
             fraction_of_shading_surface_that_is_glazed = 0.0
         )
-    })
-    conv__add_objects(dest, ep, "ShadingProperty:Reflectance", values)
+    )
 }
 
 # Convert the validated active WINDOW -> SHADING -> LIB_SHADING chain into
@@ -369,8 +378,8 @@ shading__convert <- function(
         nomatch = 0L,
         allow.cartesian = TRUE
     ]
-    resolved <- unique(mapped$ID)
-    missing <- shading[!WINDOW_ID %in% resolved, WINDOW_NAME]
+    resolved <- collapse::funique(mapped$ID)
+    missing <- shading$WINDOW_NAME[!shading$WINDOW_ID %in% resolved]
     if (length(missing) > 0L) {
         stop(
             sprintf(
@@ -380,10 +389,9 @@ shading__convert <- function(
             call. = FALSE
         )
     }
-    invalid_window <- unique(mapped[
-        INTERZONE | PART_COUNT != 1L,
-        WINDOW_NAME
-    ])
+    invalid_window <- collapse::funique(
+        mapped$WINDOW_NAME[mapped$INTERZONE | mapped$PART_COUNT != 1L]
+    )
     if (length(invalid_window) > 0L) {
         stop(
             sprintf(
@@ -400,7 +408,10 @@ shading__convert <- function(
     stored_geometry <- shading__stored_geometry(dest)
     built <- mapped[,
         {
-            parameter <- shading[WINDOW_ID == ID[[1L]]][1L]
+            parameter <- collapse::ss(
+                shading,
+                collapse::fmatch(.SD$ID[[1L]], shading$WINDOW_ID)
+            )
             objects <- shading__window_objects(.SD, parameter, geometry_profile)
             shading__check_stored_geometry(
                 .SD,
@@ -425,7 +436,7 @@ shading__convert <- function(
         provenance,
         NULL,
         "SOLAR_REFLECTANCE",
-        shading$ROU[match(provenance$WINDOW_ID, shading$WINDOW_ID)]
+        shading$ROU[collapse::fmatch(provenance$WINDOW_ID, shading$WINDOW_ID)]
     )
     conv__combine_outputs(
         list(

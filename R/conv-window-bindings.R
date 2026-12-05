@@ -27,7 +27,7 @@ window__restore_bindings <- function(dest) {
     )
     # -1 is the observed unbound sentinel. NULL or another invalid reference
     # is not evidence for this normalization and must not be guessed.
-    missing <- which(surfaces$OF_ROOM == -1L)
+    missing <- collapse::whichv(surfaces$OF_ROOM, -1L)
     if (length(missing) == 0L) {
         return(audit)
     }
@@ -91,7 +91,7 @@ window__restore_bindings <- function(dest) {
                 "an affected window has an unresolved opposite side"
             )
         }
-        bound <- which(surfaces$OF_ROOM[face] != -1L)
+        bound <- collapse::whichv(surfaces$OF_ROOM[face], -1L, invert = TRUE)
         if (
             anyNA(surfaces$TYPE[face[bound]]) ||
                 anyNA(surfaces$OF_ROOM[host[bound]]) ||
@@ -146,7 +146,7 @@ window__restore_bindings <- function(dest) {
             owners,
             paste0(owner_tables[index], ".", owner_keys[index])
         )
-        selected <- which(type == boundary)
+        selected <- collapse::whichv(type, boundary)
         if (any(!owner[selected] %in% owners)) {
             window__binding_error(
                 "the host owner does not exist in its declared boundary table",

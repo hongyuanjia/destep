@@ -151,7 +151,7 @@ surface__opening_table <- function(dest) {
         if (!db_has_rows(dest, table)) {
             return(NULL)
         }
-        data.table::as.data.table(DBI::dbGetQuery(
+        data.table::setDT(DBI::dbGetQuery(
             dest,
             sprintf(
                 "
@@ -178,62 +178,95 @@ surface__opening_table <- function(dest) {
     data.table::rbindlist(rows)
 }
 
-# Convert normalized surface rows into the ordered field lists expected by
-# BuildingSurface:Detailed, accounting for the pre-Space IDD schema.
-surface__object_values <- function(surface, ep) {
-    value <- surface[,
-        by = "OUTPUT_ID",
-        list(
-            value = list(c(
-                list(
-                    # 01: Name
-                    name = NAME[[1L]],
-                    # 02: Surface Type
-                    surface_type = TYPE[[1L]],
-                    # 03: Construction Name
-                    construction_name = CONSTRUCTION[[1L]],
-                    # 04: Zone Name
-                    zone_name = ROOM[[1L]],
-                    # 05: Space Name - Space was introduced in EnergyPlus v9.6
-                    space_name = NULL,
-                    # 06: Outside Boundary Condition
-                    outside_boundary_condition = BOUNDARY[[1L]],
-                    # 07: Outside Boundary Condition Object
-                    outside_boundary_condition_object = if (
-                        !is.na(BOUNDARY_OBJECT[[1L]])
-                    ) {
-                        BOUNDARY_OBJECT[[1L]]
-                    },
-                    # 08: Sun Exposure
-                    sun_exposure = if (BOUNDARY[[1L]] == "Outdoors") {
-                        "SunExposed"
-                    } else {
-                        "NoSun"
-                    },
-                    # 09: Wind Exposure
-                    wind_exposure = if (BOUNDARY[[1L]] == "Outdoors") {
-                        "WindExposed"
-                    } else {
-                        "NoWind"
-                    },
-                    # 10: View Factor to Ground
-                    view_factor_to_ground = "Autocalculate",
-                    # 11: Number of Vertices
-                    number_of_vertices = max(POINT_NO) + 1L
-                ),
-                # Vertices
-                geom__eplus_vertex_values(.SD)
-            ))
-        )
-    ]$value
-
-    # EnergyPlus 9.5 and earlier do not expose the Space Name field.
-    if (ep$version() <= "9.5") {
-        ind <- which(names(value[[1L]]) == "space_name")
-        if (length(ind) > 0L) value <- lapply(value, .subset, -ind)
+# Build the long field table expected by conv__load() for all normalized
+# BuildingSurface:Detailed objects in one vectorized pass.
+surface__object_records <- function(surface, ep) {
+    if (nrow(surface) == 0L) {
+        return(data.table::data.table())
     }
 
-    value
+    g <- collapse::GRP(surface$OUTPUT_ID, sort = FALSE)
+    n_obj <- g$N.groups
+    starts <- g$group.starts
+    counts <- g$group.sizes
+    n_verts <- collapse::fmax(
+        surface$POINT_NO,
+        g,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    ) +
+        1L
+
+    ids <- seq_len(n_obj)
+    # EnergyPlus 9.5 and earlier do not expose the Space Name field at index 5.
+    offset <- if (ep$version() > "9.5") 1L else 0L
+    boundary <- surface$BOUNDARY[starts]
+    is_outdoors <- boundary == "Outdoors"
+    boundary_obj <- surface$BOUNDARY_OBJECT[starts]
+    has_boundary_obj <- collapse::whichNA(boundary_obj, invert = TRUE)
+
+    # Sort vertices by POINT_NO within each object, preserving OUTPUT_ID order.
+    ord <- collapse::radixorderv(list(g$group.id, surface$POINT_NO))
+    vertex_id <- g$group.id[ord]
+    vertex_start <- 11L + offset
+    vertex_offset <- 3L * (sequence(counts) - 1L)
+
+    parts <- list(
+        data.table::data.table(
+            id = rep.int(ids, 9L),
+            class = "BuildingSurface:Detailed",
+            index = rep(
+                c(
+                    1L,
+                    2L,
+                    3L,
+                    4L,
+                    5L + offset,
+                    7L + offset,
+                    8L + offset,
+                    9L + offset,
+                    10L + offset
+                ),
+                each = n_obj
+            ),
+            value = c(
+                as.character(surface$NAME[starts]),
+                as.character(surface$TYPE[starts]),
+                as.character(surface$CONSTRUCTION[starts]),
+                as.character(surface$ROOM[starts]),
+                as.character(boundary),
+                data.table::fifelse(is_outdoors, "SunExposed", "NoSun"),
+                data.table::fifelse(is_outdoors, "WindExposed", "NoWind"),
+                rep.int("Autocalculate", n_obj),
+                as.character(n_verts)
+            )
+        ),
+        if (length(has_boundary_obj) > 0L) {
+            data.table::data.table(
+                id = ids[has_boundary_obj],
+                class = "BuildingSurface:Detailed",
+                index = rep.int(6L + offset, length(has_boundary_obj)),
+                value = as.character(boundary_obj[has_boundary_obj])
+            )
+        },
+        data.table::data.table(
+            id = rep.int(vertex_id, 3L),
+            class = "BuildingSurface:Detailed",
+            index = c(
+                vertex_start + vertex_offset,
+                vertex_start + vertex_offset + 1L,
+                vertex_start + vertex_offset + 2L
+            ),
+            value = c(
+                as.character(as.double(surface$POINT_X[ord])),
+                as.character(as.double(surface$POINT_Y[ord])),
+                as.character(as.double(surface$POINT_Z[ord]))
+            )
+        )
+    )
+    records <- data.table::rbindlist(Filter(Negate(is.null), parts))
+    data.table::setorderv(records, c("id", "index"))
+    records
 }
 
 # Validate one coefficient per exported surface and reduce duplicated vertex
@@ -265,8 +298,13 @@ surface_property__object_table <- function(surface) {
     }
 
     object <- unique(surface[, fields, with = FALSE])
-    duplicate <- object[, .N, by = "OUTPUT_ID"][N != 1L, OUTPUT_ID]
-    if (length(duplicate) > 0L) {
+    if (collapse::any_duplicated(object$OUTPUT_ID)) {
+        duplicate <- collapse::funique(
+            object$OUTPUT_ID[collapse::fduplicated(
+                object$OUTPUT_ID,
+                all = TRUE
+            )]
+        )
         stop(
             sprintf(
                 "Exported DeST surface(s) have inconsistent properties: %s.",
@@ -306,26 +344,24 @@ surface_property__assign_constructions <- function(surface) {
     # Native ground-reflection checks distinguish alpha=0 from alpha=0.6;
     # borrowing a wall's properties would introduce an absent solar gain.
     # Apply only the EnergyPlus thermal-absorptance limit below.
-    invalid_inside <- object[
-        !is.finite(INSIDE_SOLAR_ABSORPTANCE) |
-            INSIDE_SOLAR_ABSORPTANCE < 0.0 |
-            INSIDE_SOLAR_ABSORPTANCE > 1.0 |
-            !is.finite(INSIDE_THERMAL_ABSORPTANCE) |
-            INSIDE_THERMAL_ABSORPTANCE < 0.0 |
-            INSIDE_THERMAL_ABSORPTANCE > 1.0,
-        OUTPUT_ID
+    invalid_inside <- object$OUTPUT_ID[
+        !is.finite(object$INSIDE_SOLAR_ABSORPTANCE) |
+            object$INSIDE_SOLAR_ABSORPTANCE < 0.0 |
+            object$INSIDE_SOLAR_ABSORPTANCE > 1.0 |
+            !is.finite(object$INSIDE_THERMAL_ABSORPTANCE) |
+            object$INSIDE_THERMAL_ABSORPTANCE < 0.0 |
+            object$INSIDE_THERMAL_ABSORPTANCE > 1.0
     ]
-    invalid_outside <- object[
-        BOUNDARY == "Outdoors" &
-            (!is.finite(OUTSIDE_SOLAR_ABSORPTANCE) |
-                OUTSIDE_SOLAR_ABSORPTANCE < 0.0 |
-                OUTSIDE_SOLAR_ABSORPTANCE > 1.0 |
-                !is.finite(OUTSIDE_THERMAL_ABSORPTANCE) |
-                OUTSIDE_THERMAL_ABSORPTANCE < 0.0 |
-                OUTSIDE_THERMAL_ABSORPTANCE > 1.0),
-        OUTPUT_ID
+    invalid_outside <- object$OUTPUT_ID[
+        object$BOUNDARY == "Outdoors" &
+            (!is.finite(object$OUTSIDE_SOLAR_ABSORPTANCE) |
+                object$OUTSIDE_SOLAR_ABSORPTANCE < 0.0 |
+                object$OUTSIDE_SOLAR_ABSORPTANCE > 1.0 |
+                !is.finite(object$OUTSIDE_THERMAL_ABSORPTANCE) |
+                object$OUTSIDE_THERMAL_ABSORPTANCE < 0.0 |
+                object$OUTSIDE_THERMAL_ABSORPTANCE > 1.0)
     ]
-    invalid <- unique(c(invalid_inside, invalid_outside))
+    invalid <- collapse::funique(c(invalid_inside, invalid_outside))
     if (length(invalid) > 0L) {
         stop(
             sprintf(
@@ -344,21 +380,19 @@ surface_property__assign_constructions <- function(surface) {
         "OUTSIDE_THERMAL_ABSORPTANCE"
     )
     for (field in thermal_fields) {
+        finite_idx <- which(is.finite(object[[field]]))
         data.table::set(
             object,
-            which(is.finite(object[[field]])),
+            finite_idx,
             field,
-            pmin(
-                pmax(object[[field]][is.finite(object[[field]])], 1e-6),
-                0.99999
-            )
+            pmin(pmax(object[[field]][finite_idx], 1e-6), 0.99999)
         )
     }
 
     # An interzone construction must remain the exact reverse of its peer.
     # Populate its outside material face from the peer's room-side properties;
     # ground is the only boundary without a radiatively exposed second face.
-    peer_index <- match(object$BOUNDARY_OBJECT, object$NAME)
+    peer_index <- collapse::fmatch(object$BOUNDARY_OBJECT, object$NAME)
     interzone <- object$BOUNDARY == "Surface" &
         object$NAME != object$BOUNDARY_OBJECT
     if (any(interzone & is.na(peer_index))) {
@@ -367,89 +401,116 @@ surface_property__assign_constructions <- function(surface) {
             call. = FALSE
         )
     }
-    object[
-        interzone,
-        `:=`(
-            OUTSIDE_SOLAR_ABSORPTANCE = object$INSIDE_SOLAR_ABSORPTANCE[peer_index[
-                interzone
-            ]],
-            OUTSIDE_THERMAL_ABSORPTANCE = object$INSIDE_THERMAL_ABSORPTANCE[peer_index[
-                interzone
-            ]]
+    interzone_rows <- collapse::whichv(interzone, TRUE)
+    if (length(interzone_rows) > 0L) {
+        peer_rows <- peer_index[interzone_rows]
+        data.table::set(
+            object,
+            interzone_rows,
+            "OUTSIDE_SOLAR_ABSORPTANCE",
+            object$INSIDE_SOLAR_ABSORPTANCE[peer_rows]
         )
-    ]
-    self_reference <- object$BOUNDARY == "Surface" &
-        object$NAME == object$BOUNDARY_OBJECT
-    object[
-        self_reference,
-        `:=`(
-            OUTSIDE_SOLAR_ABSORPTANCE = INSIDE_SOLAR_ABSORPTANCE,
-            OUTSIDE_THERMAL_ABSORPTANCE = INSIDE_THERMAL_ABSORPTANCE
+        data.table::set(
+            object,
+            interzone_rows,
+            "OUTSIDE_THERMAL_ABSORPTANCE",
+            object$INSIDE_THERMAL_ABSORPTANCE[peer_rows]
         )
-    ]
-    object[BOUNDARY == "Ground", (outside_fields) := NA_real_]
+    }
+    self_rows <- collapse::whichv(
+        object$BOUNDARY == "Surface" & object$NAME == object$BOUNDARY_OBJECT,
+        TRUE
+    )
+    if (length(self_rows) > 0L) {
+        data.table::set(
+            object,
+            self_rows,
+            "OUTSIDE_SOLAR_ABSORPTANCE",
+            object$INSIDE_SOLAR_ABSORPTANCE[self_rows]
+        )
+        data.table::set(
+            object,
+            self_rows,
+            "OUTSIDE_THERMAL_ABSORPTANCE",
+            object$INSIDE_THERMAL_ABSORPTANCE[self_rows]
+        )
+    }
+    ground_rows <- collapse::whichv(object$BOUNDARY, "Ground")
+    if (length(ground_rows) > 0L) {
+        for (field in outside_fields) {
+            data.table::set(object, ground_rows, field, NA_real_)
+        }
+    }
     has_outside <- is.finite(object$OUTSIDE_SOLAR_ABSORPTANCE) &
         is.finite(object$OUTSIDE_THERMAL_ABSORPTANCE)
-    object[, BASE_CONSTRUCTION := CONSTRUCTION]
-    object[,
-        CONSTRUCTION := sprintf(
+    data.table::set(object, NULL, "BASE_CONSTRUCTION", object$CONSTRUCTION)
+    outside_suffix <- data.table::fifelse(
+        has_outside,
+        sprintf(
+            " o-a%.15g-e%.15g",
+            object$OUTSIDE_SOLAR_ABSORPTANCE,
+            object$OUTSIDE_THERMAL_ABSORPTANCE
+        ),
+        ""
+    )
+    data.table::set(
+        object,
+        NULL,
+        "CONSTRUCTION",
+        sprintf(
             "%s [DeST i-a%.15g-e%.15g%s]",
-            BASE_CONSTRUCTION,
-            INSIDE_SOLAR_ABSORPTANCE,
-            INSIDE_THERMAL_ABSORPTANCE,
-            ifelse(
-                has_outside,
-                sprintf(
-                    " o-a%.15g-e%.15g",
-                    OUTSIDE_SOLAR_ABSORPTANCE,
-                    OUTSIDE_THERMAL_ABSORPTANCE
-                ),
-                ""
-            )
+            object$BASE_CONSTRUCTION,
+            object$INSIDE_SOLAR_ABSORPTANCE,
+            object$INSIDE_THERMAL_ABSORPTANCE,
+            outside_suffix
         )
-    ]
+    )
 
     # Reuse the original construction only when DeST requests the exact
     # EnergyPlus defaults on every exposed face.
-    object[
-        INSIDE_SOLAR_ABSORPTANCE == 0.7 &
-            INSIDE_THERMAL_ABSORPTANCE == 0.9 &
+    default_rows <- which(
+        object$INSIDE_SOLAR_ABSORPTANCE == 0.7 &
+            object$INSIDE_THERMAL_ABSORPTANCE == 0.9 &
             (!has_outside |
-                (OUTSIDE_SOLAR_ABSORPTANCE == 0.7 &
-                    OUTSIDE_THERMAL_ABSORPTANCE == 0.9)),
-        CONSTRUCTION := BASE_CONSTRUCTION
-    ]
-    surface[
-        object,
-        on = "OUTPUT_ID",
-        `:=`(
-            BASE_CONSTRUCTION = i.BASE_CONSTRUCTION,
-            CONSTRUCTION = i.CONSTRUCTION,
-            INSIDE_SOLAR_ABSORPTANCE = i.INSIDE_SOLAR_ABSORPTANCE,
-            INSIDE_THERMAL_ABSORPTANCE = i.INSIDE_THERMAL_ABSORPTANCE,
-            OUTSIDE_SOLAR_ABSORPTANCE = i.OUTSIDE_SOLAR_ABSORPTANCE,
-            OUTSIDE_THERMAL_ABSORPTANCE = i.OUTSIDE_THERMAL_ABSORPTANCE
+                (object$OUTSIDE_SOLAR_ABSORPTANCE == 0.7 &
+                    object$OUTSIDE_THERMAL_ABSORPTANCE == 0.9))
+    )
+    if (length(default_rows) > 0L) {
+        data.table::set(
+            object,
+            default_rows,
+            "CONSTRUCTION",
+            object$BASE_CONSTRUCTION[default_rows]
         )
-    ]
+    }
+    match_idx <- collapse::fmatch(surface$OUTPUT_ID, object$OUTPUT_ID)
+    for (field in c(
+        "BASE_CONSTRUCTION",
+        "CONSTRUCTION",
+        "INSIDE_SOLAR_ABSORPTANCE",
+        "INSIDE_THERMAL_ABSORPTANCE",
+        "OUTSIDE_SOLAR_ABSORPTANCE",
+        "OUTSIDE_THERMAL_ABSORPTANCE"
+    )) {
+        data.table::set(surface, NULL, field, object[[field]][match_idx])
+    }
     surface
 }
 
-# Convert DeST's fixed room-side and outdoor-side film coefficients to one
-# SurfaceProperty object per exported opaque surface.
-surface_property__convection_values <- function(surface) {
+# Validate DeST film coefficients on every exported opaque surface before
+# emitting SurfaceProperty:ConvectionCoefficients records.
+surface_property__convection_table <- function(surface) {
     object <- surface_property__object_table(surface)
-    invalid_inside <- object[
-        !is.finite(INSIDE_CONVECTION_COEFFICIENT) |
-            INSIDE_CONVECTION_COEFFICIENT < 0.1,
-        OUTPUT_ID
+    invalid_inside <- object$OUTPUT_ID[
+        !is.finite(object$INSIDE_CONVECTION_COEFFICIENT) |
+            object$INSIDE_CONVECTION_COEFFICIENT < 0.1
     ]
-    invalid_outside <- object[
-        BOUNDARY == "Outdoors" &
-            (!is.finite(OUTSIDE_CONVECTION_COEFFICIENT) |
-                OUTSIDE_CONVECTION_COEFFICIENT < 0.1),
-        OUTPUT_ID
+    invalid_outside <- object$OUTPUT_ID[
+        object$BOUNDARY == "Outdoors" &
+            (!is.finite(object$OUTSIDE_CONVECTION_COEFFICIENT) |
+                object$OUTSIDE_CONVECTION_COEFFICIENT < 0.1)
     ]
-    invalid <- unique(c(invalid_inside, invalid_outside))
+    invalid <- collapse::funique(c(invalid_inside, invalid_outside))
     if (length(invalid) > 0L) {
         stop(
             sprintf(
@@ -459,27 +520,70 @@ surface_property__convection_values <- function(surface) {
             call. = FALSE
         )
     }
+    object
+}
+
+# Convert DeST's fixed room-side and outdoor-side film coefficients to one
+# SurfaceProperty value list per exported opaque surface.
+surface_property__convection_values <- function(surface) {
+    object <- surface_property__convection_table(surface)
+    surf_names <- object$NAME
+    inside <- object$INSIDE_CONVECTION_COEFFICIENT
+    outside <- object$OUTSIDE_CONVECTION_COEFFICIENT
+    is_outdoors <- object$BOUNDARY == "Outdoors"
 
     lapply(seq_len(nrow(object)), function(index) {
-        row <- object[index]
         value <- list(
-            surface_name = row$NAME,
+            surface_name = surf_names[[index]],
             convection_coefficient_1_location = "Inside",
             convection_coefficient_1_type = "Value",
-            convection_coefficient_1 = row$INSIDE_CONVECTION_COEFFICIENT
+            convection_coefficient_1 = inside[[index]]
         )
-        if (row$BOUNDARY == "Outdoors") {
+        if (is_outdoors[[index]]) {
             value <- c(
                 value,
                 list(
                     convection_coefficient_2_location = "Outside",
                     convection_coefficient_2_type = "Value",
-                    convection_coefficient_2 = row$OUTSIDE_CONVECTION_COEFFICIENT
+                    convection_coefficient_2 = outside[[index]]
                 )
             )
         }
         value
     })
+}
+
+# Build the long field table expected by conv__load() for all opaque-surface
+# SurfaceProperty:ConvectionCoefficients objects in one vectorized pass.
+surface_property__convection_records <- function(surface) {
+    object <- surface_property__convection_table(surface)
+    n_obj <- nrow(object)
+    if (n_obj == 0L) {
+        return(data.table::data.table())
+    }
+    ids <- seq_len(n_obj)
+    out_idx <- collapse::whichv(object$BOUNDARY, "Outdoors")
+    n_out <- length(out_idx)
+
+    records <- data.table::data.table(
+        id = c(rep.int(ids, 4L), rep.int(out_idx, 3L)),
+        class = "SurfaceProperty:ConvectionCoefficients",
+        index = c(
+            rep(c(1L, 2L, 3L, 4L), each = n_obj),
+            rep(c(7L, 8L, 9L), each = n_out)
+        ),
+        value = c(
+            as.character(object$NAME),
+            rep.int("Inside", n_obj),
+            rep.int("Value", n_obj),
+            as.character(object$INSIDE_CONVECTION_COEFFICIENT),
+            rep.int("Outside", n_out),
+            rep.int("Value", n_out),
+            as.character(object$OUTSIDE_CONVECTION_COEFFICIENT[out_idx])
+        )
+    )
+    data.table::setorderv(records, c("id", "index"))
+    records
 }
 
 # SURFACE|MAIN_ENCLOSURE|PLANE -> BuildingSurface:Detailed
@@ -502,7 +606,10 @@ surface__convert <- function(
         geometry_profile
     )
     # remove the surface indicating outside environment and grounds
-    surface <- surface[!J(c(1L, 2L)), on = "TYPE_SURFACE"]
+    surface <- collapse::ss(
+        surface,
+        which(!surface$TYPE_SURFACE %in% c(1L, 2L))
+    )
     surface <- surface__preserve_boundaries(
         surface,
         window,
@@ -523,22 +630,17 @@ surface__convert <- function(
     # TODO: how does DeST handle the case when the surface is both a floor and a ceiling?
     # TODO: how does EnergyPlus handle "empty floor slab"?
 
-    value <- surface__object_values(surface, ep)
-    building_surface <- conv__add_objects(
-        dest,
-        ep,
-        "BuildingSurface:Detailed",
-        value
-    )
+    surface_records <- surface__object_records(surface, ep)
+    building_surface <- if (nrow(surface_records) > 0L) {
+        conv__load(dest, ep, surface_records)
+    }
     # Omitting these overrides selects EnergyPlus's own surface algorithms;
     # source geometry and construction properties remain the same.
     convection <- if (surface_convection == "dest") {
-        conv__add_objects(
-            dest,
-            ep,
-            "SurfaceProperty:ConvectionCoefficients",
-            surface_property__convection_values(surface)
-        )
+        convection_records <- surface_property__convection_records(surface)
+        if (nrow(convection_records) > 0L) {
+            conv__load(dest, ep, convection_records)
+        }
     }
     out <- conv__combine_outputs(
         list(surface = building_surface, convection = convection),
@@ -1113,7 +1215,8 @@ surface__merge_convex_parts <- function(
 
     data.table::rbindlist(lapply(seq_along(polygon), function(part) {
         value <- data.table::copy(surface[representative[polygon[[part]]]])
-        value[, `:=`(PART = part, POINT_NO = seq_len(.N) - 1L)]
+        data.table::set(value, NULL, "PART", part)
+        data.table::set(value, NULL, "POINT_NO", seq_len(nrow(value)) - 1L)
         value
     }))
 }
@@ -1213,7 +1316,13 @@ surface__normalize_topology <- function(
                 surface__partition_polygon(.SD, avoid_points, profile)
             } else {
                 copy <- data.table::copy(.SD)
-                copy[, `:=`(PART = 1L, POINT_NO = seq_len(.N) - 1L)]
+                data.table::set(copy, NULL, "PART", 1L)
+                data.table::set(
+                    copy,
+                    NULL,
+                    "POINT_NO",
+                    seq_len(nrow(copy)) - 1L
+                )
                 copy
             }
         },
@@ -1249,22 +1358,76 @@ surface__normalize_topology <- function(
             )
         }
     }
-    point[, PART_COUNT := data.table::uniqueN(PART), by = "PLANE"]
+    data.table::set(
+        point,
+        NULL,
+        "PART_COUNT",
+        if (nrow(point) > 0L) {
+            collapse::fndistinct(
+                point$PART,
+                point$PLANE,
+                TRA = "fill",
+                na.rm = FALSE
+            )
+        } else {
+            integer()
+        }
+    )
 
-    surface <- merge(metadata, point, by = "PLANE", allow.cartesian = TRUE)
-    surface[, ORIGINAL_NAME := NAME]
+    surface <- collapse::join(
+        metadata,
+        point,
+        on = "PLANE",
+        how = "inner",
+        multiple = TRUE,
+        verbose = 0L
+    )
+    data.table::set(surface, NULL, "ORIGINAL_NAME", surface$NAME)
     # Part 1 of a window host keeps the original name used by the window. Other
     # parts receive deterministic suffixes, mirrored in reciprocal references.
-    surface[, PRESERVE_BASE_NAME := PLANE %in% window_plane & PART == 1L]
-    surface[
-        PART_COUNT > 1L & !PRESERVE_BASE_NAME,
-        NAME := sprintf("%s [%d]", NAME, PART)
-    ]
-    surface[
-        PART_COUNT > 1L & !PRESERVE_BASE_NAME & !is.na(BOUNDARY_OBJECT),
-        BOUNDARY_OBJECT := sprintf("%s [%d]", BOUNDARY_OBJECT, PART)
-    ]
-    surface[, OUTPUT_ID := sprintf("%s-%d", ID, PART)]
+    data.table::set(
+        surface,
+        NULL,
+        "PRESERVE_BASE_NAME",
+        surface$PLANE %in% window_plane & surface$PART == 1L
+    )
+    rename_rows <- which(surface$PART_COUNT > 1L & !surface$PRESERVE_BASE_NAME)
+    if (length(rename_rows) > 0L) {
+        data.table::set(
+            surface,
+            rename_rows,
+            "NAME",
+            sprintf(
+                "%s [%d]",
+                surface$NAME[rename_rows],
+                surface$PART[rename_rows]
+            )
+        )
+        boundary_rows <- rename_rows[
+            collapse::whichNA(
+                surface$BOUNDARY_OBJECT[rename_rows],
+                invert = TRUE
+            )
+        ]
+        if (length(boundary_rows) > 0L) {
+            data.table::set(
+                surface,
+                boundary_rows,
+                "BOUNDARY_OBJECT",
+                sprintf(
+                    "%s [%d]",
+                    surface$BOUNDARY_OBJECT[boundary_rows],
+                    surface$PART[boundary_rows]
+                )
+            )
+        }
+    }
+    data.table::set(
+        surface,
+        NULL,
+        "OUTPUT_ID",
+        sprintf("%s-%d", surface$ID, surface$PART)
+    )
     data.table::setorderv(surface, c("ID", "PART", "POINT_NO"))
     surface
 }
@@ -1283,7 +1446,9 @@ surface__split_edges <- function(
     distance_tolerance <- profile$coordinate_distance
     surface <- data.table::copy(surface)
     coordinates <- geom__coordinates(surface)
-    candidates <- as.matrix(all_coordinates[, .(POINT_X, POINT_Y, POINT_Z)])
+    candidates <- collapse::qM(
+        all_coordinates[, c("POINT_X", "POINT_Y", "POINT_Z"), with = FALSE]
+    )
     output <- vector("list", nrow(surface))
 
     for (index in seq_len(nrow(surface))) {
@@ -1336,7 +1501,7 @@ surface__split_edges <- function(
     }
 
     output <- data.table::rbindlist(output)
-    output[, POINT_NO := seq_len(.N) - 1L]
+    data.table::set(output, NULL, "POINT_NO", seq_len(nrow(output)) - 1L)
     output
 }
 
@@ -1416,8 +1581,8 @@ surface__triangulate_polygon <- function(
     # that EnergyPlus necessarily collapses as degenerate surfaces.
     avoid_xy <- matrix(numeric(), nrow = 0L, ncol = 2L)
     if (nrow(avoid_points) > 0L) {
-        avoid_xy <- as.matrix(
-            avoid_points[, .(POINT_X, POINT_Y, POINT_Z)]
+        avoid_xy <- collapse::qM(
+            avoid_points[, c("POINT_X", "POINT_Y", "POINT_Z"), with = FALSE]
         )[, projection, drop = FALSE]
     }
     diagonal_clearance <- function(start, end) {
@@ -1499,7 +1664,11 @@ surface__triangulate_polygon <- function(
                 center_xyz <- numeric(3L)
                 center_xyz[projection] <- center_xy
                 omitted <- setdiff(1:3, projection)
-                origin <- as.numeric(surface[1L, .(POINT_X, POINT_Y, POINT_Z)])
+                origin <- c(
+                    surface$POINT_X[[1L]],
+                    surface$POINT_Y[[1L]],
+                    surface$POINT_Z[[1L]]
+                )
                 center_xyz[omitted] <- origin[omitted] -
                     sum(
                         normal[projection] *
@@ -1515,15 +1684,11 @@ surface__triangulate_polygon <- function(
                             part,
                             following
                         )])
-                        value[
-                            1L,
-                            `:=`(
-                                POINT_X = center_xyz[[1L]],
-                                POINT_Y = center_xyz[[2L]],
-                                POINT_Z = center_xyz[[3L]]
-                            )
-                        ]
-                        value[, `:=`(PART = part, POINT_NO = 0:2)]
+                        data.table::set(value, 1L, "POINT_X", center_xyz[[1L]])
+                        data.table::set(value, 1L, "POINT_Y", center_xyz[[2L]])
+                        data.table::set(value, 1L, "POINT_Z", center_xyz[[3L]])
+                        data.table::set(value, NULL, "PART", part)
+                        data.table::set(value, NULL, "POINT_NO", 0:2)
                         value
                     }
                 )))
@@ -1669,7 +1834,8 @@ surface__triangulate_polygon <- function(
 
     data.table::rbindlist(lapply(seq_along(triangle), function(part) {
         value <- data.table::copy(surface[triangle[[part]]])
-        value[, `:=`(PART = part, POINT_NO = 0:2)]
+        data.table::set(value, NULL, "PART", part)
+        data.table::set(value, NULL, "POINT_NO", 0:2)
         value
     }))
 }

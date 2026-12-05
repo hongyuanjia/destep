@@ -388,7 +388,7 @@ ventilation__range_controls <- function(dest) {
             # Fetch only schedule identifiers and names per relation row first;
             # 70 KB SCHEDULE_YEAR.DATA BLOBs are loaded once per distinct ID
             # below instead of repeating 4x per room row in SQLite.
-            control <- data.table::as.data.table(DBI::dbGetQuery(
+            control <- data.table::setDT(DBI::dbGetQuery(
                 dest,
                 "
                 SELECT
@@ -537,7 +537,7 @@ ventilation__range_controls <- function(dest) {
                     ))
                 }
                 delta <- maximum - minimum
-                peak <- max(delta)
+                peak <- collapse::fmax(delta, na.rm = FALSE)
                 increment_ach[[i]] <- peak
                 increment_fraction[[i]] <- if (peak > 0) delta / peak else delta
             }

@@ -340,7 +340,7 @@ hvac__plant_product_table <- function(
             class = "destep_invalid_hvac_source_schema"
         )
     }
-    records <- data.table::as.data.table(DBI::dbGetQuery(
+    records <- data.table::setDT(DBI::dbGetQuery(
         dest,
         paste0(
             'SELECT "',
@@ -388,7 +388,7 @@ hvac__plant_product_table <- function(
             class = "destep_invalid_hvac_source_schema"
         )
     }
-    products <- data.table::as.data.table(DBI::dbGetQuery(
+    products <- data.table::setDT(DBI::dbGetQuery(
         dest,
         paste0(
             "SELECT ",
@@ -405,7 +405,10 @@ hvac__plant_product_table <- function(
         products[[library_id]],
         paste0(library_table, ".", library_id)
     )
-    product_rows <- match(records[[library_ref]], products[[library_id]])
+    product_rows <- collapse::fmatch(
+        records[[library_ref]],
+        products[[library_id]]
+    )
     unresolved <- selected & is.na(product_rows)
     if (any(unresolved)) {
         abort(
@@ -516,7 +519,7 @@ hvac__source_inventory <- function(dest) {
         }
     }
 
-    rooms <- data.table::as.data.table(DBI::dbGetQuery(
+    rooms <- data.table::setDT(DBI::dbGetQuery(
         dest,
         "
         SELECT R.ID AS ROOM_ID, R.NAME AS ROOM_NAME,
@@ -571,7 +574,7 @@ hvac__source_inventory <- function(dest) {
                 class = "destep_invalid_hvac_source_schema"
             )
         }
-        source_systems <- data.table::as.data.table(DBI::dbGetQuery(
+        source_systems <- data.table::setDT(DBI::dbGetQuery(
             dest,
             "SELECT AC_SYS_ID, NAME, AC_SYS_TYPE, FRESH_AIR_TYPE FROM AC_SYS"
         ))
@@ -581,7 +584,7 @@ hvac__source_inventory <- function(dest) {
             source_systems$AC_SYS_ID %in% system_ids
         ]
         hvac__assert_unique_key(source_systems$AC_SYS_ID, "AC_SYS.AC_SYS_ID")
-        system_rows <- match(system_ids, source_systems$AC_SYS_ID)
+        system_rows <- collapse::fmatch(system_ids, source_systems$AC_SYS_ID)
         data.table::set(systems, NULL, "NAME", source_systems$NAME[system_rows])
         data.table::set(
             systems,
@@ -603,17 +606,17 @@ hvac__source_inventory <- function(dest) {
                 class = "destep_invalid_hvac_source_schema"
             )
         }
-        handlers <- data.table::as.data.table(DBI::dbGetQuery(
+        handlers <- data.table::setDT(DBI::dbGetQuery(
             dest,
             "SELECT AHU_ID, OF_AC_SYS, COOLING_COIL, FAN, AHURES FROM AHU"
         ))
         handlers <- handlers[handlers$OF_AC_SYS %in% system_ids]
         hvac__assert_unique_key(handlers$AHU_ID, "AHU.AHU_ID")
         ahu_counts <- tabulate(
-            match(handlers$OF_AC_SYS, system_ids),
+            collapse::fmatch(handlers$OF_AC_SYS, system_ids),
             nbins = length(system_ids)
         )
-        ahu_rows <- match(system_ids, handlers$OF_AC_SYS)
+        ahu_rows <- collapse::fmatch(system_ids, handlers$OF_AC_SYS)
         ahu_rows[ahu_counts != 1L] <- NA_integer_
         data.table::set(systems, NULL, "AHU_COUNT", ahu_counts)
         for (field in c("AHU_ID", "COOLING_COIL", "FAN", "AHURES")) {
@@ -624,7 +627,7 @@ hvac__source_inventory <- function(dest) {
             NULL,
             "ROOM_COUNT",
             tabulate(
-                match(
+                collapse::fmatch(
                     rooms$OF_AC_SYS[
                         rooms$SOURCE_HVAC_STATE == "system_reference"
                     ],
@@ -891,35 +894,35 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
     }
 
     # Keep punctuation in equipment-library field names after materialization.
-    ac_systems <- data.table::as.data.table(DBI::dbReadTable(
+    ac_systems <- data.table::setDT(DBI::dbReadTable(
         dest,
         "AC_SYS",
         check.names = FALSE
     ))
-    air_handlers <- data.table::as.data.table(DBI::dbReadTable(
+    air_handlers <- data.table::setDT(DBI::dbReadTable(
         dest,
         "AHU",
         check.names = FALSE
     ))
-    duct_networks <- data.table::as.data.table(DBI::dbReadTable(
+    duct_networks <- data.table::setDT(DBI::dbReadTable(
         dest,
         "DUCTNET",
         check.names = FALSE
     ))
-    model_fans <- data.table::as.data.table(DBI::dbReadTable(
+    model_fans <- data.table::setDT(DBI::dbReadTable(
         dest,
         "FAN",
         check.names = FALSE
     ))
-    model_curves <- data.table::as.data.table(DBI::dbReadTable(
+    model_curves <- data.table::setDT(DBI::dbReadTable(
         dest,
         "LIB_CURVE",
         check.names = FALSE
     ))
-    coil_products <- data.table::as.data.table(
+    coil_products <- data.table::setDT(
         DBI::dbReadTable(equipment, "_Coil_Cooling", check.names = FALSE)
     )
-    coil_specific <- data.table::as.data.table(
+    coil_specific <- data.table::setDT(
         DBI::dbReadTable(equipment, "Esp1CCoil", check.names = FALSE)
     )
 
@@ -949,27 +952,30 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
     hvac__assert_unique_key(coil_products$ProductID, "_Coil_Cooling.ProductID")
     hvac__assert_unique_key(coil_specific$DevID, "Esp1CCoil.DevID")
 
-    ac_systems <- ac_systems[, .(
-        ac_system_id = as.integer(AC_SYS_ID),
-        ac_system_name = as.character(NAME),
-        ac_system_type = as.integer(AC_SYS_TYPE),
-        fresh_air_type = as.integer(FRESH_AIR_TYPE)
-    )]
-    air_handlers <- air_handlers[, .(
-        ahu_id = as.integer(AHU_ID),
-        ahu_name = as.character(NAME),
-        ac_system_id = as.integer(OF_AC_SYS),
-        cooling_coil_id = as.integer(COOLING_COIL),
-        cooling_coil_count = as.integer(COIL_NUM),
-        ahu_rated_air_flow_m3_h = as.numeric(FAN),
-        duct_network_id = as.integer(AHURES)
-    )]
-    systems <- merge(
+    ac_systems <- data.table::data.table(
+        ac_system_id = as.integer(ac_systems[["AC_SYS_ID"]]),
+        ac_system_name = as.character(ac_systems[["NAME"]]),
+        ac_system_type = as.integer(ac_systems[["AC_SYS_TYPE"]]),
+        fresh_air_type = as.integer(ac_systems[["FRESH_AIR_TYPE"]])
+    )
+    air_handlers <- data.table::data.table(
+        ahu_id = as.integer(air_handlers[["AHU_ID"]]),
+        ahu_name = as.character(air_handlers[["NAME"]]),
+        ac_system_id = as.integer(air_handlers[["OF_AC_SYS"]]),
+        cooling_coil_id = as.integer(air_handlers[["COOLING_COIL"]]),
+        cooling_coil_count = as.integer(air_handlers[["COIL_NUM"]]),
+        ahu_rated_air_flow_m3_h = as.numeric(air_handlers[["FAN"]]),
+        duct_network_id = as.integer(air_handlers[["AHURES"]])
+    )
+    # Use multiple = TRUE to retain all AHU rows owned by a system, matching
+    # full-join cardinality when verifying ownership completeness.
+    systems <- collapse::join(
         ac_systems,
         air_handlers,
-        by = "ac_system_id",
-        all = TRUE,
-        sort = FALSE
+        on = "ac_system_id",
+        how = "full",
+        multiple = TRUE,
+        verbose = 0L
     )
     if (anyNA(systems$ac_system_type) || anyNA(systems$ahu_id)) {
         abort(
@@ -978,48 +984,90 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
         )
     }
 
-    networks <- duct_networks[, .(
-        duct_network_id = as.integer(ID),
-        topology_code = as.integer(AHUType),
-        run_mode_code = as.integer(RunMode),
-        constant_pressure_setpoint_pa = as.numeric(Constant_P_Point_value),
-        filter_pressure_pa = as.numeric(Filter_P),
-        filter_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(Filter_G),
-        cooling_coil_pressure_pa = as.numeric(Coil_P),
-        cooling_coil_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(Coil_G),
-        reheater_pressure_pa = as.numeric(Reheater_P),
-        reheater_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(Reheater_G),
-        spray_room_pressure_pa = as.numeric(SprayRoom_P),
-        spray_room_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(SprayRoom_G),
-        heat_recovery_pressure_pa = as.numeric(RecoverHeat_P),
-        heat_recovery_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(RecoverHeat_G),
-        supply_muffler_loss_coefficient = as.numeric(S_Muffler_Ksai),
-        supply_muffler_count = as.integer(S_Muffler_Number),
-        supply_elbow_loss_coefficient = as.numeric(S_Elbow_Ksai),
-        supply_elbow_count = as.integer(S_Elbow_Number),
-        return_muffler_loss_coefficient = as.numeric(R_Muffler_Ksai),
-        return_muffler_count = as.integer(R_Muffler_Number),
-        return_elbow_loss_coefficient = as.numeric(R_Elbow_Ksai),
-        return_elbow_count = as.integer(R_Elbow_Number),
-        fresh_muffler_loss_coefficient = as.numeric(F_Muffler_Ksai),
-        fresh_muffler_count = as.integer(F_Muffler_Number),
-        fresh_elbow_loss_coefficient = as.numeric(F_Elbow_Ksai),
-        fresh_elbow_count = as.integer(F_Elbow_Number),
-        exhaust_muffler_loss_coefficient = as.numeric(E_Muffler_Ksai),
-        exhaust_muffler_count = as.integer(E_Muffler_Number),
-        exhaust_elbow_loss_coefficient = as.numeric(E_Elbow_Ksai),
-        exhaust_elbow_count = as.integer(E_Elbow_Number),
-        supply_fan_id = as.integer(S_FAN),
-        return_fan_id = as.integer(R_FAN),
-        fresh_fan_id = as.integer(F_FAN),
-        exhaust_fan_id = as.integer(E_FAN),
-        fresh_duct_height_m = hvac__length_mm_to_m(Fresh_Duct_H),
-        fresh_duct_width_m = hvac__length_mm_to_m(Fresh_Duct_W),
-        fresh_duct_length_m = hvac__length_mm_to_m(Fresh_Duct_L),
-        exhaust_duct_height_m = hvac__length_mm_to_m(Exhaust_Duct_H),
-        exhaust_duct_width_m = hvac__length_mm_to_m(Exhaust_Duct_W),
-        exhaust_duct_length_m = hvac__length_mm_to_m(Exhaust_Duct_L)
-    )]
+    networks <- data.table::data.table(
+        duct_network_id = as.integer(duct_networks[["ID"]]),
+        topology_code = as.integer(duct_networks[["AHUType"]]),
+        run_mode_code = as.integer(duct_networks[["RunMode"]]),
+        constant_pressure_setpoint_pa = as.numeric(duct_networks[[
+            "Constant_P_Point_value"
+        ]]),
+        filter_pressure_pa = as.numeric(duct_networks[["Filter_P"]]),
+        filter_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(duct_networks[[
+            "Filter_G"
+        ]]),
+        cooling_coil_pressure_pa = as.numeric(duct_networks[["Coil_P"]]),
+        cooling_coil_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(duct_networks[[
+            "Coil_G"
+        ]]),
+        reheater_pressure_pa = as.numeric(duct_networks[["Reheater_P"]]),
+        reheater_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(duct_networks[[
+            "Reheater_G"
+        ]]),
+        spray_room_pressure_pa = as.numeric(duct_networks[["SprayRoom_P"]]),
+        spray_room_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(duct_networks[[
+            "SprayRoom_G"
+        ]]),
+        heat_recovery_pressure_pa = as.numeric(duct_networks[[
+            "RecoverHeat_P"
+        ]]),
+        heat_recovery_rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(duct_networks[[
+            "RecoverHeat_G"
+        ]]),
+        supply_muffler_loss_coefficient = as.numeric(duct_networks[[
+            "S_Muffler_Ksai"
+        ]]),
+        supply_muffler_count = as.integer(duct_networks[["S_Muffler_Number"]]),
+        supply_elbow_loss_coefficient = as.numeric(duct_networks[[
+            "S_Elbow_Ksai"
+        ]]),
+        supply_elbow_count = as.integer(duct_networks[["S_Elbow_Number"]]),
+        return_muffler_loss_coefficient = as.numeric(duct_networks[[
+            "R_Muffler_Ksai"
+        ]]),
+        return_muffler_count = as.integer(duct_networks[["R_Muffler_Number"]]),
+        return_elbow_loss_coefficient = as.numeric(duct_networks[[
+            "R_Elbow_Ksai"
+        ]]),
+        return_elbow_count = as.integer(duct_networks[["R_Elbow_Number"]]),
+        fresh_muffler_loss_coefficient = as.numeric(duct_networks[[
+            "F_Muffler_Ksai"
+        ]]),
+        fresh_muffler_count = as.integer(duct_networks[["F_Muffler_Number"]]),
+        fresh_elbow_loss_coefficient = as.numeric(duct_networks[[
+            "F_Elbow_Ksai"
+        ]]),
+        fresh_elbow_count = as.integer(duct_networks[["F_Elbow_Number"]]),
+        exhaust_muffler_loss_coefficient = as.numeric(duct_networks[[
+            "E_Muffler_Ksai"
+        ]]),
+        exhaust_muffler_count = as.integer(duct_networks[["E_Muffler_Number"]]),
+        exhaust_elbow_loss_coefficient = as.numeric(duct_networks[[
+            "E_Elbow_Ksai"
+        ]]),
+        exhaust_elbow_count = as.integer(duct_networks[["E_Elbow_Number"]]),
+        supply_fan_id = as.integer(duct_networks[["S_FAN"]]),
+        return_fan_id = as.integer(duct_networks[["R_FAN"]]),
+        fresh_fan_id = as.integer(duct_networks[["F_FAN"]]),
+        exhaust_fan_id = as.integer(duct_networks[["E_FAN"]]),
+        fresh_duct_height_m = hvac__length_mm_to_m(duct_networks[[
+            "Fresh_Duct_H"
+        ]]),
+        fresh_duct_width_m = hvac__length_mm_to_m(duct_networks[[
+            "Fresh_Duct_W"
+        ]]),
+        fresh_duct_length_m = hvac__length_mm_to_m(duct_networks[[
+            "Fresh_Duct_L"
+        ]]),
+        exhaust_duct_height_m = hvac__length_mm_to_m(duct_networks[[
+            "Exhaust_Duct_H"
+        ]]),
+        exhaust_duct_width_m = hvac__length_mm_to_m(duct_networks[[
+            "Exhaust_Duct_W"
+        ]]),
+        exhaust_duct_length_m = hvac__length_mm_to_m(duct_networks[[
+            "Exhaust_Duct_L"
+        ]])
+    )
     referenced_networks <- unique(systems$duct_network_id[
         !is.na(systems$duct_network_id) & systems$duct_network_id > 0L
     ])
@@ -1034,58 +1082,59 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_unresolved_hvac_duct_network"
         )
     }
-    networks <- networks[duct_network_id %in% referenced_networks]
-    data.table::setorder(networks, duct_network_id)
+    networks <- networks[networks$duct_network_id %in% referenced_networks]
+    data.table::setorderv(networks, "duct_network_id")
 
     fan_links <- data.table::melt(
-        networks[, .(
-            duct_network_id,
-            supply = supply_fan_id,
-            return = return_fan_id,
-            fresh = fresh_fan_id,
-            exhaust = exhaust_fan_id
-        )],
+        data.table::data.table(
+            duct_network_id = networks$duct_network_id,
+            supply = networks$supply_fan_id,
+            return = networks$return_fan_id,
+            fresh = networks$fresh_fan_id,
+            exhaust = networks$exhaust_fan_id
+        ),
         id.vars = "duct_network_id",
         variable.name = "fan_role",
         value.name = "fan_id",
         variable.factor = FALSE
     )
-    fan_links[, fan_id := as.integer(fan_id)]
-    fan_links[,
-        resolution_status := data.table::fcase(
-            fan_id == 0L              ,
-            "automatic"               ,
-            fan_id == 1L              ,
-            "custom_unresolved"       ,
-            fan_id %in% model_fans$ID ,
-            "model_record"            ,
+    fan_ids <- as.integer(fan_links$fan_id)
+    data.table::set(fan_links, NULL, "fan_id", fan_ids)
+    data.table::set(
+        fan_links,
+        NULL,
+        "resolution_status",
+        data.table::fcase(
+            fan_ids == 0L              ,
+            "automatic"                ,
+            fan_ids == 1L              ,
+            "custom_unresolved"        ,
+            fan_ids %in% model_fans$ID ,
+            "model_record"             ,
             default = "external_unresolved"
         )
-    ]
-    data.table::setorder(fan_links, duct_network_id, fan_role)
+    )
+    data.table::setorderv(fan_links, c("duct_network_id", "fan_role"))
 
-    resolved_fan_ids <- unique(fan_links[
-        resolution_status == "model_record",
-        fan_id
+    resolved_fan_ids <- unique(fan_links$fan_id[
+        fan_links$resolution_status == "model_record"
     ])
-    fans <- model_fans[
-        ID %in% resolved_fan_ids,
-        .(
-            fan_id = as.integer(ID),
-            rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(FLOWRATE),
-            pressure_rise_pa = as.numeric(PRESSURE),
-            rated_efficiency = as.numeric(EFFICIENCY),
-            pressure_curve_id = as.integer(CURVE_PF),
-            efficiency_curve_id = as.integer(CURVE_EF)
-        )
-    ]
+    selected_fans <- model_fans[model_fans$ID %in% resolved_fan_ids]
+    fans <- data.table::data.table(
+        fan_id = as.integer(selected_fans[["ID"]]),
+        rated_flow_m3_s = hvac__flow_m3_h_to_m3_s(selected_fans[["FLOWRATE"]]),
+        pressure_rise_pa = as.numeric(selected_fans[["PRESSURE"]]),
+        rated_efficiency = as.numeric(selected_fans[["EFFICIENCY"]]),
+        pressure_curve_id = as.integer(selected_fans[["CURVE_PF"]]),
+        efficiency_curve_id = as.integer(selected_fans[["CURVE_EF"]])
+    )
     if (any(fans$rated_efficiency <= 0 | fans$rated_efficiency > 1)) {
         abort(
             "FAN.EFFICIENCY must be greater than zero and no greater than one.",
             class = "destep_invalid_hvac_fan_efficiency"
         )
     }
-    data.table::setorder(fans, fan_id)
+    data.table::setorderv(fans, "fan_id")
 
     referenced_curve_ids <- unique(c(
         fans$pressure_curve_id,
@@ -1105,34 +1154,34 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_unresolved_hvac_fan_curve"
         )
     }
-    curves <- model_curves[
-        LIB_CURVE_ID %in% referenced_curve_ids,
-        .(
-            curve_id = as.integer(LIB_CURVE_ID),
-            curve_type = as.integer(TYPE),
-            curve_name = as.character(NAME),
-            coefficient_count = as.integer(COUNT),
-            coefficient_a = as.numeric(A),
-            coefficient_b = as.numeric(B),
-            coefficient_c = as.numeric(C),
-            coefficient_d = as.numeric(D),
-            coefficient_e = as.numeric(E),
-            coefficient_f = as.numeric(F),
-            coefficient_g = as.numeric(G),
-            coefficient_h = as.numeric(H),
-            coefficient_i = as.numeric(I),
-            coefficient_j = as.numeric(J),
-            coefficient_k = as.numeric(K),
-            coefficient_l = as.numeric(L)
-        )
+    selected_curves <- model_curves[
+        model_curves$LIB_CURVE_ID %in% referenced_curve_ids
     ]
+    curves <- data.table::data.table(
+        curve_id = as.integer(selected_curves[["LIB_CURVE_ID"]]),
+        curve_type = as.integer(selected_curves[["TYPE"]]),
+        curve_name = as.character(selected_curves[["NAME"]]),
+        coefficient_count = as.integer(selected_curves[["COUNT"]]),
+        coefficient_a = as.numeric(selected_curves[["A"]]),
+        coefficient_b = as.numeric(selected_curves[["B"]]),
+        coefficient_c = as.numeric(selected_curves[["C"]]),
+        coefficient_d = as.numeric(selected_curves[["D"]]),
+        coefficient_e = as.numeric(selected_curves[["E"]]),
+        coefficient_f = as.numeric(selected_curves[["F"]]),
+        coefficient_g = as.numeric(selected_curves[["G"]]),
+        coefficient_h = as.numeric(selected_curves[["H"]]),
+        coefficient_i = as.numeric(selected_curves[["I"]]),
+        coefficient_j = as.numeric(selected_curves[["J"]]),
+        coefficient_k = as.numeric(selected_curves[["K"]]),
+        coefficient_l = as.numeric(selected_curves[["L"]])
+    )
     if (any(curves$coefficient_count < 0L | curves$coefficient_count > 12L)) {
         abort(
             "LIB_CURVE.COUNT must be between zero and twelve.",
             class = "destep_invalid_hvac_fan_curve"
         )
     }
-    data.table::setorder(curves, curve_id)
+    data.table::setorderv(curves, "curve_id")
 
     selected_coil_ids <- unique(systems$cooling_coil_id[
         !is.na(systems$cooling_coil_id) & systems$cooling_coil_id > 0L
@@ -1148,46 +1197,52 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_unresolved_hvac_cooling_coil"
         )
     }
-    cooling_coils <- coil_products[
-        ProductID %in% selected_coil_ids,
-        .(
-            cooling_coil_id = as.integer(ProductID),
-            device_id = as.integer(DevID),
-            product_name = as.character(ProductName),
-            row_count = as.integer(RowNum),
-            rated_capacity_w = hvac__capacity_kw_to_w(Load),
-            rated_air_flow_m3_s = hvac__flow_m3_h_to_m3_s(Air_volume),
-            heat_transfer_area_per_row_m2 = as.numeric(Fd),
-            face_area_m2 = as.numeric(Fy),
-            water_flow_area_m2 = as.numeric(Fw),
-            ep2_a = as.numeric(Ep2_a),
-            ep2_b = as.numeric(Ep2_b),
-            ep2_c = as.numeric(Ep2_c),
-            ks_a = as.numeric(Ks_a),
-            ks_b = as.numeric(Ks_b),
-            ks_c = as.numeric(Ks_c),
-            ks_d = as.numeric(Ks_d),
-            ks_e = as.numeric(Ks_e)
-        )
+    selected_coils <- coil_products[
+        coil_products$ProductID %in% selected_coil_ids
     ]
+    cooling_coils <- data.table::data.table(
+        cooling_coil_id = as.integer(selected_coils[["ProductID"]]),
+        device_id = as.integer(selected_coils[["DevID"]]),
+        product_name = as.character(selected_coils[["ProductName"]]),
+        row_count = as.integer(selected_coils[["RowNum"]]),
+        rated_capacity_w = hvac__capacity_kw_to_w(selected_coils[["Load"]]),
+        rated_air_flow_m3_s = hvac__flow_m3_h_to_m3_s(selected_coils[[
+            "Air_volume"
+        ]]),
+        heat_transfer_area_per_row_m2 = as.numeric(selected_coils[["Fd"]]),
+        face_area_m2 = as.numeric(selected_coils[["Fy"]]),
+        water_flow_area_m2 = as.numeric(selected_coils[["Fw"]]),
+        ep2_a = as.numeric(selected_coils[["Ep2_a"]]),
+        ep2_b = as.numeric(selected_coils[["Ep2_b"]]),
+        ep2_c = as.numeric(selected_coils[["Ep2_c"]]),
+        ks_a = as.numeric(selected_coils[["Ks_a"]]),
+        ks_b = as.numeric(selected_coils[["Ks_b"]]),
+        ks_c = as.numeric(selected_coils[["Ks_c"]]),
+        ks_d = as.numeric(selected_coils[["Ks_d"]]),
+        ks_e = as.numeric(selected_coils[["Ks_e"]])
+    )
 
-    specific <- coil_specific[
-        DevID %in% selected_coil_ids,
-        .(
-            cooling_coil_id = as.integer(DevID),
-            specific_face_area_m2 = as.numeric(`Facing area (m^2)`),
-            specific_transfer_area_per_row_m2 = as.numeric(
-                `Transfer area per row (m^2)`
-            ),
-            specific_water_flow_area_m2 = as.numeric(`Pipe section area (m^2)`),
-            specific_row_count = as.integer(`Number of rows`),
-            specific_ks_a = as.numeric(`Coef A`),
-            specific_ks_d = as.numeric(`Coef B`),
-            specific_ks_b = as.numeric(`Coef m`),
-            specific_ks_e = as.numeric(`Coef n`),
-            specific_ks_c = as.numeric(`Coef p`)
-        )
+    selected_specific <- coil_specific[
+        coil_specific$DevID %in% selected_coil_ids
     ]
+    specific <- data.table::data.table(
+        cooling_coil_id = as.integer(selected_specific[["DevID"]]),
+        specific_face_area_m2 = as.numeric(selected_specific[[
+            "Facing area (m^2)"
+        ]]),
+        specific_transfer_area_per_row_m2 = as.numeric(selected_specific[[
+            "Transfer area per row (m^2)"
+        ]]),
+        specific_water_flow_area_m2 = as.numeric(selected_specific[[
+            "Pipe section area (m^2)"
+        ]]),
+        specific_row_count = as.integer(selected_specific[["Number of rows"]]),
+        specific_ks_a = as.numeric(selected_specific[["Coef A"]]),
+        specific_ks_d = as.numeric(selected_specific[["Coef B"]]),
+        specific_ks_b = as.numeric(selected_specific[["Coef m"]]),
+        specific_ks_e = as.numeric(selected_specific[["Coef n"]]),
+        specific_ks_c = as.numeric(selected_specific[["Coef p"]])
+    )
     missing_specific <- setdiff(selected_coil_ids, specific$cooling_coil_id)
     if (length(missing_specific)) {
         abort(
@@ -1199,33 +1254,38 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_unresolved_hvac_cooling_coil"
         )
     }
-    coil_check <- merge(
-        cooling_coils,
-        specific,
-        by = "cooling_coil_id",
-        all.x = TRUE,
-        sort = FALSE
+    specific_rows <- collapse::fmatch(
+        cooling_coils$cooling_coil_id,
+        specific$cooling_coil_id
     )
     tolerance <- 1e-5
     checks <- cbind(
-        coil_check$row_count == coil_check$specific_row_count,
-        abs(coil_check$face_area_m2 - coil_check$specific_face_area_m2) <=
-            tolerance,
+        cooling_coils$row_count == specific$specific_row_count[specific_rows],
         abs(
-            coil_check$heat_transfer_area_per_row_m2 -
-                coil_check$specific_transfer_area_per_row_m2
+            cooling_coils$face_area_m2 -
+                specific$specific_face_area_m2[specific_rows]
         ) <=
             tolerance,
         abs(
-            coil_check$water_flow_area_m2 -
-                coil_check$specific_water_flow_area_m2
+            cooling_coils$heat_transfer_area_per_row_m2 -
+                specific$specific_transfer_area_per_row_m2[specific_rows]
         ) <=
             tolerance,
-        abs(coil_check$ks_a - coil_check$specific_ks_a) <= tolerance,
-        abs(coil_check$ks_b - coil_check$specific_ks_b) <= tolerance,
-        abs(coil_check$ks_c - coil_check$specific_ks_c) <= tolerance,
-        abs(coil_check$ks_d - coil_check$specific_ks_d) <= tolerance,
-        abs(coil_check$ks_e - coil_check$specific_ks_e) <= tolerance
+        abs(
+            cooling_coils$water_flow_area_m2 -
+                specific$specific_water_flow_area_m2[specific_rows]
+        ) <=
+            tolerance,
+        abs(cooling_coils$ks_a - specific$specific_ks_a[specific_rows]) <=
+            tolerance,
+        abs(cooling_coils$ks_b - specific$specific_ks_b[specific_rows]) <=
+            tolerance,
+        abs(cooling_coils$ks_c - specific$specific_ks_c[specific_rows]) <=
+            tolerance,
+        abs(cooling_coils$ks_d - specific$specific_ks_d[specific_rows]) <=
+            tolerance,
+        abs(cooling_coils$ks_e - specific$specific_ks_e[specific_rows]) <=
+            tolerance
     )
     if (anyNA(checks) || !all(checks)) {
         abort(
@@ -1233,33 +1293,34 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_inconsistent_hvac_cooling_coil"
         )
     }
-    cooling_coils[, specific_parameters_match := TRUE]
-    data.table::setorder(cooling_coils, cooling_coil_id)
+    data.table::set(
+        cooling_coils,
+        NULL,
+        "specific_parameters_match",
+        rep(TRUE, nrow(cooling_coils))
+    )
+    data.table::setorderv(cooling_coils, "cooling_coil_id")
 
-    systems[,
-        ahu_rated_air_flow_m3_s := hvac__flow_m3_h_to_m3_s(
-            ahu_rated_air_flow_m3_h
-        )
-    ]
-    coil_rows <- match(
+    ahu_flow_m3_s <- hvac__flow_m3_h_to_m3_s(systems$ahu_rated_air_flow_m3_h)
+    data.table::set(systems, NULL, "ahu_rated_air_flow_m3_s", ahu_flow_m3_s)
+    coil_rows <- collapse::fmatch(
         systems$cooling_coil_id,
         cooling_coils$cooling_coil_id
     )
-    systems[,
-        selected_coil_rated_air_flow_m3_s := cooling_coils$rated_air_flow_m3_s[
-            coil_rows
-        ]
-    ]
-    systems[,
-        cooling_coil_air_flow_matches := !is.na(
-            selected_coil_rated_air_flow_m3_s
-        ) &
-            abs(
-                ahu_rated_air_flow_m3_s -
-                    selected_coil_rated_air_flow_m3_s
-            ) <=
-                tolerance
-    ]
+    coil_flow_m3_s <- cooling_coils$rated_air_flow_m3_s[coil_rows]
+    data.table::set(
+        systems,
+        NULL,
+        "selected_coil_rated_air_flow_m3_s",
+        coil_flow_m3_s
+    )
+    data.table::set(
+        systems,
+        NULL,
+        "cooling_coil_air_flow_matches",
+        !is.na(coil_flow_m3_s) &
+            abs(ahu_flow_m3_s - coil_flow_m3_s) <= tolerance
+    )
     if (any(!systems$cooling_coil_air_flow_matches)) {
         warn(
             paste0(
@@ -1273,7 +1334,7 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
             class = "destep_inconsistent_hvac_coil_airflow"
         )
     }
-    data.table::setorder(systems, ac_system_id, ahu_id)
+    data.table::setorderv(systems, c("ac_system_id", "ahu_id"))
 
     list(
         systems = systems,
@@ -1284,120 +1345,6 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
         cooling_coils = cooling_coils
     )
 }
-
-# Register source and normalized HVAC columns used through data.table NSE.
-utils::globalVariables(c(
-    "AC_SYS_ID",
-    "AC_SYS_TYPE",
-    "FRESH_AIR_TYPE",
-    "AHU_ID",
-    "OF_AC_SYS",
-    "COOLING_COIL",
-    "COIL_NUM",
-    "FAN",
-    "AHURES",
-    "AHUType",
-    "RunMode",
-    "Constant_P_Point_value",
-    "Filter_P",
-    "Filter_G",
-    "Coil_P",
-    "Coil_G",
-    "Reheater_P",
-    "Reheater_G",
-    "SprayRoom_P",
-    "SprayRoom_G",
-    "RecoverHeat_P",
-    "RecoverHeat_G",
-    "S_Muffler_Ksai",
-    "S_Muffler_Number",
-    "S_Elbow_Ksai",
-    "S_Elbow_Number",
-    "R_Muffler_Ksai",
-    "R_Muffler_Number",
-    "R_Elbow_Ksai",
-    "R_Elbow_Number",
-    "F_Muffler_Ksai",
-    "F_Muffler_Number",
-    "F_Elbow_Ksai",
-    "F_Elbow_Number",
-    "E_Muffler_Ksai",
-    "E_Muffler_Number",
-    "E_Elbow_Ksai",
-    "E_Elbow_Number",
-    "S_FAN",
-    "R_FAN",
-    "F_FAN",
-    "E_FAN",
-    "Fresh_Duct_H",
-    "Fresh_Duct_W",
-    "Fresh_Duct_L",
-    "Exhaust_Duct_H",
-    "Exhaust_Duct_W",
-    "Exhaust_Duct_L",
-    "duct_network_id",
-    "supply_fan_id",
-    "return_fan_id",
-    "fresh_fan_id",
-    "exhaust_fan_id",
-    "fan_id",
-    "resolution_status",
-    "fan_role",
-    "FLOWRATE",
-    "PRESSURE",
-    "EFFICIENCY",
-    "CURVE_PF",
-    "CURVE_EF",
-    "LIB_CURVE_ID",
-    "COUNT",
-    "A",
-    "B",
-    "C",
-    "D",
-    "E",
-    "F",
-    "G",
-    "H",
-    "I",
-    "J",
-    "K",
-    "L",
-    "curve_id",
-    "ProductID",
-    "DevID",
-    "ProductName",
-    "RowNum",
-    "Load",
-    "Air_volume",
-    "Fd",
-    "Fy",
-    "Fw",
-    "Ep2_a",
-    "Ep2_b",
-    "Ep2_c",
-    "Ks_a",
-    "Ks_b",
-    "Ks_c",
-    "Ks_d",
-    "Ks_e",
-    "Facing area (m^2)",
-    "Transfer area per row (m^2)",
-    "Pipe section area (m^2)",
-    "Number of rows",
-    "Coef A",
-    "Coef B",
-    "Coef m",
-    "Coef n",
-    "Coef p",
-    "specific_parameters_match",
-    "cooling_coil_id",
-    "ahu_rated_air_flow_m3_s",
-    "ahu_rated_air_flow_m3_h",
-    "selected_coil_rated_air_flow_m3_s",
-    "cooling_coil_air_flow_matches",
-    "ac_system_id",
-    "ahu_id"
-))
 
 # Read a named integer property from linked source records. Traversal is
 # sequential by definition; preallocate once and reject cycles or broken keys.

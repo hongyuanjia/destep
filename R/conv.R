@@ -552,7 +552,7 @@ to_idf <- function(
                 ]
                 properties <- hvac__read_ahu_properties(tmpdb, ids)
                 unique(c(
-                    properties$schedule_id[!is.na(properties$schedule_id)],
+                    collapse::na_rm(properties$schedule_id),
                     hvac__supply_rh_schedule_ids(
                         tmpdb,
                         hvac_inventory$systems$AC_SYS_ID
@@ -623,9 +623,9 @@ to_idf <- function(
             options$ventilation_density
         )
         if (options$ventilation_control == "target_prediction") {
-            selected <- which(
-                diagnostics$RANGE_CONTROL_METHOD ==
-                    "documented_outdoor_temperature_band"
+            selected <- collapse::whichv(
+                diagnostics$RANGE_CONTROL_METHOD,
+                "documented_outdoor_temperature_band"
             )
             data.table::set(
                 diagnostics,

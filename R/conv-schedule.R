@@ -405,7 +405,7 @@ schedule__compact_values <- function(values, name, limits) {
         days[, -1L, drop = FALSE] != days[, -365L, drop = FALSE]
     ) !=
         0L
-    starts <- c(1L, which(changed) + 1L)
+    starts <- c(1L, collapse::whichv(changed, TRUE) + 1L)
     ends <- c(starts[-1L] - 1L, 365L)
     k <- length(starts)
 
@@ -417,7 +417,7 @@ schedule__compact_values <- function(values, name, limits) {
         rep_days[-24L, , drop = FALSE] != rep_days[-1L, , drop = FALSE],
         TRUE
     )
-    end_pos <- which(is_end)
+    end_pos <- collapse::whichv(is_end, TRUE)
     n_end <- as.integer(colSums(is_end))
     block_sizes <- 3L + 2L * n_end
     block_offsets <- cumsum(c(2L, block_sizes[-k]))
@@ -524,7 +524,7 @@ schedule__relative_humidity_pairs <- function(dest) {
     if (!all(present)) {
         return(data.table::data.table(MIN_ID = integer(), MAX_ID = integer()))
     }
-    data.table::as.data.table(DBI::dbGetQuery(
+    data.table::setDT(DBI::dbGetQuery(
         dest,
         paste(
             "SELECT DISTINCT T.SET_RH_MIN_SCHEDULE AS MIN_ID,",
@@ -604,7 +604,7 @@ schedule__relative_humidity_name_map <- function(dest) {
         return(data.table::data.table())
     }
 
-    source <- data.table::as.data.table(DBI::dbGetQuery(
+    source <- data.table::setDT(DBI::dbGetQuery(
         dest,
         sprintf(
             paste(
@@ -766,7 +766,7 @@ schedule__assert_relative_humidity_bounds <- function(dest, schedule) {
             pairs$MAX_ID[[i]],
             schedule$SCHEDULE_ID
         )]]
-        inverted <- which(min_values > max_values)
+        inverted <- collapse::whichv(min_values > max_values, TRUE)
         if (length(inverted) > 0L) {
             stop(
                 sprintf(

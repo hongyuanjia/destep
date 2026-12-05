@@ -223,8 +223,8 @@ window__effective_performance <- function(dest, value) {
     if (count) {
         if (db_has_fields(dest, "WINDOW", "K")) {
             rows <- DBI::dbGetQuery(dest, "SELECT ID, K FROM WINDOW")
-            index <- match(value$WINDOW_ID, rows$ID)
-            if (anyDuplicated(rows$ID) || anyNA(index)) {
+            index <- collapse::fmatch(value$WINDOW_ID, rows$ID)
+            if (collapse::any_duplicated(rows$ID) || anyNA(index)) {
                 abort("Ambiguous WINDOW.ID while resolving window K.")
             }
             data.table::set(value, NULL, "ROW_K", as.double(rows$K[index]))
@@ -253,7 +253,7 @@ window__effective_performance <- function(dest, value) {
                     " FROM WINDOW_TYPE_DATA"
                 )
             )
-            index <- match(value$TYPE_ID, rows$ID)
+            index <- collapse::fmatch(value$TYPE_ID, rows$ID)
             for (name in available) {
                 data.table::set(
                     value,
@@ -276,8 +276,8 @@ window__effective_performance <- function(dest, value) {
                 FROM WINDOW W LEFT JOIN SURFACE S1 ON W.SIDE1=S1.SURFACE_ID
                 LEFT JOIN SURFACE S2 ON W.SIDE2=S2.SURFACE_ID"
             )
-            index <- match(value$WINDOW_ID, rows$ID)
-            if (anyDuplicated(rows$ID) || anyNA(index)) {
+            index <- collapse::fmatch(value$WINDOW_ID, rows$ID)
+            if (collapse::any_duplicated(rows$ID) || anyNA(index)) {
                 abort("Ambiguous window face emissivity references.")
             }
             for (name in c("SIDE1_BLACKNESS", "SIDE2_BLACKNESS")) {
@@ -371,7 +371,7 @@ window__effective_performance <- function(dest, value) {
     )) {
         data.table::set(value, NULL, name, rep(NA_real_, count))
     }
-    for (type_id in unique(value$TYPE_ID[native_n2])) {
+    for (type_id in collapse::funique(value$TYPE_ID[native_n2])) {
         rows <- which(native_n2 & value$TYPE_ID == type_id)
         optics <- window__n2_optics(value$SC[rows[1L]])
         # The GUI daylighting path shares the SC optical stack. Also use its
@@ -392,7 +392,7 @@ window__effective_performance <- function(dest, value) {
         }
     }
     if (any(detailed)) {
-        rows <- which(detailed)
+        rows <- collapse::whichv(detailed, TRUE)
         # Share objects only when type, material-area factor and both ordered
         # emissivities agree; identical TYPE alone cannot merge different windows.
         signature <- sprintf(
@@ -402,7 +402,10 @@ window__effective_performance <- function(dest, value) {
             value$SIDE1_BLACKNESS[rows],
             value$SIDE2_BLACKNESS[rows]
         )
-        variant <- match(signature, sort(unique(signature)))
+        variant <- collapse::fmatch(
+            signature,
+            sort(collapse::funique(signature))
+        )
         stem <- sprintf(
             "%s Equivalent Glazing %d",
             value$TYPE_NAME[rows],
@@ -447,103 +450,98 @@ window__equivalent_objects <- function(dest, ep, windows) {
             class = "destep_unsupported_window_angle_target"
         )
     }
-    parts <- vector("list", 3L * nrow(windows))
+    parts <- vector("list", 2L * nrow(windows))
     for (i in seq_len(nrow(windows))) {
+        base_name <- windows$SIMPLE_GLAZING_NAME[[i]]
         optical <- window__angle_objects(
             dest,
             ep,
-            paste0(windows$SIMPLE_GLAZING_NAME[i], " Source Optics"),
-            windows$SC[i]
+            paste0(base_name, " Source Optics"),
+            windows$SC[[i]]
         )
-        parts[[3L * i - 2L]] <- optical$output
-        for (reverse in c(FALSE, TRUE)) {
-            name <- paste0(
-                windows$SIMPLE_GLAZING_NAME[i],
-                if (reverse) " [Reverse]" else ""
-            )
-            front <- if (reverse) {
-                windows$SIDE2_BLACKNESS[i]
-            } else {
-                windows$SIDE1_BLACKNESS[i]
-            }
-            back <- if (reverse) {
-                windows$SIDE1_BLACKNESS[i]
-            } else {
-                windows$SIDE2_BLACKNESS[i]
-            }
-            values <- list(
-                name = name,
+        parts[[2L * i - 1L]] <- optical$output
+        side1_emissivity <- windows$SIDE1_BLACKNESS[[i]]
+        side2_emissivity <- windows$SIDE2_BLACKNESS[[i]]
+        # Emit normal and reciprocal glazing objects together so both rows share
+        # one vectorized conv__add() expansion while preserving emission order.
+        output <- conv__add(
+            dest,
+            ep,
+            "WindowMaterial:Glazing" := list(
+                name = c(base_name, paste0(base_name, " [Reverse]")),
                 optical_data_type = "SpectralAndAngle",
                 thickness = .006,
-                solar_transmittance_at_normal_incidence = windows$NORMAL_SOLAR_TAU[
+                solar_transmittance_at_normal_incidence = windows$NORMAL_SOLAR_TAU[[
                     i
-                ],
-                front_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[
+                ]],
+                front_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[[
                     i
-                ],
-                back_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[
+                ]],
+                back_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[[
                     i
-                ],
-                visible_transmittance_at_normal_incidence = windows$NORMAL_VISIBLE_TAU[
+                ]],
+                visible_transmittance_at_normal_incidence = windows$NORMAL_VISIBLE_TAU[[
                     i
-                ],
-                front_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[
+                ]],
+                front_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[[
                     i
-                ],
-                back_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[
+                ]],
+                back_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[[
                     i
-                ],
+                ]],
                 infrared_transmittance_at_normal_incidence = 0,
-                front_side_infrared_hemispherical_emissivity = front,
-                back_side_infrared_hemispherical_emissivity = back,
-                conductivity = .006 / windows$GLASS_RESISTANCE[i],
+                front_side_infrared_hemispherical_emissivity = c(
+                    side1_emissivity,
+                    side2_emissivity
+                ),
+                back_side_infrared_hemispherical_emissivity = c(
+                    side2_emissivity,
+                    side1_emissivity
+                ),
+                conductivity = .006 / windows$GLASS_RESISTANCE[[i]],
                 dirt_correction_factor_for_solar_and_visible_transmittance = 1,
                 solar_diffusing = "No",
-                window_glass_spectral_and_incident_angle_transmittance_data_set_table_name = optical$names[
+                window_glass_spectral_and_incident_angle_transmittance_data_set_table_name = optical$names[[
                     1L
-                ],
-                window_glass_spectral_and_incident_angle_front_reflectance_data_set_table_name = optical$names[
+                ]],
+                window_glass_spectral_and_incident_angle_front_reflectance_data_set_table_name = optical$names[[
                     2L
-                ],
-                window_glass_spectral_and_incident_angle_back_reflectance_data_set_table_name = optical$names[
+                ]],
+                window_glass_spectral_and_incident_angle_back_reflectance_data_set_table_name = optical$names[[
                     3L
-                ]
+                ]]
             )
-            output <- eval(bquote(conv__add(
-                .(dest),
-                .(ep),
-                "WindowMaterial:Glazing" := .(values)
-            )))
-            data.table::set(
-                output$object,
-                NULL,
-                "comment",
-                list(c(
-                    sprintf(
-                        "Equivalent positive-TYPE N%d glass; not the SYS_WINDOW physical stack.",
-                        windows$LAYER_NUM[i]
-                    ),
-                    sprintf(
-                        "DeST TYPE=%s; row K=%.9g; glass R=%.12g m2 K/W; source side1/side2 BLACKNESS=%.9g/%.9g.",
-                        windows$TYPE_ID[i],
-                        windows$ROW_K[i],
-                        windows$GLASS_RESISTANCE[i],
-                        windows$SIDE1_BLACKNESS[i],
-                        windows$SIDE2_BLACKNESS[i]
-                    ),
-                    "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
-                    sprintf(
-                        "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N2 branch; retained as source metadata.",
-                        windows$SOURCE_LIGHT_TRANS_RATIO[i],
-                        windows$SOURCE_LIGHT_REFLECT_RATIO[i]
-                    ),
-                    "Visible reflectance uses the recovered stack as a declared grey equivalent; native daylighting room reflection uses separate area weights.",
-                    "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
-                    "Native solar absorption node placement and glass heat capacity are not represented."
-                ))
-            )
-            parts[[3L * i - as.integer(!reverse)]] <- output
-        }
+        )
+        glazing_comment <- c(
+            sprintf(
+                "Equivalent positive-TYPE N%d glass; not the SYS_WINDOW physical stack.",
+                windows$LAYER_NUM[[i]]
+            ),
+            sprintf(
+                "DeST TYPE=%s; row K=%.9g; glass R=%.12g m2 K/W; source side1/side2 BLACKNESS=%.9g/%.9g.",
+                windows$TYPE_ID[[i]],
+                windows$ROW_K[[i]],
+                windows$GLASS_RESISTANCE[[i]],
+                side1_emissivity,
+                side2_emissivity
+            ),
+            "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
+            sprintf(
+                "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N2 branch; retained as source metadata.",
+                windows$SOURCE_LIGHT_TRANS_RATIO[[i]],
+                windows$SOURCE_LIGHT_REFLECT_RATIO[[i]]
+            ),
+            "Visible reflectance uses the recovered stack as a declared grey equivalent; native daylighting room reflection uses separate area weights.",
+            "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
+            "Native solar absorption node placement and glass heat capacity are not represented."
+        )
+        data.table::set(
+            output$object,
+            NULL,
+            "comment",
+            list(glazing_comment, glazing_comment)
+        )
+        parts[[2L * i]] <- output
     }
     conv__combine_outputs(parts)
 }

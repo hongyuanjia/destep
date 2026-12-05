@@ -7,10 +7,8 @@
 # People passes nominal occupant moisture; equipment passes its mass source.
 # Neither source is adjusted to reproduce DeST's humidity cap or human model.
 moisture__objects <- function(dest, ep, equipment, prefix_base, label) {
-    max_hum <- equipment$MAX_HUM
-    min_hum <- equipment$MIN_HUM
-    max_hum[is.na(max_hum)] <- 0
-    min_hum[is.na(min_hum)] <- 0
+    max_hum <- collapse::copyv(as.numeric(equipment$MAX_HUM), NA_real_, 0)
+    min_hum <- collapse::copyv(as.numeric(equipment$MIN_HUM), NA_real_, 0)
     rows <- which(max_hum > 0)
     if (!length(rows)) {
         return(NULL)

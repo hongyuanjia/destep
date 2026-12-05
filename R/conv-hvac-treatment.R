@@ -62,7 +62,10 @@ hvac__rh_bounds <- function(dest, minimum_ids, maximum_ids, labels) {
                     class = "destep_invalid_hvac_humidity_control"
                 )
             }
-            c(maximum_lower = max(lower), minimum_upper = min(upper))
+            c(
+                maximum_lower = collapse::fmax(lower, na.rm = FALSE),
+                minimum_upper = collapse::fmin(upper, na.rm = FALSE)
+            )
         },
         numeric(2L)
     )
@@ -252,7 +255,7 @@ hvac__air_treatment_source <- function(dest, system_id) {
         }
         return(result)
     }
-    if (all(lower == 0) && supply_lower == 0) {
+    if (collapse::allv(lower, 0) && supply_lower == 0) {
         result$status <- "inactive_zero_lower_rh"
         return(result)
     }

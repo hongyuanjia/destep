@@ -38,7 +38,7 @@ solar__source_audit <- function(dest) {
                 "SELECT ID AS WINDOW_ID, NULL AS MODE_ID FROM WINDOW ORDER BY ID"
             }
         )
-        bindings <- data.table::as.data.table(source)
+        bindings <- data.table::setDT(source)
         fields <- c("DIST_AIR", "DIST_ROOF", "DIST_FLOOR", "DIST_AROUND")
         for (name in fields) {
             data.table::set(bindings, NULL, name, rep(NA_real_, nrow(bindings)))
@@ -81,7 +81,7 @@ solar__source_audit <- function(dest) {
             }
             data.table::set(
                 bindings,
-                which(!is.na(index)),
+                collapse::whichNA(index, invert = TRUE),
                 "SOURCE_STATUS",
                 "saved_mode_retained_for_audit"
             )
@@ -120,7 +120,7 @@ solar__source_audit <- function(dest) {
             logical(1L)
         ))
         if (complete) {
-            receivers <- data.table::as.data.table(DBI::dbGetQuery(
+            receivers <- data.table::setDT(DBI::dbGetQuery(
                 dest,
                 "WITH COUNTS AS (SELECT OF_ROOM_GROUP, COUNT(*) AS ROOM_COUNT FROM ROOM GROUP BY OF_ROOM_GROUP)
                 SELECT DISTINCT

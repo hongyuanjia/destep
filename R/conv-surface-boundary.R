@@ -79,8 +79,8 @@ surface__validate_peer_references <- function(surface) {
         c("NAME", "BOUNDARY", "BOUNDARY_OBJECT"),
         with = FALSE
     ])
-    peer <- match(reference$BOUNDARY_OBJECT, reference$NAME)
-    interior <- which(reference$BOUNDARY == "Surface")
+    peer <- collapse::fmatch(reference$BOUNDARY_OBJECT, reference$NAME)
+    interior <- collapse::whichv(reference$BOUNDARY, "Surface")
     back <- reference$BOUNDARY_OBJECT[peer[interior]]
     if (
         anyNA(peer[interior]) ||
@@ -110,7 +110,7 @@ surface__multiplier_pairs <- function(surface) {
         "BOUNDARY_OBJECT"
     )
     object <- unique(surface[, columns, with = FALSE], by = "NAME")
-    peer <- match(object$BOUNDARY_OBJECT, object$NAME)
+    peer <- collapse::fmatch(object$BOUNDARY_OBJECT, object$NAME)
     row <- which(
         object$BOUNDARY == "Surface" &
             !is.na(peer) &

@@ -4,7 +4,8 @@
 zone__convert <- function(dest, ep) {
     # Floor area scales both sensible and moisture gains. Keep source precision
     # so small rooms do not acquire a systematic per-area source bias.
-    room <- DBI::dbGetQuery(dest,
+    room <- DBI::dbGetQuery(
+        dest,
         "SELECT
             R.ID                 AS ID,
             R.NAME               AS NAME,
@@ -21,28 +22,36 @@ zone__convert <- function(dest, ep) {
     assert_unique_name(room$NAME, "room")
     data.table::setDT(room)
 
-    #  construct ZoneList input
-    zonelist <- lapply(room[, by = "STOREY_NAME",
-        list(value = list(c(unname(.BY$STOREY_NAME), unname(NAME))))
-    ]$value, as.list)
+    # Group rooms by storey in first-appearance order to preserve deterministic
+    # ZoneList and ZoneGroup numbering.
+    g_storey <- collapse::GRP(room$STOREY_NAME, sort = FALSE)
+    storey_names <- g_storey$groups[[1L]]
+    zone_by_storey <- collapse::gsplit(room$NAME, g_storey)
+    zonelist_values <- Map(c, storey_names, zone_by_storey)
+    zonelist_lengths <- lengths(zonelist_values)
+    zonelist_records <- data.table::data.table(
+        id = rep.int(seq_along(zonelist_values), zonelist_lengths),
+        class = "ZoneList",
+        index = sequence(zonelist_lengths),
+        value = unlist(zonelist_values, use.names = FALSE)
+    )
 
     # construct ZoneGroup input
     # STOREY$MULTIPLE -> ZoneGroup$'Zone List Multipler'
     # NOTE: here we use the same name for ZoneList and ZoneGroup the name field
     # in ZoneGroup does not have an \reference property and thus is not referred
     # by any other objects
-    zonegroup <- room[, by = "STOREY_NAME",
-        list(
-            name = .BY$STOREY_NAME,
-            zone_list_name = .BY$STOREY_NAME,
-            zone_list_multiplier = STOREY_MULTIPLIER[[1L]]
-        )
-    ]
+    storey_multiplier <- collapse::ffirst(
+        room$STOREY_MULTIPLIER,
+        g_storey,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    )
 
-    out <- eval(as.call(c(
-        conv__add, dest, ep,
-        # Zone
-        quote("Zone" := list(
+    zone <- conv__add(
+        dest,
+        ep,
+        "Zone" := list(
             name = room$NAME,
             # All DeST POINT values already use the common drawing origin;
             # explicit zero transforms prevent accidental double translation.
@@ -59,22 +68,25 @@ zone__convert <- function(dest, ep) {
             multiplier = NULL,
             # STOREY$HEIGHT
             ceiling_height = room$HEIGHT,
-            volume         = room$VOLUME,
-            floor_area     = room$AREA
-        )),
-
-        # ZoneList
-        lapply(zonelist, function(zl) bquote("ZoneList" := .(zl))),
-
-        # ZoneGroup
-        bquote(
-            "ZoneGroup" := list(
-                name = .(zonegroup$name),
-                zone_list_name = .(zonegroup$zone_list_name),
-                zone_list_multiplier = .(zonegroup$zone_list_multiplier)
-            )
+            volume = room$VOLUME,
+            floor_area = room$AREA
         )
-    )))
+    )
+    zonelist <- conv__load(dest, ep, zonelist_records)
+    zonegroup <- conv__add(
+        dest,
+        ep,
+        "ZoneGroup" := list(
+            name = storey_names,
+            zone_list_name = storey_names,
+            zone_list_multiplier = storey_multiplier
+        )
+    )
+
+    out <- conv__combine_outputs(
+        list(zone = zone, zonelist = zonelist, zonegroup = zonegroup),
+        table = room
+    )
 
     # always attach the table to the output in case it is useful later
     attr(out, "table") <- room

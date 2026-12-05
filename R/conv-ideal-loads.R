@@ -123,8 +123,8 @@ ideal_loads__warn_physical_hvac <- function(dest, ideal) {
         db_has_rows(dest, "AC_SYS") &&
             db_has_fields(dest, "AC_SYS", "AC_SYS_ID")
     ) {
-        systems <- data.table::as.data.table(DBI::dbReadTable(dest, "AC_SYS"))
-        systems <- systems[AC_SYS_ID %in% system_ids]
+        systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
+        systems <- systems[systems$AC_SYS_ID %in% system_ids]
         if (nrow(systems)) {
             data.table::setorderv(systems, "AC_SYS_ID")
             detail_fields <- intersect(
@@ -333,24 +333,16 @@ ideal_loads__humidistat_objects <- function(dest, ep, ideal) {
     if (nrow(ideal) == 0L) {
         return(NULL)
     }
-    values <- lapply(seq_len(nrow(ideal)), function(i) {
-        ideal_loads__humidistat_value(ideal, i)
-    })
 
-    conv__add_objects(dest, ep, "ZoneControl:Humidistat", values)
-}
-
-# Build the EnergyPlus humidistat value list for one converted DeST room group.
-ideal_loads__humidistat_value <- function(ideal, i) {
-    list(
-        name = ideal$ENERGYPLUS_HUMIDISTAT_NAME[[i]],
-        zone_name = ideal$ROOM_NAME[[i]],
-        humidifying_relative_humidity_setpoint_schedule_name = ideal$HUMIDIFYING_SCHEDULE_NAME[[
-            i
-        ]],
-        dehumidifying_relative_humidity_setpoint_schedule_name = ideal$DEHUMIDIFYING_SCHEDULE_NAME[[
-            i
-        ]]
+    conv__add(
+        dest,
+        ep,
+        "ZoneControl:Humidistat" := list(
+            name = ideal$ENERGYPLUS_HUMIDISTAT_NAME,
+            zone_name = ideal$ROOM_NAME,
+            humidifying_relative_humidity_setpoint_schedule_name = ideal$HUMIDIFYING_SCHEDULE_NAME,
+            dehumidifying_relative_humidity_setpoint_schedule_name = ideal$DEHUMIDIFYING_SCHEDULE_NAME
+        )
     )
 }
 
@@ -359,57 +351,54 @@ ideal_loads__humidistat_value <- function(ideal, i) {
 # humidistat hold its lower-temperature RH bound; it is not inferred from DeST
 # AC_T_* tolerance schedules, whose role is not a supply-air state definition.
 ideal_loads__objects <- function(dest, ep, ideal) {
-    values <- lapply(seq_len(nrow(ideal)), function(i) {
-        ideal_loads__value(ideal, i)
-    })
-
-    conv__add_objects(dest, ep, "ZoneHVAC:IdealLoadsAirSystem", values)
-}
-
-# Build one ZoneHVAC:IdealLoadsAirSystem value list.
-ideal_loads__value <- function(ideal, i) {
-    outdoor_air_name <- ideal$ENERGYPLUS_OUTDOOR_AIR_NAME[[i]]
-    if (is.na(outdoor_air_name)) {
-        outdoor_air_name <- NULL
+    if (nrow(ideal) == 0L) {
+        return(NULL)
     }
-    humidity_control <- isTRUE(ideal$HUMIDITY_CONTROL[[i]])
 
-    list(
-        name = ideal$ENERGYPLUS_IDEAL_LOADS_NAME[[i]],
-        availability_schedule_name = ideal$AC_SCHEDULE_NAME[[i]],
-        zone_supply_air_node_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME[[i]],
-        zone_exhaust_air_node_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME[[i]],
-        system_inlet_air_node_name = NULL,
-        maximum_heating_supply_air_temperature = 50,
-        minimum_cooling_supply_air_temperature = 13,
-        maximum_heating_supply_air_humidity_ratio = 0.0156,
-        minimum_cooling_supply_air_humidity_ratio = 0.001,
-        heating_limit = "NoLimit",
-        maximum_heating_air_flow_rate = NULL,
-        maximum_sensible_heating_capacity = NULL,
-        cooling_limit = "NoLimit",
-        maximum_cooling_air_flow_rate = NULL,
-        maximum_total_cooling_capacity = NULL,
-        heating_availability_schedule_name = NULL,
-        cooling_availability_schedule_name = NULL,
-        dehumidification_control_type = if (humidity_control) {
-            "Humidistat"
-        } else {
-            "None"
-        },
-        cooling_sensible_heat_ratio = NULL,
-        humidification_control_type = if (humidity_control) {
-            "Humidistat"
-        } else {
-            "None"
-        },
-        design_specification_outdoor_air_object_name = outdoor_air_name,
-        outdoor_air_inlet_node_name = NULL,
-        demand_controlled_ventilation_type = "None",
-        outdoor_air_economizer_type = "NoEconomizer",
-        heat_recovery_type = "None",
-        sensible_heat_recovery_effectiveness = 0,
-        latent_heat_recovery_effectiveness = 0
+    # Normalize missing outdoor-air names to empty strings because vectorized
+    # conv__add() rejects NA while emitting identical blank fields for ""/NULL.
+    outdoor_air_name <- data.table::fcoalesce(
+        ideal$ENERGYPLUS_OUTDOOR_AIR_NAME,
+        ""
+    )
+    humidity_control <- data.table::fifelse(
+        !is.na(ideal$HUMIDITY_CONTROL) & ideal$HUMIDITY_CONTROL,
+        "Humidistat",
+        "None"
+    )
+
+    conv__add(
+        dest,
+        ep,
+        "ZoneHVAC:IdealLoadsAirSystem" := list(
+            name = ideal$ENERGYPLUS_IDEAL_LOADS_NAME,
+            availability_schedule_name = ideal$AC_SCHEDULE_NAME,
+            zone_supply_air_node_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME,
+            zone_exhaust_air_node_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME,
+            system_inlet_air_node_name = NULL,
+            maximum_heating_supply_air_temperature = 50,
+            minimum_cooling_supply_air_temperature = 13,
+            maximum_heating_supply_air_humidity_ratio = 0.0156,
+            minimum_cooling_supply_air_humidity_ratio = 0.001,
+            heating_limit = "NoLimit",
+            maximum_heating_air_flow_rate = NULL,
+            maximum_sensible_heating_capacity = NULL,
+            cooling_limit = "NoLimit",
+            maximum_cooling_air_flow_rate = NULL,
+            maximum_total_cooling_capacity = NULL,
+            heating_availability_schedule_name = NULL,
+            cooling_availability_schedule_name = NULL,
+            dehumidification_control_type = humidity_control,
+            cooling_sensible_heat_ratio = NULL,
+            humidification_control_type = humidity_control,
+            design_specification_outdoor_air_object_name = outdoor_air_name,
+            outdoor_air_inlet_node_name = NULL,
+            demand_controlled_ventilation_type = "None",
+            outdoor_air_economizer_type = "NoEconomizer",
+            heat_recovery_type = "None",
+            sensible_heat_recovery_effectiveness = 0,
+            latent_heat_recovery_effectiveness = 0
+        )
     )
 }
 
@@ -444,28 +433,15 @@ ideal_loads__equipment_lists <- function(
     ideal,
     use_sequential_fraction
 ) {
-    values <- lapply(seq_len(nrow(ideal)), function(i) {
-        ideal_loads__equipment_list_value(
-            ideal,
-            i,
-            use_sequential_fraction
-        )
-    })
+    if (nrow(ideal) == 0L) {
+        return(NULL)
+    }
 
-    conv__add_objects(dest, ep, "ZoneHVAC:EquipmentList", values)
-}
-
-# Build one ZoneHVAC:EquipmentList value list.
-ideal_loads__equipment_list_value <- function(
-    ideal,
-    i,
-    use_sequential_fraction
-) {
     value <- list(
-        name = ideal$ENERGYPLUS_EQUIPMENT_LIST_NAME[[i]],
+        name = ideal$ENERGYPLUS_EQUIPMENT_LIST_NAME,
         load_distribution_scheme = "SequentialLoad",
         zone_equipment_1_object_type = "ZoneHVAC:IdealLoadsAirSystem",
-        zone_equipment_1_name = ideal$ENERGYPLUS_IDEAL_LOADS_NAME[[i]],
+        zone_equipment_1_name = ideal$ENERGYPLUS_IDEAL_LOADS_NAME,
         zone_equipment_1_cooling_sequence = 1,
         zone_equipment_1_heating_or_no_load_sequence = 1
     )
@@ -479,35 +455,26 @@ ideal_loads__equipment_list_value <- function(
             "DeST Ideal Loads Sequential Fraction"
     }
 
-    value
+    conv__add(dest, ep, "ZoneHVAC:EquipmentList" := value)
 }
 
 # ZoneHVAC:EquipmentConnections closes the loop between a Zone, its equipment
 # list, and the air nodes used by the IdealLoads system.
 ideal_loads__equipment_connections <- function(dest, ep, ideal) {
-    values <- lapply(seq_len(nrow(ideal)), function(i) {
-        ideal_loads__equipment_connection_value(ideal, i)
-    })
+    if (nrow(ideal) == 0L) {
+        return(NULL)
+    }
 
-    conv__add_objects(dest, ep, "ZoneHVAC:EquipmentConnections", values)
-}
-
-# Build one ZoneHVAC:EquipmentConnections value list.
-ideal_loads__equipment_connection_value <- function(ideal, i) {
-    list(
-        zone_name = ideal$ROOM_NAME[[i]],
-        zone_conditioning_equipment_list_name = ideal$ENERGYPLUS_EQUIPMENT_LIST_NAME[[
-            i
-        ]],
-        zone_air_inlet_node_or_nodelist_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME[[
-            i
-        ]],
-        zone_air_exhaust_node_or_nodelist_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME[[
-            i
-        ]],
-        zone_air_node_name = ideal$ZONE_AIR_NODE_NAME[[i]],
-        zone_return_air_node_or_nodelist_name = ideal$ZONE_RETURN_AIR_NODE_NAME[[
-            i
-        ]]
+    conv__add(
+        dest,
+        ep,
+        "ZoneHVAC:EquipmentConnections" := list(
+            zone_name = ideal$ROOM_NAME,
+            zone_conditioning_equipment_list_name = ideal$ENERGYPLUS_EQUIPMENT_LIST_NAME,
+            zone_air_inlet_node_or_nodelist_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME,
+            zone_air_exhaust_node_or_nodelist_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME,
+            zone_air_node_name = ideal$ZONE_AIR_NODE_NAME,
+            zone_return_air_node_or_nodelist_name = ideal$ZONE_RETURN_AIR_NODE_NAME
+        )
     )
 }

@@ -132,13 +132,19 @@ schema__coverage_tables <- function(con) {
         stringsAsFactors = FALSE
     )
 
-    coverage <- merge(table_key, db_info, by = "table", all.x = TRUE, sort = FALSE)
-    coverage <- merge(
+    coverage <- collapse::join(
+        table_key,
+        db_info,
+        on = "table",
+        how = "left",
+        verbose = 0L
+    )
+    coverage <- collapse::join(
         coverage,
         catalog_tables,
-        by = "table",
-        all.x = TRUE,
-        sort = FALSE
+        on = "table",
+        how = "left",
+        verbose = 0L
     )
 
     coverage$in_database[is.na(coverage$in_database)] <- FALSE
@@ -147,11 +153,23 @@ schema__coverage_tables <- function(con) {
     coverage$is_converted <- !is.na(coverage$status) &
         coverage$status == "converted"
 
-    coverage <- coverage[order(coverage$table), c(
-        "table", "in_database", "rows", "is_non_empty", "in_catalog",
-        "status", "category", "converter", "used_by", "energyplus_classes",
-        "is_converted", "notes"
-    )]
+    coverage <- coverage[
+        order(coverage$table),
+        c(
+            "table",
+            "in_database",
+            "rows",
+            "is_non_empty",
+            "in_catalog",
+            "status",
+            "category",
+            "converter",
+            "used_by",
+            "energyplus_classes",
+            "is_converted",
+            "notes"
+        )
+    ]
     row.names(coverage) <- NULL
     coverage
 }
@@ -166,50 +184,61 @@ schema__coverage_fields <- function(con) {
         db_fields[c("table", "field")]
     ))
 
-    coverage <- merge(
+    coverage <- collapse::join(
         field_key,
         db_fields,
-        by = c("table", "field"),
-        all.x = TRUE,
-        sort = FALSE
+        on = c("table", "field"),
+        how = "left",
+        verbose = 0L
     )
-    coverage <- merge(
+    coverage <- collapse::join(
         coverage,
         catalog_fields,
-        by = c("table", "field"),
-        all.x = TRUE,
-        sort = FALSE
+        on = c("table", "field"),
+        how = "left",
+        verbose = 0L
     )
 
     coverage$in_database <- schema__field_key(coverage) %in%
         schema__field_key(db_fields)
     coverage$in_catalog <- schema__field_key(coverage) %in%
         schema__field_key(catalog_fields)
-    coverage$ordinal <- ifelse(
-        !is.na(coverage$ordinal),
-        coverage$ordinal,
-        coverage$db_ordinal
+    coverage$ordinal <- data.table::fcoalesce(
+        as.integer(coverage$ordinal),
+        as.integer(coverage$db_ordinal)
     )
-    coverage$ordinal <- as.integer(coverage$ordinal)
 
-    coverage <- coverage[order(
-        coverage$table,
-        is.na(coverage$ordinal),
-        coverage$ordinal,
-        coverage$field
-    ), c(
-        "table", "field", "ordinal", "in_database", "in_catalog",
-        "role", "semantics", "notes"
-    )]
+    coverage <- coverage[
+        order(
+            coverage$table,
+            is.na(coverage$ordinal),
+            coverage$ordinal,
+            coverage$field
+        ),
+        c(
+            "table",
+            "field",
+            "ordinal",
+            "in_database",
+            "in_catalog",
+            "role",
+            "semantics",
+            "notes"
+        )
+    ]
     row.names(coverage) <- NULL
     coverage
 }
 
 schema__count_rows <- function(con, table) {
     table <- as.character(DBI::dbQuoteIdentifier(con, table))
-    as.integer(DBI::dbGetQuery(con, paste0(
-        "SELECT COUNT(*) AS N FROM ", table
-    ))$N[[1L]])
+    as.integer(DBI::dbGetQuery(
+        con,
+        paste0(
+            "SELECT COUNT(*) AS N FROM ",
+            table
+        )
+    )$N[[1L]])
 }
 
 schema__database_fields <- function(con) {
@@ -217,23 +246,17 @@ schema__database_fields <- function(con) {
     fields <- lapply(db_tables, function(table) {
         names <- DBI::dbListFields(con, table)
         if (!length(names)) {
-            return(data.frame(
-                table = character(),
-                field = character(),
-                db_ordinal = integer(),
-                stringsAsFactors = FALSE
-            ))
+            return(NULL)
         }
 
-        data.frame(
+        list(
             table = rep(table, length(names)),
             field = names,
-            db_ordinal = seq_along(names),
-            stringsAsFactors = FALSE
+            db_ordinal = seq_along(names)
         )
     })
 
-    fields <- Filter(nrow, fields)
+    fields <- Filter(Negate(is.null), fields)
     if (!length(fields)) {
         return(data.frame(
             table = character(),
@@ -243,7 +266,9 @@ schema__database_fields <- function(con) {
         ))
     }
 
-    do.call(rbind, fields)
+    out <- data.table::rbindlist(fields)
+    data.table::setDF(out)
+    out
 }
 
 schema__field_key <- function(x) {

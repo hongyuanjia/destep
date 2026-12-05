@@ -65,7 +65,7 @@ hvac__room_terminal_source <- function(dest, room_ids) {
             group_roots,
             "ROOM_REHEATER_TYPE"
         )
-        if (any(!is.na(group_type))) {
+        if (!collapse::allNA(group_type)) {
             abort(
                 "ROOM_GROUP contains ROOM_REHEATER_TYPE; its ownership/inheritance is not yet verified.",
                 class = "destep_unresolved_hvac_terminal"

@@ -64,11 +64,12 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
             upper = 99.9,
             .var.name = paste("water temperature", ids)
         )
+        bounds <- collapse::frange(values, na.rm = FALSE)
         list(
             schedule_id = ids,
             schedule_name = schedule$NAME[[1L]],
-            minimum_c = min(values),
-            maximum_c = max(values)
+            minimum_c = bounds[[1L]],
+            maximum_c = bounds[[2L]]
         )
     })
     data.table::data.table(
@@ -120,7 +121,7 @@ hvac__single_supply_bounds <- function(dest, system_id) {
                 finite = TRUE,
                 any.missing = FALSE
             )
-            if (any(hours != hours[[1L]])) {
+            if (!collapse::allv(hours, hours[[1L]])) {
                 abort(
                     "Varying single-zone supply-air bounds are not yet mapped.",
                     class = "destep_unsupported_hvac_supply_temperature_schedule"
@@ -352,10 +353,10 @@ hvac__replace_boundary_plants <- function(model, water) {
     for (index in seq_len(nrow(water))) {
         cold <- water$role[[index]] == "cooling"
         class <- if (cold) "DistrictCooling" else "DistrictHeating"
-        objects <- data.table::as.data.table(model$to_table(
+        objects <- model$to_table(
             class = class,
             wide = TRUE
-        ))
+        )
         checkmate::assert_data_table(objects, nrows = 1L)
         name <- objects$Name[[1L]]
         inlet <- objects$`Chilled Water Inlet Node Name`[[1L]]

@@ -30,7 +30,7 @@ furniture__convert <- function(dest, ep) {
     ) {
         return(NULL)
     }
-    room <- data.table::as.data.table(DBI::dbGetQuery(
+    room <- data.table::setDT(DBI::dbGetQuery(
         dest,
         "
         SELECT R.ID, R.NAME AS ROOM_NAME, R.AREA,
@@ -42,12 +42,22 @@ furniture__convert <- function(dest, ep) {
     if (!nrow(room)) {
         return(NULL)
     }
-    room[, ONE_FACE_AREA := furniture__slab_area(AREA, COEFFICIENT)]
-    room <- room[ONE_FACE_AREA > 0]
+    data.table::set(
+        room,
+        NULL,
+        "ONE_FACE_AREA",
+        furniture__slab_area(room$AREA, room$COEFFICIENT)
+    )
+    room <- room[room$ONE_FACE_AREA > 0]
     if (!nrow(room)) {
         return(NULL)
     }
-    room[, NAME := paste(ROOM_NAME, "DeST Furniture")]
+    data.table::set(
+        room,
+        NULL,
+        "NAME",
+        paste(room$ROOM_NAME, "DeST Furniture")
+    )
     zone_field <- conv__idd_field_name(ep, "InternalMass", 3L)
     mass <- c(
         list(

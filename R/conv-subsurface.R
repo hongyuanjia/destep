@@ -212,7 +212,7 @@ subsurface__split_by_surface <- function(
         by = "OUTPUT_ID"
     ]
     if (is.null(surface)) {
-        subsurface[, PART := 1L]
+        data.table::set(subsurface, NULL, "PART", 1L)
     } else {
         coordinate_columns <- geom__coordinate_columns()
         # Pre-index host rows by surface ID once to avoid O(N_open * N_surf)
@@ -293,7 +293,7 @@ subsurface__split_by_surface <- function(
                                 value <- data.table::copy(
                                     clipped[c(1L, index, index + 1L)]
                                 )
-                                value[, POINT_NO := 0:2]
+                                data.table::set(value, NULL, "POINT_NO", 0:2)
                                 value
                             }
                         )
@@ -308,11 +308,24 @@ subsurface__split_by_surface <- function(
                         function(index) {
                             value <- clipped_part[[index]]
                             part_metadata <- data.table::copy(metadata)
-                            part_metadata[, `:=`(
-                                PART = part_id,
-                                SUBPART = index,
-                                SURFACE_NAME = host_part$NAME[[1L]]
-                            )]
+                            data.table::set(
+                                part_metadata,
+                                NULL,
+                                "PART",
+                                part_id
+                            )
+                            data.table::set(
+                                part_metadata,
+                                NULL,
+                                "SUBPART",
+                                index
+                            )
+                            data.table::set(
+                                part_metadata,
+                                NULL,
+                                "SURFACE_NAME",
+                                host_part$NAME[[1L]]
+                            )
                             cbind(part_metadata[rep(1L, nrow(value))], value)
                         }
                     ))
@@ -385,29 +398,66 @@ subsurface__split_by_surface <- function(
         subsurface,
         c("OUTPUT_ID", "PART", "SUBPART", "POINT_NO")
     )
-    subsurface[, PIECE := data.table::rleid(PART, SUBPART), by = "OUTPUT_ID"]
-    subsurface[, PART_COUNT := data.table::uniqueN(PIECE), by = "OUTPUT_ID"]
-    subsurface[,
-        NAME := data.table::fcase(
-            INTERZONE & PART_COUNT > 1L                                 ,
-            sprintf("%s [Side %d Part %d]", ORIGINAL_NAME, SIDE, PIECE) ,
-            INTERZONE                                                   ,
-            sprintf("%s [%d]", ORIGINAL_NAME, SIDE)                     ,
-            PART_COUNT > 1L                                             ,
-            sprintf("%s [Part %d]", ORIGINAL_NAME, PIECE)               ,
-            default = ORIGINAL_NAME
+    if (nrow(subsurface) > 0L) {
+        g_out <- collapse::GRP(subsurface$OUTPUT_ID, sort = FALSE)
+        # Rows are already ordered by (OUTPUT_ID, PART, SUBPART), so runs of
+        # (OUTPUT_ID, PART, SUBPART) are contiguous within each OUTPUT_ID.
+        piece_run <- data.table::rleid(
+            subsurface$OUTPUT_ID,
+            subsurface$PART,
+            subsurface$SUBPART
         )
-    ]
-    subsurface[,
-        BOUNDARY_OBJECT := data.table::fcase(
-            INTERZONE & PART_COUNT > 1L                                      ,
-            sprintf("%s [Side %d Part %d]", ORIGINAL_NAME, 3L - SIDE, PIECE) ,
-            INTERZONE                                                        ,
-            sprintf("%s [%d]", ORIGINAL_NAME, 3L - SIDE)                     ,
+        piece_first <- collapse::ffirst(
+            piece_run,
+            g_out,
+            na.rm = FALSE,
+            TRA = "fill"
+        )
+        piece <- piece_run - piece_first + 1L
+        part_count <- collapse::fndistinct(
+            piece,
+            g_out,
+            TRA = "fill",
+            na.rm = FALSE
+        )
+    } else {
+        piece <- integer()
+        part_count <- integer()
+    }
+    data.table::set(subsurface, NULL, "PIECE", piece)
+    data.table::set(subsurface, NULL, "PART_COUNT", part_count)
+    data.table::set(
+        subsurface,
+        NULL,
+        "NAME",
+        data.table::fcase(
+            subsurface$INTERZONE & subsurface$PART_COUNT > 1L                                            ,
+            sprintf("%s [Side %d Part %d]", subsurface$ORIGINAL_NAME, subsurface$SIDE, subsurface$PIECE) ,
+            subsurface$INTERZONE                                                                         ,
+            sprintf("%s [%d]", subsurface$ORIGINAL_NAME, subsurface$SIDE)                                ,
+            subsurface$PART_COUNT > 1L                                                                   ,
+            sprintf("%s [Part %d]", subsurface$ORIGINAL_NAME, subsurface$PIECE)                          ,
+            default = subsurface$ORIGINAL_NAME
+        )
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "BOUNDARY_OBJECT",
+        data.table::fcase(
+            subsurface$INTERZONE & subsurface$PART_COUNT > 1L                                                 ,
+            sprintf("%s [Side %d Part %d]", subsurface$ORIGINAL_NAME, 3L - subsurface$SIDE, subsurface$PIECE) ,
+            subsurface$INTERZONE                                                                              ,
+            sprintf("%s [%d]", subsurface$ORIGINAL_NAME, 3L - subsurface$SIDE)                                ,
             default = NA_character_
         )
-    ]
-    subsurface[, OUTPUT_PART_ID := sprintf("%s-%d", OUTPUT_ID, PIECE)]
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "OUTPUT_PART_ID",
+        sprintf("%s-%d", subsurface$OUTPUT_ID, subsurface$PIECE)
+    )
     data.table::setorderv(subsurface, c("OUTPUT_ID", "PIECE", "POINT_NO"))
     subsurface
 }
@@ -422,37 +472,67 @@ subsurface__expand_side <- function(subsurface, side) {
     # direct data.table column references make the direction of every copied
     # property visible at the call site.
     if (side == 1L) {
-        value <- data.table::copy(
-            subsurface[!SIDE1_SURFACE_TYPE %in% c(1L, 2L)]
+        value <- collapse::ss(
+            subsurface,
+            which(!subsurface$SIDE1_SURFACE_TYPE %in% c(1L, 2L))
         )
-        value[, `:=`(
-            ORIGINAL_NAME = NAME,
-            SIDE = 1L,
-            SURFACE_ID = SIDE1_SURFACE_ID,
-            SURFACE_NAME = SIDE1_SURFACE_NAME,
-            AZIMUTH = SIDE1_AZIMUTH,
-            TILT = SIDE1_TILT,
-            INSIDE_CONVECTION_COEFFICIENT = SIDE1_CONVECTION_COEFFICIENT,
-            OUTSIDE_CONVECTION_COEFFICIENT = SIDE2_CONVECTION_COEFFICIENT,
-            INTERZONE = !SIDE2_SURFACE_TYPE %in% c(1L, 2L),
-            BOUNDARY_OBJECT = NA_character_
-        )]
+        data.table::setalloccol(value)
+        data.table::set(value, NULL, "ORIGINAL_NAME", value$NAME)
+        data.table::set(value, NULL, "SIDE", 1L)
+        data.table::set(value, NULL, "SURFACE_ID", value$SIDE1_SURFACE_ID)
+        data.table::set(value, NULL, "SURFACE_NAME", value$SIDE1_SURFACE_NAME)
+        data.table::set(value, NULL, "AZIMUTH", value$SIDE1_AZIMUTH)
+        data.table::set(value, NULL, "TILT", value$SIDE1_TILT)
+        data.table::set(
+            value,
+            NULL,
+            "INSIDE_CONVECTION_COEFFICIENT",
+            value$SIDE1_CONVECTION_COEFFICIENT
+        )
+        data.table::set(
+            value,
+            NULL,
+            "OUTSIDE_CONVECTION_COEFFICIENT",
+            value$SIDE2_CONVECTION_COEFFICIENT
+        )
+        data.table::set(
+            value,
+            NULL,
+            "INTERZONE",
+            !value$SIDE2_SURFACE_TYPE %in% c(1L, 2L)
+        )
+        data.table::set(value, NULL, "BOUNDARY_OBJECT", NA_character_)
     } else {
-        value <- data.table::copy(
-            subsurface[!SIDE2_SURFACE_TYPE %in% c(1L, 2L)]
+        value <- collapse::ss(
+            subsurface,
+            which(!subsurface$SIDE2_SURFACE_TYPE %in% c(1L, 2L))
         )
-        value[, `:=`(
-            ORIGINAL_NAME = NAME,
-            SIDE = 2L,
-            SURFACE_ID = SIDE2_SURFACE_ID,
-            SURFACE_NAME = SIDE2_SURFACE_NAME,
-            AZIMUTH = SIDE2_AZIMUTH,
-            TILT = SIDE2_TILT,
-            INSIDE_CONVECTION_COEFFICIENT = SIDE2_CONVECTION_COEFFICIENT,
-            OUTSIDE_CONVECTION_COEFFICIENT = SIDE1_CONVECTION_COEFFICIENT,
-            INTERZONE = !SIDE1_SURFACE_TYPE %in% c(1L, 2L),
-            BOUNDARY_OBJECT = NA_character_
-        )]
+        data.table::setalloccol(value)
+        data.table::set(value, NULL, "ORIGINAL_NAME", value$NAME)
+        data.table::set(value, NULL, "SIDE", 2L)
+        data.table::set(value, NULL, "SURFACE_ID", value$SIDE2_SURFACE_ID)
+        data.table::set(value, NULL, "SURFACE_NAME", value$SIDE2_SURFACE_NAME)
+        data.table::set(value, NULL, "AZIMUTH", value$SIDE2_AZIMUTH)
+        data.table::set(value, NULL, "TILT", value$SIDE2_TILT)
+        data.table::set(
+            value,
+            NULL,
+            "INSIDE_CONVECTION_COEFFICIENT",
+            value$SIDE2_CONVECTION_COEFFICIENT
+        )
+        data.table::set(
+            value,
+            NULL,
+            "OUTSIDE_CONVECTION_COEFFICIENT",
+            value$SIDE1_CONVECTION_COEFFICIENT
+        )
+        data.table::set(
+            value,
+            NULL,
+            "INTERZONE",
+            !value$SIDE1_SURFACE_TYPE %in% c(1L, 2L)
+        )
+        data.table::set(value, NULL, "BOUNDARY_OBJECT", NA_character_)
     }
     if (nrow(value) == 0L) {
         return(value)
@@ -532,12 +612,16 @@ window__source_table <- function(dest) {
     # a verified replacement for missing or invalid WINDOW_TYPE_DATA inputs.
     window_type <- const__window_type_performance(dest)
     if (nrow(window_type) > 0L) {
-        construction <- stats::setNames(
-            window_type$TYPE_CONSTRUCTION_NAME,
-            window_type$WINDOW_ID
-        )
-        matched <- window$ID %in% window_type$WINDOW_ID
-        window[matched, CONSTRUCTION := construction[as.character(ID)]]
+        idx <- collapse::fmatch(window$ID, window_type$WINDOW_ID)
+        matched <- collapse::whichNA(idx, invert = TRUE)
+        if (length(matched) > 0L) {
+            data.table::set(
+                window,
+                matched,
+                "CONSTRUCTION",
+                window_type$TYPE_CONSTRUCTION_NAME[idx[matched]]
+            )
+        }
     }
 
     window
@@ -618,43 +702,74 @@ door__source_table <- function(dest) {
     door
 }
 
-# Convert one row group for each final subsurface part into the ordered fields
-# expected by FenestrationSurface:Detailed.
-subsurface__object_values <- function(subsurface, surface_type) {
+# Build the long field table expected by conv__load() for all final
+# FenestrationSurface:Detailed parts in one vectorized pass.
+subsurface__object_records <- function(subsurface, surface_type) {
     checkmate::assert_choice(surface_type, c("Window", "Door"))
-    subsurface[,
-        by = "OUTPUT_PART_ID",
-        list(
-            value = list(c(
-                list(
-                    # 01: Name
-                    name = NAME[[1L]],
-                    # 02: Surface Type
-                    surface_type = surface_type,
-                    # 03: Construction Name
-                    construction_name = CONSTRUCTION[[1L]],
-                    # 04: Building Surface Name
-                    building_surface_name = SURFACE_NAME[[1L]],
-                    # 05: Outside Boundary Condition Object
-                    outside_boundary_condition_object = if (
-                        !is.na(BOUNDARY_OBJECT[[1L]])
-                    ) {
-                        BOUNDARY_OBJECT[[1L]]
-                    },
-                    # 06: View Factor to Ground
-                    view_factor_to_ground = NULL,
-                    # 07: Frame and Divider Name
-                    frame_and_divider_name = NULL,
-                    # 08: Multiplier
-                    multiplier = NULL,
-                    # 09: Number of Vertices
-                    number_of_vertices = max(POINT_NO) + 1L
-                ),
-                # Vertices
-                geom__eplus_vertex_values(.SD)
-            ))
+    if (nrow(subsurface) == 0L) {
+        return(data.table::data.table())
+    }
+
+    g <- collapse::GRP(subsurface$OUTPUT_PART_ID, sort = FALSE)
+    n_obj <- g$N.groups
+    starts <- g$group.starts
+    counts <- g$group.sizes
+    n_verts <- collapse::fmax(
+        subsurface$POINT_NO,
+        g,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    ) +
+        1L
+
+    ids <- seq_len(n_obj)
+    boundary_obj <- subsurface$BOUNDARY_OBJECT[starts]
+    has_boundary_obj <- collapse::whichNA(boundary_obj, invert = TRUE)
+
+    # Sort vertices by POINT_NO within each piece, preserving OUTPUT_PART_ID order.
+    ord <- collapse::radixorderv(list(g$group.id, subsurface$POINT_NO))
+    vertex_id <- g$group.id[ord]
+    vertex_offset <- 3L * (sequence(counts) - 1L)
+
+    parts <- list(
+        data.table::data.table(
+            id = rep.int(ids, 5L),
+            class = "FenestrationSurface:Detailed",
+            index = rep(c(1L, 2L, 3L, 4L, 9L), each = n_obj),
+            value = c(
+                as.character(subsurface$NAME[starts]),
+                rep.int(surface_type, n_obj),
+                as.character(subsurface$CONSTRUCTION[starts]),
+                as.character(subsurface$SURFACE_NAME[starts]),
+                as.character(n_verts)
+            )
+        ),
+        if (length(has_boundary_obj) > 0L) {
+            data.table::data.table(
+                id = ids[has_boundary_obj],
+                class = "FenestrationSurface:Detailed",
+                index = rep.int(5L, length(has_boundary_obj)),
+                value = as.character(boundary_obj[has_boundary_obj])
+            )
+        },
+        data.table::data.table(
+            id = rep.int(vertex_id, 3L),
+            class = "FenestrationSurface:Detailed",
+            index = c(
+                10L + vertex_offset,
+                11L + vertex_offset,
+                12L + vertex_offset
+            ),
+            value = c(
+                as.character(as.double(subsurface$POINT_X[ord])),
+                as.character(as.double(subsurface$POINT_Y[ord])),
+                as.character(as.double(subsurface$POINT_Z[ord]))
+            )
         )
-    ]$value
+    )
+    records <- data.table::rbindlist(Filter(Negate(is.null), parts))
+    data.table::setorderv(records, c("id", "index"))
+    records
 }
 
 # Assign deterministic construction variants for opaque subsurface faces.
@@ -671,39 +786,52 @@ subsurface_property__assign_constructions <- function(subsurface) {
 
     dt_force_numeric(subsurface, property_fields)
     side1 <- subsurface$SIDE == 1L
-    subsurface[, `:=`(
-        INSIDE_SOLAR_ABSORPTANCE = data.table::fifelse(
+    data.table::set(
+        subsurface,
+        NULL,
+        "INSIDE_SOLAR_ABSORPTANCE",
+        data.table::fifelse(
             side1,
-            SIDE1_SOLAR_ABSORPTANCE,
-            SIDE2_SOLAR_ABSORPTANCE
-        ),
-        INSIDE_THERMAL_ABSORPTANCE = data.table::fifelse(
-            side1,
-            SIDE1_THERMAL_ABSORPTANCE,
-            SIDE2_THERMAL_ABSORPTANCE
-        ),
-        OUTSIDE_SOLAR_ABSORPTANCE = data.table::fifelse(
-            side1,
-            SIDE2_SOLAR_ABSORPTANCE,
-            SIDE1_SOLAR_ABSORPTANCE
-        ),
-        OUTSIDE_THERMAL_ABSORPTANCE = data.table::fifelse(
-            side1,
-            SIDE2_THERMAL_ABSORPTANCE,
-            SIDE1_THERMAL_ABSORPTANCE
+            subsurface$SIDE1_SOLAR_ABSORPTANCE,
+            subsurface$SIDE2_SOLAR_ABSORPTANCE
         )
-    )]
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "INSIDE_THERMAL_ABSORPTANCE",
+        data.table::fifelse(
+            side1,
+            subsurface$SIDE1_THERMAL_ABSORPTANCE,
+            subsurface$SIDE2_THERMAL_ABSORPTANCE
+        )
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "OUTSIDE_SOLAR_ABSORPTANCE",
+        data.table::fifelse(
+            side1,
+            subsurface$SIDE2_SOLAR_ABSORPTANCE,
+            subsurface$SIDE1_SOLAR_ABSORPTANCE
+        )
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "OUTSIDE_THERMAL_ABSORPTANCE",
+        data.table::fifelse(
+            side1,
+            subsurface$SIDE2_THERMAL_ABSORPTANCE,
+            subsurface$SIDE1_THERMAL_ABSORPTANCE
+        )
+    )
 
-    values <- unlist(
-        subsurface[,
-            .(
-                INSIDE_SOLAR_ABSORPTANCE,
-                INSIDE_THERMAL_ABSORPTANCE,
-                OUTSIDE_SOLAR_ABSORPTANCE,
-                OUTSIDE_THERMAL_ABSORPTANCE
-            )
-        ],
-        use.names = FALSE
+    values <- c(
+        subsurface$INSIDE_SOLAR_ABSORPTANCE,
+        subsurface$INSIDE_THERMAL_ABSORPTANCE,
+        subsurface$OUTSIDE_SOLAR_ABSORPTANCE,
+        subsurface$OUTSIDE_THERMAL_ABSORPTANCE
     )
     if (any(!is.finite(values) | values < 0.0 | values > 1.0)) {
         stop(
@@ -725,30 +853,45 @@ subsurface_property__assign_constructions <- function(subsurface) {
         )
     }
 
-    subsurface[, BASE_CONSTRUCTION := CONSTRUCTION]
-    subsurface[,
-        CONSTRUCTION := sprintf(
+    data.table::set(
+        subsurface,
+        NULL,
+        "BASE_CONSTRUCTION",
+        subsurface$CONSTRUCTION
+    )
+    data.table::set(
+        subsurface,
+        NULL,
+        "CONSTRUCTION",
+        sprintf(
             "%s [DeST i-a%.15g-e%.15g o-a%.15g-e%.15g]",
-            BASE_CONSTRUCTION,
-            INSIDE_SOLAR_ABSORPTANCE,
-            INSIDE_THERMAL_ABSORPTANCE,
-            OUTSIDE_SOLAR_ABSORPTANCE,
-            OUTSIDE_THERMAL_ABSORPTANCE
+            subsurface$BASE_CONSTRUCTION,
+            subsurface$INSIDE_SOLAR_ABSORPTANCE,
+            subsurface$INSIDE_THERMAL_ABSORPTANCE,
+            subsurface$OUTSIDE_SOLAR_ABSORPTANCE,
+            subsurface$OUTSIDE_THERMAL_ABSORPTANCE
         )
-    ]
-    subsurface[
-        INSIDE_SOLAR_ABSORPTANCE == 0.7 &
-            INSIDE_THERMAL_ABSORPTANCE == 0.9 &
-            OUTSIDE_SOLAR_ABSORPTANCE == 0.7 &
-            OUTSIDE_THERMAL_ABSORPTANCE == 0.9,
-        CONSTRUCTION := BASE_CONSTRUCTION
-    ]
+    )
+    default_rows <- which(
+        subsurface$INSIDE_SOLAR_ABSORPTANCE == 0.7 &
+            subsurface$INSIDE_THERMAL_ABSORPTANCE == 0.9 &
+            subsurface$OUTSIDE_SOLAR_ABSORPTANCE == 0.7 &
+            subsurface$OUTSIDE_THERMAL_ABSORPTANCE == 0.9
+    )
+    if (length(default_rows) > 0L) {
+        data.table::set(
+            subsurface,
+            default_rows,
+            "CONSTRUCTION",
+            subsurface$BASE_CONSTRUCTION[default_rows]
+        )
+    }
     subsurface
 }
 
-# Convert the fixed film coefficients on both DeST opening faces to one
-# SurfaceProperty object for every final EnergyPlus subsurface piece.
-subsurface_property__convection_values <- function(subsurface) {
+# Validate fixed film coefficients on every final EnergyPlus subsurface piece
+# before assembling SurfaceProperty:ConvectionCoefficients records.
+subsurface_property__convection_table <- function(subsurface) {
     fields <- c(
         "OUTPUT_PART_ID",
         "NAME",
@@ -758,12 +901,21 @@ subsurface_property__convection_values <- function(subsurface) {
     )
     checkmate::assert_subset(fields, names(subsurface))
     object <- unique(subsurface[, fields, with = FALSE])
-    checkmate::assert_integerish(
-        object[, .N, by = "OUTPUT_PART_ID"]$N,
-        lower = 1L,
-        upper = 1L,
-        .var.name = "one coefficient record per exported DeST subsurface"
-    )
+    if (collapse::any_duplicated(object$OUTPUT_PART_ID)) {
+        duplicate <- collapse::funique(
+            object$OUTPUT_PART_ID[collapse::fduplicated(
+                object$OUTPUT_PART_ID,
+                all = TRUE
+            )]
+        )
+        stop(
+            sprintf(
+                "Exported DeST subsurface(s) have inconsistent convection coefficients: %s.",
+                paste(utils::head(duplicate, 10L), collapse = ", ")
+            ),
+            call. = FALSE
+        )
+    }
     dt_force_numeric(
         object,
         c(
@@ -779,35 +931,81 @@ subsurface_property__convection_values <- function(subsurface) {
         .var.name = "DeST subsurface inside convection coefficients"
     )
     checkmate::assert_numeric(
-        object[INTERZONE == FALSE, OUTSIDE_CONVECTION_COEFFICIENT],
+        object$OUTSIDE_CONVECTION_COEFFICIENT[collapse::whichv(
+            object$INTERZONE,
+            FALSE
+        )],
         lower = 0.1,
         finite = TRUE,
         any.missing = FALSE,
         .var.name = "DeST subsurface outside convection coefficients"
     )
+    object
+}
+
+# Convert the fixed film coefficients on both DeST opening faces to one
+# SurfaceProperty value list for every final EnergyPlus subsurface piece.
+subsurface_property__convection_values <- function(subsurface) {
+    object <- subsurface_property__convection_table(subsurface)
+    surf_names <- object$NAME
+    inside <- object$INSIDE_CONVECTION_COEFFICIENT
+    outside <- object$OUTSIDE_CONVECTION_COEFFICIENT
+    interzone <- object$INTERZONE
 
     lapply(seq_len(nrow(object)), function(index) {
-        row <- object[index]
         value <- list(
-            surface_name = row$NAME,
+            surface_name = surf_names[[index]],
             convection_coefficient_1_location = "Inside",
             convection_coefficient_1_type = "Value",
-            convection_coefficient_1 = row$INSIDE_CONVECTION_COEFFICIENT
+            convection_coefficient_1 = inside[[index]]
         )
         # Each interzone copy already represents its own room-facing film. An
         # exterior coefficient is required only for an outdoor-facing opening.
-        if (!row$INTERZONE) {
+        if (!interzone[[index]]) {
             value <- c(
                 value,
                 list(
                     convection_coefficient_2_location = "Outside",
                     convection_coefficient_2_type = "Value",
-                    convection_coefficient_2 = row$OUTSIDE_CONVECTION_COEFFICIENT
+                    convection_coefficient_2 = outside[[index]]
                 )
             )
         }
         value
     })
+}
+
+# Build the long field table expected by conv__load() for all subsurface
+# SurfaceProperty:ConvectionCoefficients objects in one vectorized pass.
+subsurface_property__convection_records <- function(subsurface) {
+    object <- subsurface_property__convection_table(subsurface)
+    n_obj <- nrow(object)
+    if (n_obj == 0L) {
+        return(data.table::data.table())
+    }
+    ids <- seq_len(n_obj)
+    out_idx <- collapse::whichv(object$INTERZONE, FALSE)
+    n_out <- length(out_idx)
+
+    records <- data.table::data.table(
+        id = c(rep.int(ids, 4L), rep.int(out_idx, 3L)),
+        class = "SurfaceProperty:ConvectionCoefficients",
+        index = c(
+            rep(c(1L, 2L, 3L, 4L), each = n_obj),
+            rep(c(7L, 8L, 9L), each = n_out)
+        ),
+        value = c(
+            as.character(object$NAME),
+            rep.int("Inside", n_obj),
+            rep.int("Value", n_obj),
+            as.character(object$INSIDE_CONVECTION_COEFFICIENT),
+            rep.int("Outside", n_out),
+            rep.int("Value", n_out),
+            as.character(object$OUTSIDE_CONVECTION_COEFFICIENT[out_idx])
+        )
+    )
+    data.table::setorderv(records, c("id", "index"))
+    records
 }
 
 # Convert one DeST opening table into room-facing EnergyPlus subsurfaces.
@@ -829,13 +1027,23 @@ subsurface__convert <- function(
     side1 <- subsurface__expand_side(source, 1L)
     side2 <- subsurface__expand_side(source, 2L)
     subsurface <- data.table::rbindlist(list(side1, side2), fill = TRUE)
-    subsurface[, OUTPUT_ID := sprintf("%s-%d", ID, SIDE)]
+    data.table::set(
+        subsurface,
+        NULL,
+        "OUTPUT_ID",
+        sprintf("%s-%d", subsurface$ID, subsurface$SIDE)
+    )
     # DeST layers follow the same SIDE1-to-SIDE2 direction as their enclosure.
     # SIDE1 therefore references the explicit reversed construction stack.
-    subsurface[
-        SIDE == 1L,
-        CONSTRUCTION := sprintf("%s [Reverse]", CONSTRUCTION)
-    ]
+    side1_rows <- collapse::whichv(subsurface$SIDE, 1L)
+    if (length(side1_rows) > 0L) {
+        data.table::set(
+            subsurface,
+            side1_rows,
+            "CONSTRUCTION",
+            sprintf("%s [Reverse]", subsurface$CONSTRUCTION[side1_rows])
+        )
+    }
     subsurface <- subsurface_property__assign_constructions(subsurface)
     data.table::setorderv(subsurface, c("OUTPUT_ID", "POINT_NO"))
 
@@ -868,22 +1076,19 @@ subsurface__convert <- function(
         tolower(surface_type)
     )
 
-    value <- subsurface__object_values(subsurface, surface_type)
-    opening <- conv__add_objects(
-        dest,
-        ep,
-        "FenestrationSurface:Detailed",
-        value
-    )
+    opening_records <- subsurface__object_records(subsurface, surface_type)
+    opening <- if (nrow(opening_records) > 0L) {
+        conv__load(dest, ep, opening_records)
+    }
     # Use the same explicit film policy for windows and opaque doors as for
     # their hosts; do not remove unrelated furniture exchange definitions.
     convection <- if (surface_convection == "dest") {
-        conv__add_objects(
-            dest,
-            ep,
-            "SurfaceProperty:ConvectionCoefficients",
-            subsurface_property__convection_values(subsurface)
+        convection_records <- subsurface_property__convection_records(
+            subsurface
         )
+        if (nrow(convection_records) > 0L) {
+            conv__load(dest, ep, convection_records)
+        }
     }
     out <- conv__combine_outputs(
         list(opening = opening, convection = convection),
