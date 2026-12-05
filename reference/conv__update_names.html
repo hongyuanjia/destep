@@ -19,6 +19,7 @@
 <li class="nav-item"><a class="nav-link" href="../news/index.html">Changelog</a></li>
       </ul><ul class="navbar-nav"><li class="nav-item"><form class="form-inline" role="search">
  <input class="form-control" type="search" name="search-input" id="search-input" autocomplete="off" aria-label="Search site" placeholder="Search for" data-search-index="../search.json"></form></li>
+<li class="nav-item"><a class="external-link nav-link" href="https://github.com/hongyuanjia/destep/" aria-label="GitHub"><span class="fa fab fa-github fa-lg"></span></a></li>
       </ul></div>
 
 
@@ -27,7 +28,7 @@
 <div class="row">
   <main id="main" class="col-md-9"><div class="page-header">
       <img src="../logo.svg" class="logo" alt=""><h1>Update NAME column in DeST tables</h1>
-
+      <small class="dont-index">Source: <a href="https://github.com/hongyuanjia/destep/blob/main/R/conv-names.R" class="external-link"><code>R/conv-names.R</code></a></small>
       <div class="d-none name"><code>conv__update_names.Rd</code></div>
     </div>
 
@@ -62,9 +63,11 @@ is the default, all tables will be updated.</p></dd>
     <p>In EnergyPlus, object names have to be unique in the scope of their belonging
 class. However, in DeST, 'NAME' column is likely empty or '.' for most table.
 This function can be called before actual conversion starts to update the
-values in 'NAME' column and make sure the follow EnergyPlus requirements.</p>
-<p>The updating process consists of two steps:</p><ol><li><p>Fill empty name column with a prefix if the name is empty or '.'. The
+values in 'NAME' column and make sure they follow EnergyPlus requirements.</p>
+<p>The updating process consists of three steps:</p><ol><li><p>Fill empty name column with a prefix if the name is empty or '.'. The
 prefix is based on the table name.</p></li>
+<li><p>Add contextual parent prefixes for dependent tables (such as storey
+prefixes on rooms and room prefixes on surfaces).</p></li>
 <li><p>Add suffix to the names if there are duplicated names.</p></li>
 </ol></div>
 

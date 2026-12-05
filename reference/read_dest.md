@@ -96,7 +96,7 @@ consider installing one of the following:
   `Easysoft ODBC-Access` (Linux/UNIX, read-write),
   `Devart ODBC Driver for Microsoft Access` (Windows/macOS/Linux,
   read-write), or `CData ODBC Driver for Microsoft Access`
-  (Windows/macOS/Linux, read-write)'
+  (Windows/macOS/Linux, read-write)
 
 ## Note
 

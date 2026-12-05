@@ -28,12 +28,15 @@ conv__update_names(dest, tables = NULL)
 In EnergyPlus, object names have to be unique in the scope of their
 belonging class. However, in DeST, 'NAME' column is likely empty or '.'
 for most table. This function can be called before actual conversion
-starts to update the values in 'NAME' column and make sure the follow
+starts to update the values in 'NAME' column and make sure they follow
 EnergyPlus requirements.
 
-The updating process consists of two steps:
+The updating process consists of three steps:
 
 1.  Fill empty name column with a prefix if the name is empty or '.'.
     The prefix is based on the table name.
 
-2.  Add suffix to the names if there are duplicated names.
+2.  Add contextual parent prefixes for dependent tables (such as storey
+    prefixes on rooms and room prefixes on surfaces).
+
+3.  Add suffix to the names if there are duplicated names.

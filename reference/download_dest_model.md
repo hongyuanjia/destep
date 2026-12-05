@@ -24,7 +24,7 @@ download_dest_model(building_type, location, year, dir = ".")
 
 - dir:
 
-  \[string\] Directory to save the file. Default is the current workding
+  \[string\] Directory to save the file. Default is the current working
   directory.
 
 ## Value
@@ -33,7 +33,7 @@ download_dest_model(building_type, location, year, dir = ".")
 
 ## Details
 
-The downloaded `7z` file will be unachieved using the `{archive}`
+The downloaded `7z` file will be unarchived using the `{archive}`
 package.
 
 ## Note
@@ -45,6 +45,6 @@ Information about all available models can be retrieved by sending a
 
 ``` r
 if (FALSE) { # \dontrun{
-download_typical_dest("Commerical office A", "Chongqin", 2015)
+download_dest_model("Commercial office A", "Chongqin", 2015)
 } # }
 ```

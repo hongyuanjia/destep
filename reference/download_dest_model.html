@@ -19,6 +19,7 @@
 <li class="nav-item"><a class="nav-link" href="../news/index.html">Changelog</a></li>
       </ul><ul class="navbar-nav"><li class="nav-item"><form class="form-inline" role="search">
  <input class="form-control" type="search" name="search-input" id="search-input" autocomplete="off" aria-label="Search site" placeholder="Search for" data-search-index="../search.json"></form></li>
+<li class="nav-item"><a class="external-link nav-link" href="https://github.com/hongyuanjia/destep/" aria-label="GitHub"><span class="fa fab fa-github fa-lg"></span></a></li>
       </ul></div>
 
 
@@ -27,7 +28,7 @@
 <div class="row">
   <main id="main" class="col-md-9"><div class="page-header">
       <img src="../logo.svg" class="logo" alt=""><h1>Download a typical building model from the DeST website</h1>
-
+      <small class="dont-index">Source: <a href="https://github.com/hongyuanjia/destep/blob/main/R/download.R" class="external-link"><code>R/download.R</code></a></small>
       <div class="d-none name"><code>download_dest_model.Rd</code></div>
     </div>
 
@@ -58,7 +59,7 @@
 
 <dt id="arg-dir">dir<a class="anchor" aria-label="anchor" href="#arg-dir"></a></dt>
 <dd><p>[string] Directory to save the file. Default is the current
-workding directory.</p></dd>
+working directory.</p></dd>
 
 </dl></div>
     <div class="section level2">
@@ -67,7 +68,7 @@ workding directory.</p></dd>
     </div>
     <div class="section level2">
     <h2 id="details">Details<a class="anchor" aria-label="anchor" href="#details"></a></h2>
-    <p>The downloaded <code>7z</code> file will be unachieved using the <code>{archive}</code> package.</p>
+    <p>The downloaded <code>7z</code> file will be unarchived using the <code>{archive}</code> package.</p>
     </div>
     <div class="section level2">
     <h2 id="note">Note<a class="anchor" aria-label="anchor" href="#note"></a></h2>
@@ -78,7 +79,7 @@ workding directory.</p></dd>
     <div class="section level2">
     <h2 id="ref-examples">Examples<a class="anchor" aria-label="anchor" href="#ref-examples"></a></h2>
     <div class="sourceCode"><pre class="sourceCode r"><code><span class="r-in"><span><span class="kw">if</span> <span class="op">(</span><span class="cn">FALSE</span><span class="op">)</span> <span class="op">{</span> <span class="co"># \dontrun{</span></span></span>
-<span class="r-in"><span><span class="fu">download_typical_dest</span><span class="op">(</span><span class="st">"Commerical office A"</span>, <span class="st">"Chongqin"</span>, <span class="fl">2015</span><span class="op">)</span></span></span>
+<span class="r-in"><span><span class="fu">download_dest_model</span><span class="op">(</span><span class="st">"Commercial office A"</span>, <span class="st">"Chongqin"</span>, <span class="fl">2015</span><span class="op">)</span></span></span>
 <span class="r-in"><span><span class="op">}</span> <span class="co"># }</span></span></span>
 <span class="r-in"><span></span></span>
 </code></pre></div>
