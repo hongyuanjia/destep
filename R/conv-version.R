@@ -2,14 +2,19 @@
 # features may raise it; transition cannot downgrade an unsupported feature.
 conv__generation_version <- function(dest, target, options = destep_opts()) {
     target <- numeric_version(as.character(target))
-    if (target < "9.0.1") {
+    legacy_base <- numeric_version(EP_VERSIONS$legacy_base)
+    min_transition <- numeric_version(EP_VERSIONS$min_transition_check)
+    window_angle_min <- numeric_version(EP_VERSIONS$window_angle_min)
+    state_control_min <- numeric_version(EP_VERSIONS$state_control_min)
+
+    if (target < legacy_base) {
         abort(
             "destep uses EnergyPlus 9.0.1 as its minimum maintained generation baseline.",
             class = "destep_unsupported_target_version"
         )
     }
     moisture <- people__has_moisture(dest) || equipment__has_moisture(dest)
-    if (moisture && target < "9.1") {
+    if (moisture && target < min_transition) {
         abort(
             paste(
                 "Nonzero people or equipment moisture requires EnergyPlus 9.1.0",
@@ -20,9 +25,9 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
         )
     }
     baseline <- if (moisture) {
-        numeric_version("9.1.0")
+        min_transition
     } else {
-        numeric_version("9.0.1")
+        legacy_base
     }
     angle <- window__angle_generation_version(dest, target)
     if (!is.null(angle) && angle > baseline) {
@@ -32,20 +37,20 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
     # common baseline. Never silently drop a selected feature on an old target.
     state <- options$occupant_sensible == "temperature_feedback"
     if (state) {
-        if (target < "9.2") {
+        if (target < window_angle_min) {
             abort(
                 "Selected density/state controls require EnergyPlus 9.2 or newer."
             )
         }
-        baseline <- max(baseline, numeric_version("9.2.0"))
+        baseline <- max(baseline, window_angle_min)
     }
     if (options$ventilation_density == "standard") {
-        if (target < "26.1") {
+        if (target < state_control_min) {
             abort(
                 "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
             )
         }
-        baseline <- max(baseline, numeric_version("26.1.0"))
+        baseline <- max(baseline, state_control_min)
     }
     baseline
 }
@@ -71,11 +76,8 @@ conv__transition <- function(model, target, verbose = FALSE) {
         transitioned$version() == target,
         .var.name = "eplusr transition reached the requested version"
     )
-    # The updater introduces optional fraction fields when leaving 9.0.1.
-    # Materialize their documented default before strict dependency validation.
-    if (model$version() < "9.1.0") {
-        conv__complete_transition_fractions(transitioned)
-    }
+    # Materialize documented constant-one defaults for blank optional
+    # sequential-fraction fields before strict dependency validation.
     transitioned <- conv__complete_equipment_lists(transitioned)
     checkmate::assert_true(
         transitioned$is_valid(),
@@ -97,70 +99,52 @@ conv__detach_temporary_path <- function(model) {
     model
 }
 
-# EnergyPlus defines blank sequential load fractions as constant one. Explicit
-# schedules preserve that meaning while satisfying eplusr 0.17.0's stricter
-# extensible-group validation after the 9.0.1 updater adds these optional fields.
-# Existing fractions, equipment order and source models must remain unchanged.
-conv__complete_transition_fractions <- function(model) {
+# EnergyPlus defines blank optional sequential-fraction fields in
+# ZoneHVAC:EquipmentList as constant 1.0, while stricter eplusr validation
+# rejects empty extensible fields after version transitions. Make only that
+# documented default explicit; never replace a saved schedule or repair
+# objects with incomplete required inputs.
+conv__complete_equipment_lists <- function(model) {
     if (!"ZoneHVAC:EquipmentList" %in% model$class_name()) {
-        return(invisible(model))
-    }
-    fields <- model$to_table(class = "ZoneHVAC:EquipmentList")
-    rows <- which(
-        grepl(
-            "^Zone Equipment [0-9]+ Sequential (Cooling|Heating) Fraction Schedule Name$",
-            fields$field
-        ) &
-            is.na(fields$value)
-    )
-    if (length(rows) == 0L) {
-        return(invisible(model))
+        return(model)
     }
 
-    # Reserve a name across all existing objects, including source schedules.
+    pattern <- "^Zone Equipment [0-9]+ Sequential (Cooling|Heating) Fraction Schedule Name$"
+    invalid <- model$validate()$incomplete_extensible
+    invalid <- invalid[invalid$class_name == "ZoneHVAC:EquipmentList"]
+    if (nrow(invalid)) {
+        missing_invalid <- invalid[
+            is.na(invalid$value_chr) | invalid$value_chr == ""
+        ]
+        optional <- grepl(pattern, missing_invalid$field_name)
+        if (!nrow(missing_invalid) || !all(optional)) {
+            return(model)
+        }
+    }
+
+    fields <- model$to_table(class = "ZoneHVAC:EquipmentList")
+    rows <- which(
+        grepl(pattern, fields$field) &
+            (is.na(fields$value) | !nzchar(fields$value))
+    )
+    if (length(rows) == 0L) {
+        return(model)
+    }
+
+    # Reserve a name across all existing objects case-insensitively so source
+    # schedules or other objects using the same stem are never collided with.
     existing <- tolower(model$object_name(simplify = TRUE))
-    base <- "DeST Transition Sequential Fraction"
-    candidates <- paste(base, seq_len(length(existing) + 1L))
-    name <- candidates[!tolower(candidates) %in% existing][[1L]]
+    base <- "destep Sequential Fraction One"
+    name <- base
+    suffix <- 0L
+    while (tolower(name) %in% existing) {
+        suffix <- suffix + 1L
+        name <- paste(base, suffix)
+    }
+
     model$add(`Schedule:Constant` = list(name = name, hourly_value = 1))
     data.table::set(fields, i = rows, j = "value", value = name)
     model$update(fields[fields$id %in% fields$id[rows]])
-    invisible(model)
-}
-
-# Some updater/parser combinations leave optional sequential-fraction fields
-# blank in an otherwise valid equipment group. EP defines a blank as constant
-# 1.0, while eplusr rejects empty extensible fields. Make only that documented
-# default explicit; never replace a saved schedule or incomplete required input.
-conv__complete_equipment_lists <- function(model) {
-    invalid <- model$validate()$incomplete_extensible
-    invalid <- invalid[invalid$class_name == "ZoneHVAC:EquipmentList"]
-    if (!nrow(invalid)) {
-        return(model)
-    }
-    missing <- invalid[is.na(invalid$value_chr) | invalid$value_chr == ""]
-    optional <- grepl(
-        "^Zone Equipment [0-9]+ Sequential (Cooling|Heating) Fraction Schedule Name$",
-        missing$field_name
-    )
-    if (!nrow(missing) || !all(optional)) {
-        return(model)
-    }
-    existing <- model$to_table()
-    name <- "destep Sequential Fraction One"
-    suffix <- 0L
-    # Source names may use the same stem; avoid overwriting an unrelated source.
-    while (name %in% existing$name) {
-        suffix <- suffix + 1L
-        name <- paste("destep Sequential Fraction One", suffix)
-    }
-    model$add("Schedule:Constant" := list(name = name, hourly_value = 1))
-    for (id in unique(missing$object_id)) {
-        fields <- missing$field_name[missing$object_id == id]
-        values <- stats::setNames(rep(list(name), length(fields)), fields)
-        arguments <- stats::setNames(list(values), paste0("..", id))
-        invisible(do.call(model$set, arguments))
-    }
     model$Version$comment(
         paste0(
             "destep transition: blank optional ZoneHVAC equipment sequential fractions made explicit as ",

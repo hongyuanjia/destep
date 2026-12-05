@@ -3,9 +3,16 @@
 # Equal seasonal values avoid inventing a season-selection algorithm.
 hvac__heat_recovery_source <- function(dest, handler) {
     code <- handler$HEAT_RECOVER[[1L]]
-    checkmate::assert_choice(as.character(code), as.character(0:2))
+    checkmate::assert_choice(
+        as.character(code),
+        as.character(c(
+            DEST_AHU_HEAT_RECOVER$none,
+            1L,
+            DEST_AHU_HEAT_RECOVER$sensible
+        ))
+    )
     result <- list(type = "None", status = "absent")
-    if (code == 0L) {
+    if (code == DEST_AHU_HEAT_RECOVER$none) {
         return(result)
     }
     coefficients <- unlist(
@@ -26,7 +33,7 @@ hvac__heat_recovery_source <- function(dest, handler) {
         upper = 1
     )
     if (
-        code != 2L ||
+        code != DEST_AHU_HEAT_RECOVER$sensible ||
             coefficients[[1L]] != 0 ||
             coefficients[[3L]] != 0 ||
             coefficients[[2L]] != coefficients[[4L]]
@@ -56,7 +63,7 @@ hvac__heat_recovery_source <- function(dest, handler) {
     # defaults. Duct-network ownership and pressure/power mapping need their
     # own implementation; do not claim support for those source inputs here.
     if (
-        handler$AHURES[[1L]] != 0L ||
+        hvac__has_duct_network(handler$AHURES[[1L]]) ||
             nrow(resistance) > 0L &&
                 (anyNA(resistance$data_double) ||
                     anyNA(resistance$data_long) ||
@@ -88,7 +95,7 @@ hvac__configure_recovery_template <- function(model, system_id, recovery) {
     if (recovery$type == "None") {
         return(invisible(model))
     }
-    model$object(paste0("DeST AC_SYS ", system_id))$set(
+    model$object(hvac__system_name(system_id))$set(
         heat_recovery_type = "Sensible",
         sensible_heat_recovery_effectiveness = recovery$sensible_effectiveness,
         latent_heat_recovery_effectiveness = 0,
@@ -105,7 +112,13 @@ hvac__refine_heat_recovery <- function(model, system_id, recovery, zone_name) {
     if (recovery$type == "None") {
         return(invisible(model))
     }
-    name <- paste0("DeST AC_SYS ", system_id, " Heat Recovery")
+    checkmate::assert_string(
+        zone_name,
+        min.chars = 1L,
+        .var.name = "single-zone heat-recovery exhaust zone name"
+    )
+    system_name <- hvac__system_name(system_id)
+    name <- hvac__component_name(system_name, "Heat Recovery")
     exchanger <- model$object(name)
     fields <- c(
         "sensible_effectiveness_at_100_heating_air_flow",
@@ -122,10 +135,9 @@ hvac__refine_heat_recovery <- function(model, system_id, recovery, zone_name) {
     # Use the native exchanger default instead of the template's fixed 5 C
     # target, which otherwise clips recovery in mild outdoor conditions.
     values$supply_air_outlet_temperature_control <- "No"
-    manager <- model$object(paste0(
-        "DeST AC_SYS ",
-        system_id,
-        " Heat Recovery Air Temp Manager"
+    manager <- model$object(hvac__component_name(
+        system_name,
+        "Heat Recovery Air Temp Manager"
     ))
     checkmate::assert_true(identical(
         unname(unlist(manager$value("setpoint_node_or_nodelist_name"))),

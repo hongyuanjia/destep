@@ -15,7 +15,8 @@ surface__partition_by_diagonals <- function(
     if (
         anyNA(coordinates) ||
             any(!is.finite(coordinates)) ||
-            anyDuplicated(as.data.frame(coordinates))
+            # Check row-wise coordinate duplicates without data.frame coercion.
+            collapse::any_duplicated(collapse::mctl(coordinates))
     ) {
         return(NULL)
     }

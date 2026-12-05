@@ -105,8 +105,9 @@ jobs:
           stopifnot(file.exists(eplusr::path_eplus(23.1, "Energy+.idd", strict = TRUE)))
         shell: Rscript {0}
 
-      # Sky-boundary objects are validated against the schema used by the
-      # opt-in public source mode, while legacy conversion tests retain 23.1.
+      # Opt-in state-control options (ventilation_density = "standard" and
+      # ventilation_control = "target_prediction") require EnergyPlus 26.1+,
+      # while standard conversion tests retain 23.1.
       - name: Cache EnergyPlus 26.1
         uses: actions/cache@v4
         with:

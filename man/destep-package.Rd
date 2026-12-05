@@ -4,9 +4,19 @@
 \name{destep-package}
 \alias{destep}
 \alias{destep-package}
-\title{destep: A toolkit to convert 'DeST' models to 'EnergyPlus' models}
+\title{destep: Convert 'DeST' Building Energy Models to 'EnergyPlus' Models}
 \description{
+\if{html}{\figure{logo.svg}{options: style='float: right' alt='logo' width='120'}}
+
 A toolkit to convert 'DeST' models to 'EnergyPlus' models.
+}
+\seealso{
+Useful links:
+\itemize{
+  \item \url{https://github.com/hongyuanjia/destep}
+  \item Report bugs at \url{https://github.com/hongyuanjia/destep/issues}
+}
+
 }
 \author{
 \strong{Maintainer}: Hongyuan Jia \email{hongyuanjia@cqust.edu.cn} (\href{https://orcid.org/0000-0002-0075-8183}{ORCID})

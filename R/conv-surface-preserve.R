@@ -39,32 +39,69 @@ surface__canonical_source_vertices <- function(
     value
 }
 
+# Pre-group exterior wall polygons by middle plane with per-plane maximum Z so
+# roof rising-wall checks skip lower walls in O(1) without rescanning the table.
+surface__wall_plane_index <- function(walls) {
+    if (!nrow(walls)) {
+        return(list(
+            planes = walls$PLANE[FALSE],
+            zmax = numeric(),
+            rows = list(),
+            xyz = matrix(numeric(), nrow = 0L, ncol = 3L)
+        ))
+    }
+    g_wall <- collapse::GRP(walls$PLANE, sort = FALSE)
+    list(
+        planes = g_wall$groups[[1L]],
+        zmax = collapse::fmax(
+            walls$POINT_Z,
+            g_wall,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        ),
+        rows = collapse::gsplit(seq_len(nrow(walls)), g_wall),
+        xyz = geom__coordinates(walls)
+    )
+}
+
 # Identify only exterior walls rising from a positive-length source roof edge.
 # This is boundary incidence, not a shadow test: distant heights, point contacts
 # and near-coincident coordinates do not establish a local clipping constraint.
 # Return source planes so the reason for retaining a roof partition is auditable.
-surface__roof_rising_walls <- function(roof, walls, profile) {
+surface__roof_rising_walls <- function(
+    roof,
+    walls,
+    profile,
+    wall_index = NULL
+) {
     empty <- walls$PLANE[FALSE]
     if (!nrow(roof) || !nrow(walls)) {
         return(empty)
     }
     tolerance <- profile$plane_distance
     level <- roof$POINT_Z[[1L]]
-    roof_xy <- as.matrix(roof[, c("POINT_X", "POINT_Y"), with = FALSE])
+    if (is.null(wall_index)) {
+        wall_index <- surface__wall_plane_index(walls)
+    }
+    # Skip every wall whose top does not rise above the roof level before
+    # inspecting individual boundary segments.
+    candidate_idx <- which(wall_index$zmax > level + tolerance)
+    if (!length(candidate_idx)) {
+        return(empty)
+    }
+    roof_xy <- cbind(
+        POINT_X = as.double(.subset2(roof, "POINT_X")),
+        POINT_Y = as.double(.subset2(roof, "POINT_Y"))
+    )
     roof_end <- roof_xy[c(seq_len(nrow(roof_xy))[-1L], 1L), , drop = FALSE]
     direction <- roof_end - roof_xy
     edge_length <- sqrt(rowSums(direction^2))
-    planes <- unique(walls$PLANE)
     # Each source polygon is small. Scan its actual boundary segments rather
     # than constructing a global arrangement or cutting every incident face.
     incident <- vapply(
-        planes,
-        function(plane) {
-            face <- walls[walls$PLANE == plane, ]
-            if (max(face$POINT_Z) <= level + tolerance) {
-                return(FALSE)
-            }
-            xyz <- geom__coordinates(face)
+        candidate_idx,
+        function(idx) {
+            xyz <- wall_index$xyz[wall_index$rows[[idx]], , drop = FALSE]
             end <- xyz[c(seq_len(nrow(xyz))[-1L], 1L), , drop = FALSE]
             at_level <- which(
                 abs(xyz[, 3L] - level) <= tolerance &
@@ -109,7 +146,7 @@ surface__roof_rising_walls <- function(roof, walls, profile) {
         },
         logical(1L)
     )
-    planes[incident]
+    wall_index$planes[candidate_idx[incident]]
 }
 
 # Select explicit convex clipping consumers without predicting shadow paths.
@@ -122,26 +159,42 @@ surface__convex_planes <- function(surface, window, profile) {
         return(forced)
     }
     real <- if ("TYPE_SURFACE" %in% names(surface)) {
-        surface[!surface$TYPE_SURFACE %in% c(1L, 2L)]
+        surface[!surface$TYPE_SURFACE %in% DEST_SURFACE_TYPE$exterior_exposed]
     } else {
         surface
     }
-    exterior <- real[real$BOUNDARY == "Outdoors", ]
+    exterior <- collapse::ss(real, collapse::whichv(real$BOUNDARY, "Outdoors"))
     if (!nrow(exterior)) {
         return(forced)
     }
-    walls <- exterior[exterior$TYPE == "Wall", ]
-    candidates <- unique(exterior$PLANE)
+    walls <- collapse::ss(exterior, collapse::whichv(exterior$TYPE, "Wall"))
+    g_ext <- collapse::GRP(exterior$PLANE, sort = FALSE)
+    candidates <- g_ext$groups[[1L]]
+    ext_rows <- collapse::gsplit(seq_len(nrow(exterior)), g_ext)
+    ext_type <- exterior$TYPE
+    ext_z <- exterior$POINT_Z
+    wall_index <- NULL
     required <- vapply(
-        candidates,
-        function(plane) {
-            face <- exterior[exterior$PLANE == plane, ]
-            upward <- all(face$TYPE == "Roof") &&
-                diff(range(face$POINT_Z)) <= profile$planarity_distance
+        seq_along(candidates),
+        function(i) {
+            idx <- ext_rows[[i]]
+            z_vals <- ext_z[idx]
+            upward <- collapse::allv(ext_type[idx], "Roof") &&
+                (max(z_vals) - min(z_vals)) <= profile$planarity_distance
             if (!upward) {
                 return(TRUE)
             }
-            length(surface__roof_rising_walls(face, walls, profile)) > 0L
+            if (is.null(wall_index)) {
+                wall_index <<- surface__wall_plane_index(walls)
+            }
+            face <- collapse::ss(exterior, idx)
+            length(surface__roof_rising_walls(
+                face,
+                walls,
+                profile,
+                wall_index = wall_index
+            )) >
+                0L
         },
         logical(1L)
     )
@@ -183,15 +236,14 @@ surface__validate_outline <- function(value, profile, plane) {
                 b <- xy[i %% n + 1L, ]
                 c <- xy[k, ]
                 d <- xy[k %% n + 1L, ]
-                cross <- c(
-                    geom__cross_2d(a, b, c),
-                    geom__cross_2d(a, b, d),
-                    geom__cross_2d(c, d, a),
-                    geom__cross_2d(c, d, b)
-                )
                 if (
-                    cross[[1L]] * cross[[2L]] < -profile$intersection &&
-                        cross[[3L]] * cross[[4L]] < -profile$intersection
+                    geom__segments_properly_cross(
+                        a,
+                        b,
+                        c,
+                        d,
+                        profile$intersection
+                    )
                 ) {
                     fail("a self-intersecting polygon")
                 }

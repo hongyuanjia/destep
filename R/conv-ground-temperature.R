@@ -87,7 +87,7 @@ ground_temperature__select_data_id <- function(dest) {
         dest,
         "SELECT DISTINCT ID FROM GROUND_DATA ORDER BY ID"
     )$ID
-    ids <- ids[!is.na(ids)]
+    ids <- collapse::na_rm(ids)
     if (length(ids) == 0L) {
         return(NULL)
     }
@@ -139,7 +139,7 @@ ground_temperature__resolve_city_data_ids <- function(dest) {
         "
     )$ID
 
-    ids[!is.na(ids)]
+    collapse::na_rm(ids)
 }
 
 # A BuildingSurface ground-temperature object has no room for gaps or duplicate
@@ -148,11 +148,12 @@ ground_temperature__validate_table <- function(ground, ground_id) {
     issues <- character()
     hour <- ground$HOUR
 
-    if (nrow(ground) != 8760L) {
+    if (nrow(ground) != DEST_HOURS_PER_YEAR) {
         issues <- c(
             issues,
             sprintf(
-                "expected 8760 rows but found %i",
+                "expected %i rows but found %i",
+                DEST_HOURS_PER_YEAR,
                 nrow(ground)
             )
         )
@@ -160,9 +161,10 @@ ground_temperature__validate_table <- function(ground, ground_id) {
     if (anyNA(hour)) {
         issues <- c(issues, "HOUR contains missing values")
     } else {
-        missing_hours <- setdiff(0:8759, hour)
+        expected_hours <- seq.int(0L, DEST_HOURS_PER_YEAR - 1L)
+        missing_hours <- setdiff(expected_hours, hour)
         duplicate_hours <- unique(hour[duplicated(hour)])
-        unexpected_hours <- setdiff(hour, 0:8759)
+        unexpected_hours <- setdiff(hour, expected_hours)
 
         if (length(missing_hours)) {
             issues <- c(
@@ -215,27 +217,29 @@ ground_temperature__validate_table <- function(ground, ground_id) {
 # Aggregate the validated hourly series using the standard non-leap calendar
 # implied by DeST's HOUR = 0:8759 convention.
 ground_temperature__monthly <- function(ground) {
-    month_hours <- c(
-        31L,
-        28L,
-        31L,
-        30L,
-        31L,
-        30L,
-        31L,
-        31L,
-        30L,
-        31L,
-        30L,
-        31L
-    ) *
-        24L
+    month_hours <- DEST_MONTH_HOURS
     month <- rep(seq_along(month_hours), month_hours)
+    month_group <- collapse::qG(month, sort = TRUE, na.exclude = FALSE)
+    # Two-pass compensated mean in collapse avoids single-pass double rounding
+    # drift on arm64 (e.g. constant monthly series) and matches base::mean().
+    mean_first <- collapse::fmean(
+        ground$T,
+        g = month_group,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    )
+    mean_monthly <- mean_first +
+        collapse::fmean(
+            ground$T - mean_first[month_group],
+            g = month_group,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
 
     monthly <- data.table::data.table(
         GROUND_DATA_ID = unique(ground$ID),
         MONTH = seq_along(month_hours),
-        GROUND_TEMPERATURE = as.numeric(tapply(ground$T, month, mean))
+        GROUND_TEMPERATURE = mean_monthly
     )
     monthly
 }

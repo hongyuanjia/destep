@@ -754,7 +754,7 @@ test_that("window-aware host triangulation avoids sub-centimetre slivers", {
 
     triangulated <- surface__triangulate_polygon(host, window)
     clipped <- lapply(unique(triangulated$PART), function(part) {
-        subsurface__clip_polygon(window, triangulated[PART == part])
+        geom__clip_polygon(window, triangulated[PART == part])
     })
     clipped <- Filter(Negate(is.null), clipped)
 
@@ -947,7 +947,7 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         EXPECTED := list(list(geom__expected_surface_normal(
             AZIMUTH,
             TILT,
-            geom__south_direction(dest)
+            building__south_direction(dest)
         ))),
         by = "OUTPUT_ID"
     ]
