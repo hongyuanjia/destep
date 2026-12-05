@@ -41,19 +41,18 @@ surface__local_cuts <- function(face, profile) {
                 ) {
                     inside <- !inside
                 }
-                if (!k %in% c(i, j) && !following %in% c(i, j)) {
-                    cross <- c(
-                        geom__cross_2d(xy[i, ], xy[j, ], a),
-                        geom__cross_2d(xy[i, ], xy[j, ], b),
-                        geom__cross_2d(a, b, xy[i, ]),
-                        geom__cross_2d(a, b, xy[j, ])
-                    )
-                    if (
-                        cross[[1L]] * cross[[2L]] < -profile$intersection &&
-                            cross[[3L]] * cross[[4L]] < -profile$intersection
-                    ) {
-                        crosses <- TRUE
-                    }
+                if (
+                    !k %in% c(i, j) &&
+                        !following %in% c(i, j) &&
+                        geom__segments_properly_cross(
+                            xy[i, ],
+                            xy[j, ],
+                            a,
+                            b,
+                            profile$intersection
+                        )
+                ) {
+                    crosses <- TRUE
                 }
             }
             if (
@@ -199,28 +198,21 @@ surface__repair_local_edges <- function(surface, window, profile) {
     value <- surface__repair_source_edges(surface, window, source_profile)
     engine_open <- surface__energyplus_unclosed_rooms(value, profile)
     if (length(engine_open)) {
-        warning(structure(
-            list(
-                message = sprintf(
-                    paste0(
-                        "Room shell(s) %s close at the source geometry tolerance ",
-                        "but fail the EnergyPlus 1 cm closure diagnostic. ",
-                        "Source outlines are preserved; inspect native geometry ",
-                        "diagnostics for near-coincident edges."
-                    ),
-                    paste(engine_open, collapse = ", ")
+        warn(
+            sprintf(
+                paste0(
+                    "Room shell(s) %s close at the source geometry tolerance ",
+                    "but fail the EnergyPlus 1 cm closure diagnostic. ",
+                    "Source outlines are preserved; inspect native geometry ",
+                    "diagnostics for near-coincident edges."
                 ),
-                call = NULL,
-                rooms = engine_open,
-                source_tolerance_m = profile$plane_distance,
-                engine_tolerance_m = profile$closure_vertex_distance
+                paste(engine_open, collapse = ", ")
             ),
-            class = c(
-                "destep_geometry_closure_tolerance",
-                "warning",
-                "condition"
-            )
-        ))
+            class = "destep_geometry_closure_tolerance",
+            rooms = engine_open,
+            source_tolerance_m = profile$plane_distance,
+            engine_tolerance_m = profile$closure_vertex_distance
+        )
     }
     value
 }

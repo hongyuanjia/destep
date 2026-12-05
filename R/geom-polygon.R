@@ -1,12 +1,12 @@
 # Return the EnergyPlus geometry tolerances used by one conversion. Keeping the
 # compatibility profile versioned prevents surface and subsurface algorithms
 # from silently drifting to different numerical assumptions.
-eplus_geom__profile <- function(version = "23.1") {
+eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
     version <- numeric_version(as.character(version))
     if (length(version) != 1L || is.na(version)) {
         stop("An EnergyPlus geometry profile needs exactly one valid version.")
     }
-    reference_version <- numeric_version("23.1")
+    reference_version <- numeric_version(EP_VERSIONS$geom_default)
     validated <- isTRUE(version == reference_version)
     if (!validated) {
         warning(
@@ -105,6 +105,48 @@ geom__cross_2d <- function(a, b, c) {
         (b[[2L]] - a[[2L]]) * (c[[1L]] - a[[1L]])
 }
 
+# Test whether two-dimensional segments AB and CD properly cross each other
+# (strictly straddling both lines beyond the intersection tolerance).
+geom__segments_properly_cross <- function(a, b, c, d, tolerance = 1e-10) {
+    c1 <- geom__cross_2d(a, b, c)
+    c2 <- geom__cross_2d(a, b, d)
+    c3 <- geom__cross_2d(c, d, a)
+    c4 <- geom__cross_2d(c, d, b)
+    c1 * c2 < -tolerance && c3 * c4 < -tolerance
+}
+
+# Build stable fixed-precision coordinate keys used for deterministic vertex
+# indexing and canonical polygon cycle starts.
+geom__coord_key <- function(x, y, z) {
+    sprintf("%.12f|%.12f|%.12f", x, y, z)
+}
+
+# Iteratively collapse polygon edges shorter than distance_tolerance by dropping
+# the trailing endpoint of the first short edge. Returns surviving row indices
+# into `coords`, or integer() if the polygon collapses to a degenerate triangle.
+geom__collapse_short_edges <- function(coords, distance_tolerance) {
+    keep <- seq_len(nrow(coords))
+    repeat {
+        n <- length(keep)
+        if (n == 0L) {
+            return(integer())
+        }
+        cur <- coords[keep, , drop = FALSE]
+        following <- seq_len(n) %% n + 1L
+        short <- which(
+            sqrt(rowSums((cur - cur[following, , drop = FALSE])^2)) <
+                distance_tolerance
+        )
+        if (length(short) == 0L) {
+            return(keep)
+        }
+        if (n <= 3L) {
+            return(integer())
+        }
+        keep <- keep[-following[[short[[1L]]]]]
+    }
+}
+
 # Derive the reusable geometric frame of one polygon: raw and unit normals,
 # area, stable projection, signed projected area, and maximum planarity error.
 geom__polygon_frame <- function(value, normal_tolerance = 1e-12) {
@@ -195,12 +237,7 @@ geom__canonicalize_polygon <- function(value, normal_tolerance = 1e-12) {
     if (frame$signed_area < 0.0) {
         value <- value[nrow(value):1L]
     }
-    key <- sprintf(
-        "%.12f|%.12f|%.12f",
-        value$POINT_X,
-        value$POINT_Y,
-        value$POINT_Z
-    )
+    key <- geom__coord_key(value$POINT_X, value$POINT_Y, value$POINT_Z)
     first <- order(key)[[1L]]
     order <- c(seq.int(first, nrow(value)), seq_len(first - 1L))
     value <- value[order]
@@ -286,8 +323,14 @@ geom__polygon_is_rectangle <- function(
 
 # Return whether all non-collinear turns of a planar polygon share one direction.
 # The stable projection makes the predicate valid for any DeST surface tilt.
-geom__polygon_is_convex <- function(value, angle_tolerance = 1e-6) {
-    frame <- geom__polygon_frame(value)
+geom__polygon_is_convex <- function(
+    value,
+    angle_tolerance = 1e-6,
+    frame = NULL
+) {
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(value)
+    }
     if (!frame$valid) {
         geom__unit_normal(value)
     }
@@ -356,10 +399,10 @@ geom__expected_surface_normal <- function(azimuth, tilt, south_direction) {
         )
     }
     # DeST uses sentinel azimuths for downward and upward horizontal faces.
-    if (azimuth == 999.0) {
+    if (azimuth == DEST_AZIMUTH_SENTINEL$floor_down) {
         return(c(0.0, 0.0, -1.0))
     }
-    if (azimuth == -999.0) {
+    if (azimuth == DEST_AZIMUTH_SENTINEL$roof_up) {
         return(c(0.0, 0.0, 1.0))
     }
 

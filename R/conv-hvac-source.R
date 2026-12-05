@@ -58,6 +58,212 @@ hvac__assert_unique_key <- function(value, name) {
     invisible(TRUE)
 }
 
+# Load and index EXT_PROPERTY once per conversion so every reachable linked-list
+# walk runs in O(chain length) while verifying duplicate/missing keys.
+hvac__ext_property_index <- function(dest, extra_fields = character()) {
+    base_fields <- c("PROPERTY_ID", "NEXT_PROPERTY", "NAME", "DATA_LONG")
+    required <- unique(c(base_fields, extra_fields))
+    hvac__assert_source_table(dest, "EXT_PROPERTY", required, "The DeST model")
+    ext_index <- conv__cache_get(dest, "hvac_ext_property_index", function() {
+        # Include optional AHU fields when present so one cached index serves
+        # both full AHU chains and minimal 4-column integer-property callers.
+        optional <- intersect(
+            c("TYPE", "DATA_DOUBLE"),
+            db_list_fields(dest, "EXT_PROPERTY")
+        )
+        select_fields <- unique(c(base_fields, extra_fields, optional))
+        properties <- DBI::dbGetQuery(
+            dest,
+            paste0(
+                "SELECT ",
+                paste(select_fields, collapse = ", "),
+                " FROM EXT_PROPERTY"
+            )
+        )
+        ids <- properties$PROPERTY_ID
+        duplicates <- unique(ids[collapse::fduplicated(ids)])
+        is_dup <- if (length(duplicates)) {
+            !is.na(collapse::fmatch(ids, duplicates))
+        } else {
+            rep(FALSE, length(ids))
+        }
+        next_row <- collapse::fmatch(properties$NEXT_PROPERTY, ids)
+        list(
+            properties = properties,
+            ids = ids,
+            is_dup = is_dup,
+            next_row = next_row
+        )
+    })
+    if (!all(required %in% names(ext_index$properties))) {
+        abort(
+            paste0(
+                "The DeST model must contain a non-empty EXT_PROPERTY table with fields: ",
+                paste(required, collapse = ", "),
+                "."
+            ),
+            class = "destep_invalid_hvac_source_schema"
+        )
+    }
+    ext_index
+}
+
+# Walk one EXT_PROPERTY linked-list chain from root until terminator 0L,
+# rejecting missing, duplicate, cyclic, or NA-terminated pointers.
+hvac__traverse_ext_property_chain <- function(
+    dest,
+    root,
+    extra_fields = character(),
+    context = NULL,
+    ext_index = NULL
+) {
+    if (is.null(ext_index)) {
+        ext_index <- hvac__ext_property_index(dest, extra_fields = extra_fields)
+    }
+    properties <- ext_index$properties
+    if (is.na(root) || root == 0L) {
+        return(properties[0L, , drop = FALSE])
+    }
+    ids <- ext_index$ids
+    is_dup <- ext_index$is_dup
+    next_row <- ext_index$next_row
+    pointer <- root
+    index <- collapse::fmatch(pointer, ids)
+    indices <- integer(nrow(properties))
+    visited <- rep(FALSE, nrow(properties))
+    count <- 0L
+    while (pointer != 0L) {
+        if (is.na(index) || is_dup[[index]] || visited[[index]]) {
+            message <- if (is.null(context)) {
+                sprintf("Invalid EXT_PROPERTY chain at property %s.", pointer)
+            } else {
+                paste0(
+                    context,
+                    " has a missing, duplicate or cyclic EXT_PROPERTY reference: ",
+                    pointer,
+                    "."
+                )
+            }
+            abort(message, class = "destep_unresolved_hvac_property")
+        }
+        visited[[index]] <- TRUE
+        count <- count + 1L
+        indices[[count]] <- index
+        pointer <- properties$NEXT_PROPERTY[[index]]
+        if (is.na(pointer)) {
+            abort(
+                "EXT_PROPERTY.NEXT_PROPERTY must end with zero, not NA.",
+                class = "destep_unresolved_hvac_property"
+            )
+        }
+        if (pointer != 0L) {
+            index <- next_row[[index]]
+        }
+    }
+    properties[indices[seq_len(count)], , drop = FALSE]
+}
+
+# Decode AC_SYS.SUPPLY_T_MIN and SUPPLY_T_MAX annual schedules once with shared
+# foreign-key, uniqueness, and 8760-hour payload validation. Accepts either a
+# 1-row AC_SYS data frame or a scalar AC_SYS_ID.
+hvac__read_supply_temp_schedules <- function(dest, system) {
+    checkmate::assert_class(dest, "DBIConnection")
+    if (is.data.frame(system)) {
+        checkmate::assert_data_frame(system, nrows = 1L)
+        checkmate::assert_names(
+            names(system),
+            must.include = c("SUPPLY_T_MIN", "SUPPLY_T_MAX")
+        )
+    } else {
+        checkmate::assert_number(system, finite = TRUE)
+        system <- DBI::dbGetQuery(
+            dest,
+            "SELECT SUPPLY_T_MIN, SUPPLY_T_MAX FROM AC_SYS WHERE AC_SYS_ID=?",
+            params = list(system)
+        )
+        checkmate::assert_data_frame(system, nrows = 1L)
+    }
+    if (
+        !db_has_rows(dest, "SCHEDULE_YEAR") ||
+            !db_has_fields(
+                dest,
+                "SCHEDULE_YEAR",
+                c("SCHEDULE_ID", "NAME", "DATA")
+            )
+    ) {
+        abort(
+            paste0(
+                "Physical HVAC conversion requires SCHEDULE_YEAR fields ",
+                "SCHEDULE_ID, NAME, and DATA for AC_SYS supply temperature."
+            ),
+            class = "destep_missing_hvac_supply_temperature_schedule"
+        )
+    }
+    # Validate raw foreign keys before integer coercion can truncate fractions.
+    schedule_ids <- c(
+        system$SUPPLY_T_MIN[[1L]],
+        system$SUPPLY_T_MAX[[1L]]
+    )
+    checkmate::assert_integerish(
+        schedule_ids,
+        tol = 0,
+        len = 2L,
+        lower = 1L,
+        upper = .Machine$integer.max,
+        any.missing = FALSE,
+        .var.name = "AC_SYS SUPPLY_T_MIN/MAX references"
+    )
+    schedule_ids <- as.integer(schedule_ids)
+    unique_ids <- unique(schedule_ids)
+    schedules <- data.table::setDT(DBI::dbGetQuery(
+        dest,
+        sprintf(
+            paste(
+                "SELECT SCHEDULE_ID, NAME, DATA FROM SCHEDULE_YEAR",
+                "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
+            ),
+            paste(unique_ids, collapse = ", ")
+        )
+    ))
+    hvac__assert_unique_key(schedules$SCHEDULE_ID, "SCHEDULE_YEAR.SCHEDULE_ID")
+    unresolved <- setdiff(unique_ids, schedules$SCHEDULE_ID)
+    if (length(unresolved) > 0L) {
+        abort(
+            sprintf(
+                "Cannot resolve AC_SYS supply-temperature schedule ID(s): [%s].",
+                paste(unresolved, collapse = ", ")
+            ),
+            class = "destep_missing_hvac_supply_temperature_schedule"
+        )
+    }
+    decoded <- lapply(seq_len(nrow(schedules)), function(i) {
+        values <- schedule__decode(
+            schedules$DATA[[i]],
+            as.character(schedules$SCHEDULE_ID[[i]])
+        )
+        checkmate::assert_numeric(
+            values,
+            len = DEST_HOURS_PER_YEAR,
+            finite = TRUE,
+            any.missing = FALSE,
+            .var.name = paste0(
+                "SCHEDULE_YEAR.DATA for supply-temperature schedule ",
+                schedules$SCHEDULE_ID[[i]]
+            )
+        )
+        values
+    })
+    schedule_rows <- collapse::fmatch(schedule_ids, schedules$SCHEDULE_ID)
+    list(
+        min_id = schedule_ids[[1L]],
+        max_id = schedule_ids[[2L]],
+        min_name = schedules$NAME[[schedule_rows[[1L]]]],
+        max_name = schedules$NAME[[schedule_rows[[2L]]]],
+        min_values = decoded[[schedule_rows[[1L]]]],
+        max_values = decoded[[schedule_rows[[2L]]]]
+    )
+}
+
 # Follow each selected AHU's linked extended properties without interpreting
 # legacy TYPE codes or inferring equipment topology. In current source models,
 # fan powers occupy DATA_DOUBLE even when TYPE is zero; retain both raw values.
@@ -101,45 +307,10 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
     if (!any(active)) {
         return(empty)
     }
-    # Cache EXT_PROPERTY and precompute next-node row indices once per
-    # conversion so every AHU chain walks pointers in O(chain length).
-    ext_index <- conv__cache_get(dest, "hvac_ext_property_index", function() {
-        hvac__assert_source_table(
-            dest,
-            "EXT_PROPERTY",
-            c(
-                "PROPERTY_ID",
-                "NEXT_PROPERTY",
-                "NAME",
-                "TYPE",
-                "DATA_LONG",
-                "DATA_DOUBLE"
-            ),
-            "The DeST model"
-        )
-        properties <- DBI::dbGetQuery(
-            dest,
-            "SELECT PROPERTY_ID, NEXT_PROPERTY, NAME, TYPE, DATA_LONG, DATA_DOUBLE FROM EXT_PROPERTY"
-        )
-        ids <- properties$PROPERTY_ID
-        duplicates <- unique(ids[collapse::fduplicated(ids)])
-        is_dup <- if (length(duplicates)) {
-            !is.na(collapse::fmatch(ids, duplicates))
-        } else {
-            rep(FALSE, length(ids))
-        }
-        next_row <- collapse::fmatch(properties$NEXT_PROPERTY, ids)
-        list(
-            properties = properties,
-            ids = ids,
-            is_dup = is_dup,
-            next_row = next_row
-        )
-    })
-    properties <- ext_index$properties
-    ids <- ext_index$ids
-    is_dup <- ext_index$is_dup
-    next_row <- ext_index$next_row
+    ext_index <- hvac__ext_property_index(
+        dest,
+        extra_fields = c("TYPE", "DATA_DOUBLE")
+    )
     active_rows <- which(active)
     pieces <- vector("list", length(active_rows))
     # Cache each validated AHU property chain individually so multi-AHU and
@@ -151,39 +322,13 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
             dest,
             paste0("hvac_ahu_property:", ahu_id),
             function() {
-                pointer <- roots[[row]]
-                index <- collapse::fmatch(pointer, ids)
-                indices <- integer(nrow(properties))
-                visited <- rep(FALSE, nrow(properties))
-                count <- 0L
-                while (pointer != 0L) {
-                    if (is.na(index) || is_dup[[index]] || visited[[index]]) {
-                        abort(
-                            paste0(
-                                "AHU ",
-                                handlers$AHU_ID[[row]],
-                                " has a missing, duplicate or cyclic EXT_PROPERTY reference: ",
-                                pointer,
-                                "."
-                            ),
-                            class = "destep_unresolved_hvac_property"
-                        )
-                    }
-                    visited[[index]] <- TRUE
-                    count <- count + 1L
-                    indices[[count]] <- index
-                    pointer <- properties$NEXT_PROPERTY[[index]]
-                    if (is.na(pointer)) {
-                        abort(
-                            "EXT_PROPERTY.NEXT_PROPERTY must end with zero, not NA.",
-                            class = "destep_unresolved_hvac_property"
-                        )
-                    }
-                    if (pointer != 0L) {
-                        index <- next_row[[index]]
-                    }
-                }
-                selected <- properties[indices[seq_len(count)], , drop = FALSE]
+                selected <- hvac__traverse_ext_property_chain(
+                    dest,
+                    roots[[row]],
+                    context = paste("AHU", handlers$AHU_ID[[row]]),
+                    ext_index = ext_index
+                )
+                count <- nrow(selected)
                 if (anyNA(selected$NAME) || anyDuplicated(selected$NAME)) {
                     abort(
                         "An AHU property chain must contain unique non-missing names.",
@@ -222,7 +367,7 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
                         piece,
                         power,
                         "fan_power_w",
-                        piece$data_double[power] * 1000
+                        hvac__capacity_kw_to_w(piece$data_double[power])
                     )
                 }
                 schedule <- which(
@@ -641,10 +786,10 @@ hvac__source_inventory <- function(dest) {
             NULL,
             "SYSTEM_STATE",
             data.table::fcase(
-                is.na(system_rows)                  , "missing_system"   ,
-                !systems$AC_SYS_TYPE %in% c(0L, 1L) , "unsupported_type" ,
-                systems$AHU_COUNT == 0L             , "missing_ahu"      ,
-                systems$AHU_COUNT > 1L              , "multiple_ahu"     ,
+                is.na(system_rows)                                   , "missing_system"   ,
+                !systems$AC_SYS_TYPE %in% DEST_AC_SYS_TYPE$supported , "unsupported_type" ,
+                systems$AHU_COUNT == 0L                              , "missing_ahu"      ,
+                systems$AHU_COUNT > 1L                               , "multiple_ahu"     ,
                 default = "airside_defined"
             )
         )
@@ -1346,81 +1491,61 @@ hvac__read_source_equipment <- function(dest, equipment, system_ids = NULL) {
     )
 }
 
-# Read a named integer property from linked source records. Traversal is
-# sequential by definition; preallocate once and reject cycles or broken keys.
+# Read a named integer property from linked source records using the shared
+# EXT_PROPERTY traversal helper so cycles, duplicates, and broken keys fail
+# consistently across AHU, AC_SYS, and ROOM readers.
 hvac__linked_integer_property <- function(dest, roots, name) {
     output <- rep(NA_integer_, length(roots))
     active <- which(!is.na(roots) & roots != 0L)
     if (!length(active)) {
         return(output)
     }
-    hvac__assert_source_table(
-        dest,
-        "EXT_PROPERTY",
-        c("PROPERTY_ID", "NEXT_PROPERTY", "NAME", "DATA_LONG"),
-        "The DeST model"
-    )
-    properties <- DBI::dbGetQuery(
-        dest,
-        "SELECT PROPERTY_ID, NEXT_PROPERTY, NAME, DATA_LONG FROM EXT_PROPERTY"
-    )
-    duplicate <- unique(properties$PROPERTY_ID[duplicated(
-        properties$PROPERTY_ID
-    )])
+    ext_index <- hvac__ext_property_index(dest)
     # Shared roots are visited once; results remain aligned with the caller.
     distinct_roots <- unique(roots[active])
     values <- rep(NA_integer_, length(distinct_roots))
     for (i in seq_along(distinct_roots)) {
-        pointer <- distinct_roots[[i]]
-        visited <- rep(FALSE, nrow(properties))
-        found <- FALSE
-        while (pointer != 0L) {
-            row <- match(pointer, properties$PROPERTY_ID)
-            if (is.na(row) || pointer %in% duplicate || visited[[row]]) {
-                abort(
-                    sprintf(
-                        "Invalid EXT_PROPERTY chain at property %s.",
-                        pointer
-                    ),
-                    class = "destep_unresolved_hvac_property"
-                )
-            }
-            visited[[row]] <- TRUE
-            if (is.na(properties$NAME[[row]])) {
-                abort(
-                    "EXT_PROPERTY.NAME must not be missing in a referenced chain.",
-                    class = "destep_unresolved_hvac_property"
-                )
-            }
-            if (properties$NAME[[row]] == name) {
-                value <- properties$DATA_LONG[[row]]
-                if (
-                    found ||
-                        is.na(value) ||
-                        !is.finite(value) ||
-                        value != trunc(value) ||
-                        abs(value) > .Machine$integer.max
-                ) {
-                    abort(
-                        sprintf(
-                            "Property %s must occur once with a finite integer value.",
-                            name
-                        ),
-                        class = "destep_unresolved_hvac_property"
-                    )
-                }
-                values[[i]] <- as.integer(value)
-                found <- TRUE
-            }
-            pointer <- properties$NEXT_PROPERTY[[row]]
-            if (is.na(pointer)) {
-                abort(
-                    "EXT_PROPERTY.NEXT_PROPERTY must end with zero, not NA.",
-                    class = "destep_unresolved_hvac_property"
-                )
-            }
+        selected <- hvac__traverse_ext_property_chain(
+            dest,
+            distinct_roots[[i]],
+            ext_index = ext_index
+        )
+        if (anyNA(selected$NAME)) {
+            abort(
+                "EXT_PROPERTY.NAME must not be missing in a referenced chain.",
+                class = "destep_unresolved_hvac_property"
+            )
         }
+        hits <- collapse::whichv(selected$NAME, name)
+        if (length(hits) == 0L) {
+            next
+        }
+        if (length(hits) > 1L) {
+            abort(
+                sprintf(
+                    "Property %s must occur once with a finite integer value.",
+                    name
+                ),
+                class = "destep_unresolved_hvac_property"
+            )
+        }
+        value <- selected$DATA_LONG[[hits]]
+        if (
+            is.na(value) ||
+                !is.finite(value) ||
+                value != trunc(value) ||
+                abs(value) > .Machine$integer.max
+        ) {
+            abort(
+                sprintf(
+                    "Property %s must occur once with a finite integer value.",
+                    name
+                ),
+                class = "destep_unresolved_hvac_property"
+            )
+        }
+        values[[i]] <- as.integer(value)
     }
-    output[active] <- values[match(roots[active], distinct_roots)]
+    output[active] <- values[collapse::fmatch(roots[active], distinct_roots)]
     output
 }

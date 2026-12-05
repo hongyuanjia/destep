@@ -35,7 +35,8 @@ hvac__room_terminal_source <- function(dest, room_ids) {
     }
     type <- hvac__linked_integer_property(dest, roots, "ROOM_REHEATER_TYPE")
     explicit <- !is.na(type)
-    if (any(explicit & !type %in% 0:2)) {
+    valid_types <- unlist(DEST_ROOM_REHEATER_TYPE, use.names = FALSE)
+    if (any(explicit & !type %in% valid_types)) {
         abort(
             "ROOM_REHEATER_TYPE must be 0 (none), 1 (electric), or 2 (hot water).",
             class = "destep_invalid_hvac_terminal_type"
@@ -73,7 +74,11 @@ hvac__room_terminal_source <- function(dest, room_ids) {
         }
     }
     missing <- !explicit & capacity > 0
-    type[!explicit] <- data.table::fifelse(capacity[!explicit] > 0, 1L, 0L)
+    type[!explicit] <- data.table::fifelse(
+        capacity[!explicit] > 0,
+        DEST_ROOM_REHEATER_TYPE$electric,
+        DEST_ROOM_REHEATER_TYPE$none
+    )
     data.table::data.table(
         room_id = as.integer(room_ids),
         terminal_capacity_w = capacity,
@@ -83,7 +88,8 @@ hvac__room_terminal_source <- function(dest, room_ids) {
             missing  , "converter_default_electric" ,
             default = "zero_source_capacity"
         ),
-        terminal_has_reheat = capacity > 0 & type != 0L
+        terminal_has_reheat = capacity > 0 &
+            type != DEST_ROOM_REHEATER_TYPE$none
     )
 }
 
@@ -257,25 +263,22 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
     if (!terminal$terminal_has_reheat[[1L]]) {
         return(invisible(model))
     }
-    checkmate::assert_true(terminal$terminal_type[[1L]] == 1L)
-    zone <- source$zone_name[[1L]]
-    connections <- model$to_table(
-        class = "ZoneHVAC:EquipmentConnections",
-        wide = TRUE
+    checkmate::assert_true(
+        terminal$terminal_type[[1L]] == DEST_ROOM_REHEATER_TYPE$electric
     )
-    connection <- connections[connections$`Zone Name` == zone]
-    checkmate::assert_data_frame(connection, nrows = 1L)
-    equipment <- model$object(connection$`Zone Conditioning Equipment List Name`[[
-        1L
-    ]])
-    equipment_type <- unname(unlist(equipment$value(
-        "zone_equipment_1_object_type"
-    )))
-    equipment_name <- unname(unlist(equipment$value("zone_equipment_1_name")))
+    zone <- source$zone_name[[1L]]
+    lookup <- hvac__zone_equipment_lookup(
+        model,
+        zone,
+        include_equipment_list = TRUE,
+        unwrap_adu = TRUE
+    )
+    equipment <- model$object(lookup$equipment_list_id[[1L]])
+    equipment_type <- lookup$equipment_1_type[[1L]]
     unit <- NULL
-    if (equipment_type == "ZoneHVAC:AirDistributionUnit") {
-        unit <- model$object(equipment_name)
-        old <- model$object(unname(unlist(unit$value("air_terminal_name"))))
+    if (lookup$is_adu[[1L]]) {
+        unit <- model$object(lookup$adu_name[[1L]])
+        old <- model$object(lookup$terminal_name[[1L]])
         inlet <- unname(unlist(old$value("air_inlet_node_name")))
         outlet <- unname(unlist(old$value("air_outlet_node_name")))
     } else {
@@ -283,7 +286,7 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
             equipment_type,
             "AirTerminal:SingleDuct:Uncontrolled"
         )
-        old <- model$object(equipment_name)
+        old <- model$object(lookup$terminal_name[[1L]])
         outlet <- unname(unlist(old$value("zone_supply_air_node_name")))
         inlet <- paste(zone, "Terminal Reheat Inlet")
         # Change only the splitter outlet feeding this zone, not references

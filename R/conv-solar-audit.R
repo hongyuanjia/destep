@@ -24,7 +24,6 @@ solar__source_audit <- function(dest) {
         if (!db_has_rows(dest, "WINDOW")) {
             return(list(bindings = bindings, receivers = receivers))
         }
-        tables <- db_list_tables(dest)
         has_binding <- db_has_fields(
             dest,
             "WINDOW",
@@ -49,11 +48,7 @@ solar__source_audit <- function(dest) {
             "SOURCE_STATUS",
             if (has_binding) "unresolved_mode" else "missing_binding_field"
         )
-        if (
-            "DIST_MODE" %in%
-                tables &&
-                db_has_fields(dest, "DIST_MODE", c("DIST_MODE_ID", fields))
-        ) {
+        if (db_has_schema(dest, list(DIST_MODE = c("DIST_MODE_ID", fields)))) {
             modes <- DBI::dbGetQuery(
                 dest,
                 "SELECT DIST_MODE_ID, DIST_AIR, DIST_ROOF, DIST_FLOOR, DIST_AROUND FROM DIST_MODE"
@@ -110,35 +105,30 @@ solar__source_audit <- function(dest) {
             MAIN_ENCLOSURE = c("SIDE1", "SIDE2"),
             WINDOW = c("SIDE1", "SIDE2")
         )
-        complete <- all(vapply(
-            names(required),
-            function(table) {
-                table %in%
-                    tables &&
-                    db_has_fields(dest, table, required[[table]])
-            },
-            logical(1L)
-        ))
+        complete <- db_has_schema(dest, required)
         if (complete) {
             receivers <- data.table::setDT(DBI::dbGetQuery(
                 dest,
-                "WITH COUNTS AS (SELECT OF_ROOM_GROUP, COUNT(*) AS ROOM_COUNT FROM ROOM GROUP BY OF_ROOM_GROUP)
+                sprintf(
+                    "WITH COUNTS AS (SELECT OF_ROOM_GROUP, COUNT(*) AS ROOM_COUNT FROM ROOM GROUP BY OF_ROOM_GROUP)
                 SELECT DISTINCT
                 R.OF_ROOM_GROUP AS GROUP_ID, R.ID AS ROOM_ID, S.SURFACE_ID, S.AREA AS RAW_AREA, S.AZIMUTH,
                 C.ROOM_COUNT
                 FROM SURFACE S JOIN ROOM R ON S.OF_ROOM=R.ID
                 JOIN COUNTS C ON C.OF_ROOM_GROUP=R.OF_ROOM_GROUP
-                WHERE S.TYPE IN (0,4,5) AND (S.SURFACE_ID IN (SELECT SIDE1 FROM MAIN_ENCLOSURE UNION SELECT SIDE2 FROM MAIN_ENCLOSURE)
+                WHERE S.TYPE IN (%s) AND (S.SURFACE_ID IN (SELECT SIDE1 FROM MAIN_ENCLOSURE UNION SELECT SIDE2 FROM MAIN_ENCLOSURE)
                     OR S.SURFACE_ID IN (SELECT SIDE1 FROM WINDOW UNION SELECT SIDE2 FROM WINDOW))
-                ORDER BY R.OF_ROOM_GROUP, R.ID, S.SURFACE_ID"
+                ORDER BY R.OF_ROOM_GROUP, R.ID, S.SURFACE_ID",
+                    paste(DEST_SURFACE_TYPE$room_all, collapse = ",")
+                )
             ))
             data.table::set(
                 receivers,
                 NULL,
                 "FAMILY",
                 data.table::fcase(
-                    receivers$AZIMUTH == 999  , "floor" ,
-                    receivers$AZIMUTH == -999 , "roof"  ,
+                    receivers$AZIMUTH == DEST_AZIMUTH_SENTINEL$floor_down , "floor" ,
+                    receivers$AZIMUTH == DEST_AZIMUTH_SENTINEL$roof_up    , "roof"  ,
                     default = "around"
                 )
             )

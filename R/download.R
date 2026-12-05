@@ -1,3 +1,19 @@
+# Shared CORS/fetch headers required by the DeST model download API for both
+# the preflight OPTIONS request and the subsequent JSON POST request.
+download__cors_headers <- function() {
+    list(
+        Connection = "keep-alive",
+        DNT = "1",
+        Host = "svr.dest.net.cn",
+        Origin = "https://cal.dest.net.cn",
+        Referer = "https://cal.dest.net.cn/",
+        `Sec-Fetch-Dest` = "empty",
+        `Sec-Fetch-Mode` = "cors",
+        `Sec-Fetch-Site` = "same-site",
+        `Sec-GPC` = "1"
+    )
+}
+
 #' Download a typical building model from the DeST website
 #'
 #' @details
@@ -41,24 +57,21 @@ download_dest_model <- function(building_type, location, year, dir = ".") {
         ))
     }
 
+    cors_headers <- download__cors_headers()
     req <- httr2::request("https://svr.dest.net.cn/api/v1/load_model_file")
     # should send a OPTIONS request first
     req <- httr2::req_method(req, "OPTIONS")
-
-    req <- httr2::req_headers(
-        req,
-        `Accept` = "*/*",
-        `Access-Control-Request-Headers` = "content-type",
-        `Access-Control-Request-Method` = "POST",
-        `Connection` = "keep-alive",
-        `DNT` = "1",
-        `HOST` = "svr.dest.net.cn",
-        `Origin` = "https://cal.dest.net.cn",
-        `Referer` = "https://cal.dest.net.cn/",
-        `Sec-Fetch-Dest` = "empty",
-        `Sec-Fetch-Mode` = "cors",
-        `Sec-Fetch-Site` = "same-site",
-        `Sec-GPC` = "1"
+    req <- do.call(
+        httr2::req_headers,
+        c(
+            list(
+                req,
+                Accept = "*/*",
+                `Access-Control-Request-Headers` = "content-type",
+                `Access-Control-Request-Method` = "POST"
+            ),
+            cors_headers
+        )
     )
     # perform the OPTIONS request
     httr2::req_perform(req)
@@ -75,19 +88,16 @@ download_dest_model <- function(building_type, location, year, dir = ".") {
             )
         )
     )
-    req <- httr2::req_headers(
-        req,
-        `Accept` = "application/json, text/plain, */*",
-        `Content-Type` = "application/json;charset=utf-8",
-        `Connection` = "keep-alive",
-        `Host` = "svr.dest.net.cn",
-        `Origin` = "https://cal.dest.net.cn",
-        `Referer` = "https://cal.dest.net.cn/",
-        `Sec-Fetch-Dest` = "empty",
-        `Sec-Fetch-Mode` = "cors",
-        `Sec-Fetch-Site` = "same-site",
-        `DNT` = "1",
-        `Sec-GPC` = "1"
+    req <- do.call(
+        httr2::req_headers,
+        c(
+            list(
+                req,
+                Accept = "application/json, text/plain, */*",
+                `Content-Type` = "application/json;charset=utf-8"
+            ),
+            cors_headers
+        )
     )
 
     # perform the POST request

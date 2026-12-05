@@ -1,3 +1,238 @@
+# Format the stable ASCII EnergyPlus air-loop name for a DeST AC_SYS ID.
+hvac__system_name <- function(system_id) {
+    paste0("DeST AC_SYS ", system_id)
+}
+
+# Format an air-loop component or node name belonging to one EnergyPlus system.
+hvac__component_name <- function(system_name, role) {
+    paste(system_name, role)
+}
+
+# Format template or ExpandObjects-expanded plant loop names for the shared
+# cooling/heating water boundary loops.
+hvac__plant_loop_name <- function(
+    role = c("cooling", "heating"),
+    expanded = TRUE
+) {
+    role <- match.arg(role)
+    base <- if (role == "cooling") {
+        "DeST Chilled Water Loop"
+    } else {
+        "DeST Hot Water Loop"
+    }
+    if (!expanded) {
+        return(base)
+    }
+    suffix <- if (role == "cooling") {
+        "Chilled Water Loop"
+    } else {
+        "Hot Water Loop"
+    }
+    paste(base, suffix)
+}
+
+# Format the ExpandObjects setpoint manager name for a boundary water loop.
+hvac__plant_temp_manager_name <- function(role = c("cooling", "heating")) {
+    role <- match.arg(role)
+    paste(
+        hvac__plant_loop_name(role, expanded = FALSE),
+        if (role == "cooling") "ChW Temp Manager" else "HW Temp Manager"
+    )
+}
+
+# Identify non-zero source duct-network references in AHU.AHURES.
+hvac__has_duct_network <- function(ahures) {
+    !is.na(ahures) & ahures > 0L
+}
+
+# Reject central AHU reheat across both water-boundary and multizone paths;
+# central reheat is independent of room terminals and is not yet mapped.
+hvac__assert_no_central_reheat <- function(reheat_type, system_id = NULL) {
+    if (!is.na(reheat_type) && reheat_type == 0L) {
+        return(invisible(TRUE))
+    }
+    message <- if (is.null(system_id)) {
+        "Central AHU reheat is not yet mapped separately from the main water coil."
+    } else {
+        sprintf(
+            "AC_SYS %s has AHU.REHEAT_TYPE=%s; central AHU reheat is not yet mapped and cannot be substituted with room terminals.",
+            system_id,
+            reheat_type
+        )
+    }
+    abort(message, class = "destep_unsupported_hvac_reheat_type")
+}
+
+# Validate that a DeST AC_SYS.AC_SYS_TYPE code belongs to the allowed subset.
+hvac__assert_ac_sys_type <- function(
+    system_type,
+    allowed = DEST_AC_SYS_TYPE$supported,
+    system_id = NULL,
+    context = "Physical HVAC conversion"
+) {
+    if (!is.na(system_type) && system_type %in% allowed) {
+        return(invisible(TRUE))
+    }
+    suffix <- if (is.null(system_id)) "" else paste0(" for AC_SYS ", system_id)
+    stop(
+        paste0(
+            context,
+            " supports DeST AC_SYS_TYPE value(s) ",
+            paste(allowed, collapse = ", "),
+            "; found ",
+            system_type,
+            suffix,
+            "."
+        ),
+        call. = FALSE
+    )
+}
+
+# Validate that a DeST AC_SYS.FRESH_AIR_TYPE code is in the verified subset.
+hvac__assert_fresh_air_type <- function(fresh_air_type, system_id = NULL) {
+    if (
+        !is.na(fresh_air_type) &&
+            fresh_air_type %in% DEST_FRESH_AIR_TYPE$supported
+    ) {
+        return(invisible(TRUE))
+    }
+    suffix <- if (is.null(system_id)) "" else paste0(" for AC_SYS ", system_id)
+    stop(
+        paste0(
+            "Physical HVAC conversion supports the verified DeST FRESH_AIR_TYPE values ",
+            paste(DEST_FRESH_AIR_TYPE$supported, collapse = ", "),
+            "; found ",
+            fresh_air_type,
+            suffix,
+            "."
+        ),
+        call. = FALSE
+    )
+}
+
+# Look up ZoneHVAC:EquipmentConnections (and optionally EquipmentList and
+# AirDistributionUnit terminal unwrapping) aligned 1-to-1 with zone_names.
+hvac__zone_equipment_lookup <- function(
+    model,
+    zone_names,
+    include_equipment_list = FALSE,
+    unwrap_adu = FALSE
+) {
+    checkmate::assert_class(model, "Idf")
+    checkmate::assert_character(
+        zone_names,
+        min.len = 1L,
+        min.chars = 1L,
+        any.missing = FALSE,
+        unique = TRUE
+    )
+    n_zones <- length(zone_names)
+    connections <- model$to_table(
+        class = "ZoneHVAC:EquipmentConnections",
+        wide = TRUE
+    )
+    selected <- connections[connections[["Zone Name"]] %in% zone_names]
+    checkmate::assert_data_table(
+        selected,
+        nrows = n_zones,
+        .var.name = "zone equipment connections"
+    )
+    conn_rows <- collapse::fmatch(zone_names, selected[["Zone Name"]])
+    checkmate::assert_integerish(
+        conn_rows,
+        len = n_zones,
+        lower = 1L,
+        any.missing = FALSE,
+        unique = TRUE,
+        .var.name = "zone equipment connections"
+    )
+    lookup <- data.table::data.table(
+        zone_name = zone_names,
+        connection_id = selected$id[conn_rows],
+        zone_air_node_name = selected[["Zone Air Node Name"]][conn_rows],
+        equipment_list_name = selected[[
+            "Zone Conditioning Equipment List Name"
+        ]][conn_rows]
+    )
+    if (include_equipment_list || unwrap_adu) {
+        equipment_lists <- model$to_table(
+            class = "ZoneHVAC:EquipmentList",
+            wide = TRUE
+        )
+        selected_lists <- equipment_lists[
+            equipment_lists[["Name"]] %in% lookup$equipment_list_name
+        ]
+        checkmate::assert_data_table(
+            selected_lists,
+            nrows = n_zones,
+            .var.name = "zone equipment lists"
+        )
+        list_rows <- collapse::fmatch(
+            lookup$equipment_list_name,
+            selected_lists[["Name"]]
+        )
+        checkmate::assert_integerish(
+            list_rows,
+            len = n_zones,
+            lower = 1L,
+            any.missing = FALSE,
+            unique = TRUE,
+            .var.name = "zone equipment lists"
+        )
+        data.table::set(
+            lookup,
+            NULL,
+            "equipment_list_id",
+            selected_lists$id[list_rows]
+        )
+        data.table::set(
+            lookup,
+            NULL,
+            "equipment_1_type",
+            selected_lists[["Zone Equipment 1 Object Type"]][list_rows]
+        )
+        data.table::set(
+            lookup,
+            NULL,
+            "equipment_1_name",
+            selected_lists[["Zone Equipment 1 Name"]][list_rows]
+        )
+    }
+    if (unwrap_adu) {
+        is_adu <- lookup$equipment_1_type == "ZoneHVAC:AirDistributionUnit"
+        adu_name <- data.table::fifelse(
+            is_adu,
+            lookup$equipment_1_name,
+            NA_character_
+        )
+        terminal_type <- lookup$equipment_1_type
+        terminal_name <- lookup$equipment_1_name
+        if (any(is_adu)) {
+            adus <- model$to_table(
+                class = "ZoneHVAC:AirDistributionUnit",
+                wide = TRUE
+            )
+            adu_rows <- collapse::fmatch(adu_name[is_adu], adus[["Name"]])
+            checkmate::assert_integerish(
+                adu_rows,
+                len = sum(is_adu),
+                lower = 1L,
+                any.missing = FALSE,
+                .var.name = "zone air distribution units"
+            )
+            terminal_type[is_adu] <- adus[[
+                "Air Terminal Object Type"
+            ]][adu_rows]
+            terminal_name[is_adu] <- adus[["Air Terminal Name"]][adu_rows]
+        }
+        data.table::set(lookup, NULL, "is_adu", is_adu)
+        data.table::set(lookup, NULL, "adu_name", adu_name)
+        data.table::set(lookup, NULL, "terminal_type", terminal_type)
+        data.table::set(lookup, NULL, "terminal_name", terminal_name)
+    }
+    lookup
+}
+
 # Stop conversion before unsupported DeST HVAC families can be silently
 # represented by an unrelated EnergyPlus system.
 hvac__assert_supported_system_types <- function(dest, inventory = NULL) {
@@ -184,10 +419,13 @@ hvac__validate_options <- function(
 
 # Map verified DeST outdoor-air control codes to EnergyPlus economizers.
 hvac__economizer_type <- function(outdoor_air_control_type) {
-    control_types <- c(
-        `1` = "NoEconomizer",
-        `5` = "DifferentialDryBulb",
-        `6` = "DifferentialEnthalpy"
+    control_types <- stats::setNames(
+        c("NoEconomizer", "DifferentialDryBulb", "DifferentialEnthalpy"),
+        as.character(c(
+            DEST_FRESH_AIR_TYPE$fixed,
+            DEST_FRESH_AIR_TYPE$econ_temp,
+            DEST_FRESH_AIR_TYPE$econ_enthalpy
+        ))
     )
     source_code <- as.character(outdoor_air_control_type)
     checkmate::assert_choice(
@@ -212,85 +450,15 @@ hvac__maximum_outdoor_air_flow <- function(source) {
 # temperature. Distinct trajectories require a control model that is not yet
 # represented by the current EnergyPlus HVAC path.
 hvac__supply_temperature_source <- function(dest, system) {
-    checkmate::assert_class(dest, "DBIConnection")
     checkmate::assert_data_table(system, nrows = 1L)
-    checkmate::assert_names(
-        names(system),
-        must.include = c("SUPPLY_T_MIN", "SUPPLY_T_MAX")
-    )
+    schedules <- hvac__read_supply_temp_schedules(dest, system)
     if (
-        !db_has_rows(dest, "SCHEDULE_YEAR") ||
-            !db_has_fields(
-                dest,
-                "SCHEDULE_YEAR",
-                c("SCHEDULE_ID", "NAME", "DATA")
-            )
+        !isTRUE(all.equal(
+            schedules$min_values,
+            schedules$max_values,
+            tolerance = 1e-8
+        ))
     ) {
-        abort(
-            paste0(
-                "Physical HVAC conversion requires SCHEDULE_YEAR fields ",
-                "SCHEDULE_ID, NAME, and DATA for AC_SYS supply temperature."
-            ),
-            class = "destep_missing_hvac_supply_temperature_schedule"
-        )
-    }
-
-    # Source foreign keys must be exact integers before any coercion occurs.
-    schedule_ids <- c(
-        system$SUPPLY_T_MIN[[1L]],
-        system$SUPPLY_T_MAX[[1L]]
-    )
-    checkmate::assert_integerish(
-        schedule_ids,
-        tol = 0,
-        len = 2L,
-        lower = 1L,
-        upper = .Machine$integer.max,
-        any.missing = FALSE,
-        .var.name = "AC_SYS SUPPLY_T_MIN/MAX references"
-    )
-    schedule_ids <- as.integer(schedule_ids)
-    schedules <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        sprintf(
-            paste(
-                "SELECT SCHEDULE_ID, NAME, DATA FROM SCHEDULE_YEAR",
-                "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
-            ),
-            paste(unique(schedule_ids), collapse = ", ")
-        )
-    ))
-    hvac__assert_unique_key(schedules$SCHEDULE_ID, "SCHEDULE_YEAR.SCHEDULE_ID")
-    unresolved <- setdiff(schedule_ids, schedules$SCHEDULE_ID)
-    if (length(unresolved) > 0L) {
-        abort(
-            sprintf(
-                "Cannot resolve AC_SYS supply-temperature schedule ID(s): [%s].",
-                paste(unresolved, collapse = ", ")
-            ),
-            class = "destep_missing_hvac_supply_temperature_schedule"
-        )
-    }
-
-    schedule_rows <- collapse::fmatch(schedule_ids, schedules$SCHEDULE_ID)
-    values <- lapply(seq_along(schedule_ids), function(i) {
-        raw_data <- schedules$DATA[[schedule_rows[[i]]]]
-        # Share binary length and endianness checks with all source schedules.
-        schedule__decode(raw_data, as.character(schedule_ids[[i]]))
-    })
-    for (index in seq_along(values)) {
-        checkmate::assert_numeric(
-            values[[index]],
-            len = 8760L,
-            finite = TRUE,
-            any.missing = FALSE,
-            .var.name = paste0(
-                "SCHEDULE_YEAR.DATA for supply-temperature schedule ",
-                schedule_ids[[index]]
-            )
-        )
-    }
-    if (!isTRUE(all.equal(values[[1L]], values[[2L]], tolerance = 1e-8))) {
         abort(
             paste0(
                 "The current multizone physical HVAC path requires AC_SYS ",
@@ -301,13 +469,11 @@ hvac__supply_temperature_source <- function(dest, system) {
         )
     }
 
-    minimum_row <- schedules[schedules$SCHEDULE_ID == schedule_ids[[1L]]]
-    checkmate::assert_data_table(minimum_row, nrows = 1L)
     data.table::data.table(
-        supply_temperature_schedule_id = schedule_ids[[1L]],
-        supply_temperature_schedule = minimum_row$NAME[[1L]],
+        supply_temperature_schedule_id = schedules$min_id,
+        supply_temperature_schedule = schedules$min_name,
         cooling_design_supply_temperature_c = collapse::fmin(
-            values[[1L]],
+            schedules$min_values,
             na.rm = FALSE
         )
     )
@@ -327,7 +493,7 @@ hvac__conditioned_controls <- function(dest) {
         min.rows = 1L,
         .var.name = "conditioned DeST room controls"
     )
-    ideal_loads__assert_schedules(controls)
+    control__assert_schedules(controls)
     data.table::setorderv(controls, c("OF_AC_SYS", "ROOM_ID"))
     controls
 }
@@ -396,32 +562,16 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         nrows = 1L,
         .var.name = paste("one physical-HVAC AC_SYS", system_id)
     )
-    if (systems$AC_SYS_TYPE[[1L]] != 0L) {
-        stop(
-            paste0(
-                "Single-zone physical HVAC conversion requires DeST ",
-                "AC_SYS_TYPE=0; found ",
-                systems$AC_SYS_TYPE[[1L]],
-                " for AC_SYS ",
-                system_id,
-                "."
-            ),
-            call. = FALSE
-        )
-    }
-    if (!systems$FRESH_AIR_TYPE[[1L]] %in% c(1L, 5L, 6L)) {
-        stop(
-            paste0(
-                "Physical HVAC conversion supports the verified DeST ",
-                "FRESH_AIR_TYPE values 1, 5, and 6; found ",
-                systems$FRESH_AIR_TYPE[[1L]],
-                " for AC_SYS ",
-                system_id,
-                "."
-            ),
-            call. = FALSE
-        )
-    }
+    hvac__assert_ac_sys_type(
+        systems$AC_SYS_TYPE[[1L]],
+        allowed = DEST_AC_SYS_TYPE$cav,
+        system_id = system_id,
+        context = "Single-zone physical HVAC conversion"
+    )
+    hvac__assert_fresh_air_type(
+        systems$FRESH_AIR_TYPE[[1L]],
+        system_id = system_id
+    )
 
     air_handlers <- data.table::setDT(DBI::dbReadTable(dest, "AHU"))
     air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
@@ -431,11 +581,15 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         .var.name = paste("one physical-HVAC AHU for AC_SYS", system_id)
     )
 
-    supply_flow <- rooms$SET_AIR_FLOWNUM_MAX[[1L]] *
-        rooms$VOLUME[[1L]] /
-        3600
-    outdoor_minimum <- systems$MIN_FRESH_AIR_VOLUME[[1L]] / 3600
-    outdoor_maximum <- systems$MAX_FRESH_AIR_VOLUME[[1L]] / 3600
+    supply_flow <- hvac__flow_m3_h_to_m3_s(
+        rooms$SET_AIR_FLOWNUM_MAX[[1L]] * rooms$VOLUME[[1L]]
+    )
+    outdoor_minimum <- hvac__flow_m3_h_to_m3_s(
+        systems$MIN_FRESH_AIR_VOLUME[[1L]]
+    )
+    outdoor_maximum <- hvac__flow_m3_h_to_m3_s(
+        systems$MAX_FRESH_AIR_VOLUME[[1L]]
+    )
     checkmate::assert_number(
         supply_flow,
         lower = .Machine$double.eps,
@@ -519,7 +673,7 @@ hvac__validate_terminal_options <- function(options, source) {
         must.include = c("system", "zones")
     )
     checkmate::assert_data_table(source$system, nrows = 1L)
-    path <- if (source$system$ac_system_type[[1L]] == 0L) {
+    path <- if (source$system$ac_system_type[[1L]] == DEST_AC_SYS_TYPE$cav) {
         "multizone_cav"
     } else {
         "multizone_vav"
@@ -539,19 +693,15 @@ hvac__validate_terminal_options <- function(options, source) {
     }
     # AHU reheat is a central component, not permission for zone reheat.
     # Stop until that separate component has an independently verified mapping.
-    reheat_type <- source$system$source_reheat_type[[1L]]
-    if (is.na(reheat_type) || reheat_type != 0L) {
-        abort(
-            sprintf(
-                "AC_SYS %s has AHU.REHEAT_TYPE=%s; central AHU reheat is not yet mapped and cannot be substituted with room terminals.",
-                source$system$ac_system_id[[1L]],
-                reheat_type
-            ),
-            class = "destep_unsupported_hvac_reheat_type"
-        )
-    }
+    hvac__assert_no_central_reheat(
+        source$system$source_reheat_type[[1L]],
+        system_id = source$system$ac_system_id[[1L]]
+    )
     if (
-        any(source$zones$terminal_has_reheat & source$zones$terminal_type == 2L)
+        any(
+            source$zones$terminal_has_reheat &
+                source$zones$terminal_type == DEST_ROOM_REHEATER_TYPE$hot_water
+        )
     ) {
         abort(
             "Source ROOM hot-water terminal reheat is not yet connected to a verified water loop.",
@@ -698,28 +848,16 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         nrows = 1L,
         .var.name = "one multizone physical-HVAC AC_SYS"
     )
-    if (!systems$AC_SYS_TYPE[[1L]] %in% c(0L, 1L)) {
-        stop(
-            paste0(
-                "The current multizone physical HVAC path supports DeST ",
-                "AC_SYS_TYPE values 0 and 1; found ",
-                systems$AC_SYS_TYPE[[1L]],
-                "."
-            ),
-            call. = FALSE
-        )
-    }
-    if (!systems$FRESH_AIR_TYPE[[1L]] %in% c(1L, 5L, 6L)) {
-        stop(
-            paste0(
-                "The current physical HVAC path supports the verified ",
-                "DeST FRESH_AIR_TYPE values 1, 5, and 6; found ",
-                systems$FRESH_AIR_TYPE[[1L]],
-                "."
-            ),
-            call. = FALSE
-        )
-    }
+    hvac__assert_ac_sys_type(
+        systems$AC_SYS_TYPE[[1L]],
+        allowed = DEST_AC_SYS_TYPE$supported,
+        system_id = system_id,
+        context = "The current multizone physical HVAC path"
+    )
+    hvac__assert_fresh_air_type(
+        systems$FRESH_AIR_TYPE[[1L]],
+        system_id = system_id
+    )
 
     supply_temperature <- hvac__supply_temperature_source(dest, systems)
 
@@ -749,10 +887,9 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         volume_m3 = rooms$VOLUME[room_index],
         minimum_air_changes_per_hour = rooms$SET_AIR_FLOWNUM_MIN[room_index],
         maximum_air_changes_per_hour = rooms$SET_AIR_FLOWNUM_MAX[room_index],
-        source_minimum_outdoor_air_flow_m3_s = rooms$MIN_FRESH_FLOW_NUM[
-            room_index
-        ] /
-            3600
+        source_minimum_outdoor_air_flow_m3_s = hvac__flow_m3_h_to_m3_s(
+            rooms$MIN_FRESH_FLOW_NUM[room_index]
+        )
     )
     terminals <- hvac__room_terminal_source(dest, zones$room_id)
     for (field in setdiff(names(terminals), "room_id")) {
@@ -763,13 +900,17 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         zones,
         NULL,
         "source_minimum_supply_flow_m3_s",
-        zones$minimum_air_changes_per_hour * zones$volume_m3 / 3600
+        hvac__flow_m3_h_to_m3_s(
+            zones$minimum_air_changes_per_hour * zones$volume_m3
+        )
     )
     data.table::set(
         zones,
         NULL,
         "maximum_supply_flow_m3_s",
-        zones$maximum_air_changes_per_hour * zones$volume_m3 / 3600
+        hvac__flow_m3_h_to_m3_s(
+            zones$maximum_air_changes_per_hour * zones$volume_m3
+        )
     )
     checkmate::assert_numeric(
         zones$source_minimum_supply_flow_m3_s,
@@ -795,7 +936,7 @@ hvac__multizone_airside_source <- function(dest, system_id) {
 
     # Type 0 operates each terminal at its design flow; the stored ROOM minimum
     # does not describe the constant-flow operating limit observed in AE300.
-    if (systems$AC_SYS_TYPE[[1L]] == 0L) {
+    if (systems$AC_SYS_TYPE[[1L]] == DEST_AC_SYS_TYPE$cav) {
         data.table::set(
             zones,
             NULL,
@@ -818,8 +959,12 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         .var.name = "one shared multizone availability schedule"
     )
 
-    outdoor_minimum <- systems$MIN_FRESH_AIR_VOLUME[[1L]] / 3600
-    outdoor_maximum <- systems$MAX_FRESH_AIR_VOLUME[[1L]] / 3600
+    outdoor_minimum <- hvac__flow_m3_h_to_m3_s(
+        systems$MIN_FRESH_AIR_VOLUME[[1L]]
+    )
+    outdoor_maximum <- hvac__flow_m3_h_to_m3_s(
+        systems$MAX_FRESH_AIR_VOLUME[[1L]]
+    )
     supply_maximum <- sum(zones$maximum_supply_flow_m3_s)
     checkmate::assert_number(
         outdoor_minimum,
@@ -833,7 +978,7 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         finite = TRUE,
         .var.name = "AC_SYS maximum outdoor-air flow"
     )
-    if (systems$AC_SYS_TYPE[[1L]] == 1L) {
+    if (systems$AC_SYS_TYPE[[1L]] == DEST_AC_SYS_TYPE$vav) {
         data.table::set(
             zones,
             NULL,
@@ -887,6 +1032,36 @@ hvac__multizone_airside_source <- function(dest, system_id) {
     )
 }
 
+# Add shared sizing and boundary-plant templates once across all air systems.
+hvac__add_common_template_objects <- function(model, options) {
+    model$add(
+        SimulationControl = list(
+            do_zone_sizing_calculation = "Yes",
+            do_system_sizing_calculation = "Yes",
+            do_plant_sizing_calculation = "Yes",
+            run_simulation_for_sizing_periods = "Yes",
+            run_simulation_for_weather_file_run_periods = "Yes"
+        ),
+        `Sizing:Parameters` = list(
+            heating_sizing_factor = 1,
+            cooling_sizing_factor = 1,
+            timesteps_in_averaging_window = 12L
+        ),
+        `SizingPeriod:WeatherFileDays` = list(
+            name = "DeST Annual Sizing",
+            begin_month = 1L,
+            begin_day_of_month = 1L,
+            end_month = 12L,
+            end_day_of_month = 31L,
+            day_of_week_for_start_day = "Monday",
+            use_weather_file_daylight_saving_period = "Yes",
+            use_weather_file_rain_and_snow_indicators = "No"
+        )
+    )
+    hvac__add_boundary_plants(model, options)
+    invisible(model)
+}
+
 # Add the temporary HVAC templates used to produce a complete direct graph.
 hvac__add_single_zone_cav_template <- function(
     model,
@@ -900,7 +1075,7 @@ hvac__add_single_zone_cav_template <- function(
     hvac__validate_options(options)
 
     # Keep generated system names ASCII and stable across DeST language packs.
-    system_name <- paste0("DeST AC_SYS ", source$ac_system_id[[1L]])
+    system_name <- hvac__system_name(source$ac_system_id[[1L]])
     thermostat_name <- paste0(
         source$zone_name[[1L]],
         " DeST HVAC Thermostat"
@@ -959,31 +1134,7 @@ hvac__add_single_zone_cav_template <- function(
 
     # Add shared sizing and plant templates only once across all air systems.
     if (include_common) {
-        model$add(
-            SimulationControl = list(
-                do_zone_sizing_calculation = "Yes",
-                do_system_sizing_calculation = "Yes",
-                do_plant_sizing_calculation = "Yes",
-                run_simulation_for_sizing_periods = "Yes",
-                run_simulation_for_weather_file_run_periods = "Yes"
-            ),
-            `Sizing:Parameters` = list(
-                heating_sizing_factor = 1,
-                cooling_sizing_factor = 1,
-                timesteps_in_averaging_window = 12L
-            ),
-            `SizingPeriod:WeatherFileDays` = list(
-                name = "DeST Annual Sizing",
-                begin_month = 1L,
-                begin_day_of_month = 1L,
-                end_month = 12L,
-                end_day_of_month = 31L,
-                day_of_week_for_start_day = "Monday",
-                use_weather_file_daylight_saving_period = "Yes",
-                use_weather_file_rain_and_snow_indicators = "No"
-            )
-        )
-        hvac__add_boundary_plants(model, options)
+        hvac__add_common_template_objects(model, options)
     }
     invisible(model)
 }
@@ -1001,7 +1152,7 @@ hvac__add_multizone_airside_template <- function(
     source <- hvac__validate_terminal_options(options, source)
     system <- source$system
     zones <- source$zones
-    system_name <- paste0("DeST AC_SYS ", system$ac_system_id[[1L]])
+    system_name <- hvac__system_name(system$ac_system_id[[1L]])
     availability <- system$availability_schedule[[1L]]
 
     model$add(
@@ -1117,31 +1268,7 @@ hvac__add_multizone_airside_template <- function(
 
     # Add shared sizing and chilled-water templates only once across systems.
     if (include_common) {
-        model$add(
-            SimulationControl = list(
-                do_zone_sizing_calculation = "Yes",
-                do_system_sizing_calculation = "Yes",
-                do_plant_sizing_calculation = "Yes",
-                run_simulation_for_sizing_periods = "Yes",
-                run_simulation_for_weather_file_run_periods = "Yes"
-            ),
-            `Sizing:Parameters` = list(
-                heating_sizing_factor = 1,
-                cooling_sizing_factor = 1,
-                timesteps_in_averaging_window = 12L
-            ),
-            `SizingPeriod:WeatherFileDays` = list(
-                name = "DeST Annual Sizing",
-                begin_month = 1L,
-                begin_day_of_month = 1L,
-                end_month = 12L,
-                end_day_of_month = 31L,
-                day_of_week_for_start_day = "Monday",
-                use_weather_file_daylight_saving_period = "Yes",
-                use_weather_file_rain_and_snow_indicators = "No"
-            )
-        )
-        hvac__add_boundary_plants(model, options)
+        hvac__add_common_template_objects(model, options)
     }
     invisible(model)
 }
@@ -1217,31 +1344,97 @@ hvac__normalize_loop_volumes <- function(model) {
     invisible(model)
 }
 
+# Configure the outdoor-air controller and add/wire balanced zone exhaust fans
+# for one air system (shared across single-zone CAV and multizone CAV/VAV).
+hvac__refine_oa_and_exhaust <- function(
+    model,
+    system_name,
+    system_source,
+    zone_names,
+    exhaust_flows,
+    availability,
+    options,
+    equipment_lookup,
+    extra_updates = list()
+) {
+    # Set every source-backed economizer field explicitly after expansion.
+    model$object(hvac__component_name(system_name, "OA Controller"))$set(
+        minimum_outdoor_air_flow_rate = system_source$outdoor_air_flow_m3_s[[
+            1L
+        ]],
+        maximum_outdoor_air_flow_rate = hvac__maximum_outdoor_air_flow(
+            system_source
+        ),
+        economizer_control_type = system_source$economizer_type[[1L]],
+        economizer_control_action_type = "ModulateFlow",
+        lockout_type = "NoLockout",
+        minimum_limit_type = "FixedMinimum"
+    )
+    n_zones <- length(zone_names)
+    if (n_zones == 0L) {
+        return(invisible(model))
+    }
+    exhaust_fan_names <- paste(zone_names, "Exhaust Fan")
+    exhaust_node_names <- paste(zone_names, "Exhaust Node")
+    exhaust_outlet_names <- paste(zone_names, "Exhaust Fan Outlet")
+    exhaust_fans <- lapply(seq_len(n_zones), function(index) {
+        list(
+            name = exhaust_fan_names[[index]],
+            availability_schedule_name = availability,
+            fan_total_efficiency = options$zone_exhaust_fan_total_efficiency,
+            pressure_rise = options$zone_exhaust_fan_pressure_rise_pa,
+            maximum_flow_rate = exhaust_flows[[index]],
+            air_inlet_node_name = exhaust_node_names[[index]],
+            air_outlet_node_name = exhaust_outlet_names[[index]],
+            end_use_subcategory = "General"
+        )
+    })
+    do.call(
+        model$add,
+        stats::setNames(exhaust_fans, rep("Fan:ZoneExhaust", n_zones))
+    )
+    equipment_list_updates <- stats::setNames(
+        lapply(seq_len(n_zones), function(index) {
+            list(
+                zone_equipment_2_object_type = "Fan:ZoneExhaust",
+                zone_equipment_2_name = exhaust_fan_names[[index]],
+                zone_equipment_2_cooling_sequence = 2,
+                zone_equipment_2_heating_or_no_load_sequence = 2
+            )
+        }),
+        paste0("..", equipment_lookup$equipment_list_id)
+    )
+    connection_updates <- stats::setNames(
+        lapply(seq_len(n_zones), function(index) {
+            list(
+                zone_air_exhaust_node_or_nodelist_name = exhaust_node_names[[
+                    index
+                ]]
+            )
+        }),
+        paste0("..", equipment_lookup$connection_id)
+    )
+    invisible(do.call(
+        model$set,
+        c(extra_updates, equipment_list_updates, connection_updates)
+    ))
+    invisible(model)
+}
+
 # Refine the expanded graph to preserve the verified single-zone flow balance.
 hvac__refine_single_zone_cav <- function(model, source, options) {
-    system_name <- paste0("DeST AC_SYS ", source$ac_system_id[[1L]])
+    system_name <- hvac__system_name(source$ac_system_id[[1L]])
     supply_flow <- source$supply_flow_m3_s[[1L]]
     outdoor_flow <- source$outdoor_air_flow_m3_s[[1L]]
     return_flow <- source$return_air_flow_m3_s[[1L]]
-    supply_fan_name <- paste(system_name, "Supply Fan")
-    return_fan_name <- paste(system_name, "Return Fan")
+    supply_fan_name <- hvac__component_name(system_name, "Supply Fan")
+    return_fan_name <- hvac__component_name(system_name, "Return Fan")
     zone_name <- source$zone_name[[1L]]
     checkmate::assert_string(
         zone_name,
         min.chars = 1L,
         .var.name = "normalized physical-HVAC zone name"
     )
-    connections <- model$to_table(
-        class = "ZoneHVAC:EquipmentConnections",
-        wide = TRUE
-    )
-    connection <- connections[connections[["Zone Name"]] == zone_name]
-    checkmate::assert_data_table(
-        connection,
-        nrows = 1L,
-        .var.name = paste(zone_name, "equipment connection")
-    )
-    connection_id <- connection$id[[1L]]
     availability <- unname(unlist(
         model$object(supply_fan_name)$value(
             "availability_schedule_name"
@@ -1253,22 +1446,13 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         min.chars = 1L,
         .var.name = "normalized HVAC availability schedule"
     )
-    exhaust_fan_name <- paste(zone_name, "Exhaust Fan")
-    exhaust_node_name <- paste(zone_name, "Exhaust Node")
-    equipment_lists <- model$to_table(
-        class = "ZoneHVAC:EquipmentList",
-        wide = TRUE
+    lookup <- hvac__zone_equipment_lookup(
+        model,
+        zone_name,
+        include_equipment_list = TRUE,
+        unwrap_adu = TRUE
     )
-    equipment_list <- equipment_lists[
-        equipment_lists[["Name"]] ==
-            connection[["Zone Conditioning Equipment List Name"]][[1L]]
-    ]
-    checkmate::assert_data_table(
-        equipment_list,
-        nrows = 1L,
-        .var.name = paste(zone_name, "equipment list")
-    )
-    equipment_type <- equipment_list$`Zone Equipment 1 Object Type`[[1L]]
+    equipment_type <- lookup$equipment_1_type[[1L]]
     checkmate::assert_choice(
         equipment_type,
         c(
@@ -1277,14 +1461,10 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         ),
         .var.name = paste(zone_name, "first equipment type")
     )
-    terminal_name <- equipment_list$`Zone Equipment 1 Name`[[1L]]
-    terminal_type <- equipment_type
+    terminal_type <- lookup$terminal_type[[1L]]
+    terminal_name <- lookup$terminal_name[[1L]]
     # Newer ExpandObjects wraps the constant-volume terminal in an ADU.
-    # Follow that explicit reference, preserving its inlet/outlet topology.
-    if (equipment_type == "ZoneHVAC:AirDistributionUnit") {
-        unit <- model$object(terminal_name)
-        terminal_type <- unname(unlist(unit$value("air_terminal_object_type")))
-        terminal_name <- unname(unlist(unit$value("air_terminal_name")))
+    if (lookup$is_adu[[1L]]) {
         checkmate::assert_choice(
             terminal_type,
             "AirTerminal:SingleDuct:ConstantVolume:NoReheat",
@@ -1301,7 +1481,6 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         nrows = 1L,
         .var.name = paste(zone_name, "constant-volume terminal")
     )
-    equipment_list_id <- equipment_list$id[[1L]]
     terminal_id <- terminal$id[[1L]]
 
     # The return path carries supply flow minus the balanced outdoor-air flow.
@@ -1322,72 +1501,80 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
             fan_power_coefficient_3 = options$return_fan_power_coefficient_3,
             fan_power_coefficient_4 = options$return_fan_power_coefficient_4,
             fan_power_coefficient_5 = options$return_fan_power_coefficient_5,
-            air_inlet_node_name = paste(system_name, "Air Loop Inlet"),
-            air_outlet_node_name = paste(system_name, "Return Fan Outlet")
-        ),
-        `Fan:ZoneExhaust` = list(
-            name = exhaust_fan_name,
-            availability_schedule_name = availability,
-            fan_total_efficiency = options$zone_exhaust_fan_total_efficiency,
-            pressure_rise = options$zone_exhaust_fan_pressure_rise_pa,
-            maximum_flow_rate = outdoor_flow,
-            air_inlet_node_name = exhaust_node_name,
-            air_outlet_node_name = paste(zone_name, "Exhaust Fan Outlet"),
-            end_use_subcategory = "General"
+            air_inlet_node_name = hvac__component_name(
+                system_name,
+                "Air Loop Inlet"
+            ),
+            air_outlet_node_name = hvac__component_name(
+                system_name,
+                "Return Fan Outlet"
+            )
         ),
         NodeList = list(
-            name = paste(system_name, "Mixed Air Nodes"),
-            node_1_name = paste(system_name, "Cooling Coil Outlet"),
-            node_2_name = paste(system_name, "Mixed Air Outlet")
+            name = hvac__component_name(system_name, "Mixed Air Nodes"),
+            node_1_name = hvac__component_name(
+                system_name,
+                "Cooling Coil Outlet"
+            ),
+            node_2_name = hvac__component_name(system_name, "Mixed Air Outlet")
         )
     )
 
     # Fix source-backed flow limits and order the two equivalent water stages.
     # No independent electric heater is synthesized from AHU.HEATER = -1.
     heating_coil_class <- "Coil:Heating:Water"
+    mixed_air_outlet <- hvac__component_name(system_name, "Mixed Air Outlet")
+    heating_coil_outlet <- hvac__component_name(
+        system_name,
+        "Heating Coil Outlet"
+    )
+    cooling_coil_outlet <- hvac__component_name(
+        system_name,
+        "Cooling Coil Outlet"
+    )
     model$object(system_name)$set(
         design_supply_air_flow_rate = supply_flow
     )
     model$object(terminal_id)$set(maximum_air_flow_rate = supply_flow)
     model$object(supply_fan_name)$set(
         maximum_flow_rate = supply_flow,
-        air_inlet_node_name = paste(system_name, "Cooling Coil Outlet")
+        air_inlet_node_name = cooling_coil_outlet
     )
-    model$object(paste(system_name, "Main Branch"))$set(
+    model$object(hvac__component_name(system_name, "Main Branch"))$set(
         component_1_object_type = "Fan:VariableVolume",
         component_3_object_type = heating_coil_class,
-        component_3_name = paste(system_name, "Heating Coil"),
-        component_3_inlet_node_name = paste(system_name, "Mixed Air Outlet"),
-        component_3_outlet_node_name = paste(
-            system_name,
-            "Heating Coil Outlet"
-        ),
+        component_3_name = hvac__component_name(system_name, "Heating Coil"),
+        component_3_inlet_node_name = mixed_air_outlet,
+        component_3_outlet_node_name = heating_coil_outlet,
         component_4_object_type = "Coil:Cooling:Water",
-        component_4_name = paste(system_name, "Cooling Coil"),
-        component_4_inlet_node_name = paste(system_name, "Heating Coil Outlet"),
-        component_4_outlet_node_name = paste(
-            system_name,
-            "Cooling Coil Outlet"
-        ),
-        component_5_inlet_node_name = paste(system_name, "Cooling Coil Outlet")
+        component_4_name = hvac__component_name(system_name, "Cooling Coil"),
+        component_4_inlet_node_name = heating_coil_outlet,
+        component_4_outlet_node_name = cooling_coil_outlet,
+        component_5_inlet_node_name = cooling_coil_outlet
     )
-    heating_coil <- model$object(paste(system_name, "Heating Coil"))
+    heating_coil <- model$object(hvac__component_name(
+        system_name,
+        "Heating Coil"
+    ))
     heating_coil$set(
-        air_inlet_node_name = paste(system_name, "Mixed Air Outlet"),
-        air_outlet_node_name = paste(system_name, "Heating Coil Outlet"),
+        air_inlet_node_name = mixed_air_outlet,
+        air_outlet_node_name = heating_coil_outlet,
         rated_ratio_for_air_and_water_convection = options$heating_coil_rated_air_water_convection_ratio
     )
-    model$object(paste(system_name, "Cooling Coil"))$set(
+    model$object(hvac__component_name(system_name, "Cooling Coil"))$set(
         design_air_flow_rate = supply_flow,
-        air_inlet_node_name = paste(system_name, "Heating Coil Outlet"),
-        air_outlet_node_name = paste(system_name, "Cooling Coil Outlet")
+        air_inlet_node_name = heating_coil_outlet,
+        air_outlet_node_name = cooling_coil_outlet
     )
 
     # The constant-volume template creates a second mixed-air manager whose
     # fan inlet becomes invalid after the heating and cooling coils are
     # reordered. Keeping it causes the economizer to stop below full outdoor
     # air even while the cooling coil is active.
-    stale_manager_name <- paste(system_name, "Economizer Air Temp Manager")
+    stale_manager_name <- hvac__component_name(
+        system_name,
+        "Economizer Air Temp Manager"
+    )
     mixed_air_managers <- unname(unlist(
         model$object_name(class = "SetpointManager:MixedAir"),
         use.names = FALSE
@@ -1395,46 +1582,47 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
     if (stale_manager_name %in% mixed_air_managers) {
         suppressMessages(model$del(stale_manager_name, .force = TRUE))
     }
-    model$object(paste(system_name, "Cooling Coil Air Temp Manager"))$set(
-        fan_inlet_node_name = paste(system_name, "Cooling Coil Outlet"),
-        setpoint_node_or_nodelist_name = paste(system_name, "Mixed Air Nodes")
+    model$object(hvac__component_name(
+        system_name,
+        "Cooling Coil Air Temp Manager"
+    ))$set(
+        fan_inlet_node_name = cooling_coil_outlet,
+        setpoint_node_or_nodelist_name = hvac__component_name(
+            system_name,
+            "Mixed Air Nodes"
+        )
     )
-    model$object(paste(system_name, "Controllers"))$set(
-        controller_1_name = paste(system_name, "Heating Coil Controller"),
-        controller_2_name = paste(system_name, "Cooling Coil Controller")
+    model$object(hvac__component_name(system_name, "Controllers"))$set(
+        controller_1_name = hvac__component_name(
+            system_name,
+            "Heating Coil Controller"
+        ),
+        controller_2_name = hvac__component_name(
+            system_name,
+            "Cooling Coil Controller"
+        )
     )
     # Both native feedback managers respect the actual source air bounds,
     # rather than the unrelated template defaults of 12 C and 36 C.
     for (role in c("Heating", "Cooling")) {
-        model$object(paste(
+        model$object(hvac__component_name(
             system_name,
-            role,
-            "Supply Air Temp Manager"
+            paste(role, "Supply Air Temp Manager")
         ))$set(
             minimum_supply_air_temperature = options$cooling_coil_design_setpoint_c,
             maximum_supply_air_temperature = options$heating_coil_design_setpoint_c
         )
     }
 
-    # Set every source-backed economizer field explicitly after expansion.
-    model$object(paste(system_name, "OA Controller"))$set(
-        minimum_outdoor_air_flow_rate = outdoor_flow,
-        maximum_outdoor_air_flow_rate = hvac__maximum_outdoor_air_flow(source),
-        economizer_control_type = source$economizer_type[[1L]],
-        economizer_control_action_type = "ModulateFlow",
-        lockout_type = "NoLockout",
-        minimum_limit_type = "FixedMinimum"
-    )
-
-    # Register the balanced exhaust path as the second zone equipment item.
-    model$object(equipment_list_id)$set(
-        zone_equipment_2_object_type = "Fan:ZoneExhaust",
-        zone_equipment_2_name = exhaust_fan_name,
-        zone_equipment_2_cooling_sequence = 2,
-        zone_equipment_2_heating_or_no_load_sequence = 2
-    )
-    model$object(connection_id)$set(
-        zone_air_exhaust_node_or_nodelist_name = exhaust_node_name
+    hvac__refine_oa_and_exhaust(
+        model = model,
+        system_name = system_name,
+        system_source = source,
+        zone_names = zone_name,
+        exhaust_flows = outdoor_flow,
+        availability = availability,
+        options = options,
+        equipment_lookup = lookup
     )
     invisible(model)
 }
@@ -1538,16 +1726,19 @@ hvac__replace_multizone_constant_volume_fans <- function(
     checkmate::assert_data_table(system, nrows = 1L)
     checkmate::assert_string(availability, min.chars = 1L)
 
-    system_name <- paste0("DeST AC_SYS ", system$ac_system_id[[1L]])
-    supply_fan_name <- paste(system_name, "Supply Fan")
-    return_fan_name <- paste(system_name, "Return Fan")
-    main_branch_name <- paste(system_name, "Main Branch")
+    system_name <- hvac__system_name(system$ac_system_id[[1L]])
+    supply_fan_name <- hvac__component_name(system_name, "Supply Fan")
+    return_fan_name <- hvac__component_name(system_name, "Return Fan")
+    main_branch_name <- hvac__component_name(system_name, "Main Branch")
     suppressMessages(model$del(
         c(return_fan_name, supply_fan_name),
         .force = TRUE
     ))
 
     # Type 0 fixes both central fan paths at their source-backed design flows.
+    air_loop_inlet <- hvac__component_name(system_name, "Air Loop Inlet")
+    return_fan_outlet <- hvac__component_name(system_name, "Return Fan Outlet")
+    supply_fan_outlet <- hvac__component_name(system_name, "Supply Fan Outlet")
     model$add(
         `Fan:ConstantVolume` = list(
             name = return_fan_name,
@@ -1557,11 +1748,11 @@ hvac__replace_multizone_constant_volume_fans <- function(
             maximum_flow_rate = system$return_air_capacity_m3_s[[1L]],
             motor_efficiency = options$return_fan_motor_efficiency,
             motor_in_airstream_fraction = options$return_fan_motor_in_air_fraction,
-            air_inlet_node_name = paste(system_name, "Air Loop Inlet"),
-            air_outlet_node_name = paste(system_name, "Return Fan Outlet")
+            air_inlet_node_name = air_loop_inlet,
+            air_outlet_node_name = return_fan_outlet
         )
     )
-    inlet <- paste(system_name, "Heating Coil Outlet")
+    inlet <- hvac__component_name(system_name, "Heating Coil Outlet")
     model$add(
         `Fan:ConstantVolume` = list(
             name = supply_fan_name,
@@ -1572,7 +1763,7 @@ hvac__replace_multizone_constant_volume_fans <- function(
             motor_efficiency = options$supply_fan_motor_efficiency,
             motor_in_airstream_fraction = options$supply_fan_motor_in_air_fraction,
             air_inlet_node_name = inlet,
-            air_outlet_node_name = paste(system_name, "Supply Fan Outlet")
+            air_outlet_node_name = supply_fan_outlet
         )
     )
     # Replace both fan type references atomically. The main water heating stage
@@ -1581,12 +1772,12 @@ hvac__replace_multizone_constant_volume_fans <- function(
     model$object(main_branch_name)$set(
         component_1_object_type = "Fan:ConstantVolume",
         component_1_name = return_fan_name,
-        component_1_inlet_node_name = paste(system_name, "Air Loop Inlet"),
-        component_1_outlet_node_name = paste(system_name, "Return Fan Outlet"),
+        component_1_inlet_node_name = air_loop_inlet,
+        component_1_outlet_node_name = return_fan_outlet,
         component_5_object_type = "Fan:ConstantVolume",
         component_5_name = supply_fan_name,
         component_5_inlet_node_name = inlet,
-        component_5_outlet_node_name = paste(system_name, "Supply Fan Outlet")
+        component_5_outlet_node_name = supply_fan_outlet
     )
     invisible(model)
 }
@@ -1597,9 +1788,9 @@ hvac__refine_multizone_airside <- function(model, source, options) {
     source <- hvac__validate_terminal_options(options, source)
     system <- source$system
     zones <- source$zones
-    system_name <- paste0("DeST AC_SYS ", system$ac_system_id[[1L]])
-    supply_fan_name <- paste(system_name, "Supply Fan")
-    return_fan_name <- paste(system_name, "Return Fan")
+    system_name <- hvac__system_name(system$ac_system_id[[1L]])
+    supply_fan_name <- hvac__component_name(system_name, "Supply Fan")
+    return_fan_name <- hvac__component_name(system_name, "Return Fan")
     availability <- unname(unlist(
         model$object(supply_fan_name)$value(
             "availability_schedule_name"
@@ -1616,7 +1807,7 @@ hvac__refine_multizone_airside <- function(model, source, options) {
     model$object(system_name)$set(
         design_supply_air_flow_rate = system$maximum_supply_flow_m3_s[[1L]]
     )
-    if (system$ac_system_type[[1L]] == 0L) {
+    if (system$ac_system_type[[1L]] == DEST_AC_SYS_TYPE$cav) {
         hvac__replace_multizone_constant_volume_fans(
             model,
             system,
@@ -1644,26 +1835,10 @@ hvac__refine_multizone_airside <- function(model, source, options) {
             fan_power_coefficient_5 = options$return_fan_power_coefficient_5
         )
     }
-    model$object(paste(system_name, "Cooling Coil"))$set(
+    model$object(hvac__component_name(system_name, "Cooling Coil"))$set(
         design_air_flow_rate = system$maximum_supply_flow_m3_s[[1L]]
     )
-    model$object(paste(system_name, "OA Controller"))$set(
-        minimum_outdoor_air_flow_rate = system$outdoor_air_flow_m3_s[[1L]],
-        maximum_outdoor_air_flow_rate = hvac__maximum_outdoor_air_flow(system),
-        economizer_control_type = system$economizer_type[[1L]],
-        economizer_control_action_type = "ModulateFlow",
-        lockout_type = "NoLockout",
-        minimum_limit_type = "FixedMinimum"
-    )
 
-    connections <- model$to_table(
-        class = "ZoneHVAC:EquipmentConnections",
-        wide = TRUE
-    )
-    equipment_lists <- model$to_table(
-        class = "ZoneHVAC:EquipmentList",
-        wide = TRUE
-    )
     # Terminal classes vary per ROOM; an AHU code cannot select one class
     # for all zones. Resolve both classes before updating each named terminal.
     terminal_suffixes <- data.table::fifelse(
@@ -1687,19 +1862,18 @@ hvac__refine_multizone_airside <- function(model, source, options) {
     )
     # Restrict generated objects to this AC_SYS before checking cardinality.
     n_zones <- nrow(zones)
-    connections <- connections[connections[["Zone Name"]] %in% zones$zone_name]
-    equipment_names <- connections[["Zone Conditioning Equipment List Name"]]
-    equipment_lists <- equipment_lists[
-        equipment_lists[["Name"]] %in% equipment_names
-    ]
+    lookup <- hvac__zone_equipment_lookup(
+        model,
+        zones$zone_name,
+        include_equipment_list = TRUE
+    )
     terminal_names <- paste(zones$zone_name, terminal_suffixes)
     terminals <- terminals[terminals[["Name"]] %in% terminal_names]
-    checkmate::assert_data_table(connections, nrows = n_zones)
-    checkmate::assert_data_table(equipment_lists, nrows = n_zones)
     checkmate::assert_data_table(terminals, nrows = n_zones)
 
     # Pre-index per-zone objects once via hash matching and batch additions and
     # updates instead of scanning tables and mutating the IDF per zone.
+    extra_updates <- list()
     if (n_zones > 0L) {
         terminal_rows <- collapse::fmatch(terminal_names, terminals[["Name"]])
         terminal_ids <- terminals$id[terminal_rows]
@@ -1711,56 +1885,6 @@ hvac__refine_multizone_airside <- function(model, source, options) {
             unique = TRUE,
             .var.name = "VAV terminals"
         )
-        connection_rows <- collapse::fmatch(
-            zones$zone_name,
-            connections[["Zone Name"]]
-        )
-        checkmate::assert_integerish(
-            connection_rows,
-            len = n_zones,
-            lower = 1L,
-            any.missing = FALSE,
-            unique = TRUE,
-            .var.name = "zone equipment connections"
-        )
-        connection_ids <- connections$id[connection_rows]
-        equipment_list_names <- connections[[
-            "Zone Conditioning Equipment List Name"
-        ]][connection_rows]
-        equipment_list_rows <- collapse::fmatch(
-            equipment_list_names,
-            equipment_lists[["Name"]]
-        )
-        checkmate::assert_integerish(
-            equipment_list_rows,
-            len = n_zones,
-            lower = 1L,
-            any.missing = FALSE,
-            unique = TRUE,
-            .var.name = "zone equipment lists"
-        )
-        equipment_list_ids <- equipment_lists$id[equipment_list_rows]
-
-        exhaust_fan_names <- paste(zones$zone_name, "Exhaust Fan")
-        exhaust_node_names <- paste(zones$zone_name, "Exhaust Node")
-        exhaust_outlet_names <- paste(zones$zone_name, "Exhaust Fan Outlet")
-        exhaust_fans <- lapply(seq_len(n_zones), function(index) {
-            list(
-                name = exhaust_fan_names[[index]],
-                availability_schedule_name = availability,
-                fan_total_efficiency = options$zone_exhaust_fan_total_efficiency,
-                pressure_rise = options$zone_exhaust_fan_pressure_rise_pa,
-                maximum_flow_rate = zones$outdoor_air_flow_m3_s[[index]],
-                air_inlet_node_name = exhaust_node_names[[index]],
-                air_outlet_node_name = exhaust_outlet_names[[index]],
-                end_use_subcategory = "General"
-            )
-        })
-        do.call(
-            model$add,
-            stats::setNames(exhaust_fans, rep("Fan:ZoneExhaust", n_zones))
-        )
-
         terminal_updates <- stats::setNames(
             lapply(seq_len(n_zones), function(index) {
                 list(
@@ -1816,39 +1940,20 @@ hvac__refine_multizone_airside <- function(model, source, options) {
                 paste0("..", coil_lookup_ids[coil_rows])
             )
         }
-
-        equipment_list_updates <- stats::setNames(
-            lapply(seq_len(n_zones), function(index) {
-                list(
-                    zone_equipment_2_object_type = "Fan:ZoneExhaust",
-                    zone_equipment_2_name = exhaust_fan_names[[index]],
-                    zone_equipment_2_cooling_sequence = 2,
-                    zone_equipment_2_heating_or_no_load_sequence = 2
-                )
-            }),
-            paste0("..", equipment_list_ids)
-        )
-        connection_updates <- stats::setNames(
-            lapply(seq_len(n_zones), function(index) {
-                list(
-                    zone_air_exhaust_node_or_nodelist_name = exhaust_node_names[[
-                        index
-                    ]]
-                )
-            }),
-            paste0("..", connection_ids)
-        )
-        invisible(do.call(
-            model$set,
-            c(
-                terminal_updates,
-                coil_updates,
-                equipment_list_updates,
-                connection_updates
-            )
-        ))
+        extra_updates <- c(terminal_updates, coil_updates)
     }
 
+    hvac__refine_oa_and_exhaust(
+        model = model,
+        system_name = system_name,
+        system_source = system,
+        zone_names = zones$zone_name,
+        exhaust_flows = zones$outdoor_air_flow_m3_s,
+        availability = availability,
+        options = options,
+        equipment_lookup = lookup,
+        extra_updates = extra_updates
+    )
     invisible(model)
 }
 
@@ -1871,20 +1976,21 @@ hvac__system_sources <- function(dest, options = NULL) {
         )
         room_count <- length(collapse::whichv(controls$OF_AC_SYS, system_id))
         system_type <- system$AC_SYS_TYPE[[1L]]
-        checkmate::assert_choice(
-            as.character(system_type),
-            c("0", "1"),
-            .var.name = paste("AC_SYS_TYPE for AC_SYS", system_id)
+        hvac__assert_ac_sys_type(
+            system_type,
+            allowed = DEST_AC_SYS_TYPE$supported,
+            system_id = system_id
         )
 
         # A one-room type-0 system uses the dedicated constant-volume graph.
-        if (system_type == 0L && room_count == 1L) {
+        if (system_type == DEST_AC_SYS_TYPE$cav && room_count == 1L) {
             path <- "single_zone_cav"
             source <- hvac__single_zone_cav_source(dest, system_id)
             terminal <- hvac__room_terminal_source(dest, source$room_id)
             if (
                 terminal$terminal_has_reheat[[1L]] &&
-                    terminal$terminal_type[[1L]] != 1L
+                    terminal$terminal_type[[1L]] !=
+                        DEST_ROOM_REHEATER_TYPE$electric
             ) {
                 abort(
                     "Single-zone CAV hot-water terminal reheat requires a verified terminal water-loop mapping.",
@@ -1897,7 +2003,7 @@ hvac__system_sources <- function(dest, options = NULL) {
                 options$overrides
             )
         } else {
-            path <- if (system_type == 0L) {
+            path <- if (system_type == DEST_AC_SYS_TYPE$cav) {
                 "multizone_cav"
             } else {
                 "multizone_vav"
@@ -1915,15 +2021,10 @@ hvac__system_sources <- function(dest, options = NULL) {
         } else {
             source$system
         }
-        if (
-            is.na(system_source$source_heater_id[[1L]]) ||
-                system_source$source_heater_id[[1L]] > 0L
-        ) {
-            abort(
-                "Selected independent AHU heater product is not yet mapped.",
-                class = "destep_unsupported_hvac_heater_state"
-            )
-        }
+        hvac__assert_heater_source(
+            system_source$source_heater_id[[1L]],
+            system_id
+        )
         water <- hvac__water_boundary_source(
             dest,
             system_source$ahu_id[[1L]]

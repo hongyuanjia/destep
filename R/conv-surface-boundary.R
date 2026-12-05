@@ -25,22 +25,19 @@ surface__validate_source_references <- function(dest) {
     if (nrow(references) == 0L) {
         return(invisible(NULL))
     }
-    stop(structure(
-        list(
-            message = paste(
-                sprintf(
-                    "MAIN_ENCLOSURE %s has missing %s reference (%s).",
-                    references$enclosure_id,
-                    references$field,
-                    references$reference
-                ),
-                collapse = " "
+    abort(
+        paste(
+            sprintf(
+                "MAIN_ENCLOSURE %s has missing %s reference (%s).",
+                references$enclosure_id,
+                references$field,
+                references$reference
             ),
-            call = NULL,
-            references = references
+            collapse = " "
         ),
-        class = c("destep_invalid_surface_references", "error", "condition")
-    ))
+        class = "destep_invalid_surface_references",
+        references = references
+    )
 }
 
 # Preserve the saved representative-zone boundary graph independently of storey

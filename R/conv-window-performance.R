@@ -45,7 +45,7 @@ window__n2_optics <- function(sc) {
     solve <- window__n2_angle
     # Match the native search bounds, initial trials and stopping rule. A target
     # above achievable transmission is retained as a bounded-fit diagnostic.
-    target <- .87 * sc
+    target <- EP_WINDOW_OPTICS$sc_to_shgc * sc
     low <- 1.526
     high <- 20
     left <- 8.58244006874
@@ -98,7 +98,7 @@ window__angle_generation_version <- function(dest, target) {
     if (!any(windows$DETAILED_EQUIVALENT)) {
         return(NULL)
     }
-    minimum <- numeric_version("9.2.0")
+    minimum <- numeric_version(EP_VERSIONS$window_angle_min)
     if (numeric_version(as.character(target)) < minimum) {
         abort(
             paste(
@@ -264,10 +264,13 @@ window__effective_performance <- function(dest, value) {
             }
         }
         if (
-            "SURFACE" %in%
-                db_list_tables(dest) &&
-                db_has_fields(dest, "SURFACE", c("SURFACE_ID", "BLACKNESS")) &&
-                db_has_fields(dest, "WINDOW", c("SIDE1", "SIDE2"))
+            db_has_schema(
+                dest,
+                list(
+                    SURFACE = c("SURFACE_ID", "BLACKNESS"),
+                    WINDOW = c("SIDE1", "SIDE2")
+                )
+            )
         ) {
             rows <- DBI::dbGetQuery(
                 dest,
@@ -358,7 +361,7 @@ window__effective_performance <- function(dest, value) {
     resistance <- data.table::fifelse(
         native_n2,
         pmax(1 / value$K - .157861, 1e-6) / value$ROW_K,
-        (1 / value$K - 1 / 8.7 - 1 / 23.3) / value$ROW_K
+        (1 / value$K - EP_WINDOW_OPTICS$dest_film_r) / value$ROW_K
     )
     data.table::set(value, NULL, "GLASS_RESISTANCE", resistance)
     for (name in c(
@@ -444,7 +447,10 @@ window__equivalent_objects <- function(dest, ep, windows) {
     if (!nrow(windows)) {
         return(NULL)
     }
-    if (numeric_version(as.character(ep$version())) < "9.2") {
+    if (
+        numeric_version(as.character(ep$version())) <
+            numeric_version(EP_VERSIONS$window_angle_min)
+    ) {
         abort(
             "SC-derived N2 angle optics require EnergyPlus 9.2.0 or newer.",
             class = "destep_unsupported_window_angle_target"
@@ -468,9 +474,12 @@ window__equivalent_objects <- function(dest, ep, windows) {
             dest,
             ep,
             "WindowMaterial:Glazing" := list(
-                name = c(base_name, paste0(base_name, " [Reverse]")),
+                name = c(
+                    base_name,
+                    paste0(base_name, EP_SURFACE_PROP$reverse_suffix)
+                ),
                 optical_data_type = "SpectralAndAngle",
-                thickness = .006,
+                thickness = EP_WINDOW_OPTICS$equiv_thickness_m,
                 solar_transmittance_at_normal_incidence = windows$NORMAL_SOLAR_TAU[[
                     i
                 ]],
@@ -498,7 +507,8 @@ window__equivalent_objects <- function(dest, ep, windows) {
                     side2_emissivity,
                     side1_emissivity
                 ),
-                conductivity = .006 / windows$GLASS_RESISTANCE[[i]],
+                conductivity = EP_WINDOW_OPTICS$equiv_thickness_m /
+                    windows$GLASS_RESISTANCE[[i]],
                 dirt_correction_factor_for_solar_and_visible_transmittance = 1,
                 solar_diffusing = "No",
                 window_glass_spectral_and_incident_angle_transmittance_data_set_table_name = optical$names[[

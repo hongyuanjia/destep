@@ -148,11 +148,12 @@ ground_temperature__validate_table <- function(ground, ground_id) {
     issues <- character()
     hour <- ground$HOUR
 
-    if (nrow(ground) != 8760L) {
+    if (nrow(ground) != DEST_HOURS_PER_YEAR) {
         issues <- c(
             issues,
             sprintf(
-                "expected 8760 rows but found %i",
+                "expected %i rows but found %i",
+                DEST_HOURS_PER_YEAR,
                 nrow(ground)
             )
         )
@@ -160,9 +161,10 @@ ground_temperature__validate_table <- function(ground, ground_id) {
     if (anyNA(hour)) {
         issues <- c(issues, "HOUR contains missing values")
     } else {
-        missing_hours <- setdiff(0:8759, hour)
+        expected_hours <- seq.int(0L, DEST_HOURS_PER_YEAR - 1L)
+        missing_hours <- setdiff(expected_hours, hour)
         duplicate_hours <- unique(hour[duplicated(hour)])
-        unexpected_hours <- setdiff(hour, 0:8759)
+        unexpected_hours <- setdiff(hour, expected_hours)
 
         if (length(missing_hours)) {
             issues <- c(
@@ -215,21 +217,7 @@ ground_temperature__validate_table <- function(ground, ground_id) {
 # Aggregate the validated hourly series using the standard non-leap calendar
 # implied by DeST's HOUR = 0:8759 convention.
 ground_temperature__monthly <- function(ground) {
-    month_hours <- c(
-        31L,
-        28L,
-        31L,
-        30L,
-        31L,
-        30L,
-        31L,
-        31L,
-        30L,
-        31L,
-        30L,
-        31L
-    ) *
-        24L
+    month_hours <- DEST_MONTH_HOURS
     month <- rep(seq_along(month_hours), month_hours)
     month_group <- collapse::qG(month, sort = TRUE, na.exclude = FALSE)
     # Two-pass compensated mean in collapse avoids single-pass double rounding

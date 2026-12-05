@@ -579,18 +579,9 @@ to_idf <- function(
     if (internal_gains__has_room_type_data(tmpdb)) {
         conv$internal_gains <- internal_gains__convert(tmpdb, ep)
     }
-    conv <- Filter(Negate(is.null), conv)
-
-    # update rleid
-    num_obj <- 0L
-    for (cv in conv) {
-        data.table::set(cv$object, NULL, "rleid", cv$object$rleid + num_obj)
-        data.table::set(cv$value, NULL, "rleid", cv$value$rleid + num_obj)
-        num_obj <- max(cv$object$rleid)
-    }
-
-    obj <- data.table::rbindlist(lapply(conv, .subset2, "object"))
-    val <- data.table::rbindlist(lapply(conv, .subset2, "value"))
+    combined <- conv__combine_outputs(conv, attach_table = FALSE)
+    obj <- combined$object
+    val <- combined$value
 
     add <- eplusr::add_idf_object(
         eplusr::get_priv_env(ep)$idd_env(),
@@ -752,7 +743,10 @@ to_idf <- function(
 
 # Give non-ASCII objects stable names accepted by the EnergyPlus 9.0.1 parser.
 conv__normalize_object_names <- function(ep) {
-    if (as.numeric_version(ep$version()) > as.numeric_version("9.0.1")) {
+    if (
+        as.numeric_version(ep$version()) >
+            as.numeric_version(EP_VERSIONS$legacy_base)
+    ) {
         return(invisible(ep))
     }
 
@@ -857,7 +851,7 @@ conv__add_objects <- function(dest, ep, class, values) {
 
 # Combine partial EnergyPlus expansion results and rebase their object ids so
 # independently generated sections can be appended without collisions.
-conv__combine_outputs <- function(outputs, table = NULL) {
+conv__combine_outputs <- function(outputs, table = NULL, attach_table = TRUE) {
     outputs <- Filter(Negate(is.null), outputs)
     if (length(outputs) == 0L) {
         return(NULL)
@@ -885,25 +879,27 @@ conv__combine_outputs <- function(outputs, table = NULL) {
         value = data.table::rbindlist(lapply(outputs, .subset2, "value"))
     )
 
-    if (is.null(table)) {
-        table <- data.table::rbindlist(
-            lapply(names(outputs), function(name) {
-                tbl <- attr(outputs[[name]], "table")
-                if (is.null(tbl)) {
-                    return(NULL)
-                }
-                data.table::set(
-                    data.table::copy(tbl),
-                    NULL,
-                    "SOURCE_TABLE",
-                    name
-                )
-            }),
-            fill = TRUE
-        )
+    if (isTRUE(attach_table)) {
+        if (is.null(table)) {
+            table <- data.table::rbindlist(
+                lapply(names(outputs), function(name) {
+                    tbl <- attr(outputs[[name]], "table")
+                    if (is.null(tbl)) {
+                        return(NULL)
+                    }
+                    data.table::set(
+                        data.table::copy(tbl),
+                        NULL,
+                        "SOURCE_TABLE",
+                        name
+                    )
+                }),
+                fill = TRUE
+            )
+        }
+        # Preserve the source snapshot for diagnostics and downstream converters.
+        attr(out, "table") <- table
     }
-    # Preserve the source snapshot for diagnostics and downstream converters.
-    attr(out, "table") <- table
     out
 }
 
@@ -985,16 +981,38 @@ conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
     c(tables[dependencies], tables[setdiff(names(tables), dependencies)])
 }
 
+# Replace NULL or '.' placeholder names in one DeST table with its prefix.
+conv__fill_default_names <- function(dest, table, name_col, prefix) {
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, name_col))
+    q_prefix <- as.character(DBI::dbQuoteString(dest, prefix))
+    DBI::dbExecute(
+        dest,
+        sprintf(
+            "UPDATE %s SET %s = CASE WHEN %s IS NULL OR %s = '.' THEN %s ELSE %s END",
+            q_table,
+            q_name,
+            q_name,
+            q_name,
+            q_prefix,
+            q_name
+        )
+    )
+    invisible(NULL)
+}
+
 # Fill missing DeST names with table-specific defaults while preserving the
 # special storey numbering convention for above- and below-ground levels.
 conv__fill_missing_names <- function(dest, table, input) {
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
     missing <- DBI::dbGetQuery(
         dest,
         sprintf(
-            "SELECT COUNT(*) AS N FROM `%s` WHERE `%s` = '.' OR `%s` IS NULL",
-            table,
-            input["name"],
-            input["name"]
+            "SELECT COUNT(*) AS N FROM %s WHERE %s = '.' OR %s IS NULL",
+            q_table,
+            q_name,
+            q_name
         )
     )$N
     if (missing == 0L) {
@@ -1002,41 +1020,39 @@ conv__fill_missing_names <- function(dest, table, input) {
     }
 
     if (table == "STOREY") {
+        q_prefix <- as.character(DBI::dbQuoteString(
+            dest,
+            paste0(input[["prefix"]], " ")
+        ))
         DBI::dbExecute(
             dest,
             sprintf(
                 "
-            UPDATE `%s`
-            SET `%s` = CASE
-                WHEN `%s` IS NULL OR `%s` = '.'
+            UPDATE %s
+            SET %s = CASE
+                WHEN %s IS NULL OR %s = '.'
                 THEN
-                    '%s ' || CASE
+                    %s || CASE
                     WHEN NO >= 0 THEN CAST(NO + 1 AS TEXT)
                     ELSE 'B' || CAST(NO AS TEXT)
                     END
-                ELSE `%s`
+                ELSE %s
                 END
             ",
-                table,
-                input["name"],
-                input["name"],
-                input["name"],
-                input["prefix"],
-                input["name"]
+                q_table,
+                q_name,
+                q_name,
+                q_name,
+                q_prefix,
+                q_name
             )
         )
     } else {
-        DBI::dbExecute(
+        conv__fill_default_names(
             dest,
-            sprintf(
-                "UPDATE `%s` SET `%s` = CASE WHEN `%s` IS NULL OR `%s` = '.' THEN '%s' ELSE `%s` END",
-                table,
-                input["name"],
-                input["name"],
-                input["name"],
-                input["prefix"],
-                input["name"]
-            )
+            table,
+            input[["name"]],
+            input[["prefix"]]
         )
     }
 
@@ -1046,29 +1062,44 @@ conv__fill_missing_names <- function(dest, table, input) {
 # Prefix room names with their owning building when DeST contains more than one
 # building and bare room names would otherwise collide across the model.
 conv__prefix_room_names <- function(dest, input) {
+    q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    q_bldg_name <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$BUILDING[["name"]]
+    ))
+    q_storey_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$STOREY[["id"]]
+    ))
+    q_bldg_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$BUILDING[["id"]]
+    ))
+
     if (conv__sqlite_supports_update_from()) {
         DBI::dbExecute(
             dest,
             sprintf(
                 "
             WITH TMP AS (
-                SELECT ROOM.`%s` AS _ROOM_ID, BUILDING.`%s` AS _BLDG_NAME
+                SELECT ROOM.%s AS _ROOM_ID, BUILDING.%s AS _BLDG_NAME
                 FROM ROOM
-                LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.`%s`
-                LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.`%s`
+                LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.%s
+                LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.%s
             )
             UPDATE ROOM
-            SET `%s` = TMP._BLDG_NAME || ' ' || ROOM.`%s`
+            SET %s = TMP._BLDG_NAME || ' ' || ROOM.%s
             FROM TMP
-            WHERE TMP._ROOM_ID = ROOM.`%s`
+            WHERE TMP._ROOM_ID = ROOM.%s
             ",
-                input["id"],
-                MAP_ID_NAME$BUILDING["name"],
-                MAP_ID_NAME$STOREY["id"],
-                MAP_ID_NAME$BUILDING["id"],
-                input["name"],
-                input["name"],
-                input["id"]
+                q_id,
+                q_bldg_name,
+                q_storey_id,
+                q_bldg_id,
+                q_name,
+                q_name,
+                q_id
             )
         )
         return(invisible(NULL))
@@ -1079,43 +1110,48 @@ conv__prefix_room_names <- function(dest, input) {
         sprintf(
             "
         WITH TMP AS (
-            SELECT ROOM.`%s`, BUILDING.`%s` FROM ROOM
-            LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.`%s`
-            LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.`%s`
+            SELECT ROOM.%s, BUILDING.%s FROM ROOM
+            LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.%s
+            LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.%s
         )
         UPDATE ROOM
-        SET `%s` = (
-            SELECT TMP.`%s` FROM TMP WHERE TMP.`%s` = ROOM.`%s`
-        ) || ' ' || `%s`
+        SET %s = (
+            SELECT TMP.%s FROM TMP WHERE TMP.%s = ROOM.%s
+        ) || ' ' || %s
         ",
-            input["id"],
-            MAP_ID_NAME$BUILDING["name"],
-            MAP_ID_NAME$STOREY["id"],
-            MAP_ID_NAME$BUILDING["id"],
-            input["name"],
-            MAP_ID_NAME$BUILDING["name"],
-            input["id"],
-            input["id"],
-            input["name"]
+            q_id,
+            q_bldg_name,
+            q_storey_id,
+            q_bldg_id,
+            q_name,
+            q_bldg_name,
+            q_id,
+            q_id,
+            q_name
         )
     )
 }
 
 # Prefix storey names with their owning building in multi-building models.
 conv__prefix_storey_names <- function(dest, input) {
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    q_bldg_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$BUILDING[["id"]]
+    ))
     DBI::dbExecute(
         dest,
         sprintf(
             "
         UPDATE STOREY
-        SET `%s` = (
+        SET %s = (
             SELECT NAME FROM BUILDING
-            WHERE STOREY.OF_BUILDING = BUILDING.`%s`
-        ) || ' ' || `%s`
+            WHERE STOREY.OF_BUILDING = BUILDING.%s
+        ) || ' ' || %s
         ",
-            input["name"],
-            MAP_ID_NAME$BUILDING["id"],
-            input["name"]
+            q_name,
+            q_bldg_id,
+            q_name
         )
     )
 }
@@ -1123,6 +1159,80 @@ conv__prefix_storey_names <- function(dest, input) {
 # Derive surface names from the adjacent room or boundary plus the DeST
 # enclosure kind, then fall back to the generic surface prefix.
 conv__prefix_surface_names <- function(dest, table, input) {
+    q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    q_prefix <- as.character(DBI::dbQuoteString(dest, input[["prefix"]]))
+    q_room_name <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$ROOM[["name"]]
+    ))
+    q_out_name <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$OUTSIDE[["name"]]
+    ))
+    q_gnd_name <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$GROUND[["name"]]
+    ))
+    q_shd_name <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$SHADING[["name"]]
+    ))
+    q_room_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$ROOM[["id"]]
+    ))
+    q_out_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$OUTSIDE[["id"]]
+    ))
+    q_gnd_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$GROUND[["id"]]
+    ))
+    q_shd_id <- as.character(DBI::dbQuoteIdentifier(
+        dest,
+        MAP_ID_NAME$SHADING[["id"]]
+    ))
+
+    kind_case <- sprintf(
+        "CASE
+            WHEN E.KIND = %d OR E.KIND = %d THEN 'Wall'
+            WHEN E.KIND = %d OR E.KIND = %d THEN 'Roof'
+            WHEN E.KIND = %d THEN 'Floor'
+            WHEN E.KIND = %d THEN 'Ceiling'
+        END",
+        DEST_ENCLOSURE_KIND$outwall,
+        DEST_ENCLOSURE_KIND$inwall,
+        DEST_ENCLOSURE_KIND$roof,
+        DEST_ENCLOSURE_KIND$air_floor,
+        DEST_ENCLOSURE_KIND$floor,
+        DEST_ENCLOSURE_KIND$ground_floor
+    )
+    owner_joins <- sprintf(
+        "LEFT JOIN (
+            SELECT SIDE1 AS SIDE, KIND FROM MAIN_ENCLOSURE
+            UNION
+            SELECT SIDE2 AS SIDE, KIND FROM MAIN_ENCLOSURE
+        ) E
+        ON S.SURFACE_ID = E.SIDE
+        LEFT JOIN ROOM
+        ON S.OF_ROOM = ROOM.%s
+        LEFT JOIN OUTSIDE
+        ON S.TYPE = %d AND S.OF_ROOM = OUTSIDE.%s
+        LEFT JOIN GROUND
+        ON S.TYPE = %d AND S.OF_ROOM = GROUND.%s
+        LEFT JOIN SHADING
+        ON S.TYPE = %d AND S.OF_ROOM = SHADING.%s",
+        q_room_id,
+        DEST_SURFACE_TYPE$outdoors,
+        q_out_id,
+        DEST_SURFACE_TYPE$ground,
+        q_gnd_id,
+        DEST_SURFACE_TYPE$shading,
+        q_shd_id
+    )
+
     if (conv__sqlite_supports_update_from()) {
         # Use UPDATE ... FROM to join the derived names in one pass instead of
         # an O(N^2) correlated CTE lookup followed by a second fallback scan.
@@ -1132,52 +1242,32 @@ conv__prefix_surface_names <- function(dest, table, input) {
                 "
             WITH TMP AS (
                 SELECT
-                    S.`%s` AS _SURF_ID,
+                    S.%s AS _SURF_ID,
                     COALESCE(
-                        ROOM.`%s`, OUTSIDE.`%s`, GROUND.`%s`, SHADING.`%s`
+                        ROOM.%s, OUTSIDE.%s, GROUND.%s, SHADING.%s
                     ) || ' ' ||
-                    CASE
-                        WHEN E.KIND = 1 OR E.KIND = 2 THEN 'Wall'
-                        WHEN E.KIND = 3 OR E.KIND = 6 THEN 'Roof'
-                        WHEN E.KIND = 4 THEN 'Floor'
-                        WHEN E.KIND = 5 THEN 'Ceiling'
-                    END AS _NEW_NAME
+                    %s AS _NEW_NAME
                 FROM SURFACE S
-                LEFT JOIN (
-                    SELECT SIDE1 AS SIDE, KIND FROM MAIN_ENCLOSURE
-                    UNION
-                    SELECT SIDE2 AS SIDE, KIND FROM MAIN_ENCLOSURE
-                ) E
-                ON S.SURFACE_ID = E.SIDE
-                LEFT JOIN ROOM
-                ON S.OF_ROOM = ROOM.`%s`
-                LEFT JOIN OUTSIDE
-                ON S.TYPE = 1 AND S.OF_ROOM = OUTSIDE.`%s`
-                LEFT JOIN GROUND
-                ON S.TYPE = 2 AND S.OF_ROOM = GROUND.`%s`
-                LEFT JOIN SHADING
-                ON S.TYPE = 3 AND S.OF_ROOM = SHADING.`%s`
+                %s
             )
             UPDATE SURFACE
-            SET `%s` = CASE
-                WHEN TMP._NEW_NAME IS NULL OR TMP._NEW_NAME = '.' THEN '%s'
+            SET %s = CASE
+                WHEN TMP._NEW_NAME IS NULL OR TMP._NEW_NAME = '.' THEN %s
                 ELSE TMP._NEW_NAME
             END
             FROM TMP
-            WHERE SURFACE.`%s` = TMP._SURF_ID
+            WHERE SURFACE.%s = TMP._SURF_ID
             ",
-                input["id"],
-                MAP_ID_NAME$ROOM["name"],
-                MAP_ID_NAME$OUTSIDE["name"],
-                MAP_ID_NAME$GROUND["name"],
-                MAP_ID_NAME$SHADING["name"],
-                MAP_ID_NAME$ROOM["id"],
-                MAP_ID_NAME$OUTSIDE["id"],
-                MAP_ID_NAME$GROUND["id"],
-                MAP_ID_NAME$SHADING["id"],
-                input["name"],
-                input["prefix"],
-                input["id"]
+                q_id,
+                q_room_name,
+                q_out_name,
+                q_gnd_name,
+                q_shd_name,
+                kind_case,
+                owner_joins,
+                q_name,
+                q_prefix,
+                q_id
             )
         )
         return(invisible(NULL))
@@ -1189,66 +1279,35 @@ conv__prefix_surface_names <- function(dest, table, input) {
             "
         WITH TMP AS (
             SELECT
-                `%s`,
+                %s,
                 COALESCE(
-                    ROOM.`%s`, OUTSIDE.`%s`, GROUND.`%s`, SHADING.`%s`
+                    ROOM.%s, OUTSIDE.%s, GROUND.%s, SHADING.%s
                 ) AS ROOM_NAME,
-                CASE
-                    WHEN E.KIND = 1 OR E.KIND = 2 THEN 'Wall'
-                    WHEN E.KIND = 3 OR E.KIND = 6 THEN 'Roof'
-                    WHEN E.KIND = 4 THEN 'Floor'
-                    WHEN E.KIND = 5 THEN 'Ceiling'
-                END AS SURFACE_KIND
+                %s AS SURFACE_KIND
             FROM SURFACE S
-            LEFT JOIN (
-                SELECT SIDE1 AS SIDE, KIND FROM MAIN_ENCLOSURE
-                UNION
-                SELECT SIDE2 AS SIDE, KIND FROM MAIN_ENCLOSURE
-            ) E
-            ON S.SURFACE_ID = E.SIDE
-            LEFT JOIN ROOM
-            ON S.OF_ROOM = ROOM.`%s`
-            LEFT JOIN OUTSIDE
-            ON S.TYPE = 1 AND S.OF_ROOM = OUTSIDE.`%s`
-            LEFT JOIN GROUND
-            ON S.TYPE = 2 AND S.OF_ROOM = GROUND.`%s`
-            LEFT JOIN SHADING
-            ON S.TYPE = 3 AND S.OF_ROOM = SHADING.`%s`
+            %s
         )
         UPDATE SURFACE
-        SET `%s` = (
+        SET %s = (
             SELECT TMP.ROOM_NAME || ' ' || TMP.SURFACE_KIND
             FROM TMP
-            WHERE SURFACE.`%s` = TMP.`%s`
+            WHERE SURFACE.%s = TMP.%s
         )
         ",
-            input["id"],
-            MAP_ID_NAME$ROOM["name"],
-            MAP_ID_NAME$OUTSIDE["name"],
-            MAP_ID_NAME$GROUND["name"],
-            MAP_ID_NAME$SHADING["name"],
-            MAP_ID_NAME$ROOM["id"],
-            MAP_ID_NAME$OUTSIDE["id"],
-            MAP_ID_NAME$GROUND["id"],
-            MAP_ID_NAME$SHADING["id"],
-            input["name"],
-            input["id"],
-            input["id"]
+            q_id,
+            q_room_name,
+            q_out_name,
+            q_gnd_name,
+            q_shd_name,
+            kind_case,
+            owner_joins,
+            q_name,
+            q_id,
+            q_id
         )
     )
 
-    DBI::dbExecute(
-        dest,
-        sprintf(
-            "UPDATE `%s` SET `%s` = CASE WHEN `%s` IS NULL OR `%s` = '.' THEN '%s' ELSE `%s` END",
-            table,
-            input["name"],
-            input["name"],
-            input["name"],
-            input["prefix"],
-            input["name"]
-        )
-    )
+    conv__fill_default_names(dest, table, input[["name"]], input[["prefix"]])
 }
 
 # Add the enclosure kind to construction-library names because one DeST
@@ -1267,14 +1326,17 @@ conv__prefix_construction_names <- function(dest, table, input) {
         return(invisible(NULL))
     }
 
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    q_prefix <- as.character(DBI::dbQuoteString(dest, paste0(prefix, " - ")))
     DBI::dbExecute(
         dest,
         sprintf(
-            "UPDATE `%s` SET `%s` = '%s - ' || `%s`",
-            table,
-            input["name"],
-            prefix,
-            input["name"]
+            "UPDATE %s SET %s = %s || %s",
+            q_table,
+            q_name,
+            q_prefix,
+            q_name
         )
     )
     invisible(NULL)
@@ -1306,6 +1368,10 @@ conv__prefix_contextual_names <- function(dest, table, input) {
 # Add stable numeric suffixes to duplicate names using each table's primary key
 # as the deterministic ordering column.
 conv__deduplicate_names <- function(dest, table, input) {
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+
     if (conv__sqlite_supports_update_from()) {
         # Update only duplicated rows via UPDATE ... FROM to avoid an O(N^2)
         # correlated CTE scan across every row in large tables such as SURFACE.
@@ -1314,30 +1380,30 @@ conv__deduplicate_names <- function(dest, table, input) {
             sprintf(
                 "WITH TMP AS (
                 SELECT
-                    `%s` AS _ROW_ID,
+                    %s AS _ROW_ID,
                     ' ' || CAST(SUFFIX - 1 AS TEXT) AS SUFFIX
                 FROM (
                     SELECT
-                        `%s`,
-                        ROW_NUMBER() OVER (PARTITION BY `%s` ORDER BY `%s`) AS SUFFIX
-                    FROM `%s`
+                        %s,
+                        ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS SUFFIX
+                    FROM %s
                 )
                 WHERE SUFFIX > 1
             )
-            UPDATE `%s`
-            SET `%s` = `%s` || TMP.SUFFIX
+            UPDATE %s
+            SET %s = %s || TMP.SUFFIX
             FROM TMP
-            WHERE `%s`.`%s` = TMP._ROW_ID",
-                input["id"],
-                input["id"],
-                input["name"],
-                input["id"],
-                table,
-                table,
-                input["name"],
-                input["name"],
-                table,
-                input["id"]
+            WHERE %s.%s = TMP._ROW_ID",
+                q_id,
+                q_id,
+                q_name,
+                q_id,
+                q_table,
+                q_table,
+                q_name,
+                q_name,
+                q_table,
+                q_id
             )
         )
         return(invisible(NULL))
@@ -1349,31 +1415,31 @@ conv__deduplicate_names <- function(dest, table, input) {
             "-- create a temporary table to store the name suffix for duplicated names
         WITH TMP AS (
             SELECT
-                `%s`,
+                %s,
                 CASE WHEN SUFFIX = 1 THEN '' ELSE ' ' || CAST(SUFFIX - 1 AS TEXT) END AS SUFFIX
             FROM
             (
                 SELECT
-                    `%s`,
+                    %s,
                     ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS SUFFIX
-                FROM `%s`
+                FROM %s
             )
         )
 
         -- add suffix to the names
-        UPDATE `%s`
-        SET `%s` = `%s` || (SELECT SUFFIX FROM TMP WHERE `%s`.`%s` = TMP.`%s`)",
-            input["id"],
-            input["id"],
-            input["name"],
-            input["id"],
-            table,
-            table,
-            input["name"],
-            input["name"],
-            table,
-            input["id"],
-            input["id"]
+        UPDATE %s
+        SET %s = %s || (SELECT SUFFIX FROM TMP WHERE %s.%s = TMP.%s)",
+            q_id,
+            q_id,
+            q_name,
+            q_id,
+            q_table,
+            q_table,
+            q_name,
+            q_name,
+            q_table,
+            q_id,
+            q_id
         )
     )
 }

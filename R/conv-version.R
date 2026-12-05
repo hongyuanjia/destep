@@ -2,14 +2,19 @@
 # features may raise it; transition cannot downgrade an unsupported feature.
 conv__generation_version <- function(dest, target, options = destep_opts()) {
     target <- numeric_version(as.character(target))
-    if (target < "9.0.1") {
+    legacy_base <- numeric_version(EP_VERSIONS$legacy_base)
+    min_transition <- numeric_version(EP_VERSIONS$min_transition_check)
+    window_angle_min <- numeric_version(EP_VERSIONS$window_angle_min)
+    state_control_min <- numeric_version(EP_VERSIONS$state_control_min)
+
+    if (target < legacy_base) {
         abort(
             "destep uses EnergyPlus 9.0.1 as its minimum maintained generation baseline.",
             class = "destep_unsupported_target_version"
         )
     }
     moisture <- people__has_moisture(dest) || equipment__has_moisture(dest)
-    if (moisture && target < "9.1") {
+    if (moisture && target < min_transition) {
         abort(
             paste(
                 "Nonzero people or equipment moisture requires EnergyPlus 9.1.0",
@@ -20,9 +25,9 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
         )
     }
     baseline <- if (moisture) {
-        numeric_version("9.1.0")
+        min_transition
     } else {
-        numeric_version("9.0.1")
+        legacy_base
     }
     angle <- window__angle_generation_version(dest, target)
     if (!is.null(angle) && angle > baseline) {
@@ -32,20 +37,20 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
     # common baseline. Never silently drop a selected feature on an old target.
     state <- options$occupant_sensible == "temperature_feedback"
     if (state) {
-        if (target < "9.2") {
+        if (target < window_angle_min) {
             abort(
                 "Selected density/state controls require EnergyPlus 9.2 or newer."
             )
         }
-        baseline <- max(baseline, numeric_version("9.2.0"))
+        baseline <- max(baseline, window_angle_min)
     }
     if (options$ventilation_density == "standard") {
-        if (target < "26.1") {
+        if (target < state_control_min) {
             abort(
                 "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
             )
         }
-        baseline <- max(baseline, numeric_version("26.1.0"))
+        baseline <- max(baseline, state_control_min)
     }
     baseline
 }

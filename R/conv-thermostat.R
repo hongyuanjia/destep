@@ -15,31 +15,12 @@ thermostat__convert <- function(dest, ep) {
 
     # A room group can exist without setpoint schedules. Keep those rows in the
     # diagnostic table but do not create incomplete EnergyPlus controls.
-    skip_reason <- rep(NA_character_, nrow(thermostat))
-    skip_reason[is.na(
-        thermostat$ROOM_GROUP_ID
-    )] <- "ROOM.OF_ROOM_GROUP does not reference ROOM_GROUP"
-    missing_room_type <- is.na(skip_reason) &
-        is.na(thermostat$ROOM_TYPE_DATA_ID)
-    skip_reason[
-        missing_room_type
-    ] <- "ROOM.TYPE does not reference ROOM_TYPE_DATA"
-    missing_setpoint <- is.na(skip_reason) &
-        !thermostat__has_setpoints(thermostat)
-    skip_reason[
-        missing_setpoint
-    ] <- "ROOM_TYPE_DATA setpoint schedule is zero or missing"
-    # A ZoneControl:Thermostat is valid only for a Zone with equipment. Keep
-    # this predicate aligned with IdealLoads so unconditioned DeST rooms do not
-    # become EnergyPlus controlled zones without EquipmentConnections.
-    unsupported_zone <- is.na(skip_reason) &
-        (is.na(thermostat$IS_AC_ROOM) |
-            thermostat$IS_AC_ROOM == 0L |
-            is.na(thermostat$AC_SCHEDULE_ID) |
-            thermostat$AC_SCHEDULE_ID == 0L)
-    skip_reason[
-        unsupported_zone
-    ] <- "ROOM_GROUP does not describe a supported ideal loads zone"
+    # Keep the predicate aligned with IdealLoads so unconditioned DeST rooms do
+    # not become EnergyPlus controlled zones without EquipmentConnections.
+    skip_reason <- control__room_skip_reason(
+        thermostat,
+        require_setpoints = TRUE
+    )
     data.table::set(thermostat, NULL, "SKIP_REASON", skip_reason)
     data.table::set(thermostat, NULL, "CAN_CONVERT", is.na(skip_reason))
     data.table::set(
@@ -186,15 +167,13 @@ thermostat__control_objects <- function(dest, ep, thermostat) {
         return(NULL)
     }
 
-    conv__add(
-        dest,
-        ep,
-        "ZoneControl:Thermostat" := list(
-            name = thermostat$ENERGYPLUS_ZONE_CONTROL_NAME,
-            zone_or_zonelist_name = thermostat$ROOM_NAME,
-            control_type_schedule_name = "DeST Dual Setpoint Control Type",
-            control_1_object_type = "ThermostatSetpoint:DualSetpoint",
-            control_1_name = thermostat$ENERGYPLUS_SETPOINT_NAME
-        )
+    zone_field <- conv__idd_field_name(ep, "ZoneControl:Thermostat", 2L)
+    values <- list(
+        name = thermostat$ENERGYPLUS_ZONE_CONTROL_NAME,
+        control_type_schedule_name = "DeST Dual Setpoint Control Type",
+        control_1_object_type = "ThermostatSetpoint:DualSetpoint",
+        control_1_name = thermostat$ENERGYPLUS_SETPOINT_NAME
     )
+    values[[zone_field]] <- thermostat$ROOM_NAME
+    conv__add(dest, ep, "ZoneControl:Thermostat" := values)
 }

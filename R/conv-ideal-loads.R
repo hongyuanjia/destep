@@ -24,28 +24,12 @@ ideal_loads__convert <- function(dest, ep) {
             match(ideal$ROOM_ID, outdoor_air$ROOM_ID)
         ]
     )
-    ideal_loads__assert_schedules(ideal)
-    ideal_loads__assert_humidity_schedules(ideal)
+    control__assert_schedules(ideal)
+    control__assert_humidity_schedules(ideal)
 
     # Non-air-conditioned rooms stay in the diagnostic table but do not get
     # zone equipment. AC_T_* tolerance schedules are intentionally not used.
-    skip_reason <- rep(NA_character_, nrow(ideal))
-    skip_reason[is.na(
-        ideal$ROOM_GROUP_ID
-    )] <- "ROOM.OF_ROOM_GROUP does not reference ROOM_GROUP"
-    missing_room_type <- is.na(skip_reason) & is.na(ideal$ROOM_TYPE_DATA_ID)
-    skip_reason[
-        missing_room_type
-    ] <- "ROOM.TYPE does not reference ROOM_TYPE_DATA"
-    missing_ac_flag <- is.na(skip_reason) & is.na(ideal$IS_AC_ROOM)
-    skip_reason[missing_ac_flag] <- "ROOM_GROUP.IS_AC_ROOM is missing"
-    non_ac_room <- is.na(skip_reason) & ideal$IS_AC_ROOM == 0L
-    skip_reason[non_ac_room] <- "ROOM_GROUP.IS_AC_ROOM is zero"
-    missing_schedule <- is.na(skip_reason) &
-        (is.na(ideal$AC_SCHEDULE_ID) | ideal$AC_SCHEDULE_ID == 0L)
-    skip_reason[
-        missing_schedule
-    ] <- "ROOM_TYPE_DATA.AC_SCHEDULE_ID is zero or missing"
+    skip_reason <- control__room_skip_reason(ideal, require_setpoints = FALSE)
     data.table::set(ideal, NULL, "SKIP_REASON", skip_reason)
     data.table::set(ideal, NULL, "CAN_CONVERT", is.na(skip_reason))
     data.table::set(
@@ -203,80 +187,6 @@ ideal_loads__has_humidity_setpoints <- function(ideal) {
         ideal$SET_RH_MIN_SCHEDULE != 0L &
         !is.na(ideal$SET_RH_MAX_SCHEDULE) &
         ideal$SET_RH_MAX_SCHEDULE != 0L
-}
-
-# Fail before object generation when a conditioned room has a one-sided or
-# dangling humidity schedule pair, because inventing a fallback would change
-# the DeST moisture-control boundary frozen by H0.
-ideal_loads__assert_humidity_schedules <- function(ideal) {
-    supported <- !is.na(ideal$IS_AC_ROOM) &
-        ideal$IS_AC_ROOM != 0L &
-        !is.na(ideal$AC_SCHEDULE_ID) &
-        ideal$AC_SCHEDULE_ID != 0L
-    has_min <- !is.na(ideal$SET_RH_MIN_SCHEDULE) &
-        ideal$SET_RH_MIN_SCHEDULE != 0L
-    has_max <- !is.na(ideal$SET_RH_MAX_SCHEDULE) &
-        ideal$SET_RH_MAX_SCHEDULE != 0L
-    incomplete <- supported & xor(has_min, has_max)
-    unresolved <- supported &
-        ((has_min & is.na(ideal$HUMIDIFYING_SCHEDULE_NAME)) |
-            (has_max & is.na(ideal$DEHUMIDIFYING_SCHEDULE_NAME)))
-
-    if (!any(incomplete | unresolved)) {
-        return(invisible(NULL))
-    }
-
-    rows <- ideal[incomplete | unresolved]
-    detail <- paste(
-        sprintf(
-            paste0(
-                "%s: SET_RH_MIN_SCHEDULE=%s, SET_RH_MAX_SCHEDULE=%s"
-            ),
-            rows$ROOM_NAME,
-            rows$SET_RH_MIN_SCHEDULE,
-            rows$SET_RH_MAX_SCHEDULE
-        ),
-        collapse = "; "
-    )
-    stop(
-        sprintf(
-            "Cannot resolve complete ROOM_TYPE_DATA humidity schedule pair(s): %s",
-            detail
-        ),
-        call. = FALSE
-    )
-}
-
-# Air-conditioned rooms with a non-zero ROOM_TYPE_DATA availability schedule
-# must resolve to SCHEDULE_YEAR before an IdealLoads object can be generated.
-ideal_loads__assert_schedules <- function(ideal) {
-    needs_schedule <- !is.na(ideal$IS_AC_ROOM) &
-        ideal$IS_AC_ROOM != 0L &
-        !is.na(ideal$AC_SCHEDULE_ID) &
-        ideal$AC_SCHEDULE_ID != 0L
-    unresolved <- needs_schedule & is.na(ideal$AC_SCHEDULE_NAME)
-
-    if (!any(unresolved)) {
-        return(invisible(NULL))
-    }
-
-    rows <- ideal[unresolved]
-    detail <- paste(
-        sprintf(
-            "%s: AC_SCHEDULE_ID=%s",
-            rows$ROOM_NAME,
-            rows$AC_SCHEDULE_ID
-        ),
-        collapse = "; "
-    )
-
-    stop(
-        sprintf(
-            "Cannot resolve ROOM_TYPE_DATA ideal-loads schedule(s) in SCHEDULE_YEAR: %s",
-            detail
-        ),
-        call. = FALSE
-    )
 }
 
 # Generate stable, per-room node and object names required by the EnergyPlus

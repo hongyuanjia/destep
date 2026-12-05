@@ -35,27 +35,35 @@ const__window_type_performance <- function(dest) {
                 return(window__effective_performance(dest, window))
             }
 
-            tables <- db_list_tables(dest)
             # A zero construction reference means DeST expects the matching default.
             # Resolve it here because invalid type records must fall back to the same
             # detailed construction that the original window would have used.
             if (
-                "DEFAULT_SETTING" %in%
-                    tables &&
-                    db_has_fields(
-                        dest,
-                        "DEFAULT_SETTING",
-                        c("TABLE_NAME", "FIELD_NAME", "TYPE", "LONG")
+                db_has_schema(
+                    dest,
+                    list(
+                        DEFAULT_SETTING = c(
+                            "TABLE_NAME",
+                            "FIELD_NAME",
+                            "TYPE",
+                            "LONG"
+                        )
                     )
+                )
             ) {
                 default <- DBI::dbGetQuery(
                     dest,
-                    "SELECT DISTINCT LONG
-                     FROM DEFAULT_SETTING
-                     WHERE TABLE_NAME = 'WINDOW'
-                       AND FIELD_NAME = 'WINDOW_CONSTRUCTION'
-                       AND TYPE = 2
-                       AND LONG IS NOT NULL"
+                    sprintf(
+                        "SELECT DISTINCT LONG
+                         FROM DEFAULT_SETTING
+                         WHERE %s
+                           AND LONG IS NOT NULL",
+                        sql__default_setting_on(
+                            "WINDOW",
+                            "WINDOW_CONSTRUCTION",
+                            alias = NULL
+                        )
+                    )
                 )$LONG
                 if (length(default) > 1L) {
                     stop(
@@ -82,9 +90,10 @@ const__window_type_performance <- function(dest) {
             # visible fields. Their absence must not make an otherwise complete type
             # disappear; unsupported branches retain their explicit VT approximation.
             required <- c("ID", "NAME", "K", "SC")
-            has_type_data <- "WINDOW_TYPE_DATA" %in%
-                tables &&
-                db_has_fields(dest, "WINDOW_TYPE_DATA", required)
+            has_type_data <- db_has_schema(
+                dest,
+                list(WINDOW_TYPE_DATA = required)
+            )
             if (has_type_data) {
                 visible <- if (
                     db_has_fields(dest, "WINDOW_TYPE_DATA", "LIGHT_TRANS_RATIO")
@@ -164,7 +173,7 @@ const__window_type_performance <- function(dest) {
                 "SOURCE_LIGHT_TRANS_RATIO",
                 window$LIGHT_TRANS_RATIO
             )
-            shgc <- 0.87 * window$SC
+            shgc <- EP_WINDOW_OPTICS$sc_to_shgc * window$SC
             data.table::set(window, NULL, "SHGC", shgc)
             data.table::set(
                 window,
@@ -327,7 +336,8 @@ const__window_diagnostics <- function(dest, window_type) {
 const__door_layers <- function(dest) {
     DBI::dbGetQuery(
         dest,
-        "
+        sprintf(
+            "
         WITH DR AS (
             SELECT DOOR_CONSTRUCTION, MIN(OF_ENCLOSURE) AS OF_ENCLOSURE
             FROM DOOR
@@ -338,7 +348,7 @@ const__door_layers <- function(dest) {
             FROM DOOR DR
             LEFT JOIN DEFAULT_SETTING D
             ON DR.DOOR_CONSTRUCTION = 0 AND
-               D.TABLE_NAME = 'DOOR' AND D.FIELD_NAME = 'DOOR_CONSTRUCTION' AND D.TYPE = 2
+               %s
             WHERE D.LONG IS NOT NULL
         )
         SELECT * FROM (
@@ -346,7 +356,7 @@ const__door_layers <- function(dest) {
                 S.DOOR_ID             AS ID,
                 S.CNAME               AS NAME,
                 -- use KIND = -2 to indicate that the construction is a door
-                -2                    AS KIND,
+                %d                    AS KIND,
                 -- mark the normal layer as 0
                 0                     AS LAYER_NO,
                 -- DeST stores the door-body material thickness in millimetres
@@ -373,7 +383,7 @@ const__door_layers <- function(dest) {
                 S.DOOR_ID             AS ID,
                 S.CNAME               AS NAME,
                 -- use KIND = -2 to indicate that the construction is a door
-                -2                    AS KIND,
+                %d                    AS KIND,
                 -- mark the glaze layer as 1
                 1                     AS LAYER_NO,
                 M.THICK               AS LENGTH,
@@ -394,7 +404,11 @@ const__door_layers <- function(dest) {
             -- separate opaque door-body material.
             ON S.APP_ID = M.APP_MATERIAL_ID
         ) WHERE ID IS NOT NULL -- in case there are no glaze layers
-        "
+        ",
+            sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
+            DEST_ENCLOSURE_KIND$door,
+            DEST_ENCLOSURE_KIND$door
+        )
     )
 }
 
@@ -413,44 +427,13 @@ const__opaque_layers <- function(dest) {
     # TODO: translate Chinese names?
     DBI::dbGetQuery(
         dest,
-        "
+        sprintf(
+            "
         WITH SYS_CONST AS (
-            SELECT STRUCT_ID, CNAME, 1 AS KIND
-            FROM SYS_OUTWALL
-            UNION
-            SELECT STRUCT_ID, CNAME, 2 AS KIND
-            FROM SYS_INWALL
-            UNION
-            SELECT STRUCT_ID, CNAME, 3 AS KIND
-            FROM SYS_ROOF
-            UNION
-            SELECT STRUCT_ID, CNAME, 4 AS KIND
-            FROM SYS_GROUNDFLOOR
-            UNION
-            SELECT STRUCT_ID, CNAME, 5 AS KIND
-            FROM SYS_MIDDLEFLOOR
-            UNION
-            SELECT STRUCT_ID, CNAME, 6 AS KIND
-            FROM SYS_AIRFLOOR
+            %s
         ),
         SYS_CONST_MATERIAL AS (
-            SELECT STRUCT_ID, 1 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_OUTWALL_MATERIAL
-            UNION
-            SELECT STRUCT_ID, 2 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_INWALL_MATERIAL
-            UNION
-            SELECT STRUCT_ID, 3 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_ROOF_MATERIAL
-            UNION
-            SELECT STRUCT_ID, 4 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_GROUNDFLOOR_MATERIAL
-            UNION
-            SELECT STRUCT_ID, 5 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_MIDDLEFLOOR_MATERIAL
-            UNION
-            SELECT STRUCT_ID, 6 AS KIND, MATERIAL_ID, LAYER_NO, LENGTH
-            FROM SYS_AIRFLOOR_MATERIAL
+            %s
         ),
         CONST AS (
             SELECT DISTINCT CONSTRUCTION, KIND FROM MAIN_ENCLOSURE WHERE CONSTRUCTION != 0
@@ -460,7 +443,7 @@ const__opaque_layers <- function(dest) {
             LEFT JOIN DEFAULT_SETTING D
             -- handle default construction
             ON E.CONSTRUCTION = 0 AND E.KIND = D.KIND AND
-            D.TABLE_NAME = 'MAIN_ENCLOSURE' AND D.FIELD_NAME = 'CONSTRUCTION' AND D.TYPE = 2
+            %s
             WHERE D.LONG IS NOT NULL
         )
         SELECT
@@ -481,7 +464,11 @@ const__opaque_layers <- function(dest) {
         ON C.STRUCT_ID = CM.STRUCT_ID AND C.KIND = CM.KIND
         LEFT JOIN SYS_MATERIAL M
         ON CM.MATERIAL_ID = M.MATERIAL_ID
-        "
+        ",
+            sql__opaque_enclosure_union(material = FALSE),
+            sql__opaque_enclosure_union(material = TRUE),
+            sql__default_setting_on("MAIN_ENCLOSURE", "CONSTRUCTION", "D")
+        )
     )
 }
 
@@ -494,7 +481,10 @@ const__append_dest_ground_soil <- function(layer) {
     } else {
         data.table::as.data.table(layer)
     }
-    ground <- collapse::ss(layer, collapse::whichv(layer$KIND, 4L))
+    ground <- collapse::ss(
+        layer,
+        collapse::whichv(layer$KIND, DEST_ENCLOSURE_KIND$floor)
+    )
     if (nrow(ground) == 0L) {
         return(layer)
     }
@@ -677,9 +667,9 @@ const__layered_constructions <- function(layer, by, kind = NULL) {
     reverse <- layer[,
         by = by,
         list(
-            name = sprintf("%s [Reverse]", NAME[[1L]]),
+            name = paste0(NAME[[1L]], EP_SURFACE_PROP$reverse_suffix),
             value = list(c(
-                sprintf("%s [Reverse]", NAME[[1L]]),
+                paste0(NAME[[1L]], EP_SURFACE_PROP$reverse_suffix),
                 rev(MATERIAL_NAME)
             ))
         )
@@ -795,10 +785,13 @@ const__window_type_objects <- function(window_type) {
     # the aggregate simple model remains direction-independent.
     reverse_material <- data.table::fifelse(
         glazing$DETAILED_EQUIVALENT,
-        paste0(glazing$SIMPLE_GLAZING_NAME, " [Reverse]"),
+        paste0(glazing$SIMPLE_GLAZING_NAME, EP_SURFACE_PROP$reverse_suffix),
         glazing$SIMPLE_GLAZING_NAME
     )
-    reverse_name <- sprintf("%s [Reverse]", glazing$TYPE_CONSTRUCTION_NAME)
+    reverse_name <- paste0(
+        glazing$TYPE_CONSTRUCTION_NAME,
+        EP_SURFACE_PROP$reverse_suffix
+    )
     reverse <- data.table::data.table(
         ID = glazing$TYPE_ID,
         KIND = -3L,
@@ -825,7 +818,7 @@ const__door_objects <- function(door) {
     construction <- const__layered_constructions(
         door,
         "ID",
-        kind = -2L
+        kind = DEST_ENCLOSURE_KIND$door
     )
 
     list(
@@ -871,9 +864,24 @@ const__object_tables <- function(source) {
     if (nrow(dt_mat) > 0L) {
         # Store EnergyPlus defaults explicitly so exposed-layer clones can
         # change only the DeST properties that have direct thermal meanings.
-        data.table::set(dt_mat, NULL, "THERMAL_ABSORPTANCE", 0.9)
-        data.table::set(dt_mat, NULL, "SOLAR_ABSORPTANCE", 0.7)
-        data.table::set(dt_mat, NULL, "VISIBLE_ABSORPTANCE", 0.7)
+        data.table::set(
+            dt_mat,
+            NULL,
+            "THERMAL_ABSORPTANCE",
+            EP_SURFACE_PROP$default_thermal_abs
+        )
+        data.table::set(
+            dt_mat,
+            NULL,
+            "SOLAR_ABSORPTANCE",
+            EP_SURFACE_PROP$default_solar_abs
+        )
+        data.table::set(
+            dt_mat,
+            NULL,
+            "VISIBLE_ABSORPTANCE",
+            EP_SURFACE_PROP$default_solar_abs
+        )
     }
 
     list(
@@ -1333,11 +1341,15 @@ const__assert_ground_scope <- function(dest) {
     }
     unsupported <- DBI::dbGetQuery(
         dest,
-        "
+        sprintf(
+            "
         SELECT DISTINCT E.ID, E.KIND FROM MAIN_ENCLOSURE E
         JOIN SURFACE S ON S.SURFACE_ID = E.SIDE1 OR S.SURFACE_ID = E.SIDE2
-        WHERE S.TYPE = 2 AND E.KIND != 4 ORDER BY E.ID
-    "
+        WHERE S.TYPE = %d AND E.KIND != %d ORDER BY E.ID
+    ",
+            DEST_SURFACE_TYPE$ground,
+            DEST_ENCLOSURE_KIND$floor
+        )
     )
     if (nrow(unsupported)) {
         stop(
@@ -1461,7 +1473,7 @@ const__simple_glazing_u_factor <- function(k, resistance = NULL) {
         1 / u - inside - 1 / (0.025342 * u + 29.163853)
     }
     target <- if (is.null(resistance)) {
-        1 / k - 1 / 8.7 - 1 / 23.3
+        1 / k - EP_WINDOW_OPTICS$dest_film_r
     } else {
         resistance
     }

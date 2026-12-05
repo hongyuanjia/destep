@@ -40,9 +40,9 @@
 #' @export
 to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     radiation_time <- match.arg(radiation_time)
-    connection <- epw__connection(dest)
-    con <- connection$con
-    if (isTRUE(connection$disconnect)) {
+    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
+    con <- source$conn
+    if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)
     }
 
@@ -69,31 +69,6 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     epw
 }
 
-# Open a supported DeST input and share read_dest()'s Access fallback behavior.
-epw__connection <- function(dest) {
-    if (inherits(dest, "DBIConnection")) {
-        if (!DBI::dbIsValid(dest)) {
-            stop("`dest` is not a valid DBI connection.", call. = FALSE)
-        }
-        return(list(con = dest, disconnect = FALSE))
-    }
-    if (!is.character(dest) || length(dest) != 1L || is.na(dest)) {
-        stop(
-            "`dest` must be a DBI connection or a path to a DeST database.",
-            call. = FALSE
-        )
-    }
-    if (!file.exists(dest)) {
-        stop("DeST database does not exist: ", dest, call. = FALSE)
-    }
-
-    extension <- tolower(tools::file_ext(dest))
-    if (extension %in% c("accdb", "mdb")) {
-        return(list(con = read_dest(dest), disconnect = TRUE))
-    }
-    list(con = DBI::dbConnect(RSQLite::SQLite(), dest), disconnect = TRUE)
-}
-
 # Select and validate the single complete non-leap CLIMATE_DATA series.
 epw__climate_data <- function(dest) {
     if (!db_has_rows(dest, "CLIMATE_DATA")) {
@@ -112,16 +87,7 @@ epw__climate_data <- function(dest) {
         "WD",
         "B"
     )
-    missing <- setdiff(required, DBI::dbListFields(dest, "CLIMATE_DATA"))
-    if (length(missing)) {
-        stop(
-            sprintf(
-                "CLIMATE_DATA is missing required field(s): %s",
-                paste(missing, collapse = ", ")
-            ),
-            call. = FALSE
-        )
-    }
+    db_assert_schema(dest, list(CLIMATE_DATA = required))
 
     climate_id <- epw__select_climate_id(dest)
     climate <- DBI::dbGetQuery(
@@ -216,14 +182,12 @@ epw__select_climate_id <- function(dest) {
 
 # Return city-linked climate IDs without guessing when library rows are absent.
 epw__resolved_city_climate_ids <- function(dest) {
-    tables <- DBI::dbListTables(dest)
-    if (!all(c("ENVIRONMENT", "SYS_CITY", "CLIMATE_DATA") %in% tables)) {
-        return(numeric())
-    }
-    if (
-        !db_has_fields(dest, "ENVIRONMENT", "CITY_ID") ||
-            !db_has_fields(dest, "SYS_CITY", c("CITY_ID", "CLIMATE_ID"))
-    ) {
+    required <- list(
+        ENVIRONMENT = "CITY_ID",
+        SYS_CITY = c("CITY_ID", "CLIMATE_ID"),
+        CLIMATE_DATA = character()
+    )
+    if (!db_has_schema(dest, required)) {
         return(numeric())
     }
 
@@ -243,18 +207,23 @@ epw__resolved_city_climate_ids <- function(dest) {
 epw__validate_climate <- function(climate, climate_id) {
     issues <- character()
     hour <- climate$HOUR
-    if (nrow(climate) != 8760L) {
+    expected_hours <- seq.int(0L, DEST_HOURS_PER_YEAR - 1L)
+    if (nrow(climate) != DEST_HOURS_PER_YEAR) {
         issues <- c(
             issues,
-            sprintf("expected 8760 rows but found %i", nrow(climate))
+            sprintf(
+                "expected %i rows but found %i",
+                DEST_HOURS_PER_YEAR,
+                nrow(climate)
+            )
         )
     }
     if (anyNA(hour)) {
         issues <- c(issues, "HOUR contains missing values")
     } else {
-        missing_hour <- setdiff(0:8759, hour)
+        missing_hour <- setdiff(expected_hours, hour)
         duplicate_hour <- unique(hour[collapse::fduplicated(hour)])
-        unexpected_hour <- setdiff(hour, 0:8759)
+        unexpected_hour <- setdiff(hour, expected_hours)
         if (length(missing_hour)) {
             issues <- c(
                 issues,
@@ -357,16 +326,7 @@ epw__environment <- function(dest) {
         "ELEVATION",
         "PROPERTY"
     )
-    missing <- setdiff(required, DBI::dbListFields(dest, "ENVIRONMENT"))
-    if (length(missing)) {
-        stop(
-            sprintf(
-                "ENVIRONMENT is missing required field(s): %s",
-                paste(missing, collapse = ", ")
-            ),
-            call. = FALSE
-        )
-    }
+    db_assert_schema(dest, list(ENVIRONMENT = required))
     environment <- data.table::as.data.table(DBI::dbGetQuery(
         dest,
         paste(
@@ -655,13 +615,13 @@ epw__radiation_selection_error <- function(diagnostics, ambiguous) {
             "No source radiation values were shifted or clipped."
         )
     }
-    stop(errorCondition(
+    abort(
         paste(reason, paste(summary, collapse = "; ")),
         class = "destep_radiation_time_error",
         radiation_time_requested = "auto",
         reason = if (ambiguous) "ambiguous" else "no_valid_candidate",
         candidates = diagnostics
-    ))
+    )
 }
 
 # Derive hourly DNI using an explicit or uniquely passing interval. Dividing by
@@ -824,11 +784,15 @@ epw__data <- function(
         climate$B
     )
     radiation <- epw__radiation(climate, environment, radiation_time)
-    datetime <- as.POSIXct("2001-01-01 01:00:00", tz = "UTC") +
+    ref_year <- as.integer(format(DEST_REF_YEAR_START, "%Y"))
+    datetime <- as.POSIXct(
+        paste0(format(DEST_REF_YEAR_START, "%Y-%m-%d"), " 01:00:00"),
+        tz = "UTC"
+    ) +
         climate$HOUR * 3600
     data <- data.table::data.table(
         datetime = datetime,
-        year = 2001L,
+        year = ref_year,
         data_source = epw__source_flags(radiation$daylight),
         dry_bulb_temperature = climate$DRY_BULB_T,
         dew_point_temperature = humidity$dew_point_temperature,
@@ -869,7 +833,7 @@ epw__data <- function(
                 hour_count = nrow(climate),
                 hour_minimum = min(climate$HOUR),
                 hour_maximum = max(climate$HOUR),
-                epw_year = 2001L,
+                epw_year = ref_year,
                 epw_start_day_of_week = "Monday",
                 epw_minute = 60L,
                 time_zone = epw__time_zone(environment)
@@ -901,31 +865,51 @@ epw__missing_codes <- function() {
     codes
 }
 
-# Write a valid placeholder year used only to initialize missing-code lookup.
-epw__write_missing_template <- function(path) {
-    header <- c(
-        "LOCATION,DeST Template,NA,Unknown,DeST,000000,0,0,0,0",
+# Generate the standard non-leap reference calendar (month, day, hour) shared
+# by both placeholder missing-code templates and full EPW exports.
+epw__reference_calendar <- function() {
+    ref_year <- as.integer(format(DEST_REF_YEAR_START, "%Y"))
+    dates <- seq(DEST_REF_YEAR_START, length.out = 365L, by = "day")
+    list(
+        year = ref_year,
+        month = rep(as.integer(format(dates, "%m")), each = 24L),
+        day = rep(as.integer(format(dates, "%d")), each = 24L),
+        hour = rep(1:24, times = length(dates))
+    )
+}
+
+# Build the eight-line EPW header block shared between template and export runs.
+epw__format_header <- function(location_line, comment1, comment2) {
+    c(
+        location_line,
         "DESIGN CONDITIONS,0",
         "TYPICAL/EXTREME PERIODS,0",
         "GROUND TEMPERATURES,0",
         "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0",
-        "COMMENTS 1,Generated by destep for EPW missing-code lookup",
-        "COMMENTS 2,Weather data are placeholders",
+        paste0("COMMENTS 1,", comment1),
+        paste0("COMMENTS 2,", comment2),
         "DATA PERIODS,1,1,Data,Monday, 1/ 1,12/31"
     )
-    dates <- seq(as.Date("2001-01-01"), as.Date("2001-12-31"), by = "day")
-    month <- rep(as.integer(format(dates, "%m")), each = 24L)
-    day <- rep(as.integer(format(dates, "%d")), each = 24L)
-    hour <- rep(1:24, times = length(dates))
+}
+
+# Write a valid placeholder year used only to initialize missing-code lookup.
+epw__write_missing_template <- function(path) {
+    header <- epw__format_header(
+        "LOCATION,DeST Template,NA,Unknown,DeST,000000,0,0,0,0",
+        "Generated by destep for EPW missing-code lookup",
+        "Weather data are placeholders"
+    )
+    cal <- epw__reference_calendar()
     data <- sprintf(
         paste0(
-            "2001,%d,%d,%d,60,?,20,10,50,101325,9999,9999,300,0,",
+            "%d,%d,%d,%d,60,?,20,10,50,101325,9999,9999,300,0,",
             "9999,0,999999,999999,999999,9999,0,0,99,99,9999,",
             "99999,9,999999999,999,0.999,999,99,999,999,99"
         ),
-        month,
-        day,
-        hour
+        cal$year,
+        cal$month,
+        cal$day,
+        cal$hour
     )
     writeLines(c(header, data), path, useBytes = TRUE)
 }
@@ -939,7 +923,7 @@ epw__write <- function(
     radiation_time = "centered",
     radiation_time_requested = radiation_time
 ) {
-    header <- c(
+    header <- epw__format_header(
         sprintf(
             "LOCATION,%s,%s,%s,DeST CLIMATE_DATA,%s,%s,%s,%s,%s",
             epw__header_value(environment$CITY_NAME, "DeST"),
@@ -951,37 +935,30 @@ epw__write <- function(
             epw__header_value(epw__time_zone(environment), 0),
             epw__header_value(environment$ELEVATION, 0)
         ),
-        "DESIGN CONDITIONS,0",
-        "TYPICAL/EXTREME PERIODS,0",
-        "GROUND TEMPERATURES,0",
-        "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0",
-        "COMMENTS 1,Generated by destep from DeST CLIMATE_DATA",
+        "Generated by destep from DeST CLIMATE_DATA",
         sprintf(
             paste(
-                "COMMENTS 2,DNI estimated from GHI and DHI; radiation_time=%s;",
+                "DNI estimated from GHI and DHI; radiation_time=%s;",
                 "requested=%s; mild supersaturation capped within supported bounds"
             ),
             radiation_time,
             radiation_time_requested
-        ),
-        "DATA PERIODS,1,1,Data,Monday, 1/ 1,12/31"
+        )
     )
-    dates <- seq(as.Date("2001-01-01"), as.Date("2001-12-31"), by = "day")
-    month <- rep(as.integer(format(dates, "%m")), each = 24L)
-    day <- rep(as.integer(format(dates, "%d")), each = 24L)
-    hour <- rep(1:24, times = length(dates))
+    cal <- epw__reference_calendar()
     data <- sprintf(
         paste(
-            "2001,%d,%d,%d,60,%s,",
+            "%d,%d,%d,%d,60,%s,",
             "%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,",
             "%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,",
             "%.10g,%.10g,%.10g,%.10g,%d,%s,%.10g,%.10g,%.10g,%d,",
             "%.10g,%.10g,%.10g",
             sep = ""
         ),
-        month,
-        day,
-        hour,
+        cal$year,
+        cal$month,
+        cal$day,
+        cal$hour,
         weather$data_source,
         weather$dry_bulb_temperature,
         weather$dew_point_temperature,

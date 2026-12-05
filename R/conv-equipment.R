@@ -1,123 +1,63 @@
 # Detect effective equipment moisture independently of its sensible power.
 # Source validation remains in the converter; this only selects IDF syntax.
 equipment__has_moisture <- function(dest) {
-    if (!internal_gains__has_room_type_data(dest)) {
-        return(FALSE)
-    }
-    nrow(DBI::dbGetQuery(
-        dest,
-        paste(
-            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
-            "WHERE T.E_MAX_HUM > 0 OR T.E_MIN_HUM > 0 LIMIT 1"
-        )
-    )) >
-        0L
+    internal_gains__has_moisture(dest, "T.E_MAX_HUM > 0 OR T.E_MIN_HUM > 0")
 }
 
 # ROOM.TYPE -> ROOM_TYPE_DATA equipment fields -> sensible and moisture sources.
-equipment__convert <- function(dest, ep) {
-    if (!internal_gains__has_room_type_data(dest)) {
+equipment__convert <- function(dest, ep, emit_always_on = TRUE) {
+    equipment <- internal_gains__query_family(
+        dest,
+        list(
+            prefix = "E",
+            suffix = "Equipment",
+            label = "equipment",
+            max_col = "E_MAXPOWER",
+            min_col = "E_MINPOWER",
+            total_method = "EquipmentLevel",
+            per_area_method = "Watts/Area",
+            total_col = "DESIGN_LEVEL",
+            area_col = "WATTS_PER_AREA",
+            min_total_col = "MIN_DESIGN_LEVEL",
+            min_area_col = "MIN_WATTS_PER_AREA",
+            active_extra = "T.E_MAX_HUM != 0 OR T.E_MIN_HUM != 0",
+            extra_select = c(
+                "T.E_MAX_HUM AS MAX_HUM",
+                "T.E_MIN_HUM AS MIN_HUM"
+            ),
+            extra_numeric = c("MAX_HUM", "MIN_HUM")
+        )
+    )
+    if (is.null(equipment)) {
         return(NULL)
     }
 
-    equipment <- DBI::dbGetQuery(
-        dest,
-        "
-        SELECT
-            R.ID             AS ID,
-            R.NAME || ' Equipment' AS NAME,
-            R.ID             AS ROOM_ID,
-            R.NAME           AS ROOM_NAME,
-            R.TYPE           AS ROOM_TYPE_ID,
-            T.ID             AS ROOM_TYPE_DATA_ID,
-            T.E_SCHEDULE     AS SCHEDULE_ID,
-            S.NAME           AS SCHEDULE_NAME,
-            T.E_DIST_MODE    AS DIST_MODE_ID,
-            T.E_PER_AREA     AS CALCULATION_BASIS,
-            CASE WHEN T.E_MAXPOWER != 0 OR T.E_MINPOWER != 0 OR
-                T.E_MAX_HUM != 0 OR T.E_MIN_HUM != 0
-                THEN 1 ELSE 0 END AS ACTIVE,
-            CASE
-                WHEN T.E_PER_AREA = 1 THEN 'Watts/Area'
-                ELSE 'EquipmentLevel'
-            END              AS METHOD,
-            CASE
-                WHEN T.E_PER_AREA != 1 THEN T.E_MAXPOWER
-                ELSE NULL
-            END              AS DESIGN_LEVEL,
-            CASE
-                WHEN T.E_PER_AREA = 1 THEN T.E_MAXPOWER
-                ELSE NULL
-            END              AS WATTS_PER_AREA,
-            CASE
-                WHEN T.E_PER_AREA != 1 THEN T.E_MINPOWER
-                ELSE NULL
-            END              AS MIN_DESIGN_LEVEL,
-            CASE
-                WHEN T.E_PER_AREA = 1 THEN T.E_MINPOWER
-                ELSE NULL
-            END              AS MIN_WATTS_PER_AREA,
-            T.E_MAX_HUM      AS MAX_HUM,
-            T.E_MIN_HUM      AS MIN_HUM,
-            1.0 - DM.DIST_AIR
-                             AS FRACTION_RADIANT
-        FROM ROOM R
-        LEFT JOIN ROOM_TYPE_DATA T
-        ON R.TYPE = T.ID
-        LEFT JOIN SCHEDULE_YEAR S
-        ON T.E_SCHEDULE = S.SCHEDULE_ID
-        LEFT JOIN DIST_MODE DM
-        ON T.E_DIST_MODE = DM.DIST_MODE_ID
-        ORDER BY R.ID
-        "
-    )
-    data.table::setDT(equipment)
-    internal_gains__assert_references(equipment, "equipment")
-    equipment <- equipment[ACTIVE != 0L]
-    if (nrow(equipment) == 0L) {
-        return(NULL)
-    }
-    dt_force_numeric(
-        equipment,
-        c(
-            "DESIGN_LEVEL",
-            "WATTS_PER_AREA",
-            "MIN_DESIGN_LEVEL",
-            "MIN_WATTS_PER_AREA",
-            "MAX_HUM",
-            "MIN_HUM",
-            "FRACTION_RADIANT"
-        )
-    )
     equipment__assert_moisture(equipment)
     watts_per_area_field <- conv__idd_field_name(ep, "ElectricEquipment", 6L)
-    has_min <- any(
-        internal_gains__has_positive_minimum(equipment$MIN_DESIGN_LEVEL) |
-            internal_gains__has_positive_minimum(equipment$MIN_WATTS_PER_AREA)
-    )
 
     # DeST equipment gains also store MINPOWER/MAXPOWER. Use the same
     # minimum-plus-variable representation as people and lights.
-    always_on <- "Always On - DeST Minimum Equipment"
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     zone_field_name <- internal_gains__zone_field_name(
         ep,
         "ElectricEquipment"
     )
-    equipment_objects <- unlist(
-        lapply(seq_len(nrow(equipment)), function(i) {
+    built <- internal_gains__build_family_values(
+        equipment,
+        c("MIN_DESIGN_LEVEL", "MIN_WATTS_PER_AREA"),
+        function(gain, i) {
             equipment__values(
-                equipment,
+                gain,
                 i,
                 watts_per_area_field,
                 always_on,
                 zone_field_name
             )
-        }),
-        recursive = FALSE
+        }
     )
 
     parts <- list()
-    if (has_min) {
+    if (emit_always_on && built$has_min) {
         parts$minimum_schedule <- internal_gains__always_on(
             dest,
             ep,
@@ -129,47 +69,25 @@ equipment__convert <- function(dest, ep) {
         dest,
         ep,
         "ElectricEquipment",
-        equipment_objects
+        built$objects
     )
     parts$moisture <- equipment__moisture_objects(dest, ep, equipment)
 
     out <- conv__combine_outputs(parts, table = equipment)
+    attr(out, "has_minimum") <- built$has_min
     out
 }
 
 # Moisture generation must define a finite, nonnegative minimum/maximum pair.
 # Access NULL retains the established zero-source convention.
 equipment__assert_moisture <- function(equipment) {
-    max_hum <- equipment$MAX_HUM
-    min_hum <- equipment$MIN_HUM
-    max_hum[is.na(max_hum) & !is.nan(max_hum)] <- 0
-    min_hum[is.na(min_hum) & !is.nan(min_hum)] <- 0
-    invalid <- !is.finite(max_hum) |
-        !is.finite(min_hum) |
-        max_hum < 0 |
-        min_hum < 0 |
-        min_hum > max_hum
-    if (!any(invalid)) {
-        return(invisible(NULL))
-    }
-
-    rows <- equipment[invalid]
-    detail <- paste(
-        sprintf(
-            "%s: MIN_HUM=%s, MAX_HUM=%s",
-            rows$NAME,
-            rows$MIN_HUM,
-            rows$MAX_HUM
-        ),
-        collapse = "; "
+    internal_gains__assert_moisture_values(
+        equipment$NAME,
+        equipment$MAX_HUM,
+        equipment$MIN_HUM,
+        error_prefix = "Invalid ROOM_TYPE_DATA equipment moisture generation (require finite 0 <= MIN_HUM <= MAX_HUM)"
     )
-    stop(
-        sprintf(
-            "Invalid ROOM_TYPE_DATA equipment moisture generation (require finite 0 <= MIN_HUM <= MAX_HUM): %s",
-            detail
-        ),
-        call. = FALSE
-    )
+    invisible(NULL)
 }
 
 # Equipment owns its kg/h source fields and validation. The target binding is
@@ -177,7 +95,13 @@ equipment__assert_moisture <- function(equipment) {
 # Native source = MIN_HUM + (MAX_HUM - MIN_HUM) * E_SCHEDULE; multiply
 # by room floor area only for E_PER_AREA = 1. Sensible watts stay independent.
 equipment__moisture_objects <- function(dest, ep, equipment) {
-    moisture__objects(dest, ep, equipment, "DeST_Moisture_", "Equipment")
+    moisture__objects(
+        dest,
+        ep,
+        equipment,
+        EP_EMS_PREFIXES$moisture,
+        "Equipment"
+    )
 }
 
 # Split equipment power while retaining total or per-area source units.

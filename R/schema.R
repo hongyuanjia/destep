@@ -19,9 +19,9 @@
 #' }
 #' @export
 destep_schema_coverage <- function(dest) {
-    conn <- schema__connection(dest)
-    con <- conn$con
-    if (isTRUE(conn$disconnect)) {
+    source <- db_open_source(dest, allow_access = FALSE, allow_sqlite = TRUE)
+    con <- source$conn
+    if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)
     }
 
@@ -76,40 +76,6 @@ schema__read_tsv <- function(file) {
         column
     })
     tsv
-}
-
-schema__connection <- function(dest) {
-    if (inherits(dest, "DBIConnection")) {
-        if (!DBI::dbIsValid(dest)) {
-            stop("`dest` is not a valid DBI connection.", call. = FALSE)
-        }
-
-        return(list(con = dest, disconnect = FALSE))
-    }
-
-    if (!is.character(dest) || length(dest) != 1L || is.na(dest)) {
-        stop(
-            "`dest` must be a DBI connection or a path to a SQLite database.",
-            call. = FALSE
-        )
-    }
-
-    ext <- tolower(tools::file_ext(dest))
-    if (ext %in% c("accdb", "mdb")) {
-        stop(
-            paste(
-                "`dest` must be a DBI connection or a SQLite database.",
-                "Convert Access files with read_dest() first."
-            ),
-            call. = FALSE
-        )
-    }
-
-    if (!file.exists(dest)) {
-        stop("SQLite database does not exist: ", dest, call. = FALSE)
-    }
-
-    list(con = DBI::dbConnect(RSQLite::SQLite(), dest), disconnect = TRUE)
 }
 
 schema__coverage_tables <- function(con) {

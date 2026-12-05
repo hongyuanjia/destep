@@ -159,7 +159,7 @@ surface__convex_planes <- function(surface, window, profile) {
         return(forced)
     }
     real <- if ("TYPE_SURFACE" %in% names(surface)) {
-        surface[!surface$TYPE_SURFACE %in% c(1L, 2L)]
+        surface[!surface$TYPE_SURFACE %in% DEST_SURFACE_TYPE$exterior_exposed]
     } else {
         surface
     }
@@ -236,15 +236,14 @@ surface__validate_outline <- function(value, profile, plane) {
                 b <- xy[i %% n + 1L, ]
                 c <- xy[k, ]
                 d <- xy[k %% n + 1L, ]
-                cross <- c(
-                    geom__cross_2d(a, b, c),
-                    geom__cross_2d(a, b, d),
-                    geom__cross_2d(c, d, a),
-                    geom__cross_2d(c, d, b)
-                )
                 if (
-                    cross[[1L]] * cross[[2L]] < -profile$intersection &&
-                        cross[[3L]] * cross[[4L]] < -profile$intersection
+                    geom__segments_properly_cross(
+                        a,
+                        b,
+                        c,
+                        d,
+                        profile$intersection
+                    )
                 ) {
                     fail("a self-intersecting polygon")
                 }

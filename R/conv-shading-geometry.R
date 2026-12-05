@@ -8,29 +8,20 @@ shading__stored_geometry <- function(dest) {
         LOOP_POINT = c("LOOP_ID", "POINT_NO", "POINT"),
         POINT = c("POINT_ID", "X", "Y", "Z")
     )
-    if (
-        !all(names(required) %in% DBI::dbListTables(dest)) ||
-            !all(vapply(
-                names(required),
-                function(table) {
-                    db_has_fields(dest, table, required[[table]])
-                },
-                logical(1L)
-            ))
-    ) {
-        stop(
-            "Active DeST shading requires stored window and shading geometry.",
-            call. = FALSE
-        )
-    }
+    db_assert_schema(
+        dest,
+        required,
+        context = "Active DeST shading requires stored window and shading geometry"
+    )
     DBI::dbGetQuery(
         dest,
-        "
+        sprintf(
+            "
         WITH FACES AS (
             SELECT W.ID AS WINDOW_ID, S.SURFACE_ID, S.GEOMETRY,
                    'window' AS KIND
             FROM WINDOW W JOIN SURFACE S
-            ON S.SURFACE_ID IN (W.SIDE1, W.SIDE2) AND S.TYPE = 1
+            ON S.SURFACE_ID IN (W.SIDE1, W.SIDE2) AND S.TYPE = %d
             WHERE W.SC > 0
             UNION ALL
             SELECT W.ID AS WINDOW_ID, S.SURFACE_ID, S.GEOMETRY,
@@ -41,11 +32,38 @@ shading__stored_geometry <- function(dest) {
         SELECT F.WINDOW_ID, F.SURFACE_ID, F.KIND, L.POINT_NO,
                P.X AS POINT_X, P.Y AS POINT_Y, P.Z AS POINT_Z
         FROM FACES F
-        LEFT JOIN GEOMETRY G ON F.GEOMETRY = G.GEOMETRY_ID
-        LEFT JOIN LOOP_POINT L ON G.BOUNDARY_LOOP_ID = L.LOOP_ID
-        LEFT JOIN POINT P ON L.POINT = P.POINT_ID
+        %s
         ORDER BY F.WINDOW_ID, F.KIND, F.SURFACE_ID, L.POINT_NO
-    "
+    ",
+            DEST_SURFACE_TYPE$outdoors,
+            sql__plane_loop_points_joins(geom_col = "F.GEOMETRY", join = "LEFT")
+        )
+    )
+}
+
+# Extract an N x 3 numeric vertex matrix from a Shading:Zone:Detailed value
+# list by explicit EnergyPlus vertex field names instead of positional slicing.
+shading__object_vertices <- function(object) {
+    n_verts <- as.integer(object[["number_of_vertices"]])
+    if (length(n_verts) != 1L || is.na(n_verts) || n_verts < 3L) {
+        abort("Shading object must specify at least three vertices.")
+    }
+    fields <- sprintf(
+        "vertex_%d_%s_coordinate",
+        rep(seq_len(n_verts), each = 3L),
+        rep(c("x", "y", "z"), times = n_verts)
+    )
+    missing <- setdiff(fields, names(object))
+    if (length(missing) > 0L) {
+        abort(sprintf(
+            "Shading object is missing required vertex field(s): %s.",
+            paste(missing, collapse = ", ")
+        ))
+    }
+    matrix(
+        as.double(unlist(object[fields], use.names = FALSE)),
+        ncol = 3L,
+        byrow = TRUE
     )
 }
 
@@ -123,13 +141,7 @@ shading__check_stored_geometry <- function(
         fail()
     }
     used <- rep(FALSE, length(objects))
-    target <- lapply(objects, function(object) {
-        matrix(
-            as.double(unlist(object[-seq_len(4L)], use.names = FALSE)),
-            ncol = 3L,
-            byrow = TRUE
-        )
-    })
+    target <- lapply(objects, shading__object_vertices)
     # The supported family contains at most three panels per window. Keeping
     # each polygon intact avoids introducing any subdivision or new surfaces.
     for (id in ids) {

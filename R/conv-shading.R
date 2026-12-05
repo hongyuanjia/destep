@@ -22,16 +22,7 @@ shading__source_table <- function(dest) {
             "DEGR"
         )
     )
-    if (
-        !all(names(required) %in% DBI::dbListTables(dest)) ||
-            !all(vapply(
-                names(required),
-                function(table) {
-                    db_has_fields(dest, table, required[[table]])
-                },
-                logical(1L)
-            ))
-    ) {
+    if (!db_has_schema(dest, required)) {
         return(data.table::data.table())
     }
 
@@ -107,13 +98,19 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
     # DIST and N remain stored on ordinary definitions too. Only GROUP
     # identifies the family; louver geometry needs its own conversion rules.
     unsupported_type <- !is.finite(shading$SHADING_GROUP) |
-        shading$SHADING_GROUP != 0
+        shading$SHADING_GROUP != DEST_SHADING_GROUP$overhang
     if (any(unsupported_type)) {
         rows <- which(unsupported_type)
         group <- shading$SHADING_GROUP[rows]
         type <- rep("unknown shading type", length(rows))
-        type[collapse::whichv(group, 1)] <- "horizontal louvers"
-        type[collapse::whichv(group, 2)] <- "vertical louvers"
+        type[collapse::whichv(
+            group,
+            DEST_SHADING_GROUP$fin
+        )] <- "horizontal louvers"
+        type[collapse::whichv(
+            group,
+            DEST_SHADING_GROUP$louver
+        )] <- "vertical louvers"
         diagnostic <- data.frame(
             window_id = shading$WINDOW_ID[rows],
             window_name = shading$WINDOW_NAME[rows],

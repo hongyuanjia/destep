@@ -6,9 +6,9 @@
 # can still leave a one-zone-step residual, rather than fixed-enthalpy bias.
 # People passes nominal occupant moisture; equipment passes its mass source.
 # Neither source is adjusted to reproduce DeST's humidity cap or human model.
-moisture__objects <- function(dest, ep, equipment, prefix_base, label) {
-    max_hum <- collapse::copyv(as.numeric(equipment$MAX_HUM), NA_real_, 0)
-    min_hum <- collapse::copyv(as.numeric(equipment$MIN_HUM), NA_real_, 0)
+moisture__objects <- function(dest, ep, source, prefix_base, label) {
+    max_hum <- collapse::copyv(as.numeric(source$MAX_HUM), NA_real_, 0)
+    min_hum <- collapse::copyv(as.numeric(source$MIN_HUM), NA_real_, 0)
     rows <- which(max_hum > 0)
     if (!length(rows)) {
         return(NULL)
@@ -46,67 +46,29 @@ moisture__objects <- function(dest, ep, equipment, prefix_base, label) {
     )
     zone_field <- conv__idd_field_name(ep, "OtherEquipment", 3L)
     area_field <- conv__idd_field_name(ep, "OtherEquipment", 7L)
-    # The program has three lines, or four for a per-area source. Resolve the
-    # shared extensible field labels once, rather than once for every room.
-    program_fields <- vapply(
-        seq_len(4L) + 1L,
-        function(field) {
-            conv__idd_field_name(ep, "EnergyManagementSystem:Program", field)
-        },
-        character(1L)
-    )
-    # Each room returns a fixed-size bundle of heterogeneous IDF objects.
-    # Collect bundles once to avoid repeatedly copying growing class lists.
-    values <- lapply(rows, function(i) {
+
+    # Collect per-room specs once and let ems__build_objects() resolve program
+    # fields once and emit objects in deterministic class and row order.
+    bundles <- lapply(rows, function(i) {
         prefix <- paste0(prefix_base, i)
-        name <- paste(equipment$NAME[[i]], "Moisture")
-        per_area <- equipment$CALCULATION_BASIS[[i]] == 1L
-        source <- list(
+        name <- paste(source$NAME[[i]], "Moisture")
+        per_area <- source$CALCULATION_BASIS[[i]] == 1L
+        other_equipment <- list(
             name = name,
             fuel_type = "None",
-            schedule_name = equipment$SCHEDULE_NAME[[i]],
-            design_level_calculation_method = equipment$METHOD[[i]],
+            schedule_name = source$SCHEDULE_NAME[[i]],
+            design_level_calculation_method = source$METHOD[[i]],
             fraction_latent = 1,
             fraction_radiant = 0,
             fraction_lost = 0,
             end_use_subcategory = paste("DeST", label, "Moisture")
         )
-        source[[zone_field]] <- equipment$ROOM_NAME[[i]]
+        other_equipment[[zone_field]] <- source$ROOM_NAME[[i]]
         # Nominal watts document the source size; EMS supplies actual power,
-        # including nonzero minimum moisture when the equipment schedule is zero.
-        source[[if (per_area) area_field else "design_level"]] <-
+        # including nonzero minimum moisture when the source schedule is zero.
+        other_equipment[[if (per_area) area_field else "design_level"]] <-
             max_hum[[i]] * 2500000 / 3600
-        sensors <- list(
-            list(
-                name = paste0(prefix, "_Temperature"),
-                output_variable_or_output_meter_index_key_name = equipment$ROOM_NAME[[
-                    i
-                ]],
-                output_variable_or_output_meter_name = "Zone Air Temperature"
-            ),
-            list(
-                name = paste0(prefix, "_Schedule"),
-                output_variable_or_output_meter_index_key_name = equipment$SCHEDULE_NAME[[
-                    i
-                ]],
-                output_variable_or_output_meter_name = "Schedule Value"
-            )
-        )
-        area <- if (per_area) {
-            list(list(
-                name = paste0(prefix, "_Area"),
-                internal_data_index_key_name = equipment$ROOM_NAME[[i]],
-                internal_data_type = "Zone Floor Area"
-            ))
-        } else {
-            list()
-        }
-        actuator <- list(list(
-            name = paste0(prefix, "_Power"),
-            actuated_component_unique_name = name,
-            actuated_component_type = "OtherEquipment",
-            actuated_component_control_type = "Power Level"
-        ))
+
         # Use a local program variable for kg/s; no zone multiplier is applied
         # here because EnergyPlus applies it in the zone demand calculation.
         lines <- c(
@@ -123,30 +85,51 @@ moisture__objects <- function(dest, ep, equipment, prefix_base, label) {
             ),
             sprintf("SET %s_Power = MassRate * VaporEnthalpy", prefix)
         )
-        program <- list(c(
-            list(name = paste0(prefix, "_Control")),
-            stats::setNames(as.list(lines), program_fields[seq_along(lines)])
-        ))
+
         # Internal gains are evaluated during heat-balance initialization.
         # The latest available zone temperature removes fixed-enthalpy bias;
         # abrupt temperature changes can still cause a one-zone-step residual.
-        manager <- list(list(
-            name = paste0(prefix, "_Manager"),
-            energyplus_model_calling_point = "BeginZoneTimestepBeforeInitHeatBalance",
-            program_name_1 = paste0(prefix, "_Control")
-        ))
-        stats::setNames(
-            list(list(source), sensors, area, actuator, program, manager),
-            classes
+        list(
+            OtherEquipment = other_equipment,
+            `EnergyManagementSystem:Sensor` = list(
+                name = paste0(prefix, "_Temperature"),
+                output_variable_or_output_meter_index_key_name = source$ROOM_NAME[[
+                    i
+                ]],
+                output_variable_or_output_meter_name = "Zone Air Temperature"
+            ),
+            `EnergyManagementSystem:Sensor` = list(
+                name = paste0(prefix, "_Schedule"),
+                output_variable_or_output_meter_index_key_name = source$SCHEDULE_NAME[[
+                    i
+                ]],
+                output_variable_or_output_meter_name = "Schedule Value"
+            ),
+            `EnergyManagementSystem:InternalVariable` = if (per_area) {
+                list(
+                    name = paste0(prefix, "_Area"),
+                    internal_data_index_key_name = source$ROOM_NAME[[i]],
+                    internal_data_type = "Zone Floor Area"
+                )
+            },
+            `EnergyManagementSystem:Actuator` = list(
+                name = paste0(prefix, "_Power"),
+                actuated_component_unique_name = name,
+                actuated_component_type = "OtherEquipment",
+                actuated_component_control_type = "Power Level"
+            ),
+            `EnergyManagementSystem:Program` = list(
+                name = paste0(prefix, "_Control"),
+                lines = lines
+            ),
+            `EnergyManagementSystem:ProgramCallingManager` = list(
+                name = paste0(prefix, "_Manager"),
+                energyplus_model_calling_point = "BeginZoneTimestepBeforeInitHeatBalance",
+                programs = paste0(prefix, "_Control")
+            )
         )
     })
-    # Preserve class order and source-row order while flattening each class
-    # only once. Keep an empty list for optional classes with no objects.
-    conv__combine_outputs(lapply(classes, function(class) {
-        objects <- as.list(unlist(
-            lapply(values, `[[`, class),
-            recursive = FALSE
-        ))
-        conv__add_objects(dest, ep, class, objects)
-    }))
+
+    specs <- unlist(bundles, recursive = FALSE)
+    ems__build_objects(dest, ep, specs, class_order = classes)
 }

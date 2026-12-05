@@ -71,7 +71,7 @@ furniture__convert <- function(dest, ep) {
     # reports one face's exchange. Full thickness with twice the one-face area
     # therefore preserves the native two-sided slab capacity and conductance.
     # The IDD requires strictly positive absorptance for this storage slab.
-    absorptance <- 1e-6
+    absorptance <- EP_SURFACE_PROP$thermal_abs_min
     out <- conv__add(
         dest,
         ep,

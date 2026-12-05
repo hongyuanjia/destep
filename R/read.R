@@ -302,7 +302,10 @@ read__access_to_sqlite_odbc <- function(
                     if (drop) {
                         DBI::dbExecute(
                             conn_sql,
-                            sprintf("DROP TABLE IF EXISTS `%s`", tbl)
+                            paste0(
+                                "DROP TABLE IF EXISTS ",
+                                DBI::dbQuoteIdentifier(conn_sql, tbl)
+                            )
                         )
                     }
 
@@ -464,7 +467,10 @@ read__access_to_sqlite_mdbtools <- function(
                 if (drop) {
                     DBI::dbExecute(
                         conn,
-                        sprintf("DROP TABLE IF EXISTS `%s`", tbl)
+                        paste0(
+                            "DROP TABLE IF EXISTS ",
+                            DBI::dbQuoteIdentifier(conn, tbl)
+                        )
                     )
                 }
 

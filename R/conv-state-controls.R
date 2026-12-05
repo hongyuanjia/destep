@@ -1,5 +1,13 @@
-# Read emitted positional values in IDD order. Only generated objects are
-# consumed; source results and research callbacks never enter saved controls.
+# Canonical lowercase EnergyPlus zone-reference field labels across supported
+# IDD versions (9.x uses "Zone or ZoneList Name"; 22.1+ adds Space/SpaceList).
+STATE_CONTROL_ZONE_FIELDS <- c(
+    "zone or zonelist or space or spacelist name",
+    "zone or zonelist name"
+)
+
+# Read emitted positional values in IDD order (retained for low-level object
+# inspection tests). Only generated objects are consumed; source results and
+# research callbacks never enter saved controls.
 state_controls__rows <- function(model, class) {
     if (!class %in% model$class_name()) {
         return(list())
@@ -16,45 +24,31 @@ state_controls__rows <- function(model, class) {
     })
 }
 
-# Add heterogeneous positional records through the actual generation IDD,
-# including extensible EMS program fields, in one model mutation.
-state_controls__add <- function(model, rows) {
-    if (!length(rows)) {
-        return(invisible(NULL))
+# Read emitted IDF objects for one class keyed by normalized lowercase IDD
+# field name, eliminating fragile integer positional indices across versions.
+state_controls__objects <- function(model, class) {
+    if (!class %in% model$class_name()) {
+        return(list())
     }
-    classes <- vapply(rows, `[[`, character(1L), 1L)
-    lengths <- vapply(rows, length, integer(1L)) - 1L
-    # Resolve positional IDD field names once per class up to the widest row
-    # instead of calling eplusr:::get_idd_field() per field per object.
-    field_cache <- new.env(parent = emptyenv())
-    for (cls in unique(classes)) {
-        max_len <- max(lengths[classes == cls])
-        assign(
-            cls,
-            if (max_len > 0L) {
-                conv__idd_field_names(model, cls, seq_len(max_len))
-            } else {
-                character()
-            },
-            envir = field_cache
-        )
+    rows <- model$to_table(class = class)
+    if (!nrow(rows)) {
+        return(list())
     }
-    args <- vector("list", length(rows))
-    for (idx in seq_along(rows)) {
-        row <- rows[[idx]]
-        cls <- classes[[idx]]
-        n_fields <- lengths[[idx]]
-        fields <- get(cls, envir = field_cache, inherits = FALSE)[seq_len(
-            n_fields
-        )]
-        values <- as.list(row[-1L])
-        if (cls == "Schedule:Constant") {
-            values[[3L]] <- as.numeric(values[[3L]])
-        }
-        args[[idx]] <- stats::setNames(values, fields)
+    grouped <- collapse::rsplit(rows, rows$id, sort = TRUE)
+    lapply(grouped, function(row) {
+        stats::setNames(as.list(row$value), tolower(row$field))
+    })
+}
+
+# Look up the first matching canonical lowercase EnergyPlus field name from an
+# object record returned by state_controls__objects().
+state_controls__field <- function(obj, fields, default = NULL) {
+    idx <- match(fields, names(obj), nomatch = 0L)
+    hit <- idx[idx > 0L]
+    if (length(hit) == 0L) {
+        return(default)
     }
-    names(args) <- classes
-    invisible(do.call(model$add, args))
+    obj[[hit[[1L]]]]
 }
 
 # Apply explicit target-state choices without changing shared walls, windows,
@@ -124,108 +118,120 @@ state_controls__apply <- function(model, options, hvac) {
 # Clone activity per zone and level, sharing it only between minimum and
 # scheduled pieces of the same physical room. Preserve every count/fraction.
 state_controls__people <- function(model) {
-    people <- state_controls__rows(model, "People")
-    constants <- state_controls__rows(model, "Schedule:Constant")
+    people <- state_controls__objects(model, "People")
+    constants <- state_controls__objects(model, "Schedule:Constant")
     levels <- stats::setNames(
-        lapply(constants, `[[`, "3"),
-        vapply(constants, `[[`, character(1L), "1")
+        lapply(constants, state_controls__field, fields = "hourly value"),
+        vapply(
+            constants,
+            state_controls__field,
+            character(1L),
+            fields = "name"
+        )
     )
     registers <- list()
-    row_chunks <- vector("list", length(people))
+    spec_chunks <- vector("list", length(people))
     updates <- vector("list", length(people))
     for (idx in seq_along(people)) {
         person <- people[[idx]]
+        person_name <- state_controls__field(person, "name")
+        zone_name <- state_controls__field(person, STATE_CONTROL_ZONE_FIELDS)
+        sensible_fraction <- state_controls__field(
+            person,
+            "sensible heat fraction"
+        )
+        activity_schedule <- state_controls__field(
+            person,
+            "activity level schedule name"
+        )
         if (
-            as.numeric(person[["9"]]) != 1 || is.null(levels[[person[["10"]]]])
+            as.numeric(sensible_fraction) != 1 ||
+                is.null(levels[[activity_schedule]])
         ) {
             stop(
                 "Temperature feedback requires generated sensible-only People with constant nominal activity.",
                 call. = FALSE
             )
         }
-        level <- as.numeric(levels[[person[["10"]]]])
-        key <- paste(person[["2"]], format(level, digits = 17), sep = "\r")
+        level <- as.numeric(levels[[activity_schedule]])
+        key <- paste(zone_name, format(level, digits = 17), sep = "\r")
         if (is.null(registers[[key]])) {
-            prefix <- paste0("DeST_People_Feedback_", length(registers) + 1L)
+            prefix <- paste0(
+                EP_EMS_PREFIXES$people_feedback,
+                length(registers) + 1L
+            )
             activity <- paste0(prefix, "_Activity")
-            p <- function(text) {
-                gsub("P_", paste0(prefix, "_"), text, fixed = TRUE)
-            }
-            row_chunks[[idx]] <- list(
-                c(
-                    "Schedule:Constant",
-                    activity,
-                    "",
-                    format(level, digits = 17)
+            sub <- function(text) ems__substitute_prefix(prefix, text)
+            spec_chunks[[idx]] <- list(
+                `Schedule:Constant` = list(
+                    name = activity,
+                    schedule_type_limits_name = NULL,
+                    hourly_value = level
                 ),
-                c(
-                    "EnergyManagementSystem:Sensor",
-                    p("P_T"),
-                    person[["2"]],
-                    "Zone Mean Air Temperature"
+                `EnergyManagementSystem:Sensor` = list(
+                    name = sub("P_T"),
+                    output_variable_or_output_meter_index_key_name = zone_name,
+                    output_variable_or_output_meter_name = "Zone Mean Air Temperature"
                 ),
-                c("EnergyManagementSystem:GlobalVariable", p("P_Last")),
-                c(
-                    "EnergyManagementSystem:Actuator",
-                    p("P_Activity"),
-                    activity,
-                    "Schedule:Constant",
-                    "Schedule Value"
+                `EnergyManagementSystem:GlobalVariable` = list(
+                    variables = sub("P_Last")
                 ),
-                c(
-                    "EnergyManagementSystem:Program",
-                    p("P_Init"),
-                    p("SET P_Last = 26")
+                `EnergyManagementSystem:Actuator` = list(
+                    name = sub("P_Activity"),
+                    actuated_component_unique_name = activity,
+                    actuated_component_type = "Schedule:Constant",
+                    actuated_component_control_type = "Schedule Value"
                 ),
-                c(
-                    "EnergyManagementSystem:Program",
-                    p("P_Begin"),
-                    "IF TimeStepNum == 1",
-                    p(sprintf(
-                        "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
-                        level
-                    )),
-                    "ENDIF"
+                `EnergyManagementSystem:Program` = list(
+                    name = sub("P_Init"),
+                    lines = sub("SET P_Last = 26")
                 ),
-                c(
-                    "EnergyManagementSystem:Program",
-                    p("P_End"),
-                    p("SET P_Last = P_T")
+                `EnergyManagementSystem:Program` = list(
+                    name = sub("P_Begin"),
+                    lines = c(
+                        "IF TimeStepNum == 1",
+                        sub(sprintf(
+                            "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
+                            level
+                        )),
+                        "ENDIF"
+                    )
                 ),
-                c(
-                    "EnergyManagementSystem:ProgramCallingManager",
-                    p("P_Init_Manager"),
-                    "BeginNewEnvironment",
-                    p("P_Init")
+                `EnergyManagementSystem:Program` = list(
+                    name = sub("P_End"),
+                    lines = sub("SET P_Last = P_T")
                 ),
-                c(
-                    "EnergyManagementSystem:ProgramCallingManager",
-                    p("P_Begin_Manager"),
-                    "BeginZoneTimestepBeforeInitHeatBalance",
-                    p("P_Begin")
+                `EnergyManagementSystem:ProgramCallingManager` = list(
+                    name = sub("P_Init_Manager"),
+                    energyplus_model_calling_point = "BeginNewEnvironment",
+                    programs = sub("P_Init")
                 ),
-                c(
-                    "EnergyManagementSystem:ProgramCallingManager",
-                    p("P_End_Manager"),
-                    "EndOfZoneTimestepAfterZoneReporting",
-                    p("P_End")
+                `EnergyManagementSystem:ProgramCallingManager` = list(
+                    name = sub("P_Begin_Manager"),
+                    energyplus_model_calling_point = "BeginZoneTimestepBeforeInitHeatBalance",
+                    programs = sub("P_Begin")
+                ),
+                `EnergyManagementSystem:ProgramCallingManager` = list(
+                    name = sub("P_End_Manager"),
+                    energyplus_model_calling_point = "EndOfZoneTimestepAfterZoneReporting",
+                    programs = sub("P_End")
                 )
             )
             registers[[key]] <- list(
-                zone = person[["2"]],
+                zone = zone_name,
                 nominal_W_person = level,
                 schedule = activity
             )
         }
         updates[[idx]] <- list(
-            name = person[["1"]],
+            name = person_name,
             activity = registers[[key]]$schedule
         )
     }
-    rows <- unlist(row_chunks, recursive = FALSE, use.names = FALSE)
+    specs <- unlist(spec_chunks, recursive = FALSE)
     # eplusr validates references immediately: add schedules and their EMS
     # before pointing existing People at those new schedules.
-    state_controls__add(model, rows)
+    ems__add_to_model(model, specs)
     for (update in updates) {
         model$object(update$name)$set(
             activity_level_schedule_name = update$activity
@@ -250,11 +256,16 @@ state_controls__people <- function(model) {
 # predictor and three completed zone-average temperatures. K/S retain a one
 # zone-step delay; no DeST temperatures, loads, decisions or fitted factors.
 state_controls__ventilation <- function(model) {
-    vents <- state_controls__rows(model, "ZoneVentilation:DesignFlowRate")
+    vents <- state_controls__objects(model, "ZoneVentilation:DesignFlowRate")
     if (!length(vents)) {
         return(list())
     }
-    vent_names <- vapply(vents, `[[`, character(1L), "1")
+    vent_names <- vapply(
+        vents,
+        state_controls__field,
+        character(1L),
+        fields = "name"
+    )
     is_supplement <- grepl(
         "Documented Range Supplement",
         vent_names,
@@ -266,14 +277,23 @@ state_controls__ventilation <- function(model) {
     }
     base_vents <- vents[!is_supplement]
     base_by_zone <- if (length(base_vents)) {
-        split(base_vents, vapply(base_vents, `[[`, character(1L), "2"))
+        split(
+            base_vents,
+            vapply(
+                base_vents,
+                state_controls__field,
+                character(1L),
+                fields = STATE_CONTROL_ZONE_FIELDS
+            )
+        )
     } else {
         list()
     }
-    algorithms <- state_controls__rows(model, "ZoneAirHeatBalanceAlgorithm")
+    algorithms <- state_controls__objects(model, "ZoneAirHeatBalanceAlgorithm")
     if (
         length(algorithms) &&
-            algorithms[[1L]][["1"]] != "ThirdOrderBackwardDifference"
+            state_controls__field(algorithms[[1L]], "algorithm") !=
+                "ThirdOrderBackwardDifference"
     ) {
         stop(
             "target_prediction requires ThirdOrderBackwardDifference.",
@@ -282,18 +302,32 @@ state_controls__ventilation <- function(model) {
     }
     # The reconstructed coefficients assume the normal single-node air balance and
     # unit sensible storage multiplier emitted by this converter.
-    air <- state_controls__rows(model, "RoomAirModelType")
-    if (any(vapply(air, function(x) x[["3"]] != "Mixing", logical(1L)))) {
+    air <- state_controls__objects(model, "RoomAirModelType")
+    if (
+        any(vapply(
+            air,
+            function(x) {
+                state_controls__field(x, "room-air modeling type") != "Mixing"
+            },
+            logical(1L)
+        ))
+    ) {
         stop("target_prediction requires well-mixed room air.", call. = FALSE)
     }
-    capacity <- state_controls__rows(
+    capacity <- state_controls__objects(
         model,
         "ZoneCapacitanceMultiplier:ResearchSpecial"
     )
     if (
         any(vapply(
             capacity,
-            function(x) !is.null(x[["3"]]) && as.numeric(x[["3"]]) != 1,
+            function(x) {
+                mult <- state_controls__field(
+                    x,
+                    "temperature capacity multiplier"
+                )
+                !is.null(mult) && as.numeric(mult) != 1
+            },
             logical(1L)
         ))
     ) {
@@ -302,57 +336,93 @@ state_controls__ventilation <- function(model) {
             call. = FALSE
         )
     }
-    location <- state_controls__rows(model, "Site:Location")[[1L]]
+    location <- state_controls__objects(model, "Site:Location")[[1L]]
     # StdRhoAir has no EMS interface. Bind the engine's reference density to
     # the same source location used in the predictor instead of letting a
     # different EPW header silently replace its elevation and standard density.
-    model$object(location[["1"]])$set(keep_site_location_information = "Yes")
-    elevation <- as.numeric(location[["5"]])
+    model$object(state_controls__field(location, "name"))$set(
+        keep_site_location_information = "Yes"
+    )
+    elevation <- as.numeric(state_controls__field(location, "elevation"))
     standard_pressure <- 101325 * (1 - 2.25577e-5 * elevation)^5.2559
-    zones <- state_controls__rows(model, "Zone")
-    ideal <- state_controls__rows(model, "ZoneHVAC:IdealLoadsAirSystem")
-    thermostats <- state_controls__rows(model, "ZoneControl:Thermostat")
-    pairs <- state_controls__rows(model, "ThermostatSetpoint:DualSetpoint")
+    zones <- state_controls__objects(model, "Zone")
+    ideal <- state_controls__objects(model, "ZoneHVAC:IdealLoadsAirSystem")
+    thermostats <- state_controls__objects(model, "ZoneControl:Thermostat")
+    pairs <- state_controls__objects(model, "ThermostatSetpoint:DualSetpoint")
     # Pre-index per-zone objects once so the supplement loop resolves each
     # zone's controls in O(1) instead of rescanning every list via Filter().
     zone_by_name <- if (length(zones)) {
-        stats::setNames(zones, vapply(zones, `[[`, character(1L), "1"))
+        stats::setNames(
+            zones,
+            vapply(
+                zones,
+                state_controls__field,
+                character(1L),
+                fields = "name"
+            )
+        )
     } else {
         list()
     }
     ideal_by_name <- if (length(ideal)) {
-        split(ideal, vapply(ideal, `[[`, character(1L), "1"))
+        split(
+            ideal,
+            vapply(
+                ideal,
+                state_controls__field,
+                character(1L),
+                fields = "name"
+            )
+        )
     } else {
         list()
     }
     thermostats_by_zone <- if (length(thermostats)) {
-        split(thermostats, vapply(thermostats, `[[`, character(1L), "2"))
+        split(
+            thermostats,
+            vapply(
+                thermostats,
+                state_controls__field,
+                character(1L),
+                fields = STATE_CONTROL_ZONE_FIELDS
+            )
+        )
     } else {
         list()
     }
     pairs_by_name <- if (length(pairs)) {
-        split(pairs, vapply(pairs, `[[`, character(1L), "1"))
+        split(
+            pairs,
+            vapply(
+                pairs,
+                state_controls__field,
+                character(1L),
+                fields = "name"
+            )
+        )
     } else {
         list()
     }
-    row_chunks <- vector("list", length(supplements))
+    spec_chunks <- vector("list", length(supplements))
     registers <- vector("list", length(supplements))
     for (i in seq_along(supplements)) {
         v <- supplements[[i]]
-        zone <- v[["2"]]
+        vent_name <- state_controls__field(v, "name")
+        zone <- state_controls__field(v, STATE_CONTROL_ZONE_FIELDS)
         z <- zone_by_name[[zone]]
         system <- ideal_by_name[[paste(zone, "Ideal Loads")]]
         control <- thermostats_by_zone[[zone]]
         if (length(system) != 1L || length(control) != 1L) {
             stop("Cannot resolve prediction zone controls.")
         }
-        pair <- pairs_by_name[[control[[1L]][["5"]]]]
+        control_name <- state_controls__field(control[[1L]], "control 1 name")
+        pair <- pairs_by_name[[control_name]]
         if (length(pair) != 1L) {
             stop("target_prediction requires ordinary DualSetpoint controls.")
         }
-        volume <- as.numeric(z[["9"]])
-        prefix <- paste0("DeST_Vent_Predict_", i)
-        p <- function(text) gsub("P_", paste0(prefix, "_"), text, fixed = TRUE)
+        volume <- as.numeric(state_controls__field(z, "volume"))
+        prefix <- paste0(EP_EMS_PREFIXES$vent_predict, i)
+        sub <- function(text) ems__substitute_prefix(prefix, text)
         base <- base_by_zone[[zone]]
         sensors <- list(
             Tin = c(zone, "Zone Air Temperature"),
@@ -361,10 +431,31 @@ state_controls__ventilation <- function(model) {
             Tout = c(zone, "Zone Outdoor Air Drybulb Temperature"),
             Wout = c("Environment", "Site Outdoor Air Humidity Ratio"),
             Pressure = c("Environment", "Site Outdoor Air Barometric Pressure"),
-            Heat = c(pair[[1L]][["2"]], "Schedule Value"),
-            Cool = c(pair[[1L]][["3"]], "Schedule Value"),
-            Available = c(system[[1L]][["2"]], "Schedule Value"),
-            Bound = c(v[["3"]], "Schedule Value"),
+            Heat = c(
+                state_controls__field(
+                    pair[[1L]],
+                    "heating setpoint temperature schedule name"
+                ),
+                "Schedule Value"
+            ),
+            Cool = c(
+                state_controls__field(
+                    pair[[1L]],
+                    "cooling setpoint temperature schedule name"
+                ),
+                "Schedule Value"
+            ),
+            Available = c(
+                state_controls__field(
+                    system[[1L]],
+                    "availability schedule name"
+                ),
+                "Schedule Value"
+            ),
+            Bound = c(
+                state_controls__field(v, "schedule name"),
+                "Schedule Value"
+            ),
             Qh = c(
                 zone,
                 "Zone Predicted Sensible Load to Heating Setpoint Heat Transfer Rate"
@@ -409,113 +500,134 @@ state_controls__ventilation <- function(model) {
             "D",
             "BB"
         )
-        sensor_rows <- lapply(names(sensors), function(n) {
-            c(
-                "EnergyManagementSystem:Sensor",
-                p(paste0("P_", n)),
-                sensors[[n]]
-            )
-        })
-        header_rows <- list(
-            c(
-                "EnergyManagementSystem:GlobalVariable",
-                p(paste0("P_", globals))
+        sensor_specs <- stats::setNames(
+            lapply(names(sensors), function(n) {
+                list(
+                    name = sub(paste0("P_", n)),
+                    output_variable_or_output_meter_index_key_name = sensors[[
+                        n
+                    ]][[1L]],
+                    output_variable_or_output_meter_name = sensors[[n]][[2L]]
+                )
+            }),
+            rep("EnergyManagementSystem:Sensor", length(sensors))
+        )
+        header_specs <- list(
+            `EnergyManagementSystem:GlobalVariable` = list(
+                variables = sub(paste0("P_", globals))
             ),
-            c(
-                "EnergyManagementSystem:Actuator",
-                p("P_FlowAct"),
-                v[["1"]],
-                "Zone Ventilation",
-                "Air Exchange Flow Rate"
+            `EnergyManagementSystem:Actuator` = list(
+                name = sub("P_FlowAct"),
+                actuated_component_unique_name = vent_name,
+                actuated_component_type = "Zone Ventilation",
+                actuated_component_control_type = "Air Exchange Flow Rate"
             )
         )
-        init <- p(paste0("SET P_", globals, " = 0"))
+        init <- sub(paste0("SET P_", globals, " = 0"))
         base_sensors <- vector("list", length(base))
         base_lines <- character(length(base))
         for (b in seq_along(base)) {
             bv <- base[[b]]
-            if (bv[["4"]] != "AirChanges/Hour") {
+            method <- state_controls__field(
+                bv,
+                "design flow rate calculation method"
+            )
+            if (method != "AirChanges/Hour") {
                 stop("Prediction supports generated ACH base flows only.")
             }
-            sensor <- p(paste0("P_BaseSch", b))
-            base_sensors[[b]] <- c(
-                "EnergyManagementSystem:Sensor",
-                sensor,
-                bv[["3"]],
-                "Schedule Value"
+            sensor <- sub(paste0("P_BaseSch", b))
+            base_sensors[[b]] <- list(
+                name = sensor,
+                output_variable_or_output_meter_index_key_name = state_controls__field(
+                    bv,
+                    "schedule name"
+                ),
+                output_variable_or_output_meter_name = "Schedule Value"
             )
-            base_lines[[b]] <- p(sprintf(
+            base_ach <- as.numeric(state_controls__field(
+                bv,
+                "air changes per hour"
+            ))
+            base_lines[[b]] <- sub(sprintf(
                 "SET P_Base = P_Base + %.17g * %s",
-                volume * as.numeric(bv[["8"]]) / 3600,
+                volume * base_ach / 3600,
                 sensor
             ))
         }
+        names(base_sensors) <- rep(
+            "EnergyManagementSystem:Sensor",
+            length(base_sensors)
+        )
+        supplement_ach <- as.numeric(state_controls__field(
+            v,
+            "air changes per hour"
+        ))
         begin <- c(
-            p("SET P_Step = P_Step + 1"),
-            p("SET P_Flow = 0"),
-            p("SET P_Base = 0"),
+            sub("SET P_Step = P_Step + 1"),
+            sub("SET P_Flow = 0"),
+            sub("SET P_Base = 0"),
             base_lines,
-            p(sprintf(
+            sub(sprintf(
                 "SET P_Limit = %.17g * P_Bound",
-                volume * as.numeric(v[["8"]]) / 3600
+                volume * supplement_ach / 3600
             )),
-            p(sprintf(
+            sub(sprintf(
                 "SET P_RhoStd = @RhoAirFnPbTdbW %.17g 20 0",
                 standard_pressure
             )),
             # Use the verified psychrometric equation directly: older target
             # releases spell the Cp Erl function differently, and transition
             # does not rewrite a function embedded in a program string.
-            p("SET P_WoutCp = @MAX P_Wout 0.00001"),
-            p("SET P_Cv = (1004.84 + 1858.95 * P_WoutCp) * P_RhoStd"),
-            p("SET P_RhoRoom = @RhoAirFnPbTdbW P_Pressure P_Tin P_Win"),
-            p("SET P_WinCp = @MAX P_Win 0.00001"),
-            p("SET P_CpRoom = 1004.84 + 1858.95 * P_WinCp"),
-            p(sprintf(
+            sub("SET P_WoutCp = @MAX P_Wout 0.00001"),
+            sub("SET P_Cv = (1004.84 + 1858.95 * P_WoutCp) * P_RhoStd"),
+            sub("SET P_RhoRoom = @RhoAirFnPbTdbW P_Pressure P_Tin P_Win"),
+            sub("SET P_WinCp = @MAX P_Win 0.00001"),
+            sub("SET P_CpRoom = 1004.84 + 1858.95 * P_WinCp"),
+            sub(sprintf(
                 "SET P_C = %.17g * P_RhoRoom * P_CpRoom / (ZoneTimeStep * 3600)",
                 volume
             )),
-            p("SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3"),
-            p("SET P_Target = (3 * P_Heat + P_Cool) / 4"),
-            p("IF P_Available <= 0.5"),
-            p("SET P_Active = 0"),
+            sub("SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3"),
+            sub("SET P_Target = (3 * P_Heat + P_Cool) / 4"),
+            sub("IF P_Available <= 0.5"),
+            sub("SET P_Active = 0"),
             "ENDIF",
-            p("SET P_Gate = 0"),
-            p("IF (P_Ready == 1) && (P_Count >= 3) && (P_Cool > P_Heat)"),
-            p("SET P_A = 11 * P_C / 6 + P_K + P_Cv * P_Base"),
-            p("SET P_B = P_C * P_History + P_S + P_Cv * P_Base * P_Tout"),
-            p("IF (P_A > 0) && (P_Limit > 0)"),
-            p("SET P_Plo = P_B / P_A"),
-            p(
+            sub("SET P_Gate = 0"),
+            sub("IF (P_Ready == 1) && (P_Count >= 3) && (P_Cool > P_Heat)"),
+            sub("SET P_A = 11 * P_C / 6 + P_K + P_Cv * P_Base"),
+            sub("SET P_B = P_C * P_History + P_S + P_Cv * P_Base * P_Tout"),
+            sub("IF (P_A > 0) && (P_Limit > 0)"),
+            sub("SET P_Plo = P_B / P_A"),
+            sub(
                 "SET P_Phi = (P_B + P_Cv * P_Limit * P_Tout) / (P_A + P_Cv * P_Limit)"
             ),
-            p("IF (P_Phi < P_Plo) && (P_Tout < P_Plo)"),
-            p("SET P_Gate = 1"),
+            sub("IF (P_Phi < P_Plo) && (P_Tout < P_Plo)"),
+            sub("SET P_Gate = 1"),
             "ENDIF",
             "ENDIF",
             "ENDIF",
             # Flatten the eligibility checks: Erl limits IF nesting to five.
-            p("IF P_Gate == 1"),
-            p("IF (P_Available <= 0.5) && (P_Tout >= P_Heat)"),
-            p("SET P_Flow = P_Limit"),
-            p("ELSEIF P_Available > 0.5"),
-            p(
+            sub("IF P_Gate == 1"),
+            sub("IF (P_Available <= 0.5) && (P_Tout >= P_Heat)"),
+            sub("SET P_Flow = P_Limit"),
+            sub("ELSEIF P_Available > 0.5"),
+            sub(
                 "SET P_Eligible = ((P_Mode == 1) && (P_Phi <= P_Cool)) || ((P_Active == 0) && (P_Plo >= P_Heat) && (P_Phi <= P_Cool))"
             ),
-            p("IF (P_Eligible == 1) && (P_Target <= P_Phi)"),
-            p("SET P_Flow = P_Limit"),
-            p("ELSEIF (P_Eligible == 1) && (P_Tout <= P_Heat)"),
-            p(
+            sub("IF (P_Eligible == 1) && (P_Target <= P_Phi)"),
+            sub("SET P_Flow = P_Limit"),
+            sub("ELSEIF (P_Eligible == 1) && (P_Tout <= P_Heat)"),
+            sub(
                 "SET P_Candidate = (P_Target * P_A - P_B) / (P_Cv * (P_Tout - P_Target))"
             ),
-            p("SET P_Flow = @MAX 0 P_Candidate"),
-            p("SET P_Flow = @MIN P_Limit P_Flow"),
+            sub("SET P_Flow = @MAX 0 P_Candidate"),
+            sub("SET P_Flow = @MIN P_Limit P_Flow"),
             "ENDIF",
             "ENDIF",
             "ENDIF",
-            p("SET P_FlowAct = P_Flow")
+            sub("SET P_FlowAct = P_Flow")
         )
-        capture <- p(c(
+        capture <- sub(c(
             "IF (SystemTimeStep == ZoneTimeStep) && (P_Seen <> P_Step)",
             "SET P_Seen = P_Step",
             "IF P_ActualCool > P_ActualHeat",
@@ -529,7 +641,7 @@ state_controls__ventilation <- function(model) {
             "ENDIF",
             "ENDIF"
         ))
-        end <- p(c(
+        end <- sub(c(
             "SET P_T3 = P_T2",
             "SET P_T2 = P_T1",
             "SET P_T1 = P_Tav",
@@ -562,45 +674,50 @@ state_controls__ventilation <- function(model) {
             End = "EndOfZoneTimestepAfterZoneReporting"
         )
         program_names <- names(programs)
-        program_rows <- vector("list", 2L * length(program_names))
+        program_specs <- vector("list", 2L * length(program_names))
+        program_classes <- character(2L * length(program_names))
         for (j in seq_along(program_names)) {
             n <- program_names[[j]]
-            program_rows[[2L * j - 1L]] <- c(
-                "EnergyManagementSystem:Program",
-                p(paste0("P_", n)),
-                programs[[n]]
+            program_classes[[2L * j - 1L]] <- "EnergyManagementSystem:Program"
+            program_specs[[2L * j - 1L]] <- list(
+                name = sub(paste0("P_", n)),
+                lines = programs[[n]]
             )
-            program_rows[[2L * j]] <- c(
-                "EnergyManagementSystem:ProgramCallingManager",
-                p(paste0("P_", n, "_Manager")),
-                points[[n]],
-                p(paste0("P_", n))
+            program_classes[[
+                2L * j
+            ]] <- "EnergyManagementSystem:ProgramCallingManager"
+            program_specs[[2L * j]] <- list(
+                name = sub(paste0("P_", n, "_Manager")),
+                energyplus_model_calling_point = points[[n]],
+                programs = sub(paste0("P_", n))
             )
         }
-        output_row <- list(c(
-            "EnergyManagementSystem:OutputVariable",
-            paste(prefix, "Supplement"),
-            p("P_Flow"),
-            "Averaged",
-            "ZoneTimestep",
-            "",
-            "m3/s"
-        ))
-        row_chunks[[i]] <- c(
-            sensor_rows,
-            header_rows,
+        names(program_specs) <- program_classes
+        output_spec <- list(
+            `EnergyManagementSystem:OutputVariable` = list(
+                name = paste(prefix, "Supplement"),
+                ems_variable_name = sub("P_Flow"),
+                type_of_data_in_variable = "Averaged",
+                update_frequency = "ZoneTimestep",
+                ems_program_or_subroutine_name = NULL,
+                units = "m3/s"
+            )
+        )
+        spec_chunks[[i]] <- c(
+            sensor_specs,
+            header_specs,
             base_sensors,
-            program_rows,
-            output_row
+            program_specs,
+            output_spec
         )
         registers[[i]] <- list(
             zone = zone,
-            object = v[["1"]],
+            object = vent_name,
             prefix = prefix,
             volume_m3 = volume
         )
     }
-    rows <- unlist(row_chunks, recursive = FALSE, use.names = FALSE)
-    state_controls__add(model, rows)
+    specs <- unlist(spec_chunks, recursive = FALSE)
+    ems__add_to_model(model, specs)
     registers
 }

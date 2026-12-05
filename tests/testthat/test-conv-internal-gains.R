@@ -167,7 +167,7 @@ test_that("can convert internal gains", {
             gains$value$class_name == "People" &
                 gains$value$field_name == "Number of People Schedule Name"
         ],
-        c("Always On", "Always On - DeST Minimum People")
+        c("Always On", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
         gains$value$value_num[
@@ -182,7 +182,7 @@ test_that("can convert internal gains", {
             gains$value$class_name == "Lights" &
                 gains$value$field_name == "Schedule Name"
         ],
-        c("Always On", "Always On - DeST Minimum Lights")
+        c("Always On", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
         gains$value$value_num[
@@ -739,4 +739,87 @@ test_that("can convert internal gains from a real DeST model", {
         expected$EQUIPMENT[[1L]]
     )
     expect_equal(unique(attr(gains, "table")$SOURCE_TABLE), "ROOM_TYPE_DATA")
+})
+
+test_that("shares one always-on Schedule:Constant across all minimum internal gains", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "Room 101",
+            AREA = 20,
+            TYPE = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(SCHEDULE_ID = 10L, NAME = "Occupancy")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DIST_MODE",
+        data.frame(DIST_MODE_ID = 1L, DIST_AIR = 1.0)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            NAME = "All Minimums",
+            O_SCHEDULE = 10L,
+            O_MAXNUMBER = 4,
+            O_MINNUMBER = 1,
+            O_HEAT_PER_PERSON = 60,
+            O_DAMP_PER_PERSON = 0,
+            O_PER_AREA = 0L,
+            O_DIST_MODE = 1L,
+            L_SCHEDULE = 10L,
+            L_MAXPOWER = 100,
+            L_MINPOWER = 20,
+            L_HEAT_RATE = 1,
+            L_PER_AREA = 0L,
+            L_DIST_MODE = 1L,
+            E_SCHEDULE = 10L,
+            E_MAXPOWER = 200,
+            E_MINPOWER = 50,
+            E_MAX_HUM = 0,
+            E_MIN_HUM = 0,
+            E_PER_AREA = 0L,
+            E_DIST_MODE = 1L
+        )
+    )
+
+    gains <- internal_gains__convert(dest, ep)
+    const_names <- gains$value$value_chr[
+        gains$value$class_name == "Schedule:Constant" &
+            gains$value$field_name == "Name"
+    ]
+    expect_equal(sum(const_names == DEST_INTERNAL_GAIN_ALWAYS_ON), 1L)
+    expect_equal(
+        gains$value$value_chr[
+            gains$value$class_name == "People" &
+                gains$value$field_name == "Number of People Schedule Name"
+        ],
+        c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
+    )
+    expect_equal(
+        gains$value$value_chr[
+            gains$value$class_name == "Lights" &
+                gains$value$field_name == "Schedule Name"
+        ],
+        c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
+    )
+    expect_equal(
+        gains$value$value_chr[
+            gains$value$class_name == "ElectricEquipment" &
+                gains$value$field_name == "Schedule Name"
+        ],
+        c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
+    )
 })
