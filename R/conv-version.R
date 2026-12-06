@@ -13,7 +13,7 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
             class = "destep_unsupported_target_version"
         )
     }
-    moisture <- people__has_moisture(dest) || equipment__has_moisture(dest)
+    moisture <- internal_gains__has_moisture(dest)
     if (moisture && target < min_transition) {
         abort(
             paste(

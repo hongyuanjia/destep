@@ -143,20 +143,17 @@ to_idf <- function(
     hvac_options <- options$hvac_options
     surface_convection <- conversion$surface_convection
 
-    if (is_string(dest) && file.exists(dest)) {
-        dest <- read_dest(dest, verbose = verbose)
-        on.exit(DBI::dbDisconnect(dest), add = TRUE)
-    } else if (!inherits(dest, "DBIConnection")) {
-        stop(
-            "'dest' should be a path to a DeST model file or a DBIConnection object."
-        )
-    }
-
     if (!is_flag(copy)) {
         stop("'copy' should be a single logical value of 'TRUE' or 'FALSE'")
     }
     if (!is_flag(verbose)) {
         stop("'verbose' should be a single logical value of 'TRUE' or 'FALSE'")
+    }
+
+    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
+    dest <- source$conn
+    if (isTRUE(source$own)) {
+        on.exit(DBI::dbDisconnect(dest), add = TRUE)
     }
 
     # Resolve HVAC from effective room ownership before copying or generating
@@ -271,9 +268,27 @@ to_idf <- function(
         geometry_profile
     )
 
+    # Convert ventilation before Site:Location so target_prediction with active
+    # range supplements sets Keep Site Location Information = "Yes" upfront
+    # without mutating the committed IDF, while preserving IDF object order.
+    ventilation <- ventilation__convert(tmpdb, ep, options = options)
+    vent_records <- if (!is.null(ventilation)) {
+        attr(ventilation, "ventilation_records")
+    }
+    keep_site_location <- identical(
+        options$ventilation_control,
+        "target_prediction"
+    ) &&
+        !is.null(vent_records) &&
+        any(vent_records$role == "range_supplement")
+
     # TODO: is it possible to have multiple locations in tmpdb?
     conv <- list(
-        location = location__convert(tmpdb, ep),
+        location = location__convert(
+            tmpdb,
+            ep,
+            keep_site_location = keep_site_location
+        ),
         ground_reflectance = ground_reflectance__convert(tmpdb, ep),
         ground_temperature = ground_temperature__convert(tmpdb, ep),
         building = building__convert(tmpdb, ep),
@@ -286,8 +301,10 @@ to_idf <- function(
         const = const__convert(
             tmpdb,
             ep,
-            attr(surface, "table"),
-            attr(door, "table")
+            surface_properties = surface_property__extract_specs(
+                attr(surface, "table"),
+                attr(door, "table")
+            )
         ),
         schedule = schedule__convert(
             tmpdb,
@@ -297,22 +314,14 @@ to_idf <- function(
             # Linked water/RH properties store references in DATA_LONG rather
             # than schedule-named columns, so the generic scan cannot see them.
             extra_ids = if (hvac == "physical") {
-                handlers <- DBI::dbReadTable(tmpdb, "AHU")
-                ids <- handlers$AHU_ID[
-                    handlers$OF_AC_SYS %in%
-                        hvac_inventory$systems$AC_SYS_ID
-                ]
-                properties <- hvac__read_ahu_properties(tmpdb, ids)
-                unique(c(
-                    collapse::na_rm(properties$schedule_id),
-                    hvac__supply_rh_schedule_ids(
-                        tmpdb,
-                        hvac_inventory$systems$AC_SYS_ID
-                    )
-                ))
+                hvac__required_schedule_ids(
+                    tmpdb,
+                    hvac_inventory$systems$AC_SYS_ID
+                )
             } else {
                 integer()
-            }
+            },
+            derived = ventilation__range_schedule_rows(tmpdb)
         ),
         thermostat = if (hvac == "ideal_loads") {
             thermostat__convert(tmpdb, ep)
@@ -321,15 +330,15 @@ to_idf <- function(
         ideal_loads = if (hvac == "ideal_loads") {
             ideal_loads__convert(tmpdb, ep)
         },
-        ventilation = ventilation__convert(
-            tmpdb,
-            ep,
-            options$ventilation_control
-        )
+        ventilation = ventilation
     )
 
     if (internal_gains__has_room_type_data(tmpdb)) {
-        conv$internal_gains <- internal_gains__convert(tmpdb, ep)
+        conv$internal_gains <- internal_gains__convert(
+            tmpdb,
+            ep,
+            options = options
+        )
     }
     combined <- conv__combine_outputs(conv, attach_table = FALSE)
     obj <- combined$object
@@ -354,54 +363,36 @@ to_idf <- function(
         eplusr::get_priv_env(ep)$update_idf_env(add)
     }
 
-    # Standalone EMS is assembled only after all normal objects exist, so its
-    # sensors and actuators bind to the same emitted gains and ventilation.
-    state_control_audit <- state_controls__apply(ep, options, hvac)
-    if (!is.null(conv$ventilation)) {
-        diagnostics <- attr(conv$ventilation, "table")
-        data.table::set(
-            diagnostics,
-            NULL,
-            "DENSITY_BASIS",
-            options$ventilation_density
+    # Standalone EMS is assembled only after all normal objects exist, consuming
+    # structured conversion facts directly without post-commit IDF scraping.
+    state_facts <- list(
+        zones = attr(conv$zone, "table"),
+        people = if (!is.null(conv$internal_gains)) {
+            attr(conv$internal_gains, "people_records")
+        },
+        ventilation = vent_records,
+        range_controls = if (!is.null(ventilation)) {
+            attr(ventilation, "range_controls")
+        },
+        thermostats = if (!is.null(conv$thermostat)) {
+            attr(conv$thermostat, "thermostat_records")
+        },
+        ideal_loads = if (!is.null(conv$ideal_loads)) {
+            attr(conv$ideal_loads, "ideal_loads_records")
+        },
+        location = attr(conv$location, "location"),
+        hvac = list(
+            requested = requested_hvac,
+            resolved = hvac,
+            source = hvac_inventory
         )
-        if (options$ventilation_control == "target_prediction") {
-            selected <- collapse::whichv(
-                diagnostics$RANGE_CONTROL_METHOD,
-                "documented_outdoor_temperature_band"
-            )
-            data.table::set(
-                diagnostics,
-                selected,
-                "RANGE_CONTROL_METHOD",
-                "target_state_thirdorder_prediction"
-            )
-            data.table::set(
-                diagnostics,
-                selected,
-                "RANGE_CONTROL_FIDELITY",
-                "one_zone_step_lag_target_approximation"
-            )
-        }
-    }
+    )
+    state_control_audit <- state_controls__apply(ep, options, state_facts)
 
     # Ordinary target windows preserve selected effective inputs, while their
     # diffuse integration, absorption placement and glass dynamics differ.
     window_diagnostics <- attr(conv$const, "windows")
-    if (!is.null(window_diagnostics) && nrow(window_diagnostics) > 0L) {
-        warn(
-            paste(
-                "DeST windows use SC-derived source angle tables where supported,",
-                "and nominal SimpleGlazing K/SC approximation otherwise.",
-                "Grey symmetric visible reflection does not reproduce native daylighting room reflection.",
-                "One-degree angular interpolation, grey spectra and EnergyPlus diffuse integration are approximations.",
-                "Native absorption node placement and glass heat capacity are not reproduced.",
-                "See attr(idf, 'conversion')$windows and IDF glazing comments."
-            ),
-            class = "destep_approximate_windows",
-            windows = data.table::copy(window_diagnostics)
-        )
-    }
+    window__warn_approximate(window_diagnostics)
 
     if (hvac == "physical") {
         ep <- hvac__convert(tmpdb, ep, hvac_options)
@@ -419,8 +410,22 @@ to_idf <- function(
     # Audit the actual returned schema. Transition can rename default choices
     # (for example the ShadowCalculation method) and add or remove objects.
     ep <- conv__transition(ep, target_version, verbose)
-    # Record necessary moisture EMS from the emitted model.
-    audit <- conv__mode_audit(ep, conversion)
+    hvac_result <- attr(ep, "hvac_result")
+    # Combine typed EMS provenance from internal gains, state controls, and HVAC.
+    ems_provenance <- ems__combine_provenance(
+        if (!is.null(conv$internal_gains)) {
+            attr(conv$internal_gains, "ems_provenance")
+        },
+        state_control_audit$ems_provenance,
+        if (!is.null(hvac_result)) {
+            hvac_result$ems_provenance
+        }
+    )
+    audit <- conv__mode_audit(
+        conversion,
+        ems_provenance = ems_provenance,
+        hvac_result = hvac_result
+    )
     audit$versions <- list(
         generation = as.character(generation_version),
         target = as.character(target_version),
@@ -445,10 +450,12 @@ to_idf <- function(
         requested = requested_hvac,
         resolved = hvac,
         source = hvac_inventory,
-        terminals = attr(ep, "hvac_terminals"),
-        water = attr(ep, "hvac_water"),
-        air_treatment = attr(ep, "hvac_air_treatment"),
-        effective_options = attr(ep, "hvac_effective_options")
+        terminals = if (!is.null(hvac_result)) hvac_result$terminals,
+        water = if (!is.null(hvac_result)) hvac_result$water,
+        air_treatment = if (!is.null(hvac_result)) hvac_result$air_treatment,
+        effective_options = if (!is.null(hvac_result)) {
+            hvac_result$effective_options
+        }
     )
     audit$windows <- if (is.null(window_diagnostics)) {
         data.table::data.table()

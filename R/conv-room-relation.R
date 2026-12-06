@@ -7,9 +7,51 @@
 # a max-minus-min supplement gated by outdoor-temperature setpoint schedules.
 # Native controlled runs also require ROOM_GROUP.IS_AC_ROOM to be nonzero;
 # the AC availability schedule does not gate this ventilation increment.
-ventilation__convert <- function(dest, ep, control = "outdoor_band") {
+ventilation__convert <- function(
+    dest,
+    ep,
+    options = destep_opts(),
+    control = NULL
+) {
     if (!db_has_rows(dest, "ROOM_RELATION")) {
         return(NULL)
+    }
+
+    # Accept either a destep_options object or a direct control-mode string so
+    # both to_idf(options) and standalone unit calls share one entry point.
+    if (is_string(options)) {
+        ventilation_control <- options
+        ventilation_density <- if (ventilation_control == "target_prediction") {
+            "standard"
+        } else {
+            "outdoor"
+        }
+    } else {
+        ventilation_control <- if (!is.null(control)) {
+            control
+        } else {
+            options$ventilation_control
+        }
+        ventilation_density <- options$ventilation_density
+    }
+
+    density_field <- if (ventilation_density == "standard") {
+        "Standard"
+    } else {
+        "Outdoor"
+    }
+    emit_density_basis <- ventilation_density == "standard"
+    if (
+        emit_density_basis &&
+            !ep$definition(
+                "ZoneVentilation:DesignFlowRate"
+            )$is_valid_field_name(
+                "Density Basis"
+            )
+    ) {
+        abort(
+            "ventilation_density = 'standard' requires an EnergyPlus version supporting ZoneVentilation:DesignFlowRate Density Basis (26.1 or newer)."
+        )
     }
 
     relation <- DBI::dbGetQuery(
@@ -59,9 +101,19 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
     # minimum ACH schedule.
     selection <- ventilation__variant_selection(dest)
     range <- ventilation__range_controls(dest)
-    range_index <- match(relation$ID, range$RELATION_ID)
+    range_index <- collapse::fmatch(relation$ID, range$RELATION_ID)
+    range_numeric_fields <- c(
+        "IS_AC_ROOM",
+        "ROOM_VOLUME",
+        "MIN_ACH_MIN",
+        "MAX_ACH_MAX",
+        "INCREMENT_AIR_CHANGES_PER_HOUR"
+    )
     range_fields <- c(
         "IS_AC_ROOM",
+        "ROOM_VOLUME",
+        "MIN_ACH_MIN",
+        "MAX_ACH_MAX",
         "INCREMENT_SCHEDULE_NAME",
         "INCREMENT_AIR_CHANGES_PER_HOUR",
         "HEATING_SCHEDULE_NAME",
@@ -70,9 +122,7 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
     for (field in range_fields) {
         value <- if (field %in% names(range)) {
             range[[field]][range_index]
-        } else if (
-            field %in% c("IS_AC_ROOM", "INCREMENT_AIR_CHANGES_PER_HOUR")
-        ) {
+        } else if (field %in% range_numeric_fields) {
             rep(NA_real_, nrow(relation))
         } else {
             rep(NA_character_, nrow(relation))
@@ -100,6 +150,19 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
             !selection$enabled |
             !is.na(relation$INCREMENT_AIR_CHANGES_PER_HOUR)
     )
+
+    active_range_method <- if (ventilation_control == "target_prediction") {
+        "target_state_thirdorder_prediction"
+    } else {
+        "documented_outdoor_temperature_band"
+    }
+    active_range_fidelity <- if (ventilation_control == "target_prediction") {
+        "one_zone_step_lag_target_approximation"
+    } else {
+        "documented_rule_not_solver_equivalent"
+    }
+
+    data.table::set(relation, NULL, "DENSITY_BASIS", ventilation_density)
     data.table::set(
         relation,
         NULL,
@@ -111,7 +174,7 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
             "saved_switch_minimum_only"                                               ,
             relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE & relation$IS_AC_ROOM == 0L ,
             "non_air_conditioned_minimum_only"                                        ,
-            default = "documented_outdoor_temperature_band"
+            default = active_range_method
         )
     )
     data.table::set(
@@ -125,7 +188,7 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
             "source_disabled_range"                                                   ,
             relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE & relation$IS_AC_ROOM == 0L ,
             "source_non_ac_zone_minimum_only"                                         ,
-            default = "documented_rule_not_solver_equivalent"
+            default = active_range_fidelity
         )
     )
     data.table::set(relation, NULL, "HVAC_AVAILABILITY_GATED", FALSE)
@@ -150,9 +213,9 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
         relation,
         NULL,
         "RANGE_ENERGYPLUS_NAME",
-        schedule__reserve_names(
+        schedule_store__reserve_names(
             supplement_candidates,
-            relation$ENERGYPLUS_NAME
+            existing = relation$ENERGYPLUS_NAME
         )
     )
 
@@ -180,7 +243,7 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
         !is.na(relation$IS_AC_ROOM) &
         relation$IS_AC_ROOM != 0L &
         relation$RANGE_CONTROL_CONVERTED
-    if (any(range_converted) && control == "outdoor_band") {
+    if (any(range_converted) && ventilation_control == "outdoor_band") {
         warn(sprintf(
             paste0(
                 "Mapped %i DeST ventilation-range ROOM_RELATION row(s) using ",
@@ -205,9 +268,15 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
         return(NULL)
     }
     zone_field_name <- ventilation__zone_field_name(ep)
+    density_value <- if (emit_density_basis) density_field else NULL
 
     base_values <- lapply(seq_len(nrow(ventilation)), function(i) {
-        ventilation__value(ventilation, i, zone_field_name)
+        ventilation__value(
+            ventilation,
+            i,
+            zone_field_name,
+            density_basis = density_value
+        )
     })
     supplement <- ventilation[
         selection$enabled &
@@ -217,7 +286,12 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
             ventilation$INCREMENT_AIR_CHANGES_PER_HOUR > 0
     ]
     supplement_values <- lapply(seq_len(nrow(supplement)), function(i) {
-        ventilation__range_value(supplement, i, zone_field_name)
+        ventilation__range_value(
+            supplement,
+            i,
+            zone_field_name,
+            density_basis = density_value
+        )
     })
     out <- conv__combine_outputs(
         list(
@@ -236,6 +310,88 @@ ventilation__convert <- function(dest, ep, control = "outdoor_band") {
         ),
         table = relation
     )
+
+    base_records <- data.table::data.table(
+        zone_name = ventilation$ROOM_NAME,
+        object_name = ventilation$ENERGYPLUS_NAME,
+        role = rep("base", nrow(ventilation)),
+        design_flow_rate_calculation_method = rep(
+            "AirChanges/Hour",
+            nrow(ventilation)
+        ),
+        design_flow_rate = rep(NA_real_, nrow(ventilation)),
+        schedule_name = ventilation$SCHEDULE_NAME,
+        air_changes_per_hour = as.numeric(ventilation$AIR_CHANGES_PER_HOUR),
+        min_outdoor_temp = rep(NA_character_, nrow(ventilation)),
+        max_outdoor_temp = rep(NA_character_, nrow(ventilation)),
+        delta_temp = rep(NA_real_, nrow(ventilation)),
+        density_basis = rep(density_field, nrow(ventilation))
+    )
+    supplement_records <- if (nrow(supplement) > 0L) {
+        data.table::data.table(
+            zone_name = supplement$ROOM_NAME,
+            object_name = supplement$RANGE_ENERGYPLUS_NAME,
+            role = rep("range_supplement", nrow(supplement)),
+            design_flow_rate_calculation_method = rep(
+                "AirChanges/Hour",
+                nrow(supplement)
+            ),
+            design_flow_rate = rep(NA_real_, nrow(supplement)),
+            schedule_name = supplement$INCREMENT_SCHEDULE_NAME,
+            air_changes_per_hour = as.numeric(
+                supplement$INCREMENT_AIR_CHANGES_PER_HOUR
+            ),
+            min_outdoor_temp = supplement$HEATING_SCHEDULE_NAME,
+            max_outdoor_temp = supplement$COOLING_SCHEDULE_NAME,
+            delta_temp = rep(-100, nrow(supplement)),
+            density_basis = rep(density_field, nrow(supplement))
+        )
+    } else {
+        base_records[0L]
+    }
+    attr(out, "ventilation_records") <- data.table::rbindlist(list(
+        base_records,
+        supplement_records
+    ))
+    attr(out, "range_controls") <- if (nrow(supplement) > 0L) {
+        data.table::data.table(
+            zone_name = supplement$ROOM_NAME,
+            relation_id = as.integer(supplement$ID),
+            min_ach = as.numeric(supplement$MIN_ACH_MIN),
+            max_ach = as.numeric(supplement$MAX_ACH_MAX),
+            increment_ach = as.numeric(
+                supplement$INCREMENT_AIR_CHANGES_PER_HOUR
+            ),
+            volume_m3 = as.numeric(supplement$ROOM_VOLUME),
+            base_ach = as.numeric(supplement$AIR_CHANGES_PER_HOUR),
+            base_object_name = supplement$ENERGYPLUS_NAME,
+            base_schedule_name = supplement$SCHEDULE_NAME,
+            supplement_object_name = supplement$RANGE_ENERGYPLUS_NAME,
+            supplement_schedule_name = supplement$INCREMENT_SCHEDULE_NAME,
+            min_outdoor_temp = supplement$HEATING_SCHEDULE_NAME,
+            max_outdoor_temp = supplement$COOLING_SCHEDULE_NAME,
+            is_ac_room = as.integer(supplement$IS_AC_ROOM),
+            vent_type = as.integer(supplement$VENT_TYPE)
+        )
+    } else {
+        data.table::data.table(
+            zone_name = character(),
+            relation_id = integer(),
+            min_ach = numeric(),
+            max_ach = numeric(),
+            increment_ach = numeric(),
+            volume_m3 = numeric(),
+            base_ach = numeric(),
+            base_object_name = character(),
+            base_schedule_name = character(),
+            supplement_object_name = character(),
+            supplement_schedule_name = character(),
+            min_outdoor_temp = character(),
+            max_outdoor_temp = character(),
+            is_ac_room = integer(),
+            vent_type = integer()
+        )
+    }
 
     out
 }
@@ -304,54 +460,63 @@ ventilation__range_controls <- function(dest) {
                 return(data.table::data.table())
             }
 
-            # Fetch only schedule identifiers and names per relation row first;
-            # 70 KB SCHEDULE_YEAR.DATA BLOBs are loaded once per distinct ID
-            # below instead of repeating 4x per room row in SQLite.
-            control <- data.table::setDT(DBI::dbGetQuery(
+            # Query relation-level outdoor range references and join against
+            # control__room_table() so ROOM + ROOM_GROUP + ROOM_TYPE_DATA is
+            # resolved in one authoritative place.
+            rel <- data.table::setDT(DBI::dbGetQuery(
                 dest,
                 sprintf(
                     "
                 SELECT
                     RR.ID AS RELATION_ID,
                     RR.NAME AS RELATION_NAME,
-                    R.NAME AS ROOM_NAME,
-                    G.IS_AC_ROOM,
+                    RR.ROOM_ID,
                     RR.VENT_SCHEDULE_ID AS MIN_SCHEDULE_ID,
                     VMIN.NAME AS MIN_SCHEDULE_NAME,
                     RR.VENT_SET_MAX AS MAX_SCHEDULE_ID,
-                    VMAX.NAME AS MAX_SCHEDULE_NAME,
-                    R.TYPE AS ROOM_TYPE_ID,
-                    T.ID AS ROOM_TYPE_DATA_ID,
-                    T.SET_T_MIN_SCHEDULE AS HEATING_SCHEDULE_ID,
-                    TMIN.NAME AS HEATING_SCHEDULE_NAME,
-                    T.SET_T_MAX_SCHEDULE AS COOLING_SCHEDULE_ID,
-                    TMAX.NAME AS COOLING_SCHEDULE_NAME
+                    VMAX.NAME AS MAX_SCHEDULE_NAME
                 FROM ROOM_RELATION RR
-                INNER JOIN ROOM R
-                ON RR.ROOM_ID = R.ID
-                LEFT JOIN ROOM_GROUP G
-                ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID
                 INNER JOIN OUTSIDE O
                 ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
                 LEFT JOIN SCHEDULE_YEAR VMIN
                 ON RR.VENT_SCHEDULE_ID = VMIN.SCHEDULE_ID
                 LEFT JOIN SCHEDULE_YEAR VMAX
                 ON RR.VENT_SET_MAX = VMAX.SCHEDULE_ID
-                LEFT JOIN ROOM_TYPE_DATA T
-                ON R.TYPE = T.ID
-                LEFT JOIN SCHEDULE_YEAR TMIN
-                ON T.SET_T_MIN_SCHEDULE = TMIN.SCHEDULE_ID
-                LEFT JOIN SCHEDULE_YEAR TMAX
-                ON T.SET_T_MAX_SCHEDULE = TMAX.SCHEDULE_ID
                 WHERE RR.VENT_TYPE = %i
                 ORDER BY RR.ID
             ",
                     DEST_VENT_TYPE_VARIABLE
                 )
             ))
-            if (nrow(control) == 0L) {
-                return(control)
+            if (nrow(rel) == 0L) {
+                return(rel)
             }
+
+            rooms <- control__room_table(dest)
+            room_idx <- collapse::fmatch(rel$ROOM_ID, rooms$ROOM_ID)
+            matched <- collapse::whichNA(room_idx, invert = TRUE)
+            if (length(matched) == 0L) {
+                return(data.table::data.table())
+            }
+            rel <- rel[matched]
+            room_idx <- room_idx[matched]
+            control <- data.table::data.table(
+                RELATION_ID = rel$RELATION_ID,
+                RELATION_NAME = rel$RELATION_NAME,
+                ROOM_NAME = rooms$ROOM_NAME[room_idx],
+                ROOM_VOLUME = rooms$ROOM_VOLUME[room_idx],
+                IS_AC_ROOM = rooms$IS_AC_ROOM[room_idx],
+                MIN_SCHEDULE_ID = rel$MIN_SCHEDULE_ID,
+                MIN_SCHEDULE_NAME = rel$MIN_SCHEDULE_NAME,
+                MAX_SCHEDULE_ID = rel$MAX_SCHEDULE_ID,
+                MAX_SCHEDULE_NAME = rel$MAX_SCHEDULE_NAME,
+                ROOM_TYPE_ID = rooms$ROOM_TYPE_ID[room_idx],
+                ROOM_TYPE_DATA_ID = rooms$ROOM_TYPE_DATA_ID[room_idx],
+                HEATING_SCHEDULE_ID = rooms$SET_T_MIN_SCHEDULE[room_idx],
+                HEATING_SCHEDULE_NAME = rooms$HEATING_SCHEDULE_NAME[room_idx],
+                COOLING_SCHEDULE_ID = rooms$SET_T_MAX_SCHEDULE[room_idx],
+                COOLING_SCHEDULE_NAME = rooms$COOLING_SCHEDULE_NAME[room_idx]
+            )
 
             # Every range needs a known room flag and minimum. Non-AC rooms never
             # consume a maximum or temperature gate, so unused references cannot make
@@ -384,39 +549,11 @@ ventilation__range_controls <- function(dest) {
                 control$HEATING_SCHEDULE_ID[active],
                 control$COOLING_SCHEDULE_ID[active]
             )))
-            blobs <- DBI::dbGetQuery(
+            decoded <- schedule_store__read_values(
                 dest,
-                sprintf(
-                    "SELECT SCHEDULE_ID, DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID IN (%s)",
-                    paste(needed_ids, collapse = ", ")
-                )
+                needed_ids,
+                context = "Ventilation"
             )
-            blob_by_id <- stats::setNames(
-                blobs$DATA,
-                as.character(blobs$SCHEDULE_ID)
-            )
-            decoded <- new.env(parent = emptyenv())
-            decode_schedule <- function(schedule_id, role) {
-                key <- as.character(schedule_id)
-                if (exists(key, envir = decoded, inherits = FALSE)) {
-                    return(get(key, envir = decoded, inherits = FALSE))
-                }
-                value <- schedule__decode(
-                    blob_by_id[[key]],
-                    sprintf("%s schedule %s", role, schedule_id)
-                )
-                invalid <- which(!is.finite(value))
-                if (length(invalid) > 0L) {
-                    abort(sprintf(
-                        "%s schedule %s is non-finite at DeST hour index %i.",
-                        role,
-                        schedule_id,
-                        invalid[[1L]] - 1L
-                    ))
-                }
-                assign(key, value, envir = decoded)
-                value
-            }
 
             pair_columns <- c(
                 "MIN_SCHEDULE_ID",
@@ -433,16 +570,12 @@ ventilation__range_controls <- function(dest) {
             )
             increment_fraction <- vector("list", nrow(pairs))
             increment_ach <- numeric(nrow(pairs))
+            min_ach_min <- numeric(nrow(pairs))
+            max_ach_max <- numeric(nrow(pairs))
             for (i in seq_len(nrow(pairs))) {
-                minimum <- decode_schedule(
-                    pairs$MIN_SCHEDULE_ID[[i]],
-                    "Minimum ventilation"
-                )
-                maximum <- decode_schedule(
-                    pairs$MAX_SCHEDULE_ID[[i]],
-                    "Maximum ventilation"
-                )
-                negative <- which(minimum < 0 | maximum < 0)
+                minimum <- decoded[[as.character(pairs$MIN_SCHEDULE_ID[[i]])]]
+                maximum <- decoded[[as.character(pairs$MAX_SCHEDULE_ID[[i]])]]
+                negative <- collapse::whichv(minimum < 0 | maximum < 0, TRUE)
                 if (length(negative) > 0L) {
                     abort(sprintf(
                         paste0(
@@ -454,7 +587,7 @@ ventilation__range_controls <- function(dest) {
                         negative[[1L]] - 1L
                     ))
                 }
-                inverted <- which(maximum < minimum)
+                inverted <- collapse::whichv(maximum < minimum, TRUE)
                 if (length(inverted) > 0L) {
                     abort(sprintf(
                         paste0(
@@ -468,6 +601,8 @@ ventilation__range_controls <- function(dest) {
                 }
                 delta <- maximum - minimum
                 peak <- collapse::fmax(delta, na.rm = FALSE)
+                min_ach_min[[i]] <- collapse::fmin(minimum, na.rm = FALSE)
+                max_ach_max[[i]] <- collapse::fmax(maximum, na.rm = FALSE)
                 increment_ach[[i]] <- peak
                 increment_fraction[[i]] <- if (peak > 0) delta / peak else delta
             }
@@ -485,7 +620,10 @@ ventilation__range_controls <- function(dest) {
                 pairs,
                 NULL,
                 "INCREMENT_SCHEDULE_NAME",
-                schedule__reserve_names(candidates, existing_names)
+                schedule_store__reserve_names(
+                    candidates,
+                    existing = existing_names
+                )
             )
             data.table::set(
                 pairs,
@@ -493,6 +631,8 @@ ventilation__range_controls <- function(dest) {
                 "INCREMENT_AIR_CHANGES_PER_HOUR",
                 increment_ach
             )
+            data.table::set(pairs, NULL, "MIN_ACH_MIN", min_ach_min)
+            data.table::set(pairs, NULL, "MAX_ACH_MAX", max_ach_max)
             if (nrow(pairs)) {
                 data.table::set(
                     pairs,
@@ -507,10 +647,12 @@ ventilation__range_controls <- function(dest) {
                 control$MIN_SCHEDULE_ID,
                 control$MAX_SCHEDULE_ID
             )
-            pair_index <- match(control_key, pair_key)
+            pair_index <- collapse::fmatch(control_key, pair_key)
             for (field in c(
                 "INCREMENT_SCHEDULE_NAME",
                 "INCREMENT_AIR_CHANGES_PER_HOUR",
+                "MIN_ACH_MIN",
+                "MAX_ACH_MAX",
                 "INCREMENT_FRACTION"
             )) {
                 if (field == "INCREMENT_FRACTION" && nrow(pairs) == 0L) {
@@ -527,7 +669,7 @@ ventilation__range_controls <- function(dest) {
             }
             data.table::set(
                 control,
-                which(!active),
+                collapse::whichv(active, FALSE),
                 "INCREMENT_AIR_CHANGES_PER_HOUR",
                 0
             )
@@ -535,7 +677,7 @@ ventilation__range_controls <- function(dest) {
             # Validate distinct consumed minima even when no range supplement is
             # active, keeping the first ROOM_RELATION per schedule ID so errors
             # report the same deterministic relation ID.
-            minimum_rows <- which(!active)
+            minimum_rows <- collapse::whichv(active, FALSE)
             if (length(minimum_rows) > 1L) {
                 minimum_rows <- minimum_rows[
                     !collapse::fduplicated(control$MIN_SCHEDULE_ID[
@@ -544,11 +686,8 @@ ventilation__range_controls <- function(dest) {
                 ]
             }
             for (i in minimum_rows) {
-                minimum <- decode_schedule(
-                    control$MIN_SCHEDULE_ID[[i]],
-                    "Minimum ventilation"
-                )
-                negative <- which(minimum < 0)
+                minimum <- decoded[[as.character(control$MIN_SCHEDULE_ID[[i]])]]
+                negative <- collapse::whichv(minimum < 0, TRUE)
                 if (length(negative)) {
                     abort(sprintf(
                         "Minimum ventilation schedule %s contains a negative ACH at DeST hour index %i for ROOM_RELATION %s.",
@@ -562,7 +701,7 @@ ventilation__range_controls <- function(dest) {
             # The temperature pair can vary independently of the ACH schedule
             # pair. Deduplicate (heating, cooling) schedule pairs before
             # validating while keeping the first active ROOM_RELATION per pair.
-            active_rows <- which(active)
+            active_rows <- collapse::whichv(active, TRUE)
             if (length(active_rows) > 1L) {
                 active_rows <- active_rows[
                     !collapse::fduplicated(list(
@@ -572,15 +711,13 @@ ventilation__range_controls <- function(dest) {
                 ]
             }
             for (i in active_rows) {
-                heating <- decode_schedule(
-                    control$HEATING_SCHEDULE_ID[[i]],
-                    "Heating setpoint"
-                )
-                cooling <- decode_schedule(
-                    control$COOLING_SCHEDULE_ID[[i]],
-                    "Cooling setpoint"
-                )
-                inverted <- which(heating > cooling)
+                heating <- decoded[[as.character(control$HEATING_SCHEDULE_ID[[
+                    i
+                ]])]]
+                cooling <- decoded[[as.character(control$COOLING_SCHEDULE_ID[[
+                    i
+                ]])]]
+                inverted <- collapse::whichv(heating > cooling, TRUE)
                 if (length(inverted) > 0L) {
                     abort(sprintf(
                         paste0(
@@ -656,7 +793,12 @@ ventilation__names <- function(relation) {
 
 # Create the EnergyPlus ventilation object value list for one external
 # ROOM_RELATION row.
-ventilation__value <- function(ventilation, i, zone_field_name) {
+ventilation__value <- function(
+    ventilation,
+    i,
+    zone_field_name,
+    density_basis = NULL
+) {
     value <- list(
         name = ventilation$ENERGYPLUS_NAME[[i]],
         schedule_name = ventilation$SCHEDULE_NAME[[i]],
@@ -664,13 +806,21 @@ ventilation__value <- function(ventilation, i, zone_field_name) {
         air_changes_per_hour = ventilation$AIR_CHANGES_PER_HOUR[[i]],
         ventilation_type = "Natural"
     )
+    if (!is.null(density_basis)) {
+        value$density_basis <- density_basis
+    }
     value[[zone_field_name]] <- ventilation$ROOM_NAME[[i]]
     value
 }
 
 # Create the supplemental EnergyPlus ventilation object whose fractional
 # schedule supplies max-minus-min ACH only inside the documented outdoor band.
-ventilation__range_value <- function(ventilation, i, zone_field_name) {
+ventilation__range_value <- function(
+    ventilation,
+    i,
+    zone_field_name,
+    density_basis = NULL
+) {
     value <- list(
         name = ventilation$RANGE_ENERGYPLUS_NAME[[i]],
         schedule_name = ventilation$INCREMENT_SCHEDULE_NAME[[i]],
@@ -694,6 +844,9 @@ ventilation__range_value <- function(ventilation, i, zone_field_name) {
         ]],
         maximum_wind_speed = 40
     )
+    if (!is.null(density_basis)) {
+        value$density_basis <- density_basis
+    }
     value[[zone_field_name]] <- ventilation$ROOM_NAME[[i]]
     value
 }

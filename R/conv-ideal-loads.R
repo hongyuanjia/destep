@@ -84,6 +84,11 @@ ideal_loads__convert <- function(dest, ep) {
         ),
         table = ideal
     )
+    attr(out, "ideal_loads_records") <- data.table::data.table(
+        zone_name = converted$ROOM_NAME,
+        object_name = converted$ENERGYPLUS_IDEAL_LOADS_NAME,
+        availability_schedule = converted$AC_SCHEDULE_NAME
+    )
 
     out
 }

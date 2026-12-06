@@ -247,7 +247,7 @@ test_that("surface construction clones preserve reciprocal layer order", {
         )
     )
 
-    converted <- const__apply_surface_properties(
+    converted <- surface_property__apply_constructions(
         list(material = material, construction = construction),
         mapped
     )
@@ -297,7 +297,7 @@ test_that("splits one-layer constructions across unequal face properties", {
         OUTSIDE_THERMAL_ABSORPTANCE = 0.9
     )
 
-    converted <- const__apply_surface_properties(
+    converted <- surface_property__apply_constructions(
         list(material = material, construction = construction),
         property
     )
@@ -323,6 +323,65 @@ test_that("splits one-layer constructions across unequal face properties", {
     )
     expect_equal(split$SOLAR_ABSORPTANCE, c(0.1, 0.6))
     expect_true(all(split$THERMAL_ABSORPTANCE == 0.9))
+})
+
+test_that("surface_property helpers share reverse naming and minimal spec extraction", {
+    expect_identical(
+        surface_property__reverse_construction_name(
+            c("Wall", "Roof", NA_character_),
+            c(TRUE, FALSE, TRUE)
+        ),
+        c("Wall [Reverse]", "Roof", NA_character_)
+    )
+    expect_identical(
+        surface_property__reverse_construction_name(character(), logical()),
+        character()
+    )
+    expect_identical(
+        surface_property__reverse_construction_name("Door"),
+        "Door [Reverse]"
+    )
+
+    surf <- data.table::data.table(
+        BASE_CONSTRUCTION = c("Wall", "Wall", "Floor"),
+        CONSTRUCTION = c(
+            "Wall [DeST i-a0.6-e0.9]",
+            "Wall [DeST i-a0.6-e0.9]",
+            "Floor"
+        ),
+        INSIDE_SOLAR_ABSORPTANCE = c(0.6, 0.6, 0.7),
+        INSIDE_THERMAL_ABSORPTANCE = c(0.9, 0.9, 0.9),
+        OUTSIDE_SOLAR_ABSORPTANCE = c(0.5, 0.5, NA_real_),
+        OUTSIDE_THERMAL_ABSORPTANCE = c(0.85, 0.85, NA_real_),
+        POINT_X = c(0, 1, 2)
+    )
+    door <- data.table::data.table(
+        BASE_CONSTRUCTION = "Door",
+        CONSTRUCTION = "Door [DeST i-a0.4-e0.8 o-a0.2-e0.8]",
+        INSIDE_SOLAR_ABSORPTANCE = 0.4,
+        INSIDE_THERMAL_ABSORPTANCE = 0.8,
+        OUTSIDE_SOLAR_ABSORPTANCE = 0.2,
+        OUTSIDE_THERMAL_ABSORPTANCE = 0.8,
+        POINT_X = 5
+    )
+
+    specs <- surface_property__extract_specs(surf, door)
+    expect_named(
+        specs,
+        c(
+            "BASE_CONSTRUCTION",
+            "CONSTRUCTION",
+            "INSIDE_SOLAR_ABSORPTANCE",
+            "INSIDE_THERMAL_ABSORPTANCE",
+            "OUTSIDE_SOLAR_ABSORPTANCE",
+            "OUTSIDE_THERMAL_ABSORPTANCE"
+        )
+    )
+    expect_equal(nrow(specs), 2L)
+    expect_equal(specs$BASE_CONSTRUCTION, c("Wall", "Door"))
+    # Extracting from an already minimal spec table is idempotent.
+    expect_equal(surface_property__extract_specs(specs), specs)
+    expect_equal(nrow(surface_property__extract_specs(NULL, NULL)), 0L)
 })
 
 test_that("surface polygon simplification removes only redundant vertices", {

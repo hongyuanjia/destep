@@ -603,18 +603,15 @@ subsurface__convert <- function(
     )
     # DeST layers follow the same SIDE1-to-SIDE2 direction as their enclosure.
     # SIDE1 therefore references the explicit reversed construction stack.
-    side1_rows <- collapse::whichv(subsurface$SIDE, 1L)
-    if (length(side1_rows) > 0L) {
-        data.table::set(
-            subsurface,
-            side1_rows,
-            "CONSTRUCTION",
-            paste0(
-                subsurface$CONSTRUCTION[side1_rows],
-                EP_SURFACE_PROP$reverse_suffix
-            )
+    data.table::set(
+        subsurface,
+        NULL,
+        "CONSTRUCTION",
+        surface_property__reverse_construction_name(
+            subsurface$CONSTRUCTION,
+            subsurface$SIDE == 1L
         )
-    }
+    )
     subsurface <- surface_property__assign_subsurface_constructions(subsurface)
     data.table::setorderv(subsurface, c("OUTPUT_ID", "POINT_NO"))
 

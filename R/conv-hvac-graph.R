@@ -40,24 +40,20 @@ hvac__plant_temp_manager_name <- function(role = c("cooling", "heating")) {
     )
 }
 
-# Extract the 1-row system-level source table from a single-zone or multizone
-# HVAC system descriptor without duplicating path-specific shape checks.
+# Extract the 1-row system-level source table from a canonical HVAC descriptor
+# (shared uniformly across single-zone CAV and multizone CAV/VAV).
 hvac__descriptor_system <- function(descriptor) {
     checkmate::assert_list(descriptor, names = "unique")
-    if (identical(descriptor$path, "single_zone_cav")) {
-        return(descriptor$source)
-    }
-    descriptor$source$system
+    checkmate::assert_data_table(descriptor$system, nrows = 1L)
+    descriptor$system
 }
 
 # Extract the zone-level source table (1 row for single-zone CAV, n rows for
-# multizone CAV/VAV) from a system descriptor.
+# multizone CAV/VAV) from a canonical HVAC descriptor.
 hvac__descriptor_zones <- function(descriptor) {
     checkmate::assert_list(descriptor, names = "unique")
-    if (identical(descriptor$path, "single_zone_cav")) {
-        return(descriptor$source)
-    }
-    descriptor$source$zones
+    checkmate::assert_data_table(descriptor$zones, min.rows = 1L)
+    descriptor$zones
 }
 
 # Extract the character vector of EnergyPlus zone names owned by a descriptor.
@@ -103,8 +99,8 @@ hvac__zone_object_ids <- function(model, zone_names, zones = NULL) {
     as.integer(zone_ids)
 }
 
-# Refresh source zone names on either a single-zone or multizone system
-# descriptor after the model-wide ASCII normalization pass.
+# Refresh zone names on a canonical HVAC system descriptor after the
+# model-wide ASCII normalization pass.
 hvac__refresh_system_zone_names <- function(
     model,
     descriptor,
@@ -112,9 +108,7 @@ hvac__refresh_system_zone_names <- function(
     zones = NULL
 ) {
     checkmate::assert_class(model, "Idf")
-    checkmate::assert_list(descriptor, names = "unique")
     zone_table <- hvac__descriptor_zones(descriptor)
-    checkmate::assert_data_table(zone_table, min.rows = 1L)
     checkmate::assert_integerish(
         zone_ids,
         len = nrow(zone_table),
@@ -292,7 +286,9 @@ hvac__add_common_template_objects <- function(model) {
     invisible(model)
 }
 
-# Expand templates with the EnergyPlus installation matching the target IDD.
+# Default production adapter for the template-expansion seam in hvac__convert().
+# Runs the target-version EnergyPlus ExpandObjects binary in a disposable
+# working directory and returns the expanded direct Idf detached from disk.
 hvac__expand_templates <- function(model) {
     checkmate::assert_class(model, "Idf")
     version <- as.character(model$version())

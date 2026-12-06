@@ -168,6 +168,21 @@ test_that("can convert ROOM_TYPE_DATA ideal loads for air-conditioned rooms", {
         ] ==
             "ZoneHVAC:IdealLoadsAirSystem"
     ))
+    records <- attr(ideal, "ideal_loads_records")
+    expect_s3_class(records, "data.table")
+    expect_named(
+        records,
+        c("zone_name", "object_name", "availability_schedule")
+    )
+    expect_identical(records$zone_name, c("Room 1", "Room 3"))
+    expect_identical(
+        records$object_name,
+        c("Room 1 Ideal Loads", "Room 3 Ideal Loads")
+    )
+    expect_identical(
+        records$availability_schedule,
+        c("AC Weekday", "AC Weekend")
+    )
 })
 
 

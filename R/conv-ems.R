@@ -238,3 +238,60 @@ ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
     ord <- keep[collapse::radixorder(cls_rank[keep])]
     do.call(conv__add, c(list(dest, ep), resolved[ord]))
 }
+
+# Return an empty typed EMS provenance table matching the canonical schema
+# emitted by moisture, HVAC air-treatment, and target-state control modules.
+ems__empty_provenance <- function() {
+    data.table::data.table(
+        program = character(),
+        purpose = character(),
+        requirement = character(),
+        zone_name = character(),
+        object_name = character()
+    )
+}
+
+# Combine structured EMS provenance tables emitted by independent converter
+# modules in deterministic order without scraping the assembled IDF.
+ems__combine_provenance <- function(...) {
+    inputs <- list(...)
+    required <- c("program", "purpose", "requirement")
+    parts <- vector("list", length(inputs))
+    n_parts <- 0L
+    for (item in inputs) {
+        if (is.null(item) || !is.data.frame(item) || nrow(item) == 0L) {
+            next
+        }
+        missing <- setdiff(required, names(item))
+        if (length(missing) > 0L) {
+            stop(
+                sprintf(
+                    "EMS provenance table is missing required column(s): %s.",
+                    paste(missing, collapse = ", ")
+                ),
+                call. = FALSE
+            )
+        }
+        n_rows <- nrow(item)
+        n_parts <- n_parts + 1L
+        parts[[n_parts]] <- data.table::data.table(
+            program = as.character(item$program),
+            purpose = as.character(item$purpose),
+            requirement = as.character(item$requirement),
+            zone_name = if ("zone_name" %in% names(item)) {
+                as.character(item$zone_name)
+            } else {
+                rep(NA_character_, n_rows)
+            },
+            object_name = if ("object_name" %in% names(item)) {
+                as.character(item$object_name)
+            } else {
+                rep(NA_character_, n_rows)
+            }
+        )
+    }
+    if (n_parts == 0L) {
+        return(ems__empty_provenance())
+    }
+    data.table::rbindlist(parts[seq_len(n_parts)], use.names = TRUE)
+}
