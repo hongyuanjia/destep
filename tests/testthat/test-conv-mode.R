@@ -88,16 +88,16 @@ test_that("retired solver adapter options cannot silently alter a model", {
 })
 
 test_that("conversion audit labels necessary moisture EMS", {
-    ep <- eplusr::empty_idf("23.1")
     basic <- conv__conversion_options(destep_opts())
-    expect_equal(nrow(conv__mode_audit(ep, basic)$ems), 0L)
-    ep$add(
-        "EnergyManagementSystem:Program" := list(
-            name = "DeST_Moisture_1_Control",
-            program_line_1 = "SET MassRate = 0.01"
-        )
+    expect_equal(nrow(conv__mode_audit(basic)$ems), 0L)
+    equip_prov <- data.table::data.table(
+        program = "DeST_Moisture_1_Control",
+        purpose = "equipment_moisture",
+        requirement = "source_input",
+        zone_name = "Room 1",
+        object_name = "Room 1 Equipment Moisture"
     )
-    audit <- conv__mode_audit(ep, basic)
+    audit <- conv__mode_audit(basic, ems_provenance = equip_prov)
     expect_identical(audit$ems$purpose, "equipment_moisture")
     expect_identical(audit$ems$requirement, "source_input")
     expect_match(
@@ -105,13 +105,15 @@ test_that("conversion audit labels necessary moisture EMS", {
         "surface_convection=dest",
         fixed = TRUE
     )
-    ep$add(
-        "EnergyManagementSystem:Program" := list(
-            name = "DeST_People_Moisture_1_Control",
-            program_line_1 = "SET MassRate = 0.01"
-        )
+    people_prov <- data.table::data.table(
+        program = "DeST_People_Moisture_1_Control",
+        purpose = "people_moisture",
+        requirement = "source_input",
+        zone_name = "Room 1",
+        object_name = "Room 1 People Moisture"
     )
-    audit <- conv__mode_audit(ep, basic)
+    combined <- ems__combine_provenance(equip_prov, people_prov)
+    audit <- conv__mode_audit(basic, ems_provenance = combined)
     expect_identical(tail(audit$ems$purpose, 1L), "people_moisture")
     expect_true(all(audit$ems$requirement == "source_input"))
 })
@@ -193,36 +195,42 @@ test_that("model conversion exports to_idf alongside to_epw", {
     ))
 })
 
-# HVAC-generated coordinate conversion is a required source input; external
-# EMS remains visibly unclassified rather than being attributed to destep.
+# HVAC-generated coordinate conversion is a required source input; structured
+# provenance records only converter-owned EMS rather than scraping the IDF.
 test_that("conversion audit identifies supply humidity EMS", {
-    ep <- eplusr::empty_idf("9.1")
-    for (name in c(
-        "DeST_Supply_RH_1_Cache",
-        "DeST_Supply_RH_1_Convert",
-        "External"
-    )) {
-        ep$add(
-            `EnergyManagementSystem:Program` = list(
-                name = name,
-                program_line_1 = "SET X = 1"
-            )
+    hvac_result <- list(
+        ems_provenance = data.table::data.table(
+            program = c("DeST_Supply_RH_1_Cache", "DeST_Supply_RH_1_Convert"),
+            purpose = c("supply_humidity", "supply_humidity"),
+            requirement = c("source_input", "source_input"),
+            zone_name = c(NA_character_, NA_character_),
+            object_name = c("DeST AC_SYS 1", "DeST AC_SYS 1")
         )
-    }
-    audit <- conv__mode_audit(ep, list(mode = "objects"))
+    )
+    audit <- conv__mode_audit(
+        list(mode = "objects"),
+        hvac_result = hvac_result
+    )
     expect_identical(
         audit$ems$purpose,
-        c("supply_humidity", "supply_humidity", "unclassified")
+        c("supply_humidity", "supply_humidity")
     )
     expect_identical(
         audit$ems$requirement,
-        c("source_input", "source_input", "unclassified")
+        c("source_input", "source_input")
     )
     expect_match(
         conv__mode_comments(audit)[[3L]],
         "supply_humidity:source_input",
         fixed = TRUE
     )
+    # Passing both pre-combined provenance and hvac_result does not duplicate rows.
+    dedup <- conv__mode_audit(
+        list(mode = "objects"),
+        ems_provenance = hvac_result$ems_provenance,
+        hvac_result = hvac_result
+    )
+    expect_equal(nrow(dedup$ems), 2L)
 })
 
 # Public options must make approximations explicit and prevent internally
@@ -293,64 +301,110 @@ test_that("people feedback binds independent room states without duplicate heat"
             activity_level_schedule_name = "Nominal"
         )
     )
-    original <- state_controls__rows(ep, "People")
+    original <- ep$to_table(class = "People", wide = TRUE, string_value = TRUE)
+    facts <- list(
+        people = data.table::data.table(
+            zone_name = c("A", "A", "B"),
+            people_name = c("A Minimum", "A Scheduled", "B People"),
+            activity_schedule_name = rep("Nominal", 3L),
+            activity_level = rep(61, 3L),
+            sensible_heat_fraction = rep(1, 3L),
+            temperature_feedback = rep(TRUE, 3L)
+        ),
+        hvac = "ideal_loads"
+    )
     audit <- state_controls__apply(
         ep,
         destep_opts(occupant_sensible = "temperature_feedback"),
-        "ideal_loads"
+        facts
     )
-    actual <- state_controls__rows(ep, "People")
+    actual <- ep$to_table(class = "People", wide = TRUE, string_value = TRUE)
     expect_length(audit$people, 2L)
-    expect_identical(actual[[1L]][["10"]], actual[[2L]][["10"]])
-    expect_false(identical(actual[[1L]][["10"]], actual[[3L]][["10"]]))
-    for (i in seq_along(original)) {
-        expect_identical(
-            original[[i]][as.character(1:9)],
-            actual[[i]][as.character(1:9)]
-        )
-    }
-    expect_length(state_controls__rows(ep, "OtherEquipment"), 0L)
-    expect_length(state_controls__rows(ep, "ElectricEquipment"), 0L)
-    programs <- unlist(state_controls__rows(
-        ep,
-        "EnergyManagementSystem:Program"
+    expect_identical(
+        actual[["Activity Level Schedule Name"]][[1L]],
+        actual[["Activity Level Schedule Name"]][[2L]]
+    )
+    expect_false(identical(
+        actual[["Activity Level Schedule Name"]][[1L]],
+        actual[["Activity Level Schedule Name"]][[3L]]
     ))
+    unchanged_cols <- setdiff(names(original), "Activity Level Schedule Name")
+    expect_identical(
+        original[, unchanged_cols, with = FALSE],
+        actual[, unchanged_cols, with = FALSE]
+    )
+    expect_false("OtherEquipment" %in% ep$class_name())
+    expect_false("ElectricEquipment" %in% ep$class_name())
+    programs <- ep$to_table(class = "EnergyManagementSystem:Program")$value
     expect_true(any(grepl("IF TimeStepNum == 1", programs, fixed = TRUE)))
     expect_true(any(grepl("5.536", programs, fixed = TRUE)))
     expect_false(audit$source_results_consumed)
-    ems <- conv__mode_audit(ep, conv__conversion_options(destep_opts()))$ems
+    ems <- conv__mode_audit(
+        conv__conversion_options(destep_opts()),
+        ems_provenance = audit$ems_provenance
+    )$ems
+    expect_equal(nrow(ems), 6L)
     expect_true(all(ems$purpose == "people_sensible_temperature_feedback"))
+    expect_true(all(ems$requirement == "selected_target_state_approximation"))
 })
 
-# Standard density is a real emitted field, not only an R audit label. Reading
-# class rows must not leak Version or unrelated classes via data.table masking.
-test_that("standard density reaches only ventilation objects", {
-    ep <- eplusr::empty_idf("26.1")
-    ep$add(
-        Zone = list(name = "A"),
-        `Schedule:Constant` = list(name = "One", hourly_value = 1),
-        `ZoneVentilation:DesignFlowRate` = list(
-            name = "Vent",
-            zone_or_zonelist_or_space_or_spacelist_name = "A",
-            schedule_name = "One",
-            design_flow_rate_calculation_method = "AirChanges/Hour",
-            air_changes_per_hour = .3
-        )
+# Standard density, site-location retention, feedback comments, and target
+# prediction EMS flow cleanly through to_idf() with zero post-commit scraping.
+test_that("target-state controls emit upfront fields and structured provenance", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+    opts <- destep_opts(
+        ventilation_density = "standard",
+        occupant_sensible = "temperature_feedback",
+        ventilation_control = "target_prediction"
     )
-    expect_length(
-        state_controls__rows(ep, "ZoneVentilation:DesignFlowRate"),
-        1L
+    idf <- suppressWarnings(to_idf(src, "26.1", options = opts))
+    expect_equal(as.character(idf$version()), "26.1.0")
+    expect_true(idf$is_valid())
+
+    vents <- idf$to_table(
+        class = "ZoneVentilation:DesignFlowRate",
+        wide = TRUE,
+        string_value = TRUE
     )
-    state_controls__apply(
-        ep,
-        destep_opts(ventilation_density = "standard"),
-        "ideal_loads"
+    expect_gt(nrow(vents), 0L)
+    expect_true(all(vents[["Density Basis"]] == "Standard"))
+
+    loc <- idf$to_table(
+        class = "Site:Location",
+        wide = TRUE,
+        string_value = TRUE
     )
-    expect_equal(
-        state_controls__rows(ep, "ZoneVentilation:DesignFlowRate")[[1L]][[
-            "27"
-        ]],
-        "Standard"
+    expect_identical(loc[["Keep Site Location Information"]], "Yes")
+
+    people_comments <- unlist(
+        lapply(idf$object_name("People", simplify = TRUE), function(nm) {
+            idf$object(nm)$comment()
+        }),
+        use.names = FALSE
     )
-    expect_equal(as.character(ep$version()), "26.1.0")
+    expect_false(any(grepl(
+        "temperature feedback is not reproduced",
+        people_comments,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "Standalone EMS sensible feedback",
+        people_comments,
+        fixed = TRUE
+    )))
+
+    audit <- attr(idf, "conversion")
+    expect_true(
+        "people_sensible_temperature_feedback" %in% audit$ems$purpose
+    )
+    expect_true(
+        "natural_ventilation_target_prediction" %in% audit$ems$purpose
+    )
+    expect_identical(
+        audit$state_controls$prediction_site_policy,
+        "source_location_retained_including_elevation"
+    )
+    expect_true(all(attr(idf, "ventilation")$DENSITY_BASIS == "standard"))
 })

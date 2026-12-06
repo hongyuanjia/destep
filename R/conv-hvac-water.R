@@ -31,29 +31,74 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
     } else {
         c("AHU_FOUR_PIPE_COLD_WATER_SCH", "AHU_FOUR_PIPE_HOT_WATER_SCH")
     }
-    selected <- lapply(keys, function(key) {
-        ids <- properties$schedule_id[properties$name == key]
-        if (length(ids) != 1L || is.na(ids) || ids < 1L) {
-            abort(
-                paste("Cannot resolve source water schedule", key),
-                class = "destep_unresolved_hvac_water_boundary"
-            )
-        }
-        schedule <- DBI::dbGetQuery(
-            dest,
-            "SELECT SCHEDULE_ID, NAME, DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-            params = list(ids)
+    schedule_ids <- vapply(
+        keys,
+        function(key) {
+            ids <- properties$schedule_id[properties$name == key]
+            if (length(ids) != 1L || is.na(ids) || ids < 1L) {
+                abort(
+                    paste("Cannot resolve source water schedule", key),
+                    class = "destep_unresolved_hvac_water_boundary"
+                )
+            }
+            as.integer(ids)
+        },
+        integer(1L),
+        USE.NAMES = FALSE
+    )
+    unique_ids <- unique(schedule_ids)
+    schedules <- data.table::setDT(DBI::dbGetQuery(
+        dest,
+        sprintf(
+            paste(
+                "SELECT SCHEDULE_ID, NAME FROM SCHEDULE_YEAR",
+                "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
+            ),
+            paste(unique_ids, collapse = ", ")
         )
-        if (
-            nrow(schedule) != 1L ||
-                length(schedule$DATA[[1L]]) != DEST_HOURS_PER_YEAR * 8L
-        ) {
+    ))
+    if (
+        anyDuplicated(schedules$SCHEDULE_ID) ||
+            length(setdiff(unique_ids, schedules$SCHEDULE_ID)) > 0L
+    ) {
+        abort(
+            paste(
+                "Invalid annual source water schedule",
+                paste(
+                    setdiff(unique_ids, schedules$SCHEDULE_ID),
+                    collapse = ", "
+                )
+            ),
+            class = "destep_unresolved_hvac_water_boundary"
+        )
+    }
+    decoded <- tryCatch(
+        schedule_store__read_values(
+            dest,
+            unique_ids,
+            context = "water temperature"
+        ),
+        error = function(err) {
+            msg <- conditionMessage(err)
+            if (grepl("finite hourly values", msg, fixed = TRUE)) {
+                abort(
+                    paste0(
+                        "Invalid annual source water schedule (missing or non-finite values): ",
+                        msg
+                    ),
+                    class = "destep_unresolved_hvac_water_boundary"
+                )
+            }
             abort(
-                paste("Invalid annual source water schedule", ids),
+                paste0("Invalid annual source water schedule: ", msg),
                 class = "destep_unresolved_hvac_water_boundary"
             )
         }
-        values <- schedule__decode(schedule$DATA[[1L]], schedule$NAME[[1L]])
+    )
+    name_rows <- collapse::fmatch(schedule_ids, schedules$SCHEDULE_ID)
+    selected <- lapply(seq_along(schedule_ids), function(i) {
+        id <- schedule_ids[[i]]
+        values <- decoded[[as.character(id)]]
         checkmate::assert_numeric(
             values,
             len = DEST_HOURS_PER_YEAR,
@@ -61,12 +106,12 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
             any.missing = FALSE,
             lower = 0.1,
             upper = 99.9,
-            .var.name = paste("water temperature", ids)
+            .var.name = paste("water temperature", id)
         )
         bounds <- collapse::frange(values, na.rm = FALSE)
         list(
-            schedule_id = ids,
-            schedule_name = schedule$NAME[[1L]],
+            schedule_id = id,
+            schedule_name = schedules$NAME[[name_rows[[i]]]],
             minimum_c = bounds[[1L]],
             maximum_c = bounds[[2L]]
         )
@@ -231,13 +276,11 @@ hvac__two_pipe_phase <- function(dest, system_id, water) {
     }
     supply <- hvac__read_supply_temp_schedules(dest, system_id)
     water_id <- water$schedule_id[[1L]]
-    row <- DBI::dbGetQuery(
+    water_values <- schedule_store__read_values(
         dest,
-        "SELECT DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-        params = list(water_id)
-    )
-    checkmate::assert_data_frame(row, nrows = 1L)
-    water_values <- schedule__decode(row$DATA[[1L]], as.character(water_id))
+        water_id,
+        context = "two-pipe water"
+    )[[as.character(water_id)]]
     checkmate::assert_numeric(
         water_values,
         len = DEST_HOURS_PER_YEAR,

@@ -564,7 +564,7 @@ test_that("only emitted N2 source angle tables require the newer table schema", 
         window__angle_generation_version(db, "9.1"),
         class = "destep_unsupported_window_angle_target"
     )
-    glazing <- const__window_type_objects(window__type_performance(
+    glazing <- window__type_objects(window__type_performance(
         db
     ))$glazing
     expect_error(
@@ -594,7 +594,7 @@ test_that("source angle table order and references survive EnergyPlus serializat
     converted <- window__equivalent_objects(
         db,
         ep,
-        const__window_type_objects(window__type_performance(db))$glazing
+        window__type_objects(window__type_performance(db))$glazing
     )
     table <- conv__combine_outputs(list(converted))
     # Add all related classes together, so the IDD validates every named curve
@@ -665,7 +665,7 @@ test_that("row K and ordered emissivities prevent incorrect same-type merging", 
         c(.36845478947368415, .18422739473684208, .36845478947368415)
     )
     expect_equal(length(unique(source$TYPE_CONSTRUCTION_NAME)), 3L)
-    object <- const__window_type_objects(source)
+    object <- window__type_objects(source)
     expect_equal(nrow(object$glazing), 3L)
     expect_equal(nrow(object$construction), 6L)
     ep <- eplusr::empty_idf("9.2.0")
@@ -733,7 +733,7 @@ test_that("other layer counts remain an explicit aggregate approximation", {
         (1 / 1.9 - 1 / 8.7 - 1 / 23.3) / 2
     )
     expect_true(all(is.finite(
-        const__window_type_objects(source)$glazing$TARGET_U_FACTOR
+        window__type_objects(source)$glazing$TARGET_U_FACTOR
     )))
 })
 
@@ -765,7 +765,7 @@ test_that("saved visible fields do not control the verified positive N2 optics",
     fields <- window__equivalent_objects(
         db,
         ep,
-        const__window_type_objects(source)$glazing
+        window__type_objects(source)$glazing
     )$value
     vt <- fields[
         fields$field_name == "Visible Transmittance at Normal Incidence",
@@ -992,4 +992,75 @@ test_that("receiver metadata includes native floor and roof room-face types", {
     expect_setequal(receivers$FAMILY, c("around", "floor", "roof"))
     expect_equal(sum(receivers$RAW_AREA), 123.6)
     expect_true(all(receivers$SCOPE == "single_room_group_saved_receivers"))
+})
+
+test_that("window__convert_constructions owns glazing objects, comments and warnings", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+
+    # Detailed positive-TYPE N2 branch emits EquivalentGlazing + angle tables.
+    detailed <- window__convert_constructions(db, eplusr::empty_idf("9.2.0"))
+    expect_equal(nrow(detailed$effective_glazing), 3L)
+    expect_equal(nrow(detailed$simple_glazing), 0L)
+    expect_equal(nrow(detailed$construction), 6L)
+    expect_equal(nrow(detailed$diagnostics), 3L)
+    expect_length(detailed$comments, 0L)
+    expect_setequal(
+        unique(detailed$glazing$object$class_name),
+        c(
+            "Table:IndependentVariable",
+            "Table:IndependentVariableList",
+            "Table:Lookup",
+            "WindowMaterial:Glazing"
+        )
+    )
+
+    # Aggregate fallback branch emits SimpleGlazingSystem with IDF comments
+    # and warns on EnergyPlus 9.0-9.3 targets.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM = 3")
+    expect_warning(
+        simple <- window__convert_constructions(db, eplusr::empty_idf("9.2.0")),
+        "corrected in EnergyPlus 9.4"
+    )
+    expect_equal(nrow(simple$simple_glazing), 2L)
+    expect_equal(nrow(simple$effective_glazing), 0L)
+    expect_equal(nrow(simple$construction), 4L)
+    expect_equal(
+        unique(simple$glazing$object$class_name),
+        "WindowMaterial:SimpleGlazingSystem"
+    )
+    expect_length(simple$comments, 2L)
+    expect_equal(simple$glazing$object$comment, simple$comments)
+    expect_true(all(vapply(
+        simple$comments,
+        function(lines) any(grepl("BLACKNESS", lines, fixed = TRUE)),
+        logical(1L)
+    )))
+
+    # Approximate-window warning helper emits structured warning when non-empty.
+    caught <- NULL
+    withCallingHandlers(
+        expect_true(window__warn_approximate(simple$diagnostics)),
+        warning = function(cond) {
+            caught <<- cond
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(caught, "destep_approximate_windows")
+    expect_equal(caught$windows, simple$diagnostics)
+    expect_no_warning(expect_false(window__warn_approximate(NULL)))
+    expect_no_warning(expect_false(window__warn_approximate(
+        data.table::data.table()
+    )))
+
+    # Missing WINDOW table yields a clean empty bundle.
+    empty_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(empty_db), add = TRUE)
+    empty_res <- window__convert_constructions(
+        empty_db,
+        eplusr::empty_idf("9.2.0")
+    )
+    expect_null(empty_res$glazing)
+    expect_equal(nrow(empty_res$construction), 0L)
+    expect_equal(nrow(empty_res$diagnostics), 0L)
 })

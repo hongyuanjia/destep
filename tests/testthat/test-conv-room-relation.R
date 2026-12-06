@@ -73,7 +73,11 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         )
     )
 
-    schedule <- schedule__convert(dest, ep)
+    schedule <- schedule__convert(
+        dest,
+        ep,
+        derived = ventilation__range_schedule_rows(dest)
+    )
     expect_warning(
         ventilation <- ventilation__convert(dest, ep),
         "documented outdoor-temperature-band rule"
@@ -149,6 +153,32 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         ]$DATA[[1L]]),
         1
     )
+    vent_records <- attr(ventilation, "ventilation_records")
+    range_controls <- attr(ventilation, "range_controls")
+    expect_s3_class(vent_records, "data.table")
+    expect_equal(nrow(vent_records), 3L)
+    expect_identical(vent_records$role, c("base", "base", "range_supplement"))
+    expect_identical(
+        vent_records$zone_name,
+        c("Room 101", "Room 102", "Room 101")
+    )
+    expect_identical(
+        vent_records$air_changes_per_hour,
+        c(1, 1, 9.5)
+    )
+    expect_identical(vent_records$density_basis, rep("Outdoor", 3L))
+    expect_s3_class(range_controls, "data.table")
+    expect_equal(nrow(range_controls), 1L)
+    expect_identical(range_controls$zone_name, "Room 101")
+    expect_identical(range_controls$min_ach, 0.5)
+    expect_identical(range_controls$max_ach, 10)
+    expect_identical(range_controls$increment_ach, 9.5)
+    expect_identical(
+        range_controls$supplement_schedule_name,
+        "DeST Derived Ventilation Range 22 Minus 20"
+    )
+    expect_identical(range_controls$min_outdoor_temp, "Heating Setpoint")
+    expect_identical(range_controls$max_outdoor_temp, "Cooling Setpoint")
 
     # A non-AC zone keeps the minimum even when its maximum and temperature
     # schedules would otherwise allow the supplement. Fixed ventilation is
@@ -158,7 +188,11 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0 WHERE ROOM_GROUP_ID = 11"
     )
     non_ac_ep <- eplusr::empty_idf(23.1)
-    non_ac_schedules <- schedule__convert(dest, non_ac_ep)
+    non_ac_schedules <- schedule__convert(
+        dest,
+        non_ac_ep,
+        derived = ventilation__range_schedule_rows(dest)
+    )
     expect_no_warning(non_ac <- ventilation__convert(dest, non_ac_ep))
     expect_equal(nrow(non_ac$object), 2L)
     expect_equal(
@@ -186,7 +220,11 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         "UPDATE ROOM_RELATION SET VENT_TYPE = 1, VENT_SET_MAX = 22 WHERE ID = 101"
     )
     mixed_ep <- eplusr::empty_idf(23.1)
-    mixed_schedules <- schedule__convert(dest, mixed_ep)
+    mixed_schedules <- schedule__convert(
+        dest,
+        mixed_ep,
+        derived = ventilation__range_schedule_rows(dest)
+    )
     expect_warning(mixed <- ventilation__convert(dest, mixed_ep), "in AC zones")
     expect_equal(nrow(mixed$object), 3L)
     expect_equal(
@@ -309,7 +347,11 @@ test_that("normalizes a varying DeST ventilation range increment", {
     )
     DBI::dbExecute(dest, "UPDATE ROOM_RELATION SET VENT_SET_MAX = 999")
     DBI::dbExecute(dest, "UPDATE ROOM_TYPE_DATA SET SET_T_MIN_SCHEDULE = 998")
-    disabled_schedule <- schedule__convert(dest, ep)
+    disabled_schedule <- schedule__convert(
+        dest,
+        ep,
+        derived = ventilation__range_schedule_rows(dest)
+    )
     expect_no_warning(disabled <- ventilation__convert(dest, ep))
     expect_equal(nrow(disabled$object), 1L)
     expect_equal(
@@ -572,4 +614,103 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
     expect_equal(unique(tab$AIR_CHANGES_PER_HOUR), 1)
     expect_false(anyNA(tab$ROOM_NAME))
     expect_false(anyNA(tab$SCHEDULE_NAME))
+    expect_identical(unique(tab$DENSITY_BASIS), "outdoor")
+    expect_equal(nrow(attr(ventilation, "ventilation_records")), 51L)
+    expect_equal(nrow(attr(ventilation, "range_controls")), 23L)
+})
+
+test_that("ventilation emits standard density and target-prediction metadata upfront", {
+    ep <- eplusr::empty_idf("26.1")
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "Room 101",
+            VOLUME = 120.5,
+            OF_ROOM_GROUP = 11L,
+            TYPE = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 11L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 10L, NAME = "DefaultOutside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            SET_T_MIN_SCHEDULE = 30L,
+            SET_T_MAX_SCHEDULE = 31L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(20L, 22L, 30L, 31L),
+            NAME = c("Min", "Max", "Heat", "Cool"),
+            TYPE = 4L,
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.5, 8760L)),
+                destep_test_schedule_blob(rep(10, 8760L)),
+                destep_test_schedule_blob(rep(18, 8760L)),
+                destep_test_schedule_blob(rep(26, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_RELATION",
+        data.frame(
+            ID = 100L,
+            NAME = ".",
+            OF_BUILDING = 1L,
+            ROOM_ID = 1L,
+            RELA_ROOM_ID = 10L,
+            VENT_SCHEDULE_ID = 20L,
+            VENT_SET_MAX = 22L,
+            VENT_TYPE = 1L,
+            START_POINT_ID = 0L,
+            END_POINT_ID = 0L,
+            EXT_PROPERTY = 0L
+        )
+    )
+
+    opts <- destep_opts(
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction"
+    )
+    expect_no_warning(ventilation <- ventilation__convert(dest, ep, opts))
+    tab <- attr(ventilation, "table")
+    expect_identical(tab$DENSITY_BASIS, "standard")
+    expect_identical(
+        tab$RANGE_CONTROL_METHOD,
+        "target_state_thirdorder_prediction"
+    )
+    expect_identical(
+        tab$RANGE_CONTROL_FIDELITY,
+        "one_zone_step_lag_target_approximation"
+    )
+    expect_identical(
+        ventilation$value$value_chr[
+            ventilation$value$field_name == "Density Basis"
+        ],
+        c("Standard", "Standard")
+    )
+    expect_identical(
+        attr(ventilation, "ventilation_records")$density_basis,
+        c("Standard", "Standard")
+    )
+    expect_identical(attr(ventilation, "range_controls")$volume_m3, 120.5)
 })

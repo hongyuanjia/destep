@@ -391,7 +391,7 @@ hvac__read_supply_temp_schedules <- function(dest, system) {
         dest,
         sprintf(
             paste(
-                "SELECT SCHEDULE_ID, NAME, DATA FROM SCHEDULE_YEAR",
+                "SELECT SCHEDULE_ID, NAME FROM SCHEDULE_YEAR",
                 "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
             ),
             paste(unique_ids, collapse = ", ")
@@ -408,31 +408,19 @@ hvac__read_supply_temp_schedules <- function(dest, system) {
             class = "destep_missing_hvac_supply_temperature_schedule"
         )
     }
-    decoded <- lapply(seq_len(nrow(schedules)), function(i) {
-        values <- schedule__decode(
-            schedules$DATA[[i]],
-            as.character(schedules$SCHEDULE_ID[[i]])
-        )
-        checkmate::assert_numeric(
-            values,
-            len = DEST_HOURS_PER_YEAR,
-            finite = TRUE,
-            any.missing = FALSE,
-            .var.name = paste0(
-                "SCHEDULE_YEAR.DATA for supply-temperature schedule ",
-                schedules$SCHEDULE_ID[[i]]
-            )
-        )
-        values
-    })
+    decoded <- schedule_store__read_values(
+        dest,
+        unique_ids,
+        context = "AC_SYS supply-temperature"
+    )
     schedule_rows <- collapse::fmatch(schedule_ids, schedules$SCHEDULE_ID)
     list(
         min_id = schedule_ids[[1L]],
         max_id = schedule_ids[[2L]],
         min_name = schedules$NAME[[schedule_rows[[1L]]]],
         max_name = schedules$NAME[[schedule_rows[[2L]]]],
-        min_values = decoded[[schedule_rows[[1L]]]],
-        max_values = decoded[[schedule_rows[[2L]]]]
+        min_values = decoded[[as.character(schedule_ids[[1L]])]],
+        max_values = decoded[[as.character(schedule_ids[[2L]])]]
     )
 }
 
@@ -1825,4 +1813,83 @@ hvac__linked_integer_property <- function(dest, roots, name) {
     }
     output[active] <- values[collapse::fmatch(roots[active], distinct_roots)]
     output
+}
+
+# Resolve a named AC_SYS extension through its reachable linked list. Catalogue
+# rows and properties owned by other systems cannot provide control values.
+hvac__system_property <- function(dest, system_id, name) {
+    root <- DBI::dbGetQuery(
+        dest,
+        "SELECT EXT_PROPERTY FROM AC_SYS WHERE AC_SYS_ID=?",
+        params = list(system_id)
+    )
+    checkmate::assert_data_frame(root, nrows = 1L)
+    if (is.na(root$EXT_PROPERTY[[1L]])) {
+        abort(
+            "Missing AC_SYS extended-property terminator.",
+            class = "destep_unresolved_hvac_property"
+        )
+    }
+    # Share strict pointer and integer validation with the room source reader;
+    # a fractional DATA_LONG must never be truncated into another schedule ID.
+    value <- hvac__linked_integer_property(dest, root$EXT_PROPERTY, name)
+    if (is.na(value)) {
+        abort(
+            paste("Cannot resolve AC_SYS", system_id, name),
+            class = "destep_unresolved_hvac_property"
+        )
+    }
+    value
+}
+
+# Extended properties store schedule IDs in DATA_LONG, outside the generic
+# schedule-column scan. Resolve only the selected systems' reachable bounds.
+hvac__supply_rh_schedule_ids <- function(dest, system_ids) {
+    unique(as.integer(unlist(
+        lapply(system_ids, function(id) {
+            vapply(
+                c("AC_SYS_MINF_SCH", "AC_SYS_MAXF_SCH"),
+                function(name) {
+                    hvac__system_property(dest, id, name)
+                },
+                integer(1L)
+            )
+        }),
+        use.names = FALSE
+    )))
+}
+
+# Collect all SCHEDULE_YEAR IDs stored inside AHU and AC_SYS EXT_PROPERTY
+# chains (water temperatures and supply-RH bounds) that the generic
+# schedule-column scan cannot observe directly.
+hvac__required_schedule_ids <- function(dest, system_ids = NULL) {
+    checkmate::assert_class(dest, "DBIConnection")
+    if (is.null(system_ids)) {
+        inventory <- hvac__source_inventory(dest)
+        system_ids <- inventory$systems$AC_SYS_ID
+    }
+    if (!length(system_ids)) {
+        return(integer())
+    }
+    checkmate::assert_integerish(
+        system_ids,
+        any.missing = FALSE,
+        unique = TRUE
+    )
+    system_ids <- as.integer(system_ids)
+    hvac__assert_source_table(
+        dest,
+        "AHU",
+        c("AHU_ID", "OF_AC_SYS"),
+        "The DeST model",
+        allow_empty = TRUE
+    )
+    handlers <- DBI::dbGetQuery(dest, "SELECT AHU_ID, OF_AC_SYS FROM AHU")
+    ahu_ids <- as.integer(handlers$AHU_ID[handlers$OF_AC_SYS %in% system_ids])
+    properties <- hvac__read_ahu_properties(dest, ahu_ids)
+    water_ids <- collapse::na_rm(properties$schedule_id)
+    water_ids <- water_ids[water_ids > 0L]
+    supply_rh_ids <- hvac__supply_rh_schedule_ids(dest, system_ids)
+    supply_rh_ids <- supply_rh_ids[!is.na(supply_rh_ids) & supply_rh_ids > 0L]
+    unique(as.integer(c(water_ids, supply_rh_ids)))
 }

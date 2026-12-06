@@ -748,7 +748,7 @@ window__equivalent_objects <- function(dest, ep, windows) {
             "WindowMaterial:Glazing" := list(
                 name = c(
                     base_name,
-                    paste0(base_name, EP_SURFACE_PROP$reverse_suffix)
+                    surface_property__reverse_construction_name(base_name)
                 ),
                 optical_data_type = "SpectralAndAngle",
                 thickness = EP_WINDOW_OPTICS$equiv_thickness_m,
@@ -826,4 +826,449 @@ window__equivalent_objects <- function(dest, ep, windows) {
         parts[[2L * i]] <- output
     }
     conv__combine_outputs(parts)
+}
+
+# Convert the DeST whole-window K value to an EnergyPlus simple-glazing U value
+# with the same glass-to-glass thermal resistance. DeST removes nominal films
+# of 1/8.7 + 1/23.3 m2 K/W; EnergyPlus uses U-dependent winter-film correlations
+# (Engineering Reference, Simple Window Model, step 1). Copying K directly
+# therefore changes material resistance even when actual surface films match.
+window__simple_glazing_u_factor <- function(k, resistance = NULL) {
+    # These are the correlations used by MaterialGlass in EnergyPlus, before
+    # the separate user-supplied surface convection coefficients are applied.
+    glass_resistance <- function(u) {
+        inside <- data.table::fifelse(
+            u < 5.85,
+            1 / (0.359073 * log(u) + 6.949915),
+            1 / (1.788041 * u - 2.886625)
+        )
+        1 / u - inside - 1 / (0.025342 * u + 29.163853)
+    }
+    target <- if (is.null(resistance)) {
+        1 / k - EP_WINDOW_OPTICS$dest_film_r
+    } else {
+        resistance
+    }
+    # The winter-film fit changes branches at U=5.85 and is not globally
+    # monotonic. Prefer the lower-U root; use the second branch only for the
+    # small resistance interval below the first branch's minimum.
+    lower <- 1e-6
+    first_upper <- 5.85 - 1e-10
+    second_lower <- 5.85
+    second_upper <- 6.4
+    valid <- is.finite(k) &
+        k > 0 &
+        is.finite(target) &
+        target >= glass_resistance(second_lower) &
+        target <= glass_resistance(lower)
+    if (any(!valid)) {
+        stop(
+            sprintf(
+                paste(
+                    "DeST window K value(s) cannot preserve glass thermal",
+                    "resistance in EnergyPlus SimpleGlazingSystem: %s.",
+                    "Provide a supported detailed glazing construction."
+                ),
+                paste(k[!valid], collapse = ", ")
+            ),
+            call. = FALSE
+        )
+    }
+    vapply(
+        target,
+        function(resistance) {
+            interval <- if (resistance >= glass_resistance(first_upper)) {
+                c(lower, first_upper)
+            } else {
+                c(second_lower, second_upper)
+            }
+            stats::uniroot(
+                function(u) glass_resistance(u) - resistance,
+                interval,
+                tol = 1e-12
+            )$root
+        },
+        numeric(1L),
+        USE.NAMES = FALSE
+    )
+}
+
+# Warn when SimpleGlazingSystem will be simulated by EnergyPlus releases that
+# predate the angular-reflectance correction introduced in version 9.4.
+window__warn_simple_glazing_version <- function(ep, glazing_count) {
+    if (glazing_count == 0L) {
+        return(invisible(NULL))
+    }
+
+    version <- numeric_version(as.character(ep$version()))
+    if (
+        version >= numeric_version("9.0.0") &&
+            version < numeric_version("9.4.0")
+    ) {
+        warning(
+            paste(
+                "EnergyPlus 9.0-9.3 contain a known",
+                "WindowMaterial:SimpleGlazingSystem angular-reflectance",
+                "defect that was corrected in EnergyPlus 9.4.",
+                "Transition the converted IDF to EnergyPlus 9.4 or later",
+                "before using its simulation results."
+            ),
+            call. = FALSE
+        )
+    }
+    invisible(NULL)
+}
+
+# Build one construction per effective window property variant; ordered side
+# emissivities and row K must not be discarded by deduplicating solely by TYPE.
+window__type_objects <- function(window_type) {
+    window_type <- data.table::copy(window_type)
+    if (!"DETAILED_EQUIVALENT" %in% names(window_type)) {
+        data.table::set(
+            window_type,
+            NULL,
+            "DETAILED_EQUIVALENT",
+            rep(FALSE, nrow(window_type))
+        )
+    }
+    glazing <- unique(
+        collapse::ss(
+            window_type,
+            collapse::whichv(window_type$TYPE_DATA_VALID, TRUE)
+        ),
+        by = "TYPE_CONSTRUCTION_NAME"
+    )
+    if (nrow(glazing) == 0L) {
+        return(list(
+            construction = data.table::data.table(),
+            glazing = glazing
+        ))
+    }
+
+    # Validate one thermal mapping per distinct source type before generating
+    # objects, retaining the window IDs in errors from target U-factor bounds.
+    target_u <- vapply(
+        seq_len(nrow(glazing)),
+        function(index) {
+            if (glazing$DETAILED_EQUIVALENT[[index]]) {
+                return(NA_real_)
+            }
+            tryCatch(
+                window__simple_glazing_u_factor(
+                    glazing$K[[index]],
+                    if ("GLASS_RESISTANCE" %in% names(glazing)) {
+                        glazing$GLASS_RESISTANCE[[index]]
+                    }
+                ),
+                error = function(condition) {
+                    type_id <- glazing$TYPE_ID[[index]]
+                    stop(
+                        sprintf(
+                            "WINDOW_TYPE_DATA.ID=%s (WINDOW.ID=%s): %s",
+                            type_id,
+                            paste(
+                                window_type$WINDOW_ID[collapse::whichv(
+                                    window_type$TYPE_ID,
+                                    type_id
+                                )],
+                                collapse = ","
+                            ),
+                            conditionMessage(condition)
+                        ),
+                        call. = FALSE
+                    )
+                }
+            )
+        },
+        numeric(1L)
+    )
+    data.table::set(glazing, NULL, "TARGET_U_FACTOR", target_u)
+
+    assert_unique_name(
+        glazing$TYPE_CONSTRUCTION_NAME,
+        "window type construction"
+    )
+    assert_unique_name(
+        glazing$SIMPLE_GLAZING_NAME,
+        "simple glazing material"
+    )
+    normal <- data.table::data.table(
+        ID = glazing$TYPE_ID,
+        KIND = -3L,
+        name = glazing$TYPE_CONSTRUCTION_NAME,
+        value = Map(
+            c,
+            glazing$TYPE_CONSTRUCTION_NAME,
+            glazing$SIMPLE_GLAZING_NAME
+        )
+    )
+    # Reciprocal detailed windows need a material with swapped emissivities;
+    # the aggregate simple model remains direction-independent.
+    reverse_material <- surface_property__reverse_construction_name(
+        glazing$SIMPLE_GLAZING_NAME,
+        glazing$DETAILED_EQUIVALENT
+    )
+    reverse_name <- surface_property__reverse_construction_name(
+        glazing$TYPE_CONSTRUCTION_NAME
+    )
+    reverse <- data.table::data.table(
+        ID = glazing$TYPE_ID,
+        KIND = -3L,
+        name = reverse_name,
+        value = Map(c, reverse_name, reverse_material)
+    )
+
+    list(
+        construction = data.table::rbindlist(list(normal, reverse)),
+        glazing = glazing
+    )
+}
+
+# Preserve the physical window-face inputs that SimpleGlazing cannot express,
+# alongside the aggregate K/SC values used to create each target material.
+window__diagnostics <- function(dest, window_type) {
+    if (nrow(window_type) == 0L) {
+        return(data.table::data.table())
+    }
+    face <- data.table::setDT(DBI::dbGetQuery(
+        dest,
+        "SELECT W.ID AS WINDOW_ID,
+                S1.BLACKNESS AS SIDE1_BLACKNESS,
+                S2.BLACKNESS AS SIDE2_BLACKNESS
+         FROM WINDOW W
+         LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID
+         LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
+    ))
+    index <- collapse::fmatch(window_type$WINDOW_ID, face$WINDOW_ID)
+    if (anyNA(index) || collapse::any_duplicated(face$WINDOW_ID)) {
+        stop(
+            "Could not resolve one source face pair per WINDOW.ID.",
+            call. = FALSE
+        )
+    }
+    output <- data.table::data.table(
+        WINDOW_ID = window_type$WINDOW_ID,
+        TYPE_ID = window_type$TYPE_ID,
+        TYPE_NAME = window_type$TYPE_NAME,
+        SIMPLE_GLAZING_NAME = window_type$SIMPLE_GLAZING_NAME,
+        K = window_type$K,
+        SC = window_type$SC,
+        NOMINAL_SHGC = window_type$SHGC,
+        SIDE1_BLACKNESS = as.double(face$SIDE1_BLACKNESS[index]),
+        SIDE2_BLACKNESS = as.double(face$SIDE2_BLACKNESS[index]),
+        REPRESENTATION = window_type$REPRESENTATION,
+        UNREPRESENTED = data.table::fifelse(
+            window_type$DETAILED_EQUIVALENT,
+            "physical panes; angular interpolation; grey spectra; diffuse integration; absorption location; glass heat capacity; asymmetric back optics; native daylighting room reflection",
+            "physical panes; angular/diffuse optics; absorption location; glass heat capacity; two face BLACKNESS values"
+        )
+    )
+    for (name in c(
+        "ROW_K",
+        "SOURCE_ROW_K_PRESENT",
+        "LAYER_NUM",
+        "DETAILED_EQUIVALENT",
+        "GLASS_RESISTANCE",
+        "NORMAL_SOLAR_TAU",
+        "NORMAL_SOLAR_RHO",
+        "SOURCE_LIGHT_TRANS_RATIO",
+        "SOURCE_LIGHT_REFLECT_RATIO",
+        "SOURCE_VISIBLE_USAGE",
+        "NORMAL_VISIBLE_TAU",
+        "NORMAL_VISIBLE_RHO",
+        "NATIVE_DIFFUSE_TAU",
+        "NATIVE_DIFFUSE_ALPHA",
+        "TYPE_CONSTRUCTION_NAME"
+    )) {
+        data.table::set(output, NULL, name, window_type[[name]])
+    }
+    output
+}
+
+# Build per-object IDF comments for emitted WindowMaterial:SimpleGlazingSystem
+# objects so the chosen equivalence and unrepresented face emissivities persist
+# inside the saved IDF rather than only in R attributes.
+window__glazing_comments <- function(simple_glazing, windows) {
+    if (nrow(simple_glazing) == 0L) {
+        return(list())
+    }
+    by_type <- if (nrow(windows) > 0L) {
+        g <- collapse::GRP(
+            windows,
+            c("TYPE_ID", "SIMPLE_GLAZING_NAME", "K", "SC", "NOMINAL_SHGC"),
+            sort = FALSE
+        )
+        rows <- collapse::gsplit(seq_len(nrow(windows)), g)
+        win_id <- windows$WINDOW_ID
+        s1 <- windows$SIDE1_BLACKNESS
+        s2 <- windows$SIDE2_BLACKNESS
+        out <- collapse::qDT(g$groups)
+        data.table::set(
+            out,
+            NULL,
+            "WINDOW_IDS",
+            vapply(
+                rows,
+                function(idx) paste(win_id[idx], collapse = ","),
+                character(1L)
+            )
+        )
+        data.table::set(
+            out,
+            NULL,
+            "SOURCE_BLACKNESS",
+            vapply(
+                rows,
+                function(idx) {
+                    paste(
+                        sprintf("%s:%s/%s", win_id[idx], s1[idx], s2[idx]),
+                        collapse = "; "
+                    )
+                },
+                character(1L)
+            )
+        )
+        out
+    } else {
+        data.table::data.table()
+    }
+
+    type_index <- collapse::fmatch(
+        simple_glazing$SIMPLE_GLAZING_NAME,
+        by_type$SIMPLE_GLAZING_NAME
+    )
+    if (anyNA(type_index)) {
+        stop(
+            "SimpleGlazing object cannot be matched to a source window type."
+        )
+    }
+    bt_type_id <- by_type$TYPE_ID
+    bt_win_ids <- by_type$WINDOW_IDS
+    bt_k <- by_type$K
+    bt_sc <- by_type$SC
+    bt_shgc <- by_type$NOMINAL_SHGC
+    bt_black <- by_type$SOURCE_BLACKNESS
+    lapply(type_index, function(index) {
+        c(
+            sprintf(
+                "DeST WINDOW_TYPE_DATA.ID=%s; WINDOW.ID=%s; K=%.9g W/(m2 K); SC=%.9g; nominal SHGC=%.9g.",
+                bt_type_id[[index]],
+                bt_win_ids[[index]],
+                bt_k[[index]],
+                bt_sc[[index]],
+                bt_shgc[[index]]
+            ),
+            "Equivalent glazing from active WINDOW.TYPE -> WINDOW_TYPE_DATA K/SC.",
+            "Positive TYPE N2 glass resistance is max(1/type_U - .157861, 1e-6)/row_K; other branches use (1/type_U - 1/8.7 - 1/23.3)/row_K.",
+            "SHGC = 0.87 * SC is an assumed aggregate mapping; it is not verified native solar transmittance.",
+            "Physical panes, angular/diffuse response and absorption location are not recovered from K/SC.",
+            "Verified positive TYPE N2 uses SC-derived visible transmittance even when SimpleGlazing remains necessary; other native visible branches are unverified.",
+            paste0(
+                "Source WINDOW face BLACKNESS (WINDOW.ID:side1/side2) = ",
+                bt_black[[index]],
+                "; neither value is expressed by SimpleGlazing."
+            )
+        )
+    })
+}
+
+# Warn when converted windows rely on equivalent or SimpleGlazing target
+# representations whose diffuse integration, absorption placement and glass
+# heat capacity remain documented approximations.
+window__warn_approximate <- function(windows) {
+    if (is.null(windows) || nrow(windows) == 0L) {
+        return(invisible(FALSE))
+    }
+    warn(
+        paste(
+            "DeST windows use SC-derived source angle tables where supported,",
+            "and nominal SimpleGlazing K/SC approximation otherwise.",
+            "Grey symmetric visible reflection does not reproduce native daylighting room reflection.",
+            "One-degree angular interpolation, grey spectra and EnergyPlus diffuse integration are approximations.",
+            "Native absorption node placement and glass heat capacity are not reproduced.",
+            "See attr(idf, 'conversion')$windows and IDF glazing comments."
+        ),
+        class = "destep_approximate_windows",
+        windows = data.table::copy(windows)
+    )
+    invisible(TRUE)
+}
+
+# Convert all active DeST window types into EnergyPlus glazing material objects
+# (SimpleGlazingSystem or EquivalentGlazing + source-angle Lookup tables),
+# reciprocal construction definitions, per-window diagnostics, and IDF comments.
+window__convert_constructions <- function(dest, ep, options = destep_opts()) {
+    options <- conv__resolve_options(options)
+    if (!"WINDOW" %in% db_list_tables(dest)) {
+        empty <- data.table::data.table()
+        return(list(
+            glazing = NULL,
+            construction = empty,
+            simple_glazing = empty,
+            effective_glazing = empty,
+            diagnostics = empty,
+            comments = list()
+        ))
+    }
+
+    window_type <- window__type_performance(dest)
+    type_objects <- window__type_objects(window_type)
+    glazing <- type_objects$glazing
+    simple_glazing <- glazing[!glazing$DETAILED_EQUIVALENT]
+    effective_glazing <- glazing[glazing$DETAILED_EQUIVALENT]
+
+    window__warn_simple_glazing_version(ep, nrow(simple_glazing))
+    diagnostics <- window__diagnostics(dest, window_type)
+    comments <- window__glazing_comments(simple_glazing, diagnostics)
+
+    # WINDOW_TYPE_DATA describes whole-window performance rather than
+    # individual panes. Emit one equivalent simple glazing system per type.
+    simple_glazing_output <- if (nrow(simple_glazing) > 0L) {
+        sg_names <- simple_glazing$SIMPLE_GLAZING_NAME
+        sg_u <- simple_glazing$TARGET_U_FACTOR
+        sg_shgc <- simple_glazing$SHGC
+        sg_vt <- simple_glazing$LIGHT_TRANS_RATIO
+        sg_values <- lapply(seq_len(nrow(simple_glazing)), function(index) {
+            list(
+                name = sg_names[[index]],
+                u_factor = sg_u[[index]],
+                solar_heat_gain_coefficient = sg_shgc[[index]],
+                visible_transmittance = if (!is.na(sg_vt[[index]])) {
+                    sg_vt[[index]]
+                }
+            )
+        })
+        out <- conv__add_objects(
+            dest,
+            ep,
+            "WindowMaterial:SimpleGlazingSystem",
+            sg_values
+        )
+        if (nrow(out$object) != length(comments)) {
+            stop(
+                "SimpleGlazing object count differs from source window types."
+            )
+        }
+        data.table::set(out$object, NULL, "comment", comments)
+        out
+    }
+
+    equivalent_output <- window__equivalent_objects(
+        dest,
+        ep,
+        effective_glazing
+    )
+    glazing_output <- conv__combine_outputs(list(
+        simple_glazing = simple_glazing_output,
+        equivalent = equivalent_output
+    ))
+
+    list(
+        glazing = glazing_output,
+        construction = type_objects$construction,
+        simple_glazing = simple_glazing,
+        effective_glazing = effective_glazing,
+        diagnostics = diagnostics,
+        comments = comments
+    )
 }
