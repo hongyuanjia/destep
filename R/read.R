@@ -514,179 +514,31 @@ read__split_mdb_inserts <- function(sql, batch_size = 500L) {
     read__batch_mdb_inserts(stmts, batch_size = batch_size)
 }
 
-# Export requested Access tables to per-table SQL files in `out_dir`.
-# On Unix systems (macOS/Linux, where mdbtools is supported; Windows uses ODBC
-# via read__access_to_sqlite_odbc()), uses bounded parallel POSIX sh workers
-# for multi-table imports and isolates BLOB-bearing tables (such as
-# SCHEDULE_YEAR) on their own worker. Falls back to sequential system2() on
-# non-Unix platforms, small table counts, or when `sh` is unavailable.
-read__export_mdb_tables <- function(
-    mdb_export,
-    accdb,
-    tables,
-    schemas,
-    out_dir
-) {
-    n_tables <- length(tables)
-    sql_files <- file.path(out_dir, paste0(seq_len(n_tables), ".sql"))
-    err_files <- file.path(out_dir, paste0(seq_len(n_tables), ".err"))
-
-    is_unix <- identical(.Platform$OS.type, "unix")
-    sh_bin <- if (is_unix) Sys.which("sh") else ""
-    workers <- if (!is_unix || n_tables <= 4L || !nzchar(sh_bin)) {
-        1L
-    } else if (nzchar(Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = ""))) {
-        2L
-    } else {
-        min(4L, n_tables)
-    }
-
-    if (workers <= 1L) {
-        for (i in seq_len(n_tables)) {
-            tbl <- tables[[i]]
-            rc <- system2(
-                mdb_export,
-                c(
-                    "-I",
-                    "sqlite",
-                    "-b",
-                    "hex",
-                    "-D",
-                    "%F",
-                    "-T",
-                    shQuote("%F %H:%M:%S"),
-                    shQuote(accdb),
-                    shQuote(tbl)
-                ),
-                stdout = sql_files[[i]],
-                stderr = err_files[[i]]
-            )
-            if (!identical(rc, 0L)) {
-                err_msg <- if (file.exists(err_files[[i]])) {
-                    paste(
-                        readLines(err_files[[i]], warn = FALSE),
-                        collapse = "\n"
-                    )
-                } else {
-                    ""
-                }
-                abort(
-                    sprintf(
-                        "Failed to export data of table '%s' from '%s': %s",
-                        tbl,
-                        accdb,
-                        err_msg
-                    ),
-                    "error_mdb_export_failed"
-                )
-            }
-        }
-        return(sql_files)
-    }
-
-    has_blob <- vapply(
-        schemas[tables],
-        function(ddl) grepl("\\bBLOB\\b", ddl, ignore.case = TRUE),
-        logical(1L)
-    )
-    if (any(has_blob) && any(!has_blob)) {
-        blob_idx <- which(has_blob)
-        other_idx <- which(!has_blob)
-        other_chunks <- split(
-            other_idx,
-            (seq_along(other_idx) - 1L) %% (workers - 1L)
-        )
-        chunks <- c(list(blob_idx), unname(other_chunks))
-    } else {
-        chunks <- unname(split(
-            seq_len(n_tables),
-            (seq_len(n_tables) - 1L) %% workers
-        ))
-    }
-
-    worker_script <- file.path(out_dir, "export_worker.sh")
-    writeLines(
+# Export one Access table to `sql_file` via pure R system2() without invoking
+# any external shell scripts.
+read__export_mdb_table <- function(mdb_export, accdb, tbl, sql_file, err_file) {
+    rc <- system2(
+        mdb_export,
         c(
-            "mdb_export=\"$1\"",
-            "accdb=\"$2\"",
-            "outdir=\"$3\"",
-            "shift 3",
-            "for pair in \"$@\"; do",
-            "    idx=\"${pair%%:*}\"",
-            "    tbl=\"${pair#*:}\"",
-            "    \"$mdb_export\" -I sqlite -b hex -D \"%F\" -T \"%F %H:%M:%S\" \"$accdb\" \"$tbl\" > \"$outdir/$idx.sql\" 2> \"$outdir/$idx.err\" || {",
-            "        printf '%s\\n' \"$idx\" > \"$outdir/$idx.fail\"",
-            "        exit 1",
-            "    }",
-            "done"
+            "-I",
+            "sqlite",
+            "-b",
+            "hex",
+            "-D",
+            "%F",
+            "-T",
+            shQuote("%F %H:%M:%S"),
+            shQuote(accdb),
+            shQuote(tbl)
         ),
-        worker_script
+        stdout = sql_file,
+        stderr = err_file
     )
-
-    launch_script <- file.path(out_dir, "export_launch.sh")
-    non_empty_chunks <- Filter(length, chunks)
-    n_chunks <- length(non_empty_chunks)
-    launch_lines <- character(n_chunks + 6L)
-    launch_lines[[1L]] <- "pids=\"\""
-    sh_q <- function(x) shQuote(x, type = "sh")
-    for (ci in seq_len(n_chunks)) {
-        chunk <- non_empty_chunks[[ci]]
-        pairs <- paste(
-            sh_q(paste0(chunk, ":", tables[chunk])),
-            collapse = " "
-        )
-        launch_lines[[ci + 1L]] <- sprintf(
-            "%s %s %s %s %s %s & pids=\"$pids $!\"",
-            sh_q(sh_bin),
-            sh_q(worker_script),
-            sh_q(mdb_export),
-            sh_q(accdb),
-            sh_q(out_dir),
-            pairs
-        )
-    }
-    launch_lines[(n_chunks + 2L):(n_chunks + 6L)] <- c(
-        "rc=0",
-        "for p in $pids; do",
-        "    wait \"$p\" || rc=1",
-        "done",
-        "exit $rc"
-    )
-    writeLines(launch_lines, launch_script)
-
-    rc <- system2(sh_bin, sh_q(launch_script))
     if (!identical(rc, 0L)) {
-        fail_files <- list.files(
-            out_dir,
-            pattern = "\\.fail$",
-            full.names = TRUE
-        )
-        fail_idx <- if (length(fail_files) > 0L) {
-            suppressWarnings(as.integer(readLines(
-                fail_files[[1L]],
-                n = 1L,
-                warn = FALSE
-            )))
+        err_msg <- if (file.exists(err_file)) {
+            paste(readLines(err_file, warn = FALSE), collapse = "\n")
         } else {
-            NA_integer_
-        }
-        tbl <- if (!is.na(fail_idx) && fail_idx >= 1L && fail_idx <= n_tables) {
-            tables[[fail_idx]]
-        } else {
-            tables[[1L]]
-        }
-        err_msg <- if (
-            !is.na(fail_idx) &&
-                fail_idx >= 1L &&
-                fail_idx <= n_tables &&
-                file.exists(err_files[[fail_idx]])
-        ) {
-            paste(
-                readLines(err_files[[fail_idx]], warn = FALSE),
-                collapse = "\n"
-            )
-        } else {
-            sprintf("mdb-export worker exited with status %s", rc)
+            ""
         }
         abort(
             sprintf(
@@ -698,8 +550,7 @@ read__export_mdb_tables <- function(
             "error_mdb_export_failed"
         )
     }
-
-    sql_files
+    sql_file
 }
 
 #' Convert Microsoft Access database to SQLite using mdbtools
@@ -822,25 +673,9 @@ read__access_to_sqlite_mdbtools <- function(
         )
     }
 
-    export_dir <- tempfile("destep-mdb-export-")
-    dir.create(export_dir, recursive = TRUE)
-    on.exit(unlink(export_dir, recursive = TRUE), add = TRUE)
-
-    if (verbose) {
-        export_step <- cli::cli_progress_step(
-            "Exporting Microsoft Access tables with mdbtools..."
-        )
-    }
-    export_files <- read__export_mdb_tables(
-        mdbtools[["mdb-export"]],
-        accdb,
-        tables,
-        schemas,
-        export_dir
-    )
-    if (verbose) {
-        cli::cli_progress_done(id = export_step)
-    }
+    sql_file <- tempfile("destep-mdb-export-", fileext = ".sql")
+    err_file <- tempfile("destep-mdb-export-", fileext = ".err")
+    on.exit(unlink(c(sql_file, err_file)), add = TRUE)
 
     # issue warnings immediately when they occur
     old <- getOption("warn")
@@ -879,7 +714,13 @@ read__access_to_sqlite_mdbtools <- function(
 
                 DBI::dbExecute(conn, schemas[[tbl]])
 
-                sql_file <- export_files[[idx]]
+                read__export_mdb_table(
+                    mdbtools[["mdb-export"]],
+                    accdb,
+                    tbl,
+                    sql_file,
+                    err_file
+                )
                 sz <- file.info(sql_file)$size
                 if (is.na(sz) || sz == 0) {
                     next()
