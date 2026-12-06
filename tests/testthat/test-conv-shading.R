@@ -385,9 +385,12 @@ test_that("to_idf distinguishes vertical and unknown shading types", {
 })
 
 test_that("public conversion rejects stale ordinary geometry without editing input", {
-    path <- ensure_dest_test_file()
-    before_file <- tools::md5sum(path)
-    dest <- shading_types__fixture(0L, read_dest(path))
+    path_sql <- destep_test_fixture_file(
+        "CoA_Chongqin_2015.sql",
+        "DESTEP_TEST_SQLITE"
+    )
+    before_file <- if (file.exists(path_sql)) tools::md5sum(path_sql)
+    dest <- shading_types__fixture(0L, destep_test__memory_fixture())
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
     DBI::dbExecute(dest, "UPDATE STOREY SET MULTIPLE = 1")
     DBI::dbExecute(
@@ -444,5 +447,7 @@ test_that("public conversion rejects stale ordinary geometry without editing inp
         "Stored DeST shading geometry does not match"
     )
     expect_identical(lapply(tables, DBI::dbReadTable, conn = dest), before)
-    expect_identical(tools::md5sum(path), before_file)
+    if (!is.null(before_file)) {
+        expect_identical(tools::md5sum(path_sql), before_file)
+    }
 })

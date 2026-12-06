@@ -4,8 +4,8 @@ test_that("can convert 'Location'", {
     eplusr::use_idd(23.1, "auto")
     ep <- eplusr::empty_idf(23.1)
 
-    path <- ensure_dest_test_file()
-    dest <- read_dest(path, verbose = TRUE)
+    dest <- ensure_dest_sqlite_file()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     expect_type(loc <- location__convert(dest, ep), "list")
     expect_named(loc, c("object", "value"))
@@ -72,4 +72,26 @@ test_that("emits keep_site_location_information and structured elevation facts",
         101325 * (1 - 2.25577e-5 * 259.1)^5.2559
     )
     expect_true(facts$keep_site_location)
+})
+
+test_that("location__convert rejects multiple ENVIRONMENT records", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(
+        dest,
+        "ENVIRONMENT",
+        data.table::data.table(
+            ENVIRONMENT_ID = 1:2,
+            NAME = c("Site A", "Site B"),
+            LATITUDE = c(30, 31),
+            LONGITUDE = c(106, 107),
+            ELEVATION = c(200, 300),
+            PROPERTY = c(12000L, 12000L)
+        )
+    )
+    expect_error(
+        location__convert(dest, ep),
+        class = "destep_multiple_environments"
+    )
 })

@@ -16,6 +16,16 @@ location__convert <- function(dest, ep, keep_site_location = FALSE) {
         FROM ENVIRONMENT"
     )
     assert_unique_name(loc$NAME, "environment")
+    if (nrow(loc) > 1L) {
+        abort(
+            sprintf(
+                "Multiple ENVIRONMENT records (%i: %s) cannot be represented in one EnergyPlus Site:Location object.",
+                nrow(loc),
+                paste(loc$NAME, collapse = ", ")
+            ),
+            class = "destep_multiple_environments"
+        )
+    }
     data.table::setDT(loc)
     dt_force_numeric(
         loc,

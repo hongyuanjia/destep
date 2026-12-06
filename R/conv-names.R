@@ -182,12 +182,60 @@ conv__sqlite_supports_update_from <- function() {
         numeric_version("3.33.0")
 }
 
+# Return the subset of MAP_ID_NAME tables actually consumed by to_idf(),
+# avoiding unnecessary normalization writes on ~40 unused DeST tables.
+conv__used_name_tables <- function() {
+    c(
+        "AC_SYS",
+        "AHU",
+        "BOILER",
+        "BUILDING",
+        "CHILLER",
+        "COOLINGTOWER",
+        "DIST_MODE",
+        "DOOR",
+        "ENVIRONMENT",
+        "FAN_COIL",
+        "GROUND",
+        "HEATEXCHANGER",
+        "HEATING_SYSTEM",
+        "LIB_SHADING",
+        "OUTSIDE",
+        "PUMP",
+        "ROOM",
+        "ROOM_GROUP",
+        "SCHEDULE_YEAR",
+        "SHADING",
+        "SKY",
+        "STOREY",
+        "SURFACE",
+        "SYS_AIRFLOOR",
+        "SYS_APP_MATERIAL",
+        "SYS_CITY",
+        "SYS_DOOR",
+        "SYS_GROUNDFLOOR",
+        "SYS_INWALL",
+        "SYS_MATERIAL",
+        "SYS_MIDDLEFLOOR",
+        "SYS_OUTWALL",
+        "SYS_ROOF",
+        "SYS_SHADING",
+        "SYS_WINDOW",
+        "VRV_SOURCE",
+        "VRV_TERMINAL",
+        "WATER_SYS",
+        "WATER_SYSTEM",
+        "WINDOW",
+        "WINDOW_TYPE_DATA"
+    )
+}
+
 # Resolve requested DeST name-bearing tables and enforce the dependency order
 # required by room and surface prefixes.
 conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
     if (is.null(tables)) {
         if (is.null(existing_tables)) {
-            existing_tables <- DBI::dbListTables(dest)
+            existing_tables <- db_list_tables(dest)
         }
         # It is possible that some supported tables are absent from a model.
         tables <- MAP_ID_NAME[names(MAP_ID_NAME) %in% existing_tables]
@@ -709,7 +757,7 @@ conv__deduplicate_names <- function(dest, table, input) {
 #'
 #' @keywords internal
 conv__update_names <- function(dest, tables = NULL) {
-    existing_tables <- DBI::dbListTables(dest)
+    existing_tables <- db_list_tables(dest)
     tables <- conv__resolve_name_tables(dest, tables, existing_tables)
     if (length(tables) == 0L) {
         message("No matched table name found. Skip.")

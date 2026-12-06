@@ -1,13 +1,19 @@
 test_that("destep_schema_coverage summarizes ad hoc SQLite databases", {
     sqlite <- tempfile(fileext = ".sqlite")
     con <- DBI::dbConnect(RSQLite::SQLite(), sqlite)
-    on.exit({
-        if (DBI::dbIsValid(con)) {
-            DBI::dbDisconnect(con)
-        }
-    }, add = TRUE)
+    on.exit(
+        {
+            if (DBI::dbIsValid(con)) {
+                DBI::dbDisconnect(con)
+            }
+        },
+        add = TRUE
+    )
 
-    DBI::dbExecute(con, "CREATE TABLE BUILDING (BUILDING_ID INTEGER, NAME TEXT)")
+    DBI::dbExecute(
+        con,
+        "CREATE TABLE BUILDING (BUILDING_ID INTEGER, NAME TEXT)"
+    )
     DBI::dbExecute(con, "INSERT INTO BUILDING VALUES (1, 'Demo')")
     DBI::dbExecute(con, "CREATE TABLE CUSTOM_TABLE (ID INTEGER, VALUE TEXT)")
     DBI::dbExecute(con, "INSERT INTO CUSTOM_TABLE VALUES (1, 'x')")
@@ -15,15 +21,36 @@ test_that("destep_schema_coverage summarizes ad hoc SQLite databases", {
     coverage <- destep_schema_coverage(con)
 
     expect_named(coverage, c("tables", "fields"))
-    expect_named(coverage$tables, c(
-        "table", "in_database", "rows", "is_non_empty", "in_catalog",
-        "status", "category", "converter", "used_by", "energyplus_classes",
-        "is_converted", "notes"
-    ))
-    expect_named(coverage$fields, c(
-        "table", "field", "ordinal", "in_database", "in_catalog",
-        "role", "semantics", "notes"
-    ))
+    expect_named(
+        coverage$tables,
+        c(
+            "table",
+            "in_database",
+            "rows",
+            "is_non_empty",
+            "in_catalog",
+            "status",
+            "category",
+            "converter",
+            "used_by",
+            "energyplus_classes",
+            "is_converted",
+            "notes"
+        )
+    )
+    expect_named(
+        coverage$fields,
+        c(
+            "table",
+            "field",
+            "ordinal",
+            "in_database",
+            "in_catalog",
+            "role",
+            "semantics",
+            "notes"
+        )
+    )
     expect_true(DBI::dbIsValid(con))
 
     custom_table <- coverage$tables[coverage$tables$table == "CUSTOM_TABLE", ]
@@ -72,14 +99,16 @@ test_that("destep_schema_coverage reports real fixture coverage", {
     expect_equal(window$status, "converted")
     expect_true(window$is_converted)
 
-    room_type_data <- coverage$tables[coverage$tables$table == "ROOM_TYPE_DATA", ]
+    room_type_data <- coverage$tables[
+        coverage$tables$table == "ROOM_TYPE_DATA",
+    ]
     expect_equal(nrow(room_type_data), 1L)
     expect_true(room_type_data$in_database)
     expect_true(room_type_data$in_catalog)
     expect_equal(room_type_data$rows, 44L)
-    expect_equal(room_type_data$status, "observed")
+    expect_equal(room_type_data$status, "converted")
     expect_true(room_type_data$is_non_empty)
-    expect_false(room_type_data$is_converted)
+    expect_true(room_type_data$is_converted)
 
     room_relation <- coverage$tables[coverage$tables$table == "ROOM_RELATION", ]
     expect_equal(nrow(room_relation), 1L)

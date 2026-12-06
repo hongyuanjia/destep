@@ -698,15 +698,18 @@ ventilation__range_controls <- function(dest) {
                 }
             }
 
-            # The temperature pair can vary independently of the ACH schedule
-            # pair. Deduplicate (heating, cooling) schedule pairs before
-            # validating while keeping the first active ROOM_RELATION per pair.
+            # Check heating > cooling only on hours where the ventilation range
+            # supplement is actually active (increment fraction > 0), and issue
+            # a structured warning consistent with control__warn_temperature_conflicts()
+            # instead of aborting on off-hours inversions.
             active_rows <- collapse::whichv(active, TRUE)
             if (length(active_rows) > 1L) {
                 active_rows <- active_rows[
                     !collapse::fduplicated(list(
                         control$HEATING_SCHEDULE_ID[active_rows],
-                        control$COOLING_SCHEDULE_ID[active_rows]
+                        control$COOLING_SCHEDULE_ID[active_rows],
+                        control$MIN_SCHEDULE_ID[active_rows],
+                        control$MAX_SCHEDULE_ID[active_rows]
                     ))
                 ]
             }
@@ -717,18 +720,27 @@ ventilation__range_controls <- function(dest) {
                 cooling <- decoded[[as.character(control$COOLING_SCHEDULE_ID[[
                     i
                 ]])]]
-                inverted <- collapse::whichv(heating > cooling, TRUE)
+                inc_frac <- control$INCREMENT_FRACTION[[i]]
+                inverted <- collapse::whichv(
+                    inc_frac > 0 & heating > cooling,
+                    TRUE
+                )
                 if (length(inverted) > 0L) {
-                    abort(sprintf(
-                        paste0(
-                            "Heating setpoint schedule %s exceeds cooling schedule ",
-                            "%s at DeST hour index %i for ROOM_RELATION %s."
+                    warn(
+                        sprintf(
+                            paste0(
+                                "Heating setpoint schedule %s exceeds cooling schedule ",
+                                "%s at DeST hour index %i (%i active ventilation hour(s)) ",
+                                "for ROOM_RELATION %s. Source values are preserved."
+                            ),
+                            control$HEATING_SCHEDULE_ID[[i]],
+                            control$COOLING_SCHEDULE_ID[[i]],
+                            inverted[[1L]] - 1L,
+                            length(inverted),
+                            control$RELATION_ID[[i]]
                         ),
-                        control$HEATING_SCHEDULE_ID[[i]],
-                        control$COOLING_SCHEDULE_ID[[i]],
-                        inverted[[1L]] - 1L,
-                        control$RELATION_ID[[i]]
-                    ))
+                        class = "destep_ventilation_temperature_conflict"
+                    )
                 }
             }
 

@@ -154,6 +154,16 @@ test_that("EnergyPlus 9.0.1 object names remain executable", {
         setpoint[["Setpoint Temperature Schedule Name"]],
         schedule$Name
     )
+
+    # Targeting EnergyPlus > 9.0.1 preserves UTF-8 names even when generated
+    # from the 9.0.1 baseline.
+    ep2 <- eplusr::empty_idf("9.0.1")
+    ep2$add(Schedule_Constant = list(name = "全天开启", hourly_value = 1))
+    conv__normalize_object_names(ep2, target_version = "23.1")
+    expect_identical(
+        ep2$object_name(class = "Schedule:Constant")[[1L]],
+        "全天开启"
+    )
 })
 
 test_that("to_idf() works", {

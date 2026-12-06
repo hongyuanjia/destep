@@ -140,17 +140,18 @@ hvac__refine_heat_recovery <- function(model, system_id, recovery, zone_name) {
         "Heat Recovery Air Temp Manager"
     ))
     checkmate::assert_true(identical(
-        unname(unlist(manager$value("setpoint_node_or_nodelist_name"))),
-        unname(unlist(exchanger$value("supply_air_outlet_node_name")))
+        conv__object_value(manager, "setpoint_node_or_nodelist_name"),
+        conv__object_value(exchanger, "supply_air_outlet_node_name")
     ))
     model$del(manager$id())
     # This converter balances the outdoor supply with a zone exhaust fan. The
     # template relief stream is then empty, so recover from the actual exhaust
     # outlet instead. Multizone exhaust mixing is deliberately not guessed.
     exhaust <- model$object(paste(zone_name, "Exhaust Fan"))
-    values$exhaust_air_inlet_node_name <- unname(unlist(
-        exhaust$value("air_outlet_node_name")
-    ))
+    values$exhaust_air_inlet_node_name <- conv__object_value(
+        exhaust,
+        "air_outlet_node_name"
+    )
     do.call(exchanger$set, values)
     exchanger$comment(
         c(

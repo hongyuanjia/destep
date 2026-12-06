@@ -88,21 +88,5 @@ warn <- function(message, class = NULL, call = NULL, ...) {
     warning(warningCondition(message, ..., class = class, call = call))
 }
 
-# Register data.table and eplusr NSE symbols still referenced across converter modules.
-utils::globalVariables(c(
-    ".",
-    ".BY",
-    ".SD",
-    ":=",
-    "J",
-    "ACTIVE",
-    "ACTIVITY_LEVEL",
-    "ACTIVITY_SCHEDULE_NAME",
-    "LENGTH",
-    "MATERIAL_NAME",
-    "NAME",
-    "ORIGINAL_NAME",
-    "OUTPUT_ID",
-    "PART",
-    "PART_COUNT"
-))
+# Register minimal data.table and eplusr NSE symbols used across converter modules.
+utils::globalVariables(c(".", ".BY", ".SD", ":="))

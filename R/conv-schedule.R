@@ -16,21 +16,6 @@ schedule__through_dates <- function() {
 }
 SCHEDULE_UNTIL_HOURS <- sprintf("Until: %02d:00", 1:24)
 
-# Delegate to the bottom schedule store so existing callers outside this module
-# keep working while schedule decoding lives in one canonical place.
-schedule__decode <- function(bytes, name) {
-    schedule_store__decode(bytes, id = name)
-}
-
-# Delegate RH ID helpers to the bottom schedule store for HVAC consumers.
-schedule__relative_humidity_ids <- function(dest) {
-    schedule_store__rh_ids(dest)
-}
-
-schedule__shared_relative_humidity_ids <- function(dest) {
-    schedule_store__shared_rh_ids(dest)
-}
-
 # Convert referenced hourly inputs (plus optional derived schedule rows passed
 # in by the caller) to date-based EnergyPlus schedules in either format.
 schedule__convert <- function(

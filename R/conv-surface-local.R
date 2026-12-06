@@ -139,8 +139,24 @@ surface__apply_local_cut <- function(surface, id, parts) {
     data.table::setorderv(value, c("ID", "OUTPUT_ID", "POINT_NO"))
     # PART drives opening-to-host references; all pieces of one source face
     # receive fresh deterministic numbers after a cut.
-    value[, PART := data.table::rleid(OUTPUT_ID), by = "ID"]
-    value[, PART_COUNT := data.table::uniqueN(PART), by = "ID"]
+    if (nrow(value) > 0L) {
+        g_id <- collapse::GRP(value$ID, sort = FALSE)
+        out_run <- data.table::rleid(value$OUTPUT_ID)
+        part <- out_run -
+            collapse::ffirst(out_run, g_id, na.rm = FALSE, TRA = "fill") +
+            1L
+        part_count <- collapse::fndistinct(
+            part,
+            g_id,
+            na.rm = FALSE,
+            TRA = "fill"
+        )
+    } else {
+        part <- integer()
+        part_count <- integer()
+    }
+    data.table::set(value, NULL, "PART", part)
+    data.table::set(value, NULL, "PART_COUNT", part_count)
     # Flatten labels after successive local cuts. A recursive cut history must
     # not create unbounded EnergyPlus names; reciprocal references follow the
     # explicit old-to-new object mapping rather than string substitution.
