@@ -759,8 +759,15 @@ test_that("to_idf produces a valid IDF with standalone Shading:Building:Detailed
         )
     )
 
-    for (ver in c("9.2", "23.1", "26.2")) {
-        skip_if_not(ver %in% substr(eplusr::avail_eplus(), 1, nchar(ver)))
+    versions <- intersect(
+        c("9.2.0", "23.1.0", "26.1.0", "26.2.0"),
+        as.character(eplusr::avail_eplus())
+    )
+    skip_if(
+        length(versions) == 0L,
+        "No supported EnergyPlus version installed."
+    )
+    for (ver in versions) {
         idf <- suppressWarnings(to_idf(
             dest,
             ver,
