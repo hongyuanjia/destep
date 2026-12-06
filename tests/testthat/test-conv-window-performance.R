@@ -194,7 +194,14 @@ test_that("row K and ordered emissivities prevent incorrect same-type merging", 
     expect_equal(nrow(object$construction), 6L)
     ep <- eplusr::empty_idf("9.2.0")
     converted <- window__equivalent_objects(db, ep, object$glazing)
-    expect_equal(nrow(converted$object), 24L)
+    # All three variants share SC = 0.883: 6 deduplicated angular tables +
+    # 6 normal/reverse WindowMaterial:Glazing objects = 12 objects total.
+    expect_equal(nrow(converted$object), 12L)
+    expect_equal(sum(converted$object$class_name == "Table:Lookup"), 3L)
+    expect_equal(
+        sum(converted$object$class_name == "WindowMaterial:Glazing"),
+        6L
+    )
     fields <- converted$value
     front <- fields[
         fields$field_name == "Front Side Infrared Hemispherical Emissivity",
@@ -457,4 +464,142 @@ test_that("window__convert_constructions owns glazing objects, comments and warn
     expect_null(empty_res$glazing)
     expect_equal(nrow(empty_res$construction), 0L)
     expect_equal(nrow(empty_res$diagnostics), 0L)
+})
+
+test_that("window__type_performance maps multiple N2 types via fmatch and window__diagnostics reuses preloaded blackness", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = 1:4,
+            TYPE = c(10L, 20L, 10L, 30L),
+            WINDOW_CONSTRUCTION = 1L,
+            K = c(1, 1, 1.5, 1),
+            SIDE1 = c(1L, 2L, 3L, 4L),
+            SIDE2 = c(5L, 6L, 7L, 8L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = c(10L, 20L, 30L),
+            NAME = c("N2 Clear", "N2 LowE", "N3 Triple"),
+            K = c(2.0, 1.6, 1.2),
+            SC = c(0.85, 0.45, 0.50),
+            LIGHT_TRANS_RATIO = c(0.75, 0.60, 0.65),
+            LIGHT_REFLECT_RATIO = c(0.12, 0.18, 0.15),
+            LAYER_NUM = c(2L, 2L, 3L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 1:8,
+            BLACKNESS = c(0.84, 0.84, 0.0, 0.84, 0.84, 0.20, 0.84, 0.84)
+        )
+    )
+
+    perf <- window__type_performance(db)
+    opt10 <- window__n2_optics(0.85)
+    opt20 <- window__n2_optics(0.45)
+    expect_identical(perf$DETAILED_EQUIVALENT, c(TRUE, TRUE, FALSE, FALSE))
+    expect_equal(
+        perf$NORMAL_VISIBLE_TAU[1:3],
+        c(opt10[["tau"]], opt20[["tau"]], opt10[["tau"]])
+    )
+    expect_true(is.na(perf$NORMAL_VISIBLE_TAU[[4L]]))
+    expect_equal(
+        perf$NORMAL_SOLAR_TAU[1:2],
+        c(opt10[["tau"]], opt20[["tau"]])
+    )
+    expect_true(all(is.na(perf$NORMAL_SOLAR_TAU[3:4])))
+
+    # Dropping SURFACE proves window__diagnostics reuses preloaded face emissivities.
+    DBI::dbExecute(db, "DROP TABLE SURFACE")
+    diag <- window__diagnostics(db, perf)
+    expect_equal(diag$SIDE1_BLACKNESS, c(0.84, 0.84, 0.0, 0.84))
+    expect_equal(diag$SIDE2_BLACKNESS, c(0.84, 0.20, 0.84, 0.84))
+})
+
+test_that("window__equivalent_objects deduplicates angular tables by SC across variants", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = 1:3,
+            TYPE = c(10L, 20L, 30L),
+            WINDOW_CONSTRUCTION = 1L,
+            K = c(1, 1.5, 1),
+            SIDE1 = c(1L, 2L, 3L),
+            SIDE2 = c(4L, 5L, 6L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = c(10L, 20L, 30L),
+            NAME = c("Type A", "Type B Same SC", "Type C Different SC"),
+            K = c(2.0, 1.8, 1.6),
+            SC = c(0.85, 0.85, 0.45),
+            LAYER_NUM = c(2L, 2L, 2L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 1:6,
+            BLACKNESS = c(0.84, 0.20, 0.84, 0.84, 0.84, 0.84)
+        )
+    )
+
+    ep <- eplusr::empty_idf("23.1")
+    ep$add(
+        Building = list(name = "SC Dedup"),
+        GlobalGeometryRules = list(
+            starting_vertex_position = "UpperLeftCorner",
+            vertex_entry_direction = "Counterclockwise",
+            coordinate_system = "Relative"
+        )
+    )
+    glazing <- window__type_objects(window__type_performance(db))$glazing
+    expect_equal(nrow(glazing), 3L)
+
+    converted <- window__equivalent_objects(db, ep, glazing)
+    # 2 distinct SCs (0.85, 0.45) -> 2 * 6 = 12 angular table objects +
+    # 3 * 2 = 6 glazing objects = 18 objects total.
+    expect_equal(nrow(converted$object), 18L)
+    expect_equal(
+        sum(converted$object$class_name == "Table:IndependentVariable"),
+        4L
+    )
+    expect_equal(
+        sum(converted$object$class_name == "Table:IndependentVariableList"),
+        2L
+    )
+    expect_equal(sum(converted$object$class_name == "Table:Lookup"), 6L)
+    expect_equal(
+        sum(converted$object$class_name == "WindowMaterial:Glazing"),
+        6L
+    )
+
+    conv__commit_outputs(ep, converted)
+    expect_true(ep$is_valid())
+    glz_tbl <- ep$to_table(
+        class = "WindowMaterial:Glazing",
+        wide = TRUE,
+        string_value = TRUE
+    )
+    tau_col <- "Window Glass Spectral and Incident Angle Transmittance Data Set Table Name"
+    # Type A (rows 1-2) and Type B (rows 3-4) share SC = 0.85 -> same table.
+    expect_identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[3L]])
+    # Type C (rows 5-6) has SC = 0.45 -> distinct table.
+    expect_false(identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[5L]]))
 })

@@ -70,16 +70,22 @@ test_that("can convert ROOM_TYPE_DATA setpoints with shared dual setpoints", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     thermostat <- thermostat__convert(dest, ep)
-    tab <- attr(thermostat, "table")
-    value <- thermostat$value
+    tab <- thermostat$facts$table
+    value <- thermostat$objects$value
 
-    expect_equal(sum(thermostat$object$class_name == "Schedule:Constant"), 1L)
     expect_equal(
-        sum(thermostat$object$class_name == "ThermostatSetpoint:DualSetpoint"),
+        sum(thermostat$objects$object$class_name == "Schedule:Constant"),
+        1L
+    )
+    expect_equal(
+        sum(
+            thermostat$objects$object$class_name ==
+                "ThermostatSetpoint:DualSetpoint"
+        ),
         2L
     )
     expect_equal(
-        sum(thermostat$object$class_name == "ZoneControl:Thermostat"),
+        sum(thermostat$objects$object$class_name == "ZoneControl:Thermostat"),
         2L
     )
 
@@ -124,7 +130,7 @@ test_that("can convert ROOM_TYPE_DATA setpoints with shared dual setpoints", {
         ] ==
             "DeST Dual Setpoint Control Type"
     ))
-    records <- attr(thermostat, "thermostat_records")
+    records <- thermostat$facts$thermostat_records
     expect_s3_class(records, "data.table")
     expect_named(
         records,
@@ -223,10 +229,10 @@ test_that("skips rooms without complete ROOM_TYPE_DATA setpoints", {
         "Skipped 1 ROOM row"
     )
 
-    tab <- attr(thermostat, "table")
+    tab <- thermostat$facts$table
     expect_equal(sum(tab$CAN_CONVERT), 2L)
     expect_equal(
-        sum(thermostat$object$class_name == "ZoneControl:Thermostat"),
+        sum(thermostat$objects$object$class_name == "ZoneControl:Thermostat"),
         2L
     )
 })
@@ -251,7 +257,7 @@ test_that("can convert ROOM_TYPE_DATA thermostat setpoints from a real DeST mode
     conv__update_names(dest)
 
     thermostat <- thermostat__convert(dest, ep)
-    tab <- attr(thermostat, "table")
+    tab <- thermostat$facts$table
 
     expect_equal(sum(tab$CAN_CONVERT), 27L)
     expect_equal(sum(!tab$CAN_CONVERT & tab$IS_AC_ROOM == 0L), 9L)
@@ -260,11 +266,14 @@ test_that("can convert ROOM_TYPE_DATA thermostat setpoints from a real DeST mode
         "DeST Dual Setpoint H4630 C4628"
     )
     expect_equal(
-        sum(thermostat$object$class_name == "ThermostatSetpoint:DualSetpoint"),
+        sum(
+            thermostat$objects$object$class_name ==
+                "ThermostatSetpoint:DualSetpoint"
+        ),
         1L
     )
     expect_equal(
-        sum(thermostat$object$class_name == "ZoneControl:Thermostat"),
+        sum(thermostat$objects$object$class_name == "ZoneControl:Thermostat"),
         27L
     )
 })

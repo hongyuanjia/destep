@@ -48,7 +48,7 @@ window__restore_bindings <- function(dest) {
     # Keep both sides as separate references, including repeated references.
     # A join or unique() must not hide a face shared by multiple openings.
     side_ids <- c(windows$SIDE1, windows$SIDE2)
-    references <- match(side_ids, surfaces$SURFACE_ID)
+    references <- collapse::fmatch(side_ids, surfaces$SURFACE_ID)
     counts <- tabulate(references, nbins = nrow(surfaces))
     if (any(counts[missing] != 1L)) {
         window__binding_error(
@@ -56,16 +56,19 @@ window__restore_bindings <- function(dest) {
             surfaces$SURFACE_ID[missing[counts[missing] != 1L]]
         )
     }
-    rows <- match(missing, references)
+    rows <- collapse::fmatch(missing, references)
     window_rows <- (rows - 1L) %% nrow(windows) + 1L
     side <- (rows - 1L) %/% nrow(windows) + 1L
-    enclosure_rows <- match(windows$OF_ENCLOSURE[window_rows], enclosures$ID)
+    enclosure_rows <- collapse::fmatch(
+        windows$OF_ENCLOSURE[window_rows],
+        enclosures$ID
+    )
     host_ids <- data.table::fifelse(
         side == 1L,
         enclosures$SIDE1[enclosure_rows],
         enclosures$SIDE2[enclosure_rows]
     )
-    host_rows <- match(host_ids, surfaces$SURFACE_ID)
+    host_rows <- collapse::fmatch(host_ids, surfaces$SURFACE_ID)
     invalid_host <- is.na(host_rows) |
         is.na(enclosure_rows) |
         host_ids == surfaces$SURFACE_ID[missing] |
@@ -79,13 +82,19 @@ window__restore_bindings <- function(dest) {
     # An affected window's other side must also agree with its matching host
     # whenever it already has a binding. Restore gaps, never overwrite a conflict.
     affected_windows <- unique(window_rows)
-    affected_hosts <- match(
+    affected_hosts <- collapse::fmatch(
         windows$OF_ENCLOSURE[affected_windows],
         enclosures$ID
     )
     for (field in c("SIDE1", "SIDE2")) {
-        face <- match(windows[[field]][affected_windows], surfaces$SURFACE_ID)
-        host <- match(enclosures[[field]][affected_hosts], surfaces$SURFACE_ID)
+        face <- collapse::fmatch(
+            windows[[field]][affected_windows],
+            surfaces$SURFACE_ID
+        )
+        host <- collapse::fmatch(
+            enclosures[[field]][affected_hosts],
+            surfaces$SURFACE_ID
+        )
         if (anyNA(face) || anyNA(host) || anyNA(surfaces$OF_ROOM[face])) {
             window__binding_error(
                 "an affected window has an unresolved opposite side"
@@ -183,7 +192,7 @@ window__restore_bindings <- function(dest) {
     # an error rolls back the repair, including for an explicit copy=FALSE call.
     temporary <- basename(tempfile("destep_window_bindings_"))
     quoted <- as.character(DBI::dbQuoteIdentifier(dest, temporary))
-    DBI::dbWriteTable(dest, temporary, as.data.frame(audit), temporary = TRUE)
+    DBI::dbWriteTable(dest, temporary, audit, temporary = TRUE)
     on.exit(DBI::dbRemoveTable(dest, temporary), add = TRUE)
     DBI::dbWithTransaction(dest, {
         affected <- DBI::dbExecute(
@@ -239,7 +248,7 @@ window__binding_source <- function(dest, table, columns) {
 
 # Duplicate or absent keys make even an apparently unique SQL join ambiguous.
 window__binding_unique <- function(ids, field) {
-    if (anyNA(ids) || anyDuplicated(ids)) {
+    if (anyNA(ids) || collapse::any_duplicated(ids)) {
         window__binding_error(paste0(
             "missing or duplicate identifiers in ",
             field

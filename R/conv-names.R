@@ -182,36 +182,26 @@ conv__sqlite_supports_update_from <- function() {
         numeric_version("3.33.0")
 }
 
-# Return the subset of MAP_ID_NAME tables actually consumed by to_idf(),
-# avoiding unnecessary normalization writes on ~40 unused DeST tables.
+# Return the subset of MAP_ID_NAME tables whose normalized NAME/CNAME values
+# are actually consumed by to_idf() converters or contextual name prefixes,
+# skipping static catalog and unconverted tables.
 conv__used_name_tables <- function() {
     c(
         "AC_SYS",
         "AHU",
-        "BOILER",
         "BUILDING",
-        "CHILLER",
-        "COOLINGTOWER",
-        "DIST_MODE",
         "DOOR",
         "ENVIRONMENT",
-        "FAN_COIL",
         "GROUND",
-        "HEATEXCHANGER",
-        "HEATING_SYSTEM",
-        "LIB_SHADING",
         "OUTSIDE",
-        "PUMP",
         "ROOM",
         "ROOM_GROUP",
         "SCHEDULE_YEAR",
         "SHADING",
-        "SKY",
         "STOREY",
         "SURFACE",
         "SYS_AIRFLOOR",
         "SYS_APP_MATERIAL",
-        "SYS_CITY",
         "SYS_DOOR",
         "SYS_GROUNDFLOOR",
         "SYS_INWALL",
@@ -219,12 +209,7 @@ conv__used_name_tables <- function() {
         "SYS_MIDDLEFLOOR",
         "SYS_OUTWALL",
         "SYS_ROOF",
-        "SYS_SHADING",
         "SYS_WINDOW",
-        "VRV_SOURCE",
-        "VRV_TERMINAL",
-        "WATER_SYS",
-        "WATER_SYSTEM",
         "WINDOW",
         "WINDOW_TYPE_DATA"
     )
@@ -248,7 +233,7 @@ conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
         }
 
         tables <- unique(tables)
-        matched <- match(tables, names(MAP_ID_NAME), 0L)
+        matched <- collapse::fmatch(tables, names(MAP_ID_NAME), nomatch = 0L)
         if (any(matched == 0L)) {
             warning(sprintf(
                 "Ignore table(s) that do not have name or currently not supported: %s",
@@ -269,7 +254,8 @@ conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
     c(tables[dependencies], tables[setdiff(names(tables), dependencies)])
 }
 
-# Replace NULL or '.' placeholder names in one DeST table with its prefix.
+# Replace NULL or '.' placeholder names in one DeST table with its prefix,
+# restricting writes to rows that actually need default filling.
 conv__fill_default_names <- function(dest, table, name_col, prefix) {
     q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
     q_name <- as.character(DBI::dbQuoteIdentifier(dest, name_col))
@@ -277,12 +263,11 @@ conv__fill_default_names <- function(dest, table, name_col, prefix) {
     DBI::dbExecute(
         dest,
         sprintf(
-            "UPDATE %s SET %s = CASE WHEN %s IS NULL OR %s = '.' THEN %s ELSE %s END",
+            "UPDATE %s SET %s = %s WHERE %s IS NULL OR %s = '.'",
             q_table,
             q_name,
-            q_name,
-            q_name,
             q_prefix,
+            q_name,
             q_name
         )
     )
@@ -291,23 +276,11 @@ conv__fill_default_names <- function(dest, table, name_col, prefix) {
 
 # Fill missing DeST names with table-specific defaults while preserving the
 # special storey numbering convention for above- and below-ground levels.
+# A WHERE predicate avoids both a pre-check COUNT(*) pass and whole-table rewrites.
 conv__fill_missing_names <- function(dest, table, input) {
-    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
-    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
-    missing <- DBI::dbGetQuery(
-        dest,
-        sprintf(
-            "SELECT COUNT(*) AS N FROM %s WHERE %s = '.' OR %s IS NULL",
-            q_table,
-            q_name,
-            q_name
-        )
-    )$N
-    if (missing == 0L) {
-        return(invisible(NULL))
-    }
-
     if (table == "STOREY") {
+        q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+        q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
         q_prefix <- as.character(DBI::dbQuoteString(
             dest,
             paste0(input[["prefix"]], " ")
@@ -317,21 +290,16 @@ conv__fill_missing_names <- function(dest, table, input) {
             sprintf(
                 "
             UPDATE %s
-            SET %s = CASE
-                WHEN %s IS NULL OR %s = '.'
-                THEN
-                    %s || CASE
-                    WHEN NO >= 0 THEN CAST(NO + 1 AS TEXT)
-                    ELSE 'B' || CAST(NO AS TEXT)
-                    END
-                ELSE %s
-                END
+            SET %s = %s || CASE
+                WHEN NO >= 0 THEN CAST(NO + 1 AS TEXT)
+                ELSE 'B' || CAST(NO AS TEXT)
+            END
+            WHERE %s IS NULL OR %s = '.'
             ",
                 q_table,
                 q_name,
-                q_name,
-                q_name,
                 q_prefix,
+                q_name,
                 q_name
             )
         )
@@ -500,7 +468,7 @@ conv__prefix_surface_names <- function(dest, table, input) {
     owner_joins <- sprintf(
         "LEFT JOIN (
             SELECT SIDE1 AS SIDE, KIND FROM MAIN_ENCLOSURE
-            UNION
+            UNION ALL
             SELECT SIDE2 AS SIDE, KIND FROM MAIN_ENCLOSURE
         ) E
         ON S.SURFACE_ID = E.SIDE
@@ -630,22 +598,36 @@ conv__prefix_construction_names <- function(dest, table, input) {
     invisible(NULL)
 }
 
+# Check whether a DeST table contains more than one row without scanning past
+# the second record.
+conv__has_multiple_rows <- function(dest, table) {
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    nrow(DBI::dbGetQuery(
+        dest,
+        sprintf("SELECT 1 FROM %s LIMIT 2", q_table)
+    )) >
+        1L
+}
+
 # Apply table-specific contextual prefixes after empty names have been filled.
-conv__prefix_contextual_names <- function(dest, table, input) {
-    if (
-        table == "ROOM" &&
-            DBI::dbGetQuery(dest, "SELECT COUNT(*) AS N FROM BUILDING")$N > 1L
-    ) {
-        conv__prefix_room_names(dest, input)
-    } else if (
-        table == "STOREY" &&
-            DBI::dbGetQuery(dest, "SELECT COUNT(*) AS N FROM BUILDING")$N > 1L
-    ) {
-        conv__prefix_storey_names(dest, input)
-    } else if (
-        table == "SURFACE" &&
-            DBI::dbGetQuery(dest, "SELECT COUNT(*) AS N FROM ROOM")$N > 1L
-    ) {
+conv__prefix_contextual_names <- function(
+    dest,
+    table,
+    input,
+    multi_building = NULL
+) {
+    if (table == "ROOM" || table == "STOREY") {
+        if (is.null(multi_building)) {
+            multi_building <- conv__has_multiple_rows(dest, "BUILDING")
+        }
+        if (multi_building) {
+            if (table == "ROOM") {
+                conv__prefix_room_names(dest, input)
+            } else {
+                conv__prefix_storey_names(dest, input)
+            }
+        }
+    } else if (table == "SURFACE" && conv__has_multiple_rows(dest, "ROOM")) {
         conv__prefix_surface_names(dest, table, input)
     } else {
         conv__prefix_construction_names(dest, table, input)
@@ -765,7 +747,8 @@ conv__update_names <- function(dest, tables = NULL) {
     }
 
     # Wrap all name updates in a single transaction instead of one commit per
-    # table, and reuse existing_tables to avoid per-table dbListTables() calls.
+    # table, and reuse existing_tables and multi_building across tables.
+    multi_building <- NULL
     DBI::dbWithTransaction(dest, {
         for (i in seq_along(tables)) {
             table <- names(tables)[[i]]
@@ -786,7 +769,15 @@ conv__update_names <- function(dest, tables = NULL) {
 
             conv__fill_missing_names(dest, table, input)
 
-            conv__prefix_contextual_names(dest, table, input)
+            if (is.null(multi_building) && table %in% c("ROOM", "STOREY")) {
+                multi_building <- conv__has_multiple_rows(dest, "BUILDING")
+            }
+            conv__prefix_contextual_names(
+                dest,
+                table,
+                input,
+                multi_building = multi_building
+            )
 
             conv__deduplicate_names(dest, table, input)
         }

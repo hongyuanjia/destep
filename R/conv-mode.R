@@ -332,7 +332,7 @@ conv__resolve_options <- function(options) {
     fields <- setdiff(names(formals(destep_opts)), "...")
     if (
         is.null(names(options)) ||
-            anyDuplicated(names(options)) ||
+            collapse::any_duplicated(names(options)) ||
             !setequal(names(options), fields)
     ) {
         stop(
@@ -356,35 +356,85 @@ conv__conversion_options <- function(options) {
     )
 }
 
-# Inventory converter-owned EMS programs from structured provenance records
-# supplied by internal gains, HVAC air treatment, and target-state controls.
+# Normalize a two-part EnergyPlus version ("26.1") to three-part ("26.1.0") so
+# direct generation versions match eplusr's canonical Idf$version() format.
+conv__normalize_version <- function(version) {
+    v <- numeric_version(as.character(version))
+    parts <- unclass(v)[[1L]]
+    if (length(parts) == 2L) {
+        v <- numeric_version(sprintf("%d.%d.0", parts[[1L]], parts[[2L]]))
+    }
+    v
+}
+
+# Validate the requested target EnergyPlus version against destep's maintained
+# baseline, source moisture requirement, optional window-angle check callback,
+# and explicit standalone option gates. Keeping version thresholds beside
+# destep_opts() avoids drift between option definitions and minimum versions
+# while keeping R/conv-mode.R acyclic with respect to feature converters.
+conv__validate_target_version <- function(
+    target,
+    options = destep_opts(),
+    has_moisture = FALSE,
+    check_window_angles = NULL
+) {
+    target <- conv__normalize_version(target)
+    legacy_base <- numeric_version(EP_VERSIONS$legacy_base)
+    min_transition <- numeric_version(EP_VERSIONS$min_transition_check)
+    window_angle_min <- numeric_version(EP_VERSIONS$window_angle_min)
+    state_control_min <- numeric_version(EP_VERSIONS$state_control_min)
+
+    if (target < legacy_base) {
+        abort(
+            "destep uses EnergyPlus 9.0.1 as its minimum maintained generation baseline.",
+            class = "destep_unsupported_target_version"
+        )
+    }
+    if (isTRUE(has_moisture) && target < min_transition) {
+        abort(
+            paste(
+                "Nonzero people or equipment moisture requires EnergyPlus 9.1.0",
+                "or newer for BeginZoneTimestepBeforeInitHeatBalance;",
+                "transition cannot downgrade this source feature."
+            ),
+            class = "destep_unsupported_moisture_target"
+        )
+    }
+    if (is.function(check_window_angles)) {
+        check_window_angles(target)
+    }
+    # Explicit standalone state controls and density syntax need their minimum
+    # supported EnergyPlus version. Never silently drop a selected feature.
+    if (
+        options$occupant_sensible == "temperature_feedback" &&
+            target < window_angle_min
+    ) {
+        abort(
+            "Selected density/state controls require EnergyPlus 9.2 or newer."
+        )
+    }
+    if (
+        (options$ventilation_density == "standard" ||
+            options$ventilation_control == "target_prediction") &&
+            target < state_control_min
+    ) {
+        abort(
+            "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
+        )
+    }
+    target
+}
+
+# Inventory converter-owned EMS programs from the combined structured provenance
+# table supplied by to_idf() (internal gains, target-state controls, and HVAC).
 conv__mode_audit <- function(
     options,
-    ems_provenance = NULL,
-    hvac_result = NULL
+    ems_provenance = NULL
 ) {
     if (inherits(options, "destep_options")) {
         options <- conv__conversion_options(options)
     }
-    hvac_prov <- if (is.list(hvac_result)) {
-        hvac_result$ems_provenance
-    } else {
-        NULL
-    }
-    prov <- ems__combine_provenance(ems_provenance, hvac_prov)
-    if (nrow(prov) > 0L) {
-        # Collapse duplicate program records if a caller passed both
-        # pre-combined provenance and hvac_result$ems_provenance.
-        dup <- collapse::fduplicated(prov$program)
-        if (any(dup)) {
-            prov <- collapse::ss(prov, which(!dup))
-        }
-        # Normalize HVAC supply-RH purpose label to the canonical audit label.
-        supply_idx <- collapse::whichv(prov$purpose, "supply_rh")
-        if (length(supply_idx) > 0L) {
-            data.table::set(prov, supply_idx, "purpose", "supply_humidity")
-        }
-    }
+    prov <- ems__combine_provenance(ems_provenance)
     effective <- options[setdiff(names(options), "mode")]
     list(
         preset = options$mode,

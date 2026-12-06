@@ -326,7 +326,7 @@ epw__environment <- function(dest) {
         "PROPERTY"
     )
     db_assert_schema(dest, list(ENVIRONMENT = required))
-    environment <- data.table::as.data.table(DBI::dbGetQuery(
+    environment <- data.table::setDT(DBI::dbGetQuery(
         dest,
         paste(
             "SELECT CITY_ID, CITY_NAME, PROVINCE, COUNTRY, LATITUDE,",
@@ -433,7 +433,9 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
 
 # Approximate the sine of solar altitude at each DeST HOUR timestamp using the
 # NOAA fractional-year equations and local standard time. Optional precomputed
-# sin_lat/cos_lat avoid repeating constant site trig calls across sub-hour steps.
+# sin_lat/cos_lat avoid repeating constant site trig calls across sub-hour steps,
+# and Chebyshev identities derive 2*gamma and 3*gamma harmonics from cos(gamma)
+# and sin(gamma) without extra trigonometric evaluations.
 epw__solar_sine_altitude <- function(
     hour,
     latitude,
@@ -447,10 +449,10 @@ epw__solar_sine_altitude <- function(
     gamma <- 2 * pi / 365 * (day - 1 + (local_hour - 12) / 24)
     cos_gamma <- cos(gamma)
     sin_gamma <- sin(gamma)
-    gamma2 <- 2 * gamma
-    cos_2gamma <- cos(gamma2)
-    sin_2gamma <- sin(gamma2)
-    gamma3 <- 3 * gamma
+    cos_2gamma <- 2 * cos_gamma * cos_gamma - 1
+    sin_2gamma <- 2 * sin_gamma * cos_gamma
+    cos_3gamma <- cos_gamma * (2 * cos_2gamma - 1)
+    sin_3gamma <- sin_gamma * (2 * cos_2gamma + 1)
     equation_of_time <- 229.18 *
         (0.000075 +
             0.001868 * cos_gamma -
@@ -462,8 +464,8 @@ epw__solar_sine_altitude <- function(
         0.070257 * sin_gamma -
         0.006758 * cos_2gamma +
         0.000907 * sin_2gamma -
-        0.002697 * cos(gamma3) +
-        0.00148 * sin(gamma3)
+        0.002697 * cos_3gamma +
+        0.00148 * sin_3gamma
     # Preserve exact left-to-right addition/subtraction order for bit-for-bit
     # parity with the baseline NOAA true-solar-time calculation.
     true_solar_minutes <- (local_hour *
@@ -481,6 +483,57 @@ epw__solar_sine_altitude <- function(
     sin_lat *
         sin(declination) +
         cos_lat * cos(declination) * cos(hour_angle)
+}
+
+# Accumulate positive solar-altitude counts and sine sums across sub-hour
+# offsets without allocating full n x samples matrices.
+epw__solar_accumulate_offsets <- function(
+    hour,
+    offsets,
+    latitude,
+    longitude,
+    time_zone,
+    sin_lat,
+    cos_lat
+) {
+    n <- length(hour)
+    sunlit_samples <- integer(n)
+    sunlit_sine_sum <- numeric(n)
+    for (offset in offsets) {
+        sine <- epw__solar_sine_altitude(
+            hour + offset,
+            latitude,
+            longitude,
+            time_zone,
+            sin_lat = sin_lat,
+            cos_lat = cos_lat
+        )
+        pos <- sine > 0
+        if (any(pos)) {
+            collapse::setop(sunlit_samples, "+", pos)
+            collapse::setv(sine, pos, 0, invert = TRUE)
+            collapse::setop(sunlit_sine_sum, "+", sine)
+        }
+    }
+    list(
+        sunlit_samples = sunlit_samples,
+        sunlit_sine_sum = sunlit_sine_sum
+    )
+}
+
+# Convert accumulated sunlit counts and sine sums into the hourly interval
+# summary consumed by DNI estimation and physical checks.
+epw__solar_finalize_interval <- function(
+    sunlit_samples,
+    sunlit_sine_sum,
+    samples
+) {
+    list(
+        mean_sunlit_sine = sunlit_sine_sum / pmax(sunlit_samples, 1L),
+        daylight = sunlit_samples > 0L,
+        sunlit_fraction = sunlit_samples / samples,
+        samples = samples
+    )
 }
 
 # Average positive solar altitude over the hourly support centered on the
@@ -503,35 +556,90 @@ epw__solar_interval_sine <- function(
     }
     samples <- as.integer(samples)
     offsets <- (seq_len(samples) - 0.5) / samples - 0.5
-    n <- length(hour)
-    # Hoist constant site trig terms and accumulate sunlit counts/sines across
-    # minute offsets to avoid allocating three n x samples matrices.
+    # Hoist constant site trig terms once across all minute offsets.
     lat_rad <- latitude * pi / 180
     sin_lat <- sin(lat_rad)
     cos_lat <- cos(lat_rad)
-    sunlit_samples <- numeric(n)
-    sunlit_sine_sum <- numeric(n)
-    for (offset in offsets) {
-        sine <- epw__solar_sine_altitude(
-            hour + offset,
-            latitude,
-            longitude,
-            time_zone,
-            sin_lat = sin_lat,
-            cos_lat = cos_lat
-        )
-        pos <- sine > 0
-        if (any(pos)) {
-            sunlit_samples[pos] <- sunlit_samples[pos] + 1
-            sunlit_sine_sum[pos] <- sunlit_sine_sum[pos] + sine[pos]
-        }
+    acc <- epw__solar_accumulate_offsets(
+        hour,
+        offsets,
+        latitude,
+        longitude,
+        time_zone,
+        sin_lat = sin_lat,
+        cos_lat = cos_lat
+    )
+    epw__solar_finalize_interval(
+        acc$sunlit_samples,
+        acc$sunlit_sine_sum,
+        samples
+    )
+}
+
+# Compute both automatic radiation-time intervals by splitting the covered
+# 1.5-hour window into three non-overlapping half-hour bins: [-0.5, 0],
+# [0, +0.5], and [+0.5, +1.0]. Reusing the shared [0, +0.5] bin avoids
+# evaluating it twice when comparing "centered" against "hour_start".
+epw__solar_auto_intervals <- function(
+    hour,
+    latitude,
+    longitude,
+    time_zone,
+    samples = 60L
+) {
+    if (
+        length(samples) != 1L ||
+            is.na(samples) ||
+            samples < 2L ||
+            samples != as.integer(samples) ||
+            samples %% 2L != 0L
+    ) {
+        stop("`samples` must be one positive even integer.", call. = FALSE)
     }
-    mean_sunlit_sine <- sunlit_sine_sum / pmax(sunlit_samples, 1L)
+    samples <- as.integer(samples)
+    half <- samples %/% 2L
+    half_offsets <- (seq_len(half) - 0.5) / samples
+    lat_rad <- latitude * pi / 180
+    sin_lat <- sin(lat_rad)
+    cos_lat <- cos(lat_rad)
+    bin1 <- epw__solar_accumulate_offsets(
+        hour,
+        half_offsets - 0.5,
+        latitude,
+        longitude,
+        time_zone,
+        sin_lat = sin_lat,
+        cos_lat = cos_lat
+    )
+    bin2 <- epw__solar_accumulate_offsets(
+        hour,
+        half_offsets,
+        latitude,
+        longitude,
+        time_zone,
+        sin_lat = sin_lat,
+        cos_lat = cos_lat
+    )
+    bin3 <- epw__solar_accumulate_offsets(
+        hour,
+        half_offsets + 0.5,
+        latitude,
+        longitude,
+        time_zone,
+        sin_lat = sin_lat,
+        cos_lat = cos_lat
+    )
     list(
-        mean_sunlit_sine = mean_sunlit_sine,
-        daylight = sunlit_samples > 0L,
-        sunlit_fraction = sunlit_samples / samples,
-        samples = samples
+        centered = epw__solar_finalize_interval(
+            bin1$sunlit_samples + bin2$sunlit_samples,
+            bin1$sunlit_sine_sum + bin2$sunlit_sine_sum,
+            samples
+        ),
+        hour_start = epw__solar_finalize_interval(
+            bin2$sunlit_samples + bin3$sunlit_samples,
+            bin2$sunlit_sine_sum + bin3$sunlit_sine_sum,
+            samples
+        )
     )
 }
 
@@ -541,15 +649,18 @@ epw__radiation_candidate <- function(
     climate,
     environment,
     beam,
-    radiation_time
+    radiation_time,
+    interval = NULL
 ) {
     offset <- if (radiation_time == "hour_start") 0.5 else 0
-    interval <- epw__solar_interval_sine(
-        climate$HOUR + offset,
-        environment$LATITUDE[[1L]],
-        environment$LONGITUDE[[1L]],
-        epw__time_zone(environment)
-    )
+    if (is.null(interval)) {
+        interval <- epw__solar_interval_sine(
+            climate$HOUR + offset,
+            environment$LATITUDE[[1L]],
+            environment$LONGITUDE[[1L]],
+            epw__time_zone(environment)
+        )
+    }
     daylight <- interval$daylight
     direct_normal <- numeric(nrow(climate))
     direct_normal[daylight] <- beam[daylight] /
@@ -659,8 +770,22 @@ epw__radiation <- function(
     }
     # Only two fixed candidates are evaluated. Explicit requests are evaluated
     # once and never retried under a different interpretation on failure.
+    auto_intervals <- if (requested == "auto") {
+        epw__solar_auto_intervals(
+            climate$HOUR,
+            environment$LATITUDE[[1L]],
+            environment$LONGITUDE[[1L]],
+            epw__time_zone(environment)
+        )
+    }
     candidates <- lapply(choices, function(choice) {
-        epw__radiation_candidate(climate, environment, beam_horizontal, choice)
+        epw__radiation_candidate(
+            climate,
+            environment,
+            beam_horizontal,
+            choice,
+            interval = if (!is.null(auto_intervals)) auto_intervals[[choice]]
+        )
     })
     names(candidates) <- choices
     diagnostics <- lapply(candidates, `[[`, "diagnostics")

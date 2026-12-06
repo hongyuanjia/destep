@@ -52,7 +52,7 @@ schedule__convert <- function(
         # This broad scan includes disabled controls and unused room types.
         # Owning converters validate active references; an inactive unresolved
         # reference must not prevent conversion of the schedules actually used.
-        if (anyDuplicated(schedule$SCHEDULE_ID)) {
+        if (collapse::any_duplicated(schedule$SCHEDULE_ID)) {
             stop("Duplicate SCHEDULE_YEAR IDs.", call. = FALSE)
         }
         if (nrow(schedule) > 0L) {
@@ -142,12 +142,16 @@ schedule__convert <- function(
         list(
             conv__load(dest, ep, type_limits),
             conv__load(dest, ep, records)
-        ),
-        table = schedule
+        )
     )
-    attr(out, "files") <- files
-    attr(out, "temperature_conflicts") <- temperature_conflicts
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = schedule),
+        audit = list(
+            files = files,
+            temperature_conflicts = temperature_conflicts
+        )
+    )
 }
 
 # Validate both decoded and derived schedules before formatting or writing files.
@@ -161,7 +165,7 @@ schedule__validate <- function(schedule) {
     if (
         anyNA(schedule$NAME) ||
             any(!nzchar(schedule$NAME)) ||
-            anyDuplicated(tolower(schedule$NAME))
+            collapse::any_duplicated(tolower(schedule$NAME))
     ) {
         stop("Schedule names must be nonempty and unique.", call. = FALSE)
     }
@@ -239,7 +243,7 @@ schedule__write_csv <- function(schedule, directory) {
     path <- tempfile("destep-schedules-", tmpdir = directory, fileext = ".csv")
     columns <- lapply(schedule$DATA, sprintf, fmt = "%.17g")
     data.table::fwrite(
-        data.table::as.data.table(columns),
+        data.table::setDT(columns),
         path,
         col.names = FALSE,
         quote = FALSE,
@@ -285,8 +289,9 @@ schedule__run_period <- function(ep, days) {
         values$begin_year <- ref_year
         values$end_year <- ref_year
     }
-    do.call(ep$add, list(RunPeriod = values))
-    invisible(NULL)
+    conv__result(
+        objects = conv__add(NULL, ep, "RunPeriod" := values)
+    )
 }
 
 # Convert DeST relative-humidity fractions to the percent values required by

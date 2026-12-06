@@ -64,10 +64,9 @@ thermostat__convert <- function(dest, ep) {
             control_type = thermostat__control_type_schedule(dest, ep),
             setpoint = thermostat__setpoint_objects(dest, ep, setpoint),
             control = thermostat__control_objects(dest, ep, converted)
-        ),
-        table = thermostat
+        )
     )
-    attr(out, "thermostat_records") <- data.table::data.table(
+    thermostat_records <- data.table::data.table(
         zone_name = converted$ROOM_NAME,
         control_name = converted$ENERGYPLUS_ZONE_CONTROL_NAME,
         control_type_schedule = rep(
@@ -79,7 +78,13 @@ thermostat__convert <- function(dest, ep) {
         cooling_schedule = converted$COOLING_SCHEDULE_NAME
     )
 
-    out
+    conv__result(
+        objects = out,
+        facts = list(
+            table = thermostat,
+            thermostat_records = thermostat_records
+        )
+    )
 }
 
 # Non-zero setpoint IDs are explicit foreign keys to SCHEDULE_YEAR. Missing

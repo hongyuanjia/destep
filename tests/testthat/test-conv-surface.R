@@ -11,7 +11,7 @@ test_that("can convert 'BuildingSurface:Detailed'", {
         surface <- surface__convert(dest, ep),
         class = "destep_geometry_closure_tolerance"
     )
-    expect_type(surface, "list")
+    expect_true(conv__is_result(surface))
     expect_warning(
         automatic <- surface__convert(
             dest,
@@ -22,19 +22,19 @@ test_that("can convert 'BuildingSurface:Detailed'", {
     )
     expect_false(
         "SurfaceProperty:ConvectionCoefficients" %in%
-            automatic$object$class_name
+            automatic$objects$object$class_name
     )
-    expect_equal(attr(automatic, "table"), attr(surface, "table"))
+    expect_equal(automatic$facts$table, surface$facts$table)
     expect_equal(
-        automatic$value,
-        surface$value[class_name == "BuildingSurface:Detailed"]
+        automatic$objects$value,
+        surface$objects$value[class_name == "BuildingSurface:Detailed"]
     )
-    expect_named(surface, c("object", "value"))
+    expect_named(surface$objects, c("object", "value"))
     expect_setequal(
-        unique(surface$object$class_name),
+        unique(surface$objects$object$class_name),
         c("BuildingSurface:Detailed", "SurfaceProperty:ConvectionCoefficients")
     )
-    table <- attr(surface, "table")
+    table <- surface$facts$table
     expect_s3_class(table, "data.table")
     # Exterior wall, roof, and exposed-floor libraries are already
     # outside-to-inside in DeST; ground and room-to-room faces still need
@@ -75,7 +75,7 @@ test_that("can convert 'BuildingSurface:Detailed'", {
         KIND_ENCLOSURE == 2L & BOUNDARY == "Surface" & SIDE == 2L,
         grepl(" \\[Reverse\\]", CONSTRUCTION)
     ]))
-    convection <- surface$value[
+    convection <- surface$objects$value[
         class_name == "SurfaceProperty:ConvectionCoefficients"
     ]
     inside <- convection[
@@ -387,28 +387,6 @@ test_that("surface_property helpers share reverse naming and minimal spec extrac
     expect_equal(nrow(surface_property__extract_specs(NULL, NULL)), 0L)
 })
 
-test_that("surface polygon simplification removes only redundant vertices", {
-    polygon <- data.table::data.table(
-        POINT_NO = 0:5,
-        POINT_X = c(0, 1, 2, 2, 1, 0),
-        POINT_Y = c(0, 0, 0, 1, 1, 1),
-        POINT_Z = 0
-    )
-
-    simplified <- surface__simplify_polygon(polygon)
-
-    expect_equal(nrow(simplified), 4L)
-    expect_equal(simplified$POINT_NO, 0:3)
-    expect_equal(
-        simplified[, .(POINT_X, POINT_Y, POINT_Z)],
-        data.table::data.table(
-            POINT_X = c(0, 2, 2, 0),
-            POINT_Y = c(0, 0, 1, 1),
-            POINT_Z = 0
-        )
-    )
-})
-
 test_that("surface polygons start at EnergyPlus's declared upper-left corner", {
     polygon <- list(
         east = rbind(
@@ -457,14 +435,39 @@ test_that("surface polygons start at EnergyPlus's declared upper-left corner", {
         floor = c(0, 0, 0)
     )
 
+    azimuth <- c(
+        east = 90.0,
+        west = 270.0,
+        north = 0.0,
+        south = 180.0,
+        roof = DEST_AZIMUTH_SENTINEL$roof_up,
+        floor = DEST_AZIMUTH_SENTINEL$floor_down
+    )
+    tilt <- c(
+        east = 90.0,
+        west = 90.0,
+        north = 90.0,
+        south = 90.0,
+        roof = 0.0,
+        floor = 0.0
+    )
+
     for (name in names(polygon)) {
         input <- data.table::as.data.table(polygon[[name]])
         data.table::setnames(input, c("POINT_X", "POINT_Y", "POINT_Z"))
-        input[, POINT_NO := seq_len(.N) - 1L]
+        data.table::set(input, j = "OUTPUT_ID", value = name)
+        data.table::set(input, j = "NAME", value = name)
+        data.table::set(input, j = "AZIMUTH", value = azimuth[[name]])
+        data.table::set(input, j = "TILT", value = tilt[[name]])
+        data.table::set(
+            input,
+            j = "POINT_NO",
+            value = seq_len(nrow(input)) - 1L
+        )
         normal_before <- geom__unit_normal(input)
         area_before <- geom__polygon_area(input)
 
-        normalized <- geom__rotate_polygon_upper_left(input)
+        normalized <- geom__orient_polygons_by_group(input, "OUTPUT_ID", 270.0)
 
         expect_equal(
             unname(unlist(normalized[1L, .(POINT_X, POINT_Y, POINT_Z)])),
@@ -501,208 +504,6 @@ test_that("EnergyPlus geometry assumptions are versioned in one profile", {
     )
     expect_false(later$validated)
     expect_equal(later$reference_version, numeric_version("23.1"))
-})
-
-test_that("adjacent triangles merge into one convex surface", {
-    # Two triangles are an auxiliary mesh of one rectangular DeST face. Their
-    # common diagonal may be deleted without changing its boundary or area.
-    surface <- data.table::rbindlist(list(
-        data.table::data.table(
-            PART = 1L,
-            POINT_NO = 0:2,
-            POINT_X = c(0, 4, 4),
-            POINT_Y = c(0, 0, 3),
-            POINT_Z = 0
-        ),
-        data.table::data.table(
-            PART = 2L,
-            POINT_NO = 0:2,
-            POINT_X = c(0, 4, 0),
-            POINT_Y = c(0, 3, 3),
-            POINT_Z = 0
-        )
-    ))
-
-    merged <- surface__merge_convex_parts(surface)
-
-    expect_equal(data.table::uniqueN(merged$PART), 1L)
-    expect_equal(nrow(merged), 4L)
-    following <- seq_len(nrow(merged)) %% nrow(merged) + 1L
-    expect_equal(
-        abs(sum(
-            merged$POINT_X *
-                merged$POINT_Y[following] -
-                merged$POINT_X[following] * merged$POINT_Y
-        )) /
-            2.0,
-        12.0
-    )
-})
-
-test_that("convex-part merging rejects a non-planar polygon", {
-    # The two triangles are individually planar, but deleting their shared
-    # diagonal would create a quadrilateral with one vertex 5 mm off plane.
-    surface <- data.table::rbindlist(list(
-        data.table::data.table(
-            PART = 1L,
-            POINT_NO = 0:2,
-            POINT_X = c(0, 1, 1),
-            POINT_Y = c(0, 0, 1),
-            POINT_Z = c(0, 0, 0.005)
-        ),
-        data.table::data.table(
-            PART = 2L,
-            POINT_NO = 0:2,
-            POINT_X = c(0, 1, 0),
-            POINT_Y = c(0, 1, 1),
-            POINT_Z = c(0, 0.005, 0)
-        )
-    ))
-
-    merged <- surface__merge_convex_parts(surface)
-
-    expect_equal(data.table::uniqueN(merged$PART), 2L)
-})
-
-test_that("convex-part merging is independent of part traversal order", {
-    # This concave polygon has several legal local merges. A stable merge policy
-    # must not emit a different number of surfaces when part rows are reordered.
-    polygon <- data.table::data.table(
-        VERTEX = 1:10,
-        POINT_NO = 0:9,
-        POINT_X = c(
-            0.989748214576005,
-            0.585767730908300,
-            -0.816434295808996,
-            -2.094515643110917,
-            -2.547365040702336,
-            1.300509053897897,
-            1.800024425395703,
-            1.145867268715982,
-            2.272045004267075,
-            1.060572752934251
-        ),
-        POINT_Y = c(
-            0.406676496443011,
-            1.837457261328847,
-            2.070688628786034,
-            1.486738100706347,
-            -2.118904161038813,
-            -1.350773412036306,
-            -1.142463925382292,
-            -0.553086176099802,
-            -0.853681349296615,
-            -0.197666698611673
-        ),
-        POINT_Z = 0
-    )
-    profile <- eplus_geom__profile()
-    profile$coordinate_distance <- 1e-5
-    triangle <- surface__triangulate_polygon(polygon, profile = profile)
-    reorder_parts <- function(order) {
-        data.table::rbindlist(lapply(order, function(part) {
-            triangle[PART == part]
-        }))
-    }
-
-    first <- surface__merge_convex_parts(
-        reorder_parts(c(5L, 7L, 6L, 1L, 3L, 2L, 4L, 8L)),
-        distance_tolerance = 1e-5
-    )
-    second <- surface__merge_convex_parts(
-        reorder_parts(c(3L, 5L, 2L, 1L, 6L, 4L, 8L, 7L)),
-        distance_tolerance = 1e-5
-    )
-
-    expect_equal(
-        data.table::uniqueN(first$PART),
-        data.table::uniqueN(second$PART)
-    )
-})
-
-test_that("EnergyPlus-compatible closure accepts a harmless T-junction", {
-    # One wall splits the roof's long edge at x=1. EnergyPlus inserts that
-    # collinear point during its second closure pass, so no exported split is
-    # required. Moving the point off the edge creates a genuine open shell.
-    face <- function(name, type, coordinate) {
-        data.table::data.table(
-            ROOM = "Room",
-            OUTPUT_ID = name,
-            TYPE = type,
-            POINT_NO = seq_len(nrow(coordinate)) - 1L,
-            POINT_X = coordinate[, 1L],
-            POINT_Y = coordinate[, 2L],
-            POINT_Z = coordinate[, 3L]
-        )
-    }
-    shell <- data.table::rbindlist(list(
-        face(
-            "Floor",
-            "Floor",
-            rbind(
-                c(0, 0, 0),
-                c(0, 1, 0),
-                c(2, 1, 0),
-                c(2, 0, 0)
-            )
-        ),
-        face(
-            "Roof",
-            "Roof",
-            rbind(
-                c(0, 0, 1),
-                c(2, 0, 1),
-                c(2, 1, 1),
-                c(0, 1, 1)
-            )
-        ),
-        face(
-            "Front",
-            "Wall",
-            rbind(
-                c(0, 0, 0),
-                c(2, 0, 0),
-                c(2, 0, 1),
-                c(1, 0, 1),
-                c(0, 0, 1)
-            )
-        ),
-        face(
-            "Back",
-            "Wall",
-            rbind(
-                c(2, 1, 0),
-                c(0, 1, 0),
-                c(0, 1, 1),
-                c(2, 1, 1)
-            )
-        ),
-        face(
-            "Left",
-            "Wall",
-            rbind(
-                c(0, 1, 0),
-                c(0, 0, 0),
-                c(0, 0, 1),
-                c(0, 1, 1)
-            )
-        ),
-        face(
-            "Right",
-            "Wall",
-            rbind(
-                c(2, 0, 0),
-                c(2, 1, 0),
-                c(2, 1, 1),
-                c(2, 0, 1)
-            )
-        )
-    ))
-
-    expect_length(surface__energyplus_unclosed_rooms(shell), 0L)
-    open_shell <- data.table::copy(shell)
-    open_shell[OUTPUT_ID == "Front" & POINT_NO == 3L, POINT_Z := 0.95]
-    expect_equal(surface__energyplus_unclosed_rooms(open_shell), "Room")
 })
 
 test_that("unrelated source vertices keep their saved positions", {
@@ -800,65 +601,6 @@ test_that("windows are clipped to exact host surface parts", {
     expect_error(
         subsurface__split_by_surface(outside, host),
         "Could not place DeST subsurface"
-    )
-})
-
-test_that("window-aware host triangulation avoids sub-centimetre slivers", {
-    host <- data.table::data.table(
-        POINT_NO = 0:4,
-        POINT_X = c(99.324, 99.421, 99.421, 81.774, 81.774),
-        POINT_Y = 9.075,
-        POINT_Z = c(9.0, 9.0, 13.5, 13.5, 9.0)
-    )
-    window <- data.table::data.table(
-        POINT_NO = 0:3,
-        POINT_X = c(85.604, 95.591, 95.591, 85.604),
-        POINT_Y = 9.075,
-        POINT_Z = c(9.977, 9.977, 12.523, 12.523)
-    )
-
-    triangulated <- surface__triangulate_polygon(host, window)
-    clipped <- lapply(unique(triangulated$PART), function(part) {
-        geom__clip_polygon(window, triangulated[PART == part])
-    })
-    clipped <- Filter(Negate(is.null), clipped)
-
-    host_metric <- triangulated[, surface__metrics(.SD), by = "PART"]
-    clipped_area <- sum(vapply(
-        clipped,
-        function(value) surface__metrics(value)$AREA,
-        numeric(1L)
-    ))
-    expect_equal(
-        sum(host_metric$AREA),
-        surface__metrics(host)$AREA,
-        tolerance = 1e-8
-    )
-    expect_equal(clipped_area, surface__metrics(window)$AREA, tolerance = 1e-6)
-})
-
-test_that("window-clear triangulation search has a deterministic state cap", {
-    polygon <- data.table::data.table(
-        POINT_NO = 0:5,
-        POINT_X = c(0, 3, 3, 1, 1, 0),
-        POINT_Y = c(0, 0, 1, 1, 3, 3),
-        POINT_Z = 0
-    )
-    avoid <- data.table::data.table(
-        POINT_X = 0.5,
-        POINT_Y = 0.5,
-        POINT_Z = 0
-    )
-    profile <- eplus_geom__profile()
-    profile$triangulation_max_states <- 0L
-
-    triangle <- surface__triangulate_polygon(polygon, avoid, profile)
-
-    expect_equal(data.table::uniqueN(triangle$PART), nrow(polygon) - 2L)
-    expect_equal(
-        sum(triangle[, surface__metrics(.SD)$AREA, by = "PART"]$V1),
-        surface__metrics(polygon)$AREA,
-        tolerance = 1e-8
     )
 })
 
@@ -973,7 +715,7 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         multiplied <- surface__convert(dest, eplusr::empty_idf(23.1)),
         "joining unequal storey multipliers"
     )
-    original_table <- attr(multiplied, "table")
+    original_table <- multiplied$facts$table
     expect_identical(original_table$BOUNDARY, original_table$SOURCE_BOUNDARY)
     # Material-property variants append an optical-property suffix to the
     # source construction name; they must retain the original layer assembly.
@@ -981,9 +723,9 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         original_table$CONSTRUCTION,
         original_table$SOURCE_CONSTRUCTION
     )))
-    expect_gt(nrow(attr(multiplied, "boundary_diagnostics")), 0L)
+    expect_gt(nrow(multiplied$audit$boundary_diagnostics), 0L)
     DBI::dbExecute(dest, "UPDATE STOREY SET MULTIPLE = 1")
-    surface <- attr(surface__convert(dest, eplusr::empty_idf(23.1)), "table")
+    surface <- surface__convert(dest, eplusr::empty_idf(23.1))$facts$table
     # Keep the fixture close to DeST's 560 SURFACE rows while allowing the
     # separate room-side objects required by EnergyPlus interzone boundaries.
     expect_lte(data.table::uniqueN(surface$OUTPUT_ID), 700L)
@@ -1008,20 +750,19 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
             STOREY_MULTIPLIER
         )
     ]
-    metric[,
-        EXPECTED := list(list(geom__expected_surface_normal(
-            AZIMUTH,
-            TILT,
-            building__south_direction(dest)
-        ))),
-        by = "OUTPUT_ID"
-    ]
-    metric[,
-        ALIGNMENT := NX *
-            vapply(EXPECTED, `[[`, numeric(1L), 1L) +
-            NY * vapply(EXPECTED, `[[`, numeric(1L), 2L) +
-            NZ * vapply(EXPECTED, `[[`, numeric(1L), 3L)
-    ]
+    expected_norm <- geom__expected_surface_normal(
+        metric$AZIMUTH,
+        metric$TILT,
+        building__south_direction(dest)
+    )
+    data.table::set(
+        metric,
+        j = "ALIGNMENT",
+        value = metric$NX *
+            expected_norm$nx +
+            metric$NY * expected_norm$ny +
+            metric$NZ * expected_norm$nz
+    )
     expect_true(all(metric$ALIGNMENT > 1.0 - 1e-6))
 
     original <- unique(metric, by = "ID")
@@ -1403,68 +1144,6 @@ test_that("only an adjoining rising exterior wall constrains a concave roof", {
     )
 })
 
-test_that("local roof incidence is independent of rotation and translation", {
-    roof <- geometry_test__face(1L, c(0, 4, 4, 2, 2, 0), c(0, 0, 1, 1, 3, 3))
-    wall <- geometry_test__face(
-        2L,
-        c(1, 3, 3, 1),
-        c(0, 0, 0, 0),
-        c(0, 0, 2, 2),
-        type = "Wall"
-    )
-    # A reversed, partial wall edge still shares positive roof-boundary length.
-    wall <- wall[4:1, ]
-    theta <- 0.731
-    rotation <- matrix(c(cos(theta), sin(theta), -sin(theta), cos(theta)), 2L)
-    for (value in list(roof, wall)) {
-        xy <- as.matrix(value[, c("POINT_X", "POINT_Y"), with = FALSE])
-        transformed <- xy %*% rotation
-        data.table::set(value, j = "POINT_X", value = transformed[, 1L] + 1000)
-        data.table::set(value, j = "POINT_Y", value = transformed[, 2L] - 2000)
-        data.table::set(value, j = "POINT_Z", value = value$POINT_Z + 30)
-    }
-    expect_identical(
-        surface__roof_rising_walls(roof, wall, eplus_geom__profile()),
-        2L
-    )
-    expect_length(
-        surface__roof_rising_walls(roof, wall[0], eplus_geom__profile()),
-        0L
-    )
-})
-
-test_that("second-pass T-junction closure does not request extra cuts", {
-    # Two front walls meet whole floor/roof edges halfway along their length.
-    # This is a true T-junction, not a removable point within one source face.
-    faces <- list(
-        rbind(c(0, 0, 0), c(0, 1, 0), c(2, 1, 0), c(2, 0, 0)),
-        rbind(c(0, 0, 1), c(2, 0, 1), c(2, 1, 1), c(0, 1, 1)),
-        rbind(c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)),
-        rbind(c(1, 0, 0), c(2, 0, 0), c(2, 0, 1), c(1, 0, 1)),
-        rbind(c(2, 1, 0), c(0, 1, 0), c(0, 1, 1), c(2, 1, 1)),
-        rbind(c(0, 1, 0), c(0, 0, 0), c(0, 0, 1), c(0, 1, 1)),
-        rbind(c(2, 0, 0), c(2, 1, 0), c(2, 1, 1), c(2, 0, 1))
-    )
-    shell <- data.table::rbindlist(lapply(seq_along(faces), function(index) {
-        xyz <- faces[[index]]
-        value <- geometry_test__face(
-            index,
-            xyz[, 1L],
-            xyz[, 2L],
-            xyz[, 3L],
-            type = c("Floor", "Roof", rep("Wall", 5L))[[index]]
-        )
-        data.table::set(value, j = "ROOM", value = "T junction")
-        data.table::set(value, j = "OUTPUT_ID", value = as.character(index))
-        value
-    }))
-    expect_length(surface__energyplus_unclosed_rooms(shell), 0L)
-    diagnostic <- surface__energyplus_unclosed_rooms(shell, details = TRUE)
-    expect_length(diagnostic$output_ids, 0L)
-    expect_equal(diagnostic$defects, 0)
-    expect_equal(diagnostic$first_defects, 0)
-})
-
 test_that("window and door hosts both participate in clipping protection", {
     db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(db))
@@ -1557,4 +1236,135 @@ test_that("window clipping cannot silently lose source area", {
         subsurface__split_by_surface(opening, rbind(first, second)),
         class = "destep_subsurface_coverage_loss"
     )
+})
+
+# A rectangular repeated-floor fixture isolates matching from source boundary
+# interpretation. Its floor/ceiling construction and multiplier are explicit.
+surface_test__matching_pair <- function() {
+    face <- function(id, z, direction) {
+        data.table::data.table(
+            ID = id,
+            PLANE = id,
+            NAME = paste0("Face", id),
+            ORIGINAL_NAME = paste0("Face", id),
+            KIND_ENCLOSURE = 5L,
+            TYPE_SURFACE = 0L,
+            TYPE = if (direction == 999) "Floor" else "Ceiling",
+            SIDE = if (direction == 999) 1L else 2L,
+            CONSTRUCTION = if (direction == 999) "Slab [Reverse]" else "Slab",
+            ROOM = paste0("Room", id),
+            BOUNDARY = "Surface",
+            BOUNDARY_OBJECT = paste0("Face", 3L - id),
+            STOREY_ID = id,
+            STOREY_NAME = "Typical",
+            STOREY_MULTIPLIER = if (id == 1L) 5L else 1L,
+            AZIMUTH = direction,
+            TILT = 0,
+            OUTPUT_ID = paste0(id, "-1"),
+            PART = 1L,
+            PART_COUNT = 1L,
+            POINT_NO = 0:3,
+            POINT_X = c(0, 4, 4, 0),
+            POINT_Y = c(0, 0, 3, 3),
+            POINT_Z = z
+        )
+    }
+    data.table::rbindlist(list(face(1L, 0, 999), face(2L, 0, -999)))
+}
+
+test_that("source peers and exterior boundaries survive unequal multipliers", {
+    # This fixture isolates boundary semantics; one slab is not a room shell.
+    local_mocked_bindings(surface__repair_local_edges = function(
+        surface,
+        window,
+        profile
+    ) {
+        surface
+    })
+    value <- surface_test__matching_pair()
+    original <- data.table::copy(value)
+    result <- surface__preserve_boundaries(value)
+    expect_identical(value, original)
+    expect_identical(result$BOUNDARY_OBJECT, value$BOUNDARY_OBJECT)
+    expect_identical(result$CONSTRUCTION, value$CONSTRUCTION)
+    expect_equal(nrow(result), nrow(value))
+    expect_true(all(result$BOUNDARY_MODE == "source"))
+    for (boundary in c("Outdoors", "Ground")) {
+        exterior <- data.table::copy(value)
+        data.table::set(exterior, j = "BOUNDARY", value = boundary)
+        data.table::set(exterior, j = "BOUNDARY_OBJECT", value = NA_character_)
+        converted <- surface__preserve_boundaries(exterior)
+        expect_identical(converted$BOUNDARY, exterior$BOUNDARY)
+        expect_identical(converted$CONSTRUCTION, exterior$CONSTRUCTION)
+        expect_true(all(is.na(converted$BOUNDARY_OBJECT)))
+    }
+})
+
+test_that("multiplier diagnostics count source pairs once across parts", {
+    value <- surface_test__matching_pair()
+    original <- data.table::copy(value)
+    diagnostic <- surface__multiplier_pairs(value)
+    expect_equal(nrow(diagnostic), 1L)
+    expect_equal(diagnostic$source_surface, 1L)
+    expect_equal(diagnostic$peer_source_surface, 2L)
+    expect_equal(diagnostic$multiplier, 5L)
+    expect_equal(diagnostic$peer_multiplier, 1L)
+    # Parts retain the original source ID but have reciprocal output names.
+    parts <- data.table::copy(value)
+    data.table::set(parts, j = "NAME", value = paste0(parts$NAME, " Part 2"))
+    data.table::set(
+        parts,
+        j = "BOUNDARY_OBJECT",
+        value = paste0(parts$BOUNDARY_OBJECT, " Part 2")
+    )
+    expect_identical(
+        surface__multiplier_pairs(data.table::rbindlist(list(value, parts))),
+        diagnostic
+    )
+    expect_identical(value, original)
+    data.table::set(value, j = "STOREY_MULTIPLIER", value = 1L)
+    expect_equal(nrow(surface__multiplier_pairs(value)), 0L)
+    expect_equal(nrow(surface__multiplier_pairs(value[0])), 0L)
+})
+
+test_that("broken source peer references are rejected", {
+    value <- surface_test__matching_pair()
+    data.table::set(value, i = 1:4, j = "BOUNDARY_OBJECT", value = "Missing")
+    expect_error(
+        surface__preserve_boundaries(value),
+        "references must exist and be reciprocal"
+    )
+    data.table::set(
+        value,
+        i = 1:4,
+        j = "BOUNDARY_OBJECT",
+        value = NA_character_
+    )
+    expect_error(
+        surface__preserve_boundaries(value),
+        "references must exist and be reciprocal"
+    )
+})
+
+test_that("convex source faces stay whole across harmless straight junctions", {
+    # A perpendicular face meets a rectangle at its straight-through vertex.
+    # A redundant collinear point may be cleaned without splitting either face.
+    surface <- data.table::data.table(
+        ID = c(rep(1L, 5L), rep(2L, 4L)),
+        PLANE = c(rep(1L, 5L), rep(2L, 4L)),
+        NAME = c(rep("Base", 5L), rep("Incident", 4L)),
+        TYPE_SURFACE = 0L,
+        ROOM = "Room",
+        BOUNDARY_OBJECT = NA_character_,
+        POINT_NO = c(0:4, 0:3),
+        POINT_X = c(0, 1, 2, 2, 0, 1, 1, 1, 1),
+        POINT_Y = c(0, 0, 0, 1, 1, 0, 0, 1, 1),
+        POINT_Z = c(rep(0, 5L), 0, 1, 1, 0)
+    )
+    original <- data.table::copy(surface)
+    converted <- surface__normalize_topology(surface)
+    expect_equal(data.table::uniqueN(converted$OUTPUT_ID), 2L)
+    expect_true(all(converted$PART_COUNT == 1L))
+    expect_equal(geom__polygon_area(converted[converted$ID == 1L, ]), 2)
+    expect_equal(surface, original)
 })

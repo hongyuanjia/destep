@@ -51,7 +51,7 @@ test_that("temperature conflicts warn once per effective pair and preserve value
     )
     expect_length(warnings, 1L)
     expect_match(conditionMessage(warnings[[1L]]), "11-16 10:00-11:00")
-    conflicts <- attr(out, "temperature_conflicts")
+    conflicts <- out$audit$temperature_conflicts
     expect_identical(conflicts, warnings[[1L]]$conflicts)
     expect_equal(nrow(conflicts), 1L)
     expect_equal(conflicts$ROOM_IDS, list(1:2))
@@ -59,7 +59,7 @@ test_that("temperature conflicts warn once per effective pair and preserve value
     expect_equal(conflicts$HOURS, 1L)
     expect_equal(conflicts$HEATING_C, 21)
     expect_equal(conflicts$COOLING_C, 18)
-    expect_identical(attr(out, "table")$DATA, list(heating, cooling))
+    expect_identical(out$facts$table$DATA, list(heating, cooling))
     expect_identical(DBI::dbReadTable(dest, "SCHEDULE_YEAR"), before)
 })
 
@@ -91,5 +91,5 @@ test_that("unused and disabled pairs do not emit temperature conflict warnings",
         out <- schedule__convert(dest, eplusr::empty_idf(23.1)),
         NA
     )
-    expect_equal(nrow(attr(out, "temperature_conflicts")), 0L)
+    expect_equal(nrow(out$audit$temperature_conflicts), 0L)
 })

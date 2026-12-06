@@ -74,17 +74,27 @@ test_that("can convert ROOM_TYPE_DATA ideal loads for air-conditioned rooms", {
         ideal <- ideal_loads__convert(dest, ep),
         NA
     )
-    tab <- attr(ideal, "table")
-    value <- ideal$value
+    tab <- ideal$facts$table
+    value <- ideal$objects$value
 
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"),
+        sum(
+            ideal$objects$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"
+        ),
         2L
     )
-    expect_equal(sum(ideal$object$class_name == "ZoneControl:Humidistat"), 2L)
-    expect_equal(sum(ideal$object$class_name == "ZoneHVAC:EquipmentList"), 2L)
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:EquipmentConnections"),
+        sum(ideal$objects$object$class_name == "ZoneControl:Humidistat"),
+        2L
+    )
+    expect_equal(
+        sum(ideal$objects$object$class_name == "ZoneHVAC:EquipmentList"),
+        2L
+    )
+    expect_equal(
+        sum(
+            ideal$objects$object$class_name == "ZoneHVAC:EquipmentConnections"
+        ),
         2L
     )
     expect_equal(tab$CAN_CONVERT, c(TRUE, FALSE, TRUE))
@@ -168,7 +178,7 @@ test_that("can convert ROOM_TYPE_DATA ideal loads for air-conditioned rooms", {
         ] ==
             "ZoneHVAC:IdealLoadsAirSystem"
     ))
-    records <- attr(ideal, "ideal_loads_records")
+    records <- ideal$facts$ideal_loads_records
     expect_s3_class(records, "data.table")
     expect_named(
         records,
@@ -234,7 +244,7 @@ test_that("ideal loads follow target equipment-list fields", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     ideal <- ideal_loads__convert(dest, ep)
-    value <- ideal$value
+    value <- ideal$objects$value
 
     expect_false(any(
         value$class_name == "Schedule:Constant" &
@@ -249,7 +259,7 @@ test_that("ideal loads follow target equipment-list fields", {
         na.rm = TRUE
     ))
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:EquipmentList"),
+        sum(ideal$objects$object$class_name == "ZoneHVAC:EquipmentList"),
         2L
     )
 })
@@ -260,9 +270,12 @@ test_that("ideal loads resolve renamed ZoneControl:Humidistat fields on 26.2", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     ideal <- ideal_loads__convert(dest, ep)
-    value <- ideal$value
+    value <- ideal$objects$value
 
-    expect_equal(sum(ideal$object$class_name == "ZoneControl:Humidistat"), 2L)
+    expect_equal(
+        sum(ideal$objects$object$class_name == "ZoneControl:Humidistat"),
+        2L
+    )
     expect_setequal(
         value$value_chr[
             value$class_name == "ZoneControl:Humidistat" &
@@ -293,9 +306,11 @@ test_that("ideal loads disable synthetic latent control without humidity setpoin
     )
 
     ideal <- ideal_loads__convert(dest, ep)
-    value <- ideal$value
+    value <- ideal$objects$value
 
-    expect_false(any(ideal$object$class_name == "ZoneControl:Humidistat"))
+    expect_false(any(
+        ideal$objects$object$class_name == "ZoneControl:Humidistat"
+    ))
     expect_true(all(
         value$value_chr[
             value$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
@@ -318,7 +333,7 @@ test_that("ideal loads reference ROOM_TYPE_DATA outdoor-air requirements", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     ideal <- ideal_loads__convert(dest, ep)
-    value <- ideal$value
+    value <- ideal$objects$value
 
     expect_equal(
         value$value_chr[
@@ -444,10 +459,12 @@ test_that("skips air-conditioned rooms without availability schedules", {
         "Skipped 1 ROOM row"
     )
 
-    tab <- attr(ideal, "table")
+    tab <- ideal$facts$table
     expect_equal(sum(tab$CAN_CONVERT), 1L)
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"),
+        sum(
+            ideal$objects$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"
+        ),
         1L
     )
 })
@@ -475,7 +492,7 @@ test_that("can convert ROOM_TYPE_DATA ideal loads from a real DeST model", {
         ideal <- ideal_loads__convert(dest, ep),
         NA
     )
-    tab <- attr(ideal, "table")
+    tab <- ideal$facts$table
 
     expect_equal(sum(tab$CAN_CONVERT), 27L)
     expect_equal(sum(!tab$CAN_CONVERT & tab$IS_AC_ROOM == 0L), 9L)
@@ -484,13 +501,23 @@ test_that("can convert ROOM_TYPE_DATA ideal loads from a real DeST model", {
         c("商业办公空调-集中采暖", "会议室空调")
     )
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"),
+        sum(
+            ideal$objects$object$class_name == "ZoneHVAC:IdealLoadsAirSystem"
+        ),
         27L
     )
-    expect_equal(sum(ideal$object$class_name == "ZoneControl:Humidistat"), 27L)
-    expect_equal(sum(ideal$object$class_name == "ZoneHVAC:EquipmentList"), 27L)
     expect_equal(
-        sum(ideal$object$class_name == "ZoneHVAC:EquipmentConnections"),
+        sum(ideal$objects$object$class_name == "ZoneControl:Humidistat"),
+        27L
+    )
+    expect_equal(
+        sum(ideal$objects$object$class_name == "ZoneHVAC:EquipmentList"),
+        27L
+    )
+    expect_equal(
+        sum(
+            ideal$objects$object$class_name == "ZoneHVAC:EquipmentConnections"
+        ),
         27L
     )
 })
