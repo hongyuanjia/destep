@@ -254,6 +254,33 @@ test_that("ideal loads follow target equipment-list fields", {
     )
 })
 
+test_that("ideal loads resolve renamed ZoneControl:Humidistat fields on 26.2", {
+    skip_if_not("26.2.0" %in% as.character(eplusr::avail_eplus()))
+
+    ep <- eplusr::empty_idf("26.2.0")
+    dest <- destep_test_ideal_loads_db()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    ideal <- ideal_loads__convert(dest, ep)
+    value <- ideal$value
+
+    expect_equal(sum(ideal$object$class_name == "ZoneControl:Humidistat"), 2L)
+    expect_setequal(
+        value$value_chr[
+            value$class_name == "ZoneControl:Humidistat" &
+                value$field_name == "Humidifying Setpoint Schedule Name"
+        ],
+        c("RH Minimum 35", "RH Minimum 40")
+    )
+    expect_setequal(
+        value$value_chr[
+            value$class_name == "ZoneControl:Humidistat" &
+                value$field_name == "Dehumidifying Setpoint Schedule Name"
+        ],
+        c("RH Maximum 60", "RH Maximum 65")
+    )
+})
+
 test_that("ideal loads disable synthetic latent control without humidity setpoints", {
     ep <- eplusr::empty_idf(23.1)
     dest <- destep_test_ideal_loads_db()

@@ -1,7 +1,26 @@
-# Use the project's 9.0.1 reference-validation baseline. Only effective source
-# features may raise it; transition cannot downgrade an unsupported feature.
-conv__generation_version <- function(dest, target, options = destep_opts()) {
-    target <- numeric_version(as.character(target))
+# Normalize a two-part EnergyPlus version ("26.1") to three-part ("26.1.0") so
+# direct generation versions match eplusr's canonical Idf$version() format.
+conv__normalize_version <- function(version) {
+    v <- numeric_version(as.character(version))
+    parts <- unclass(v)[[1L]]
+    if (length(parts) == 2L) {
+        v <- numeric_version(sprintf("%d.%d.0", parts[[1L]], parts[[2L]]))
+    }
+    v
+}
+
+# Select the EnergyPlus IDD version used to build objects. Every minimum-version
+# feature gate is validated against the requested target first (transition can
+# never downgrade an unsupported feature). Non-physical HVAC paths (ideal_loads
+# and none) emit directly at the target version with zero transition hops;
+# physical HVAC retains the maintained feature baseline and transitions upward.
+conv__generation_version <- function(
+    dest,
+    target,
+    options = destep_opts(),
+    hvac = options$hvac
+) {
+    target <- conv__normalize_version(target)
     legacy_base <- numeric_version(EP_VERSIONS$legacy_base)
     min_transition <- numeric_version(EP_VERSIONS$min_transition_check)
     window_angle_min <- numeric_version(EP_VERSIONS$window_angle_min)
@@ -52,7 +71,10 @@ conv__generation_version <- function(dest, target, options = destep_opts()) {
         }
         baseline <- max(baseline, state_control_min)
     }
-    baseline
+    if (identical(hvac, "physical")) {
+        return(baseline)
+    }
+    target
 }
 
 # Delegate release-specific object/field changes to eplusr. Its updater needs

@@ -259,6 +259,34 @@ test_that("state control choices are explicit and validated", {
         as.character(conv__generation_version(db, "26.1", options)),
         "26.1.0"
     )
+    expect_equal(
+        as.character(conv__generation_version(db, "26.2", options)),
+        "26.2.0"
+    )
+    expect_equal(
+        as.character(conv__generation_version(
+            db,
+            "26.2",
+            options,
+            hvac = "physical"
+        )),
+        "26.1.0"
+    )
+    feedback_opts <- destep_opts(occupant_sensible = "temperature_feedback")
+    expect_error(conv__generation_version(db, "9.1", feedback_opts), "9.2")
+    expect_equal(
+        as.character(conv__generation_version(db, "26.2", feedback_opts)),
+        "26.2.0"
+    )
+    expect_equal(
+        as.character(conv__generation_version(
+            db,
+            "26.2",
+            feedback_opts,
+            hvac = "physical"
+        )),
+        "9.2.0"
+    )
 })
 
 # Multiple People in one room share feedback, while a second room retains its
@@ -396,6 +424,9 @@ test_that("target-state controls emit upfront fields and structured provenance",
     )))
 
     audit <- attr(idf, "conversion")
+    expect_identical(audit$versions$generation, "26.1.0")
+    expect_identical(audit$versions$target, "26.1.0")
+    expect_identical(audit$versions$transition, "none")
     expect_true(
         "people_sensible_temperature_feedback" %in% audit$ems$purpose
     )
