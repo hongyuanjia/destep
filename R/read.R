@@ -339,6 +339,368 @@ read__access_to_sqlite_odbc <- function(
     })
 }
 
+# Unquote a table name extracted from an mdb-schema CREATE TABLE header line.
+read__unquote_schema_table <- function(header) {
+    name <- trimws(sub("^CREATE TABLE\\s+", "", header))
+    name <- trimws(sub("\\($", "", name))
+    if (startsWith(name, "`") && endsWith(name, "`") && nchar(name) >= 2L) {
+        gsub("``", "`", substr(name, 2L, nchar(name) - 1L), fixed = TRUE)
+    } else if (
+        startsWith(name, "\"") && endsWith(name, "\"") && nchar(name) >= 2L
+    ) {
+        gsub("\"\"", "\"", substr(name, 2L, nchar(name) - 1L), fixed = TRUE)
+    } else if (
+        startsWith(name, "[") && endsWith(name, "]") && nchar(name) >= 2L
+    ) {
+        substr(name, 2L, nchar(name) - 1L)
+    } else {
+        name
+    }
+}
+
+# Parse full-database `mdb-schema <accdb> sqlite` output into a named vector of
+# single-table CREATE TABLE DDL statements keyed by unquoted Access table name.
+read__parse_mdb_schemas <- function(schema_lines) {
+    if (length(schema_lines) == 0L) {
+        empty <- character()
+        names(empty) <- character()
+        return(empty)
+    }
+
+    clean <- schema_lines[
+        nzchar(schema_lines) & !startsWith(schema_lines, "--")
+    ]
+    starts <- which(startsWith(clean, "CREATE TABLE "))
+    if (length(starts) == 0L) {
+        empty <- character()
+        names(empty) <- character()
+        return(empty)
+    }
+
+    next_starts <- c(starts[-1L] - 1L, length(clean))
+    n_tables <- length(starts)
+    ddls <- character(n_tables)
+    tbl_names <- character(n_tables)
+
+    for (i in seq_len(n_tables)) {
+        start_idx <- starts[[i]]
+        limit_idx <- next_starts[[i]]
+        block <- clean[start_idx:limit_idx]
+        # Stop at the closing ");" of the CREATE TABLE statement so trailing
+        # indexes or extra DDL emitted by older/newer mdbtools are excluded.
+        close_rel <- which(grepl("\\);\\s*$", block))
+        if (length(close_rel) > 0L) {
+            block <- block[seq_len(close_rel[[1L]])]
+        }
+        ddls[[i]] <- paste0(block, collapse = "\n")
+        tbl_names[[i]] <- read__unquote_schema_table(clean[[start_idx]])
+    }
+
+    names(ddls) <- tbl_names
+    ddls
+}
+
+# Dump all Access table schemas in a single mdb-schema subprocess instead of
+# spawning one subprocess per table.
+read__dump_mdb_schemas <- function(mdb_schema, mdb_schema_args, accdb) {
+    schema <- system2(
+        mdb_schema,
+        c(mdb_schema_args, shQuote(accdb), "sqlite"),
+        stdout = TRUE,
+        stderr = TRUE
+    )
+    if (!is.null(attr(schema, "status"))) {
+        abort(
+            sprintf(
+                "Failed to dump schema from '%s': %s",
+                accdb,
+                paste(schema, collapse = "\n")
+            ),
+            "error_mdb_schema_failed"
+        )
+    }
+    read__parse_mdb_schemas(schema)
+}
+
+# Combine consecutive single-row INSERT statements sharing the same table/column
+# header into multi-row VALUES batches so SQLite avoids per-row statement setup.
+# Already-batched multi-row statements from modern mdbtools are kept untouched.
+read__batch_mdb_inserts <- function(stmts, batch_size = 500L) {
+    n <- length(stmts)
+    if (n <= 1L || batch_size <= 1L) {
+        return(stmts)
+    }
+
+    first <- stmts[[1L]]
+    # Modern mdbtools (>= 1.0) already emits 1000-row batched INSERT statements.
+    if (grepl("), (", first, fixed = TRUE, useBytes = TRUE)) {
+        return(stmts)
+    }
+
+    val_pos <- regexpr(" VALUES (", first, fixed = TRUE)
+    if (val_pos < 1L) {
+        return(stmts)
+    }
+
+    # Prefix includes " VALUES " so each extracted value begins with "(".
+    prefix_len <- as.integer(val_pos) + 7L
+    prefix <- substr(first, 1L, prefix_len)
+    if (!all(startsWith(stmts, prefix))) {
+        return(stmts)
+    }
+
+    trimmed <- sub("[ \t\r\n]+$", "", stmts)
+    if (!all(endsWith(trimmed, ";"))) {
+        return(stmts)
+    }
+
+    tuples <- substr(
+        trimmed,
+        prefix_len + 1L,
+        nchar(trimmed) - 1L
+    )
+    n_batches <- as.integer(ceiling(n / batch_size))
+    batched <- character(n_batches)
+    for (b in seq_len(n_batches)) {
+        lo <- (b - 1L) * batch_size + 1L
+        hi <- min(b * batch_size, n)
+        batched[[b]] <- paste0(
+            prefix,
+            paste(tuples[lo:hi], collapse = ", "),
+            ";"
+        )
+    }
+    batched
+}
+
+# Split `mdb-export -I sqlite` SQL output into executable SQLite statements
+# without stripping embedded newlines inside text literals (e.g. ROOM_TYPE_DATA).
+read__split_mdb_inserts <- function(sql, batch_size = 500L) {
+    if (length(sql) == 0L || !nzchar(sql[[1L]])) {
+        return(character())
+    }
+    if (length(sql) > 1L) {
+        sql <- paste(sql, collapse = "\n")
+    }
+    if (nchar(sql, type = "bytes") < 16L && !nzchar(trimws(sql))) {
+        return(character())
+    }
+
+    # Check common statement delimiters emitted by mdb-export while avoiding any
+    # copy/scan on single-statement tables such as the 40+ MB SCHEDULE_YEAR.
+    sep <- NULL
+    if (grepl(";\nINSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
+        sep <- ";\nINSERT INTO "
+    } else if (grepl(";\r\nINSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
+        sep <- ";\r\nINSERT INTO "
+    } else if (grepl(";INSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
+        sep <- ";INSERT INTO "
+    }
+
+    if (is.null(sep)) {
+        return(sql)
+    }
+
+    stmts <- strsplit(sql, sep, fixed = TRUE, useBytes = TRUE)[[1L]]
+    len <- length(stmts)
+    if (len > 1L) {
+        stmts[[1L]] <- paste0(stmts[[1L]], ";")
+        stmts[-1L] <- paste0("INSERT INTO ", stmts[-1L])
+        if (len > 2L) {
+            stmts[2L:(len - 1L)] <- paste0(stmts[2L:(len - 1L)], ";")
+        }
+    }
+
+    read__batch_mdb_inserts(stmts, batch_size = batch_size)
+}
+
+# Export requested Access tables to per-table SQL files in `out_dir`.
+# Uses bounded parallel POSIX sh workers for multi-table imports and puts
+# BLOB-bearing tables (such as SCHEDULE_YEAR) on their own worker so large BLOB
+# exports overlap with smaller tables.
+read__export_mdb_tables <- function(
+    mdb_export,
+    accdb,
+    tables,
+    schemas,
+    out_dir
+) {
+    n_tables <- length(tables)
+    sql_files <- file.path(out_dir, paste0(seq_len(n_tables), ".sql"))
+    err_files <- file.path(out_dir, paste0(seq_len(n_tables), ".err"))
+
+    sh_bin <- Sys.which("sh")
+    workers <- if (n_tables <= 4L || !nzchar(sh_bin)) {
+        1L
+    } else if (nzchar(Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = ""))) {
+        2L
+    } else {
+        min(4L, n_tables)
+    }
+
+    if (workers <= 1L) {
+        for (i in seq_len(n_tables)) {
+            tbl <- tables[[i]]
+            rc <- system2(
+                mdb_export,
+                c(
+                    "-I",
+                    "sqlite",
+                    "-b",
+                    "hex",
+                    "-D",
+                    "%F",
+                    "-T",
+                    shQuote("%F %H:%M:%S"),
+                    shQuote(accdb),
+                    shQuote(tbl)
+                ),
+                stdout = sql_files[[i]],
+                stderr = err_files[[i]]
+            )
+            if (!identical(rc, 0L)) {
+                err_msg <- if (file.exists(err_files[[i]])) {
+                    paste(
+                        readLines(err_files[[i]], warn = FALSE),
+                        collapse = "\n"
+                    )
+                } else {
+                    ""
+                }
+                abort(
+                    sprintf(
+                        "Failed to export data of table '%s' from '%s': %s",
+                        tbl,
+                        accdb,
+                        err_msg
+                    ),
+                    "error_mdb_export_failed"
+                )
+            }
+        }
+        return(sql_files)
+    }
+
+    has_blob <- vapply(
+        schemas[tables],
+        function(ddl) grepl("\\bBLOB\\b", ddl, ignore.case = TRUE),
+        logical(1L)
+    )
+    if (any(has_blob) && any(!has_blob)) {
+        blob_idx <- which(has_blob)
+        other_idx <- which(!has_blob)
+        other_chunks <- split(
+            other_idx,
+            (seq_along(other_idx) - 1L) %% (workers - 1L)
+        )
+        chunks <- c(list(blob_idx), unname(other_chunks))
+    } else {
+        chunks <- unname(split(
+            seq_len(n_tables),
+            (seq_len(n_tables) - 1L) %% workers
+        ))
+    }
+
+    worker_script <- file.path(out_dir, "export_worker.sh")
+    writeLines(
+        c(
+            "mdb_export=\"$1\"",
+            "accdb=\"$2\"",
+            "outdir=\"$3\"",
+            "shift 3",
+            "for pair in \"$@\"; do",
+            "    idx=\"${pair%%:*}\"",
+            "    tbl=\"${pair#*:}\"",
+            "    \"$mdb_export\" -I sqlite -b hex -D \"%F\" -T \"%F %H:%M:%S\" \"$accdb\" \"$tbl\" > \"$outdir/$idx.sql\" 2> \"$outdir/$idx.err\" || {",
+            "        printf '%s\\n' \"$idx\" > \"$outdir/$idx.fail\"",
+            "        exit 1",
+            "    }",
+            "done"
+        ),
+        worker_script
+    )
+
+    launch_script <- file.path(out_dir, "export_launch.sh")
+    launch_lines <- "pids=\"\""
+    for (chunk in chunks) {
+        if (length(chunk) == 0L) {
+            next
+        }
+        pairs <- paste(
+            shQuote(paste0(chunk, ":", tables[chunk])),
+            collapse = " "
+        )
+        launch_lines <- c(
+            launch_lines,
+            sprintf(
+                "%s %s %s %s %s %s & pids=\"$pids $!\"",
+                shQuote(sh_bin),
+                shQuote(worker_script),
+                shQuote(mdb_export),
+                shQuote(accdb),
+                shQuote(out_dir),
+                pairs
+            )
+        )
+    }
+    launch_lines <- c(
+        launch_lines,
+        "rc=0",
+        "for p in $pids; do",
+        "    wait \"$p\" || rc=1",
+        "done",
+        "exit $rc"
+    )
+    writeLines(launch_lines, launch_script)
+
+    rc <- system2(sh_bin, shQuote(launch_script))
+    if (!identical(rc, 0L)) {
+        fail_files <- list.files(
+            out_dir,
+            pattern = "\\.fail$",
+            full.names = TRUE
+        )
+        fail_idx <- if (length(fail_files) > 0L) {
+            suppressWarnings(as.integer(readLines(
+                fail_files[[1L]],
+                n = 1L,
+                warn = FALSE
+            )))
+        } else {
+            NA_integer_
+        }
+        tbl <- if (!is.na(fail_idx) && fail_idx >= 1L && fail_idx <= n_tables) {
+            tables[[fail_idx]]
+        } else {
+            tables[[1L]]
+        }
+        err_msg <- if (
+            !is.na(fail_idx) &&
+                fail_idx >= 1L &&
+                fail_idx <= n_tables &&
+                file.exists(err_files[[fail_idx]])
+        ) {
+            paste(
+                readLines(err_files[[fail_idx]], warn = FALSE),
+                collapse = "\n"
+            )
+        } else {
+            sprintf("mdb-export worker exited with status %s", rc)
+        }
+        abort(
+            sprintf(
+                "Failed to export data of table '%s' from '%s': %s",
+                tbl,
+                accdb,
+                err_msg
+            ),
+            "error_mdb_export_failed"
+        )
+    }
+
+    sql_files
+}
+
 #' Convert Microsoft Access database to SQLite using mdbtools
 #'
 #' @inheritParams read_dest
@@ -440,6 +802,45 @@ read__access_to_sqlite_mdbtools <- function(
     }
     tables <- read__normalize_tables(tables)
 
+    # Dump all table schemas in a single mdb-schema call instead of spawning
+    # one subprocess per table.
+    schemas <- read__dump_mdb_schemas(
+        mdbtools[["mdb-schema"]],
+        mdb_schema_args,
+        accdb
+    )
+    missing_tables <- setdiff(tables, names(schemas))
+    if (length(missing_tables) > 0L) {
+        abort(
+            sprintf(
+                "Failed to dump schema of table '%s' from '%s': table not found",
+                missing_tables[[1L]],
+                accdb
+            ),
+            "error_mdb_schema_failed"
+        )
+    }
+
+    export_dir <- tempfile("destep-mdb-export-")
+    dir.create(export_dir, recursive = TRUE)
+    on.exit(unlink(export_dir, recursive = TRUE), add = TRUE)
+
+    if (verbose) {
+        export_step <- cli::cli_progress_step(
+            "Exporting Microsoft Access tables with mdbtools..."
+        )
+    }
+    export_files <- read__export_mdb_tables(
+        mdbtools[["mdb-export"]],
+        accdb,
+        tables,
+        schemas,
+        export_dir
+    )
+    if (verbose) {
+        cli::cli_progress_done(id = export_step)
+    }
+
     # issue warnings immediately when they occur
     old <- getOption("warn")
     options("warn" = 1L)
@@ -457,9 +858,10 @@ read__access_to_sqlite_mdbtools <- function(
                     spinner = TRUE
                 )
             }
-            for (tbl in tables) {
+            for (idx in seq_along(tables)) {
+                tbl <- tables[[idx]]
                 if (verbose) {
-                    i <- i + 1L
+                    i <- idx
                     cli::cli_progress_update(id = step)
                 }
 
@@ -474,99 +876,19 @@ read__access_to_sqlite_mdbtools <- function(
                     )
                 }
 
-                # dump the table schema in SQLite format
-                schema <- system2(
-                    mdbtools["mdb-schema"],
-                    c(
-                        mdb_schema_args,
-                        "-T",
-                        shQuote(tbl),
-                        shQuote(accdb),
-                        "sqlite"
-                    ),
-                    stdout = TRUE,
-                    stderr = TRUE
-                )
-                if (!is.null(attr(schema, "status"))) {
-                    abort(
-                        sprintf(
-                            "Failed to dump schema of table '%s' from '%s': %s",
-                            tbl,
-                            accdb,
-                            schema
-                        ),
-                        "error_mdb_schema_failed"
-                    )
-                }
-                # remove empty lines
-                schema_clean <- schema[nzchar(schema)]
-                # remove comments
-                schema_clean <- schema_clean[!startsWith(schema_clean, "--")]
-                DBI::dbExecute(conn, paste0(schema_clean, collapse = "\n"))
+                DBI::dbExecute(conn, schemas[[tbl]])
 
-                # export table data in SQLite format
-                data <- system2(
-                    mdbtools["mdb-export"],
-                    c(
-                        "-I",
-                        "sqlite",
-                        "-b",
-                        "hex",
-                        "-D",
-                        "%F",
-                        "-T",
-                        shQuote("%F %H:%M:%S"),
-                        shQuote(accdb),
-                        shQuote(tbl)
-                    ),
-                    stdout = TRUE,
-                    stderr = TRUE
-                )
-                if (!is.null(attr(data, "status"))) {
-                    abort(
-                        sprintf(
-                            "Failed to export data of table '%s' from '%s': %s",
-                            tbl,
-                            accdb,
-                            data
-                        ),
-                        "error_mdb_export_failed"
-                    )
-                }
-
-                # skip if empty table
-                if (length(data) == 0L) {
+                sql_file <- export_files[[idx]]
+                sz <- file.info(sql_file)$size
+                if (is.na(sz) || sz == 0) {
                     next()
                 }
 
-                # NOTE: 'mdb-export' trunks the data by 1000. 'dbExecute()'
-                #       could not handle multiple statements.
-                #       See: https://github.com/r-dbi/RSQLite/issues/313
-                #
-                #       Export data in some table, e.g. "ROOM_TYPE_DATA", is
-                #       split at wired places.
-                #       Here we first concatenate all data into a single
-                #       string and then split
-                data <- unlist(lapply(
-                    strsplit(
-                        paste0(data, collapse = ""),
-                        ";INSERT INTO",
-                        fixed = TRUE,
-                        useBytes = TRUE
-                    ),
-                    function(stmt) {
-                        if ((len <- length(stmt)) > 1L) {
-                            stmt[1L] <- paste0(stmt[1L], ";")
-                            stmt[-1L] <- paste0("INSERT INTO", stmt[-1L])
-                            stmt[-c(1L, len)] <- paste0(stmt[-c(1L, len)], ";")
-                        }
-                        stmt
-                    }
-                ))
-
-                # insert data to the table if not empty
-                for (d in data) {
-                    DBI::dbExecute(conn, paste0(d, collapse = "\n"))
+                txt <- readChar(sql_file, sz, useBytes = TRUE)
+                Encoding(txt) <- "UTF-8"
+                stmts <- read__split_mdb_inserts(txt)
+                for (stmt in stmts) {
+                    DBI::dbExecute(conn, stmt)
                 }
             }
         })
