@@ -842,7 +842,7 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
 })
 
 test_that("ventilation emits standard density and target-prediction metadata upfront", {
-    ep <- eplusr::empty_idf("26.1")
+    ep <- eplusr::empty_idf("26.2")
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 

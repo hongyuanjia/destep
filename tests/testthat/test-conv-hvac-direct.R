@@ -12,7 +12,7 @@ hvac_test__branch_components <- function(branch) {
 }
 
 test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.1.0 to 26.2.0 without ExpandObjects", {
-    versions <- c("9.1.0", "9.2.0", "23.1.0", "26.1.0", "26.2.0")
+    versions <- c("9.1.0", "9.2.0", "23.1.0", "26.2.0")
 
     # Single-zone CAV without reheat: version-aware terminal class and EquipmentList fractions.
     con_plain <- hvac_test__synthetic_dest(

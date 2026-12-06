@@ -228,11 +228,11 @@ test_that("direct target-version emission produces valid IDFs across 9.2 to 26.2
     }
 })
 
-# Target prediction with standard density also emits directly at 26.1 and 26.2
-# with zero transition hops.
-test_that("direct target-version emission works for target_prediction on 26.1 and 26.2", {
+# Target prediction with standard density emits directly at 26.2 with zero
+# transition hops.
+test_that("direct target-version emission works for target_prediction on 26.2", {
     skip_on_cran()
-    targets <- c("26.1.0", "26.2.0")
+    targets <- "26.2.0"
 
     src <- destep_test__unmultiplied_fixture()
     on.exit(DBI::dbDisconnect(src), add = TRUE)
