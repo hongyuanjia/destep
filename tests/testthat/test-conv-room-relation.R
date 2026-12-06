@@ -913,6 +913,19 @@ test_that("ventilation emits standard density and target-prediction metadata upf
         )
     )
 
+    expect_identical(
+        names(formals(ventilation__convert)),
+        c("dest", "ep", "options")
+    )
+    expect_error(
+        ventilation__convert(dest, ep, "target_prediction"),
+        "preset"
+    )
+    expect_error(
+        ventilation__convert(dest, ep, list()),
+        "destep_opts"
+    )
+
     opts <- destep_opts(
         ventilation_density = "standard",
         ventilation_control = "target_prediction"

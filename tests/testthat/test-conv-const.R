@@ -565,6 +565,16 @@ test_that("whole-window K preserves glass resistance across nominal film convent
     )
 })
 
+test_that("const__convert accepts canonical surface_properties without obsolete surface/subsurface params", {
+    expect_identical(
+        names(formals(const__convert)),
+        c("dest", "ep", "surface_properties")
+    )
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    expect_null(const__convert(con, eplusr::empty_idf(23.1)))
+})
+
 test_that("can convert 'Construction' and 'Material'", {
     skip_on_cran()
 

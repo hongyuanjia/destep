@@ -293,11 +293,7 @@ destep_opts <- function(
         )
     }
     if (!is.null(hvac_options)) {
-        checkmate::assert_list(
-            hvac_options,
-            names = "unique",
-            .var.name = "hvac_options"
-        )
+        hvac__validate_option_overrides(hvac_options)
     }
 
     structure(
@@ -427,17 +423,28 @@ conv__validate_target_version <- function(
 
 # Inventory converter-owned EMS programs from the combined structured provenance
 # table supplied by to_idf() (internal gains, target-state controls, and HVAC).
+# Accepts destep_options directly without routing through
+# conv__conversion_options(); transitional list(mode = ...) callers remain
+# supported until to_idf() retires conv__conversion_options().
 conv__mode_audit <- function(
     options,
     ems_provenance = NULL
 ) {
     if (inherits(options, "destep_options")) {
-        options <- conv__conversion_options(options)
+        preset <- options$preset
+        effective <- unclass(options[c(
+            "surface_convection",
+            "ventilation_density",
+            "occupant_sensible",
+            "ventilation_control"
+        )])
+    } else {
+        preset <- options$mode
+        effective <- options[setdiff(names(options), "mode")]
     }
     prov <- ems__combine_provenance(ems_provenance)
-    effective <- options[setdiff(names(options), "mode")]
     list(
-        preset = options$mode,
+        preset = preset,
         effective = effective,
         ems = prov,
         equipment_moisture_policy = "preserve_source_input"

@@ -520,14 +520,11 @@ const__object_tables <- function(source, window_construction = NULL) {
 }
 
 # MAIN_ENCLOSURE$CONSTRUCTION -> Construction -> Material
-# Accepts either a pre-extracted surface_properties spec table (from
-# surface_property__extract_specs()) or raw surface/subsurface tables for
-# compatibility until conv.R passes extracted specs directly.
+# Accepts an optional pre-extracted surface_properties spec table (from
+# surface_property__extract_specs()) to apply exposed-face property clones.
 const__convert <- function(
     dest,
     ep,
-    surface = NULL,
-    subsurface = NULL,
     surface_properties = NULL
 ) {
     if (!db_has_rows(dest, "MAIN_ENCLOSURE")) {
@@ -537,11 +534,7 @@ const__convert <- function(
     source <- const__prepare_layers(dest)
     window_const <- window__convert_constructions(dest, ep)
     object <- const__object_tables(source, window_const$construction)
-    specs <- if (!is.null(surface_properties)) {
-        surface_property__extract_specs(surface_properties)
-    } else {
-        surface_property__extract_specs(surface, subsurface)
-    }
+    specs <- surface_property__extract_specs(surface_properties)
     object <- surface_property__apply_constructions(object, specs)
     out <- const__assemble_objects(
         dest,

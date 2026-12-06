@@ -13,30 +13,15 @@
 ventilation__convert <- function(
     dest,
     ep,
-    options = destep_opts(),
-    control = NULL
+    options = destep_opts()
 ) {
+    options <- conv__resolve_options(options)
     if (!db_has_rows(dest, "ROOM_RELATION")) {
         return(NULL)
     }
 
-    # Accept either a destep_options object or a direct control-mode string so
-    # both to_idf(options) and standalone unit calls share one entry point.
-    if (is_string(options)) {
-        ventilation_control <- options
-        ventilation_density <- if (ventilation_control == "target_prediction") {
-            "standard"
-        } else {
-            "outdoor"
-        }
-    } else {
-        ventilation_control <- if (!is.null(control)) {
-            control
-        } else {
-            options$ventilation_control
-        }
-        ventilation_density <- options$ventilation_density
-    }
+    ventilation_control <- options$ventilation_control
+    ventilation_density <- options$ventilation_density
 
     density_field <- if (ventilation_density == "standard") {
         "Standard"

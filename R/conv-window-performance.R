@@ -1437,8 +1437,7 @@ window__warn_approximate <- function(windows) {
 # Convert all active DeST window types into EnergyPlus glazing material objects
 # (SimpleGlazingSystem or EquivalentGlazing + source-angle Lookup tables),
 # reciprocal construction definitions, per-window diagnostics, and IDF comments.
-window__convert_constructions <- function(dest, ep, options = destep_opts()) {
-    options <- conv__resolve_options(options)
+window__convert_constructions <- function(dest, ep) {
     if (!"WINDOW" %in% db_list_tables(dest)) {
         empty <- data.table::data.table()
         return(list(

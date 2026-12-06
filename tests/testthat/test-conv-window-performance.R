@@ -396,6 +396,10 @@ test_that("missing active window types cannot create an unverified stack fallbac
 })
 
 test_that("window__convert_constructions owns glazing objects, comments and warnings", {
+    expect_identical(
+        names(formals(window__convert_constructions)),
+        c("dest", "ep")
+    )
     db <- window_test__performance_db()
     on.exit(DBI::dbDisconnect(db), add = TRUE)
 

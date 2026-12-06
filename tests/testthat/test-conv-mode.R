@@ -65,11 +65,18 @@ test_that("retired solver adapter options cannot silently alter a model", {
         "hvac_options"
     )
     expect_s3_class(destep_opts(hvac = "physical"), "destep_options")
+    expect_error(
+        destep_opts(
+            hvac = "physical",
+            hvac_options = list(chiller_nominal_cop = 4)
+        ),
+        class = "destep_conflicting_hvac_equipment_option"
+    )
     opts <- destep_opts(
         hvac = "physical",
-        hvac_options = list(chiller_nominal_cop = 4)
+        hvac_options = list(supply_fan_delta_pressure_pa = 800)
     )
-    expect_equal(opts$hvac_options$chiller_nominal_cop, 4)
+    expect_equal(opts$hvac_options$supply_fan_delta_pressure_pa, 800)
     invalid <- destep_opts()
     invalid$terrain <- "Forest"
     expect_error(to_idf(NULL, options = invalid), "fields")
@@ -87,9 +94,116 @@ test_that("retired solver adapter options cannot silently alter a model", {
     expect_error(to_idf(NULL, options = list()), "destep_opts")
 })
 
-test_that("conversion audit labels necessary moisture EMS", {
-    basic <- conv__conversion_options(destep_opts())
-    expect_equal(nrow(conv__mode_audit(basic)$ems), 0L)
+test_that("destep_opts eagerly validates hvac_options overrides at construction time", {
+    spec <- hvac__option_spec()
+    expect_length(spec$forbidden, 17L)
+    for (key in spec$forbidden) {
+        expect_error(
+            destep_opts(
+                hvac = "physical",
+                hvac_options = stats::setNames(list(1), key)
+            ),
+            class = "destep_conflicting_hvac_equipment_option",
+            info = key
+        )
+    }
+
+    # Unknown keys, non-list inputs, unnamed lists, and duplicate names fail fast.
+    expect_error(destep_opts(hvac_options = list(unknown_knob = 1)))
+    expect_error(destep_opts(
+        hvac_options = c(supply_fan_total_efficiency = 0.7)
+    ))
+    expect_error(destep_opts(hvac_options = list(0.7)))
+    expect_error(destep_opts(
+        hvac_options = list(
+            supply_fan_total_efficiency = 0.7,
+            supply_fan_total_efficiency = 0.8
+        )
+    ))
+
+    # Wrong types and non-finite / out-of-range physical values fail fast.
+    invalid_cases <- list(
+        list(supply_fan_total_efficiency = "0.7"),
+        list(supply_fan_total_efficiency = TRUE),
+        list(supply_fan_total_efficiency = NULL),
+        list(supply_fan_total_efficiency = c(0.6, 0.7)),
+        list(supply_fan_total_efficiency = NA_real_),
+        list(supply_fan_total_efficiency = Inf),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_total_efficiency = -0.1),
+        list(supply_fan_total_efficiency = 1.01),
+        list(supply_fan_motor_efficiency = 0),
+        list(supply_fan_motor_efficiency = 1.1),
+        list(supply_fan_motor_in_air_fraction = -0.01),
+        list(supply_fan_motor_in_air_fraction = 1.01),
+        list(supply_fan_delta_pressure_pa = -1),
+        list(return_fan_total_efficiency = 0),
+        list(return_fan_motor_efficiency = 0),
+        list(return_fan_motor_in_air_fraction = -0.1),
+        list(return_fan_delta_pressure_pa = -10),
+        list(return_fan_power_coefficient_1 = "0.2"),
+        list(return_fan_power_coefficient_3 = NA_real_),
+        list(return_fan_power_coefficient_5 = Inf),
+        list(zone_exhaust_fan_total_efficiency = 0),
+        list(zone_exhaust_fan_total_efficiency = 1.5),
+        list(zone_exhaust_fan_pressure_rise_pa = -0.1),
+        list(heating_coil_rated_air_water_convection_ratio = 0),
+        list(heating_coil_rated_air_water_convection_ratio = -0.5),
+        list(heating_coil_rated_air_water_convection_ratio = Inf),
+        list(zone_outdoor_air_flow_m3_s = c(0.1, 0.2)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = -0.05)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = NA_real_)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = Inf)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = 0.1, "1" = 0.2)),
+        list(
+            zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
+        ),
+        list(zone_outdoor_air_flow_m3_s = list("1" = 0.1))
+    )
+    for (bad in invalid_cases) {
+        expect_error(
+            destep_opts(hvac = "physical", hvac_options = bad),
+            info = paste(names(bad)[[1L]], deparse(bad[[1L]]))
+        )
+    }
+
+    # Valid overrides across all 17 accepted keys succeed, including exact boundaries.
+    valid <- list(
+        supply_fan_total_efficiency = 1,
+        supply_fan_delta_pressure_pa = 0,
+        supply_fan_motor_efficiency = 0.85,
+        supply_fan_motor_in_air_fraction = 0,
+        return_fan_total_efficiency = 0.75,
+        return_fan_delta_pressure_pa = 0,
+        return_fan_motor_efficiency = 1,
+        return_fan_motor_in_air_fraction = 1,
+        return_fan_power_coefficient_1 = 0.35,
+        return_fan_power_coefficient_2 = 0.30,
+        return_fan_power_coefficient_3 = -0.54,
+        return_fan_power_coefficient_4 = 0.87,
+        return_fan_power_coefficient_5 = 0,
+        zone_exhaust_fan_total_efficiency = 0.6,
+        zone_exhaust_fan_pressure_rise_pa = 0,
+        heating_coil_rated_air_water_convection_ratio = 0.5,
+        zone_outdoor_air_flow_m3_s = c("1" = 0, "2" = 0.25)
+    )
+    opts <- destep_opts(hvac = "physical", hvac_options = valid)
+    expect_s3_class(opts, "destep_options")
+    expect_identical(opts$hvac_options, valid)
+
+    # Post-construction mutation is also caught at the conv__resolve_options() boundary.
+    mutated <- opts
+    mutated$hvac_options$supply_fan_total_efficiency <- 2
+    expect_error(conv__resolve_options(mutated))
+})
+
+test_that("conversion audit accepts destep_options directly and labels necessary moisture EMS", {
+    opts <- destep_opts()
+    expect_equal(nrow(conv__mode_audit(opts)$ems), 0L)
+    expect_identical(
+        conv__mode_audit(opts),
+        conv__mode_audit(conv__conversion_options(opts))
+    )
     equip_prov <- data.table::data.table(
         program = "DeST_Moisture_1_Control",
         purpose = "equipment_moisture",
@@ -97,7 +211,8 @@ test_that("conversion audit labels necessary moisture EMS", {
         zone_name = "Room 1",
         object_name = "Room 1 Equipment Moisture"
     )
-    audit <- conv__mode_audit(basic, ems_provenance = equip_prov)
+    audit <- conv__mode_audit(opts, ems_provenance = equip_prov)
+    expect_identical(audit$preset, "objects")
     expect_identical(audit$ems$purpose, "equipment_moisture")
     expect_identical(audit$ems$requirement, "source_input")
     expect_match(
@@ -113,7 +228,7 @@ test_that("conversion audit labels necessary moisture EMS", {
         object_name = "Room 1 People Moisture"
     )
     combined <- ems__combine_provenance(equip_prov, people_prov)
-    audit <- conv__mode_audit(basic, ems_provenance = combined)
+    audit <- conv__mode_audit(opts, ems_provenance = combined)
     expect_identical(tail(audit$ems$purpose, 1L), "people_moisture")
     expect_true(all(audit$ems$requirement == "source_input"))
 })
