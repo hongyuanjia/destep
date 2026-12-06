@@ -31,27 +31,146 @@ surface_test__cleanup_room <- function() {
     surface
 }
 
-test_that("convex source faces stay whole across harmless straight junctions", {
-    # A perpendicular face meets a rectangle at its straight-through vertex.
-    # A redundant collinear point may be cleaned without splitting either face.
-    surface <- data.table::data.table(
-        ID = c(rep(1L, 5L), rep(2L, 4L)),
-        PLANE = c(rep(1L, 5L), rep(2L, 4L)),
-        NAME = c(rep("Base", 5L), rep("Incident", 4L)),
+# Create complete room-side metadata around a diagnostic outline.
+closure_test__face <- function(
+    id,
+    x,
+    y,
+    z = 0,
+    type = "Roof",
+    boundary = "Outdoors"
+) {
+    data.table::data.table(
+        ID = id,
+        PLANE = id,
+        NAME = paste0("Face ", id),
+        ROOM = paste0("Room ", id),
         TYPE_SURFACE = 0L,
-        ROOM = "Room",
+        TYPE = type,
+        BOUNDARY = boundary,
         BOUNDARY_OBJECT = NA_character_,
-        POINT_NO = c(0:4, 0:3),
-        POINT_X = c(0, 1, 2, 2, 0, 1, 1, 1, 1),
-        POINT_Y = c(0, 0, 0, 1, 1, 0, 0, 1, 1),
-        POINT_Z = c(rep(0, 5L), 0, 1, 1, 0)
+        POINT_NO = seq_along(x) - 1L,
+        POINT_X = x,
+        POINT_Y = y,
+        POINT_Z = z
     )
-    original <- data.table::copy(surface)
-    converted <- surface__normalize_topology(surface)
-    expect_equal(data.table::uniqueN(converted$OUTPUT_ID), 2L)
-    expect_true(all(converted$PART_COUNT == 1L))
-    expect_equal(geom__polygon_area(converted[converted$ID == 1L, ]), 2)
-    expect_equal(surface, original)
+}
+
+test_that("EnergyPlus-compatible closure accepts a harmless T-junction", {
+    # One wall splits the roof's long edge at x=1. EnergyPlus inserts that
+    # collinear point during its second closure pass, so no exported split is
+    # required. Moving the point off the edge creates a genuine open shell.
+    face <- function(name, type, coordinate) {
+        data.table::data.table(
+            ROOM = "Room",
+            OUTPUT_ID = name,
+            TYPE = type,
+            POINT_NO = seq_len(nrow(coordinate)) - 1L,
+            POINT_X = coordinate[, 1L],
+            POINT_Y = coordinate[, 2L],
+            POINT_Z = coordinate[, 3L]
+        )
+    }
+    shell <- data.table::rbindlist(list(
+        face(
+            "Floor",
+            "Floor",
+            rbind(
+                c(0, 0, 0),
+                c(0, 1, 0),
+                c(2, 1, 0),
+                c(2, 0, 0)
+            )
+        ),
+        face(
+            "Roof",
+            "Roof",
+            rbind(
+                c(0, 0, 1),
+                c(2, 0, 1),
+                c(2, 1, 1),
+                c(0, 1, 1)
+            )
+        ),
+        face(
+            "Front",
+            "Wall",
+            rbind(
+                c(0, 0, 0),
+                c(2, 0, 0),
+                c(2, 0, 1),
+                c(1, 0, 1),
+                c(0, 0, 1)
+            )
+        ),
+        face(
+            "Back",
+            "Wall",
+            rbind(
+                c(2, 1, 0),
+                c(0, 1, 0),
+                c(0, 1, 1),
+                c(2, 1, 1)
+            )
+        ),
+        face(
+            "Left",
+            "Wall",
+            rbind(
+                c(0, 1, 0),
+                c(0, 0, 0),
+                c(0, 0, 1),
+                c(0, 1, 1)
+            )
+        ),
+        face(
+            "Right",
+            "Wall",
+            rbind(
+                c(2, 0, 0),
+                c(2, 1, 0),
+                c(2, 1, 1),
+                c(2, 0, 1)
+            )
+        )
+    ))
+
+    expect_length(surface__energyplus_unclosed_rooms(shell), 0L)
+    open_shell <- data.table::copy(shell)
+    open_shell[OUTPUT_ID == "Front" & POINT_NO == 3L, POINT_Z := 0.95]
+    expect_equal(surface__energyplus_unclosed_rooms(open_shell), "Room")
+})
+
+test_that("second-pass T-junction closure does not request extra cuts", {
+    # Two front walls meet whole floor/roof edges halfway along their length.
+    # This is a true T-junction, not a removable point within one source face.
+    faces <- list(
+        rbind(c(0, 0, 0), c(0, 1, 0), c(2, 1, 0), c(2, 0, 0)),
+        rbind(c(0, 0, 1), c(2, 0, 1), c(2, 1, 1), c(0, 1, 1)),
+        rbind(c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)),
+        rbind(c(1, 0, 0), c(2, 0, 0), c(2, 0, 1), c(1, 0, 1)),
+        rbind(c(2, 1, 0), c(0, 1, 0), c(0, 1, 1), c(2, 1, 1)),
+        rbind(c(0, 1, 0), c(0, 0, 0), c(0, 0, 1), c(0, 1, 1)),
+        rbind(c(2, 0, 0), c(2, 1, 0), c(2, 1, 1), c(2, 0, 1))
+    )
+    shell <- data.table::rbindlist(lapply(seq_along(faces), function(index) {
+        xyz <- faces[[index]]
+        value <- closure_test__face(
+            index,
+            xyz[, 1L],
+            xyz[, 2L],
+            xyz[, 3L],
+            type = c("Floor", "Roof", rep("Wall", 5L))[[index]]
+        )
+        data.table::set(value, j = "ROOM", value = "T junction")
+        data.table::set(value, j = "OUTPUT_ID", value = as.character(index))
+        value
+    }))
+    expect_length(surface__energyplus_unclosed_rooms(shell), 0L)
+    diagnostic <- surface__energyplus_unclosed_rooms(shell, details = TRUE)
+    expect_length(diagnostic$output_ids, 0L)
+    expect_equal(diagnostic$defects, 0)
+    expect_equal(diagnostic$first_defects, 0)
 })
 
 test_that("closure detects breaks exposed by removable vertex cleanup", {
@@ -197,30 +316,4 @@ test_that("closure cleanup cache and exact-then-tolerance dedup preserve parity"
         surface__energyplus_unclosed_rooms(box, source_profile),
         "Box"
     )
-})
-
-test_that("surface__simplify_coordinates matches surface__simplify_polygon", {
-    poly <- data.table::data.table(
-        POINT_NO = 0:5,
-        POINT_X = c(0, 1, 2, 2, 2.002, 0),
-        POINT_Y = c(0, 0, 0, 2, 2, 2),
-        POINT_Z = 0.0
-    )
-    coords <- geom__coordinates(poly)
-    keep <- surface__simplify_coordinates(coords)
-    simplified <- surface__simplify_polygon(poly)
-    expect_equal(coords[keep, , drop = FALSE], geom__coordinates(simplified))
-
-    # Zero-area sliver returns integer() and empty table respectively.
-    sliver <- data.table::data.table(
-        POINT_NO = 0:2,
-        POINT_X = c(0, 1, 2),
-        POINT_Y = 0.0,
-        POINT_Z = 0.0
-    )
-    expect_identical(
-        surface__simplify_coordinates(geom__coordinates(sliver)),
-        integer()
-    )
-    expect_equal(nrow(surface__simplify_polygon(sliver)), 0L)
 })

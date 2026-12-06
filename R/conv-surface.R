@@ -1,3 +1,271 @@
+# Surface conversion orchestration, SQL loading, source/peer validation & audit,
+# and BuildingSurface:Detailed IDF record emission.
+# Depends strictly downward on R/conv-surface-decompose.R, R/conv-surface-closure.R,
+# R/conv-surface-property.R, and R/geom-polygon.R.
+
+# Reject missing explicit face/plane references before joins turn them into
+# incomplete geometry. The condition records the enclosure, field and saved ID;
+# the read-only check never changes source ownership or creates missing geometry.
+surface__validate_source_references <- function(dest) {
+    references <- DBI::dbGetQuery(
+        dest,
+        "
+        SELECT E.ID AS enclosure_id, 'SIDE1' AS field, E.SIDE1 AS reference
+        FROM MAIN_ENCLOSURE E
+        LEFT JOIN SURFACE S ON E.SIDE1 = S.SURFACE_ID
+        WHERE S.SURFACE_ID IS NULL
+        UNION ALL
+        SELECT E.ID, 'SIDE2', E.SIDE2
+        FROM MAIN_ENCLOSURE E
+        LEFT JOIN SURFACE S ON E.SIDE2 = S.SURFACE_ID
+        WHERE S.SURFACE_ID IS NULL
+        UNION ALL
+        SELECT E.ID, 'MIDDLE_PLANE', E.MIDDLE_PLANE
+        FROM MAIN_ENCLOSURE E
+        LEFT JOIN PLANE P ON E.MIDDLE_PLANE = P.PLANE_ID
+        WHERE P.PLANE_ID IS NULL
+        ORDER BY enclosure_id, field
+        "
+    )
+    if (nrow(references) == 0L) {
+        return(invisible(NULL))
+    }
+    abort(
+        paste(
+            sprintf(
+                "MAIN_ENCLOSURE %s has missing %s reference (%s).",
+                references$enclosure_id,
+                references$field,
+                references$reference
+            ),
+            collapse = " "
+        ),
+        class = "destep_invalid_surface_references",
+        references = references
+    )
+}
+
+# Canonicalize only vertices with the same explicit middle-plane/index identity.
+# A spatial tolerance is not permission to merge unrelated source points. Both
+# room-side copies already read the same PLANE polygon, so inconsistent copies
+# indicate invalid input rather than a nearest-neighbour repair opportunity.
+surface__canonical_source_vertices <- function(
+    surface,
+    profile = eplus_geom__profile()
+) {
+    value <- data.table::copy(surface)
+    if (!all(c("PLANE", "POINT_NO") %in% names(value))) {
+        return(value)
+    }
+    columns <- c("PLANE", "POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
+    canonical <- unique(
+        value[, columns, with = FALSE],
+        by = c("PLANE", "POINT_NO")
+    )
+    key <- paste(value$PLANE, value$POINT_NO, sep = "/")
+    reference <- match(
+        key,
+        paste(canonical$PLANE, canonical$POINT_NO, sep = "/")
+    )
+    difference <- abs(
+        geom__coordinates(value) - geom__coordinates(canonical[reference])
+    )
+    inconsistent <- which(rowSums(difference > profile$zero_distance) > 0L)
+    if (length(inconsistent)) {
+        stop(
+            sprintf(
+                "DeST middle plane %s has inconsistent copies of source vertex %s.",
+                value$PLANE[inconsistent[[1L]]],
+                value$POINT_NO[inconsistent[[1L]]]
+            ),
+            call. = FALSE
+        )
+    }
+    value
+}
+
+# Reject nonplanar or self-intersecting outlines before a normal or a fan can
+# turn invalid source input into an apparently valid set of unrelated facets.
+surface__validate_outline <- function(value, profile, plane) {
+    frame <- geom__polygon_frame(value, profile$normal_magnitude)
+    fail <- function(reason) {
+        stop(
+            sprintf("DeST middle plane %s has %s.", plane, reason),
+            call. = FALSE
+        )
+    }
+    if (
+        !frame$valid ||
+            anyNA(frame$coordinates) ||
+            any(!is.finite(frame$coordinates))
+    ) {
+        fail("invalid polygon coordinates")
+    }
+    if (frame$planarity_error > profile$planarity_distance) {
+        fail("a non-planar polygon")
+    }
+    xy <- frame$xy
+    n <- nrow(xy)
+    # Nonadjacent boundary segments must not cross; adjacent shared endpoints
+    # are legitimate. This fixed per-face check does not compare building faces.
+    if (n >= 4L) {
+        for (i in seq_len(n - 2L)) {
+            j <- seq.int(i + 2L, n)
+            if (i == 1L) {
+                j <- j[j != n]
+            }
+            for (k in j) {
+                a <- xy[i, ]
+                b <- xy[i %% n + 1L, ]
+                c <- xy[k, ]
+                d <- xy[k %% n + 1L, ]
+                if (
+                    geom__segments_properly_cross(
+                        a,
+                        b,
+                        c,
+                        d,
+                        profile$intersection
+                    )
+                ) {
+                    fail("a self-intersecting polygon")
+                }
+            }
+        }
+    }
+    invisible(frame)
+}
+
+# Validate the saved graph before repair, and its derived graph afterwards.
+# A missing peer is an input error, not a reason to search for geometric cuts.
+surface__validate_peer_references <- function(surface) {
+    reference <- unique(surface[,
+        c("NAME", "BOUNDARY", "BOUNDARY_OBJECT"),
+        with = FALSE
+    ])
+    peer <- collapse::fmatch(reference$BOUNDARY_OBJECT, reference$NAME)
+    interior <- collapse::whichv(reference$BOUNDARY, "Surface")
+    back <- reference$BOUNDARY_OBJECT[peer[interior]]
+    if (
+        anyNA(peer[interior]) ||
+            anyNA(back) ||
+            any(reference$BOUNDARY[peer[interior]] != "Surface") ||
+            any(back != reference$NAME[interior])
+    ) {
+        stop(
+            "Source surface boundary references must exist and be reciprocal.",
+            call. = FALSE
+        )
+    }
+    invisible(NULL)
+}
+
+# Preserve the saved representative-zone boundary graph independently of storey
+# multipliers. Geometry repair may split a face, but never changes its source
+# peer, construction, outdoor exposure, or ground contact to balance weights.
+surface__preserve_boundaries <- function(
+    surface,
+    window = data.table::data.table(),
+    profile = eplus_geom__profile()
+) {
+    surface <- data.table::copy(surface)
+    for (field in c(
+        "TYPE",
+        "SIDE",
+        "CONSTRUCTION",
+        "BOUNDARY",
+        "BOUNDARY_OBJECT"
+    )) {
+        data.table::set(
+            surface,
+            j = paste0("SOURCE_", field),
+            value = surface[[field]]
+        )
+    }
+    data.table::set(surface, j = "BOUNDARY_MODE", value = "source")
+    surface__validate_peer_references(surface)
+    surface <- surface__repair_local_edges(surface, window, profile)
+    surface__validate_peer_references(surface)
+    surface
+}
+
+# List each original interzone pair once, regardless of its geometric parts.
+# Unequal multiplicities are retained but cannot represent balanced physical
+# whole-building transfer merely by weighting the representative zone outputs.
+surface__multiplier_pairs <- function(surface) {
+    columns <- c(
+        "ID",
+        "NAME",
+        "ROOM",
+        "STOREY_ID",
+        "STOREY_MULTIPLIER",
+        "BOUNDARY",
+        "BOUNDARY_OBJECT"
+    )
+    object <- unique(surface[, columns, with = FALSE], by = "NAME")
+    peer <- collapse::fmatch(object$BOUNDARY_OBJECT, object$NAME)
+    row <- which(
+        object$BOUNDARY == "Surface" &
+            !is.na(peer) &
+            object$ID < object$ID[peer] &
+            object$STOREY_MULTIPLIER != object$STOREY_MULTIPLIER[peer]
+    )
+    result <- data.table::data.table(
+        source_surface = object$ID[row],
+        peer_source_surface = object$ID[peer[row]],
+        room = object$ROOM[row],
+        peer_room = object$ROOM[peer[row]],
+        storey = object$STOREY_ID[row],
+        peer_storey = object$STOREY_ID[peer[row]],
+        multiplier = object$STOREY_MULTIPLIER[row],
+        peer_multiplier = object$STOREY_MULTIPLIER[peer[row]]
+    )
+    result <- unique(result, by = c("source_surface", "peer_source_surface"))
+    data.table::setorderv(result, c("source_surface", "peer_source_surface"))
+    result
+}
+
+# Retain source identities and exact output ownership for reviewing each local
+# split. This is an audit of exported objects, not another input or shadow model.
+surface__geometry_audit <- function(surface) {
+    if (nrow(surface) == 0L) {
+        return(data.table::data.table(
+            OUTPUT_ID = surface$OUTPUT_ID[0L],
+            source_surface = surface$ID[0L],
+            source_plane = surface$PLANE[0L],
+            target_name = surface$NAME[0L],
+            room = surface$ROOM[0L],
+            type = surface$TYPE[0L],
+            construction = surface$CONSTRUCTION[0L],
+            boundary = surface$BOUNDARY[0L],
+            peer = surface$BOUNDARY_OBJECT[0L],
+            area = numeric(),
+            vertices = integer()
+        ))
+    }
+    g <- collapse::GRP(surface$OUTPUT_ID, sort = FALSE)
+    starts <- g$group.starts
+    newell <- geom__newell_by_group(
+        surface$POINT_X,
+        surface$POINT_Y,
+        surface$POINT_Z,
+        g
+    )
+    data.table::data.table(
+        OUTPUT_ID = g$groups[[1L]],
+        source_surface = surface$ID[starts],
+        source_plane = surface$PLANE[starts],
+        target_name = surface$NAME[starts],
+        room = surface$ROOM[starts],
+        type = surface$TYPE[starts],
+        construction = surface$CONSTRUCTION[starts],
+        boundary = surface$BOUNDARY[starts],
+        peer = surface$BOUNDARY_OBJECT[starts],
+        area = newell$area,
+        vertices = g$group.sizes
+    )
+}
+
 # Read the two room-side copies of every DeST enclosure on their shared middle
 # plane. Nearby but topologically unrelated vertices keep their source coordinates.
 surface__source_table <- function(dest, geometry_profile) {
@@ -367,11 +635,6 @@ surface__normalize_topology <- function(
     profile = eplus_geom__profile()
 ) {
     coordinate_columns <- geom__coordinate_columns()
-    convex_planes <- surface__convex_planes(
-        surface,
-        window,
-        profile
-    )
     # Separate per-surface metadata from middle-plane coordinates so a shared
     # polygon is normalized once and then copied consistently to both rooms.
     metadata <- unique(
@@ -436,138 +699,7 @@ surface__normalize_topology <- function(
         data.table::set(point, NULL, "POINT_NO", sequence(kept_sizes) - 1L)
     }
 
-    # Non-candidate planes never require convexity tests or decomposition; mark
-    # PART = 1L in place and test convexity only on explicit convex_planes.
-    data.table::setalloccol(point)
-    data.table::set(
-        point,
-        NULL,
-        "PART",
-        if (nrow(point) > 0L) 1L else integer()
-    )
-    if (nrow(point) > 0L && length(convex_planes) > 0L) {
-        cand_rows <- collapse::whichNA(
-            collapse::fmatch(point$PLANE, convex_planes),
-            invert = TRUE
-        )
-        if (length(cand_rows) > 0L) {
-            g_cand <- collapse::GRP(point$PLANE[cand_rows], sort = FALSE)
-            cand_planes <- g_cand$groups[[1L]]
-            cand_groups <- collapse::gsplit(cand_rows, g_cand)
-            pt_x <- as.double(point$POINT_X)
-            pt_y <- as.double(point$POINT_Y)
-            pt_z <- as.double(point$POINT_Z)
-            empty_window <- window[0L]
-            window_by_plane <- NULL
-            split_list <- list()
-            split_planes <- cand_planes[0L]
-            for (i in seq_along(cand_planes)) {
-                idx <- cand_groups[[i]]
-                coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
-                if (!geom__polygon_is_convex(coords, profile$angle)) {
-                    # Only consumers requiring convex clipping enter this branch.
-                    # Prefer direct convex regions for shadow geometry. A protected
-                    # point alone does not require this split: the later closure
-                    # check decides which convex faces need junction repair.
-                    if (is.null(window_by_plane) && nrow(window) > 0L) {
-                        g_win <- collapse::GRP(window$PLANE, sort = FALSE)
-                        window_by_plane <- list(
-                            planes = g_win$groups[[1L]],
-                            rows = collapse::gsplit(
-                                seq_len(nrow(window)),
-                                g_win
-                            )
-                        )
-                    }
-                    plane_id <- cand_planes[[i]]
-                    avoid_points <- if (is.null(window_by_plane)) {
-                        empty_window
-                    } else {
-                        win_idx <- collapse::fmatch(
-                            plane_id,
-                            window_by_plane$planes
-                        )
-                        if (is.na(win_idx)) {
-                            empty_window
-                        } else {
-                            collapse::ss(
-                                window,
-                                window_by_plane$rows[[win_idx]]
-                            )
-                        }
-                    }
-                    part_dt <- surface__partition_polygon(
-                        collapse::ss(
-                            point,
-                            idx,
-                            c("PLANE", coordinate_columns)
-                        ),
-                        avoid_points,
-                        profile
-                    )
-                    split_list[[length(split_list) + 1L]] <- collapse::ss(
-                        part_dt,
-                        j = c("PLANE", coordinate_columns, "PART")
-                    )
-                    split_planes[[length(split_planes) + 1L]] <- plane_id
-                }
-            }
-            if (length(split_list) > 0L) {
-                keep_rows <- collapse::whichNA(
-                    collapse::fmatch(point$PLANE, split_planes)
-                )
-                point <- data.table::rbindlist(
-                    c(list(collapse::ss(point, keep_rows)), split_list),
-                    use.names = TRUE
-                )
-            }
-        }
-    }
-    # Delete only triangulation diagonals whose removal leaves a planar convex
-    # face; both room-side copies inherit the same deterministic partition.
-    # Skip single-part planes without entering per-plane merge overhead.
-    if (nrow(point) > 0L && !collapse::allv(point$PART, 1L)) {
-        g_plane <- collapse::GRP(point$PLANE, sort = FALSE)
-        part_counts <- collapse::fndistinct(
-            point$PART,
-            g_plane,
-            na.rm = FALSE,
-            use.g.names = FALSE
-        )
-        multi_idx <- which(part_counts > 1L)
-        if (length(multi_idx) > 0L) {
-            multi_planes <- g_plane$groups[[1L]][multi_idx]
-            is_multi <- !is.na(collapse::fmatch(point$PLANE, multi_planes))
-            single_part <- collapse::ss(
-                point,
-                collapse::whichv(is_multi, FALSE)
-            )
-            multi_part <- collapse::ss(point, collapse::whichv(is_multi, TRUE))
-            multi_part <- multi_part[,
-                surface__merge_convex_parts(.SD, profile),
-                by = "PLANE"
-            ]
-            point <- data.table::rbindlist(
-                list(single_part, multi_part),
-                use.names = TRUE
-            )
-        }
-    }
-    data.table::set(
-        point,
-        NULL,
-        "PART_COUNT",
-        if (nrow(point) > 0L) {
-            collapse::fndistinct(
-                point$PART,
-                point$PLANE,
-                TRA = "fill",
-                na.rm = FALSE
-            )
-        } else {
-            integer()
-        }
-    )
+    point <- surface__decompose_planes(point, surface, window, profile)
 
     surface <- collapse::join(
         metadata,
