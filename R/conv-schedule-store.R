@@ -111,67 +111,6 @@ schedule_store__read_values <- function(dest, ids, context = NULL) {
     out
 }
 
-# Allocate deterministic derived names without renaming any source schedule or
-# companion object that already occupies a candidate or suffixed name.
-schedule_store__reserve_names <- function(names, existing = character()) {
-    n <- length(names)
-    if (n == 0L) {
-        return(character())
-    }
-    existing_clean <- existing[!is.na(existing) & nzchar(existing)]
-    # Fast path when candidates are distinct and disjoint from existing names.
-    if (
-        !anyNA(names) &&
-            !collapse::any_duplicated(names) &&
-            (length(existing_clean) == 0L ||
-                collapse::allNA(collapse::fmatch(names, existing_clean)))
-    ) {
-        return(names)
-    }
-
-    # Track occupied names in a hash environment so collision checks stay O(1)
-    # amortized even when suffixed names like "Name (2)" are already reserved.
-    used <- new.env(
-        hash = TRUE,
-        parent = emptyenv(),
-        size = length(existing_clean) + n
-    )
-    for (name in existing_clean) {
-        assign(name, TRUE, envir = used)
-    }
-    used_empty <- FALSE
-    used_na <- FALSE
-    out <- character(n)
-    for (i in seq_len(n)) {
-        root <- names[[i]]
-        value <- root
-        suffix <- 2L
-        repeat {
-            taken <- if (is.na(value)) {
-                used_na
-            } else if (!nzchar(value)) {
-                used_empty
-            } else {
-                exists(value, envir = used, inherits = FALSE)
-            }
-            if (!taken) {
-                break
-            }
-            value <- sprintf("%s (%i)", root, suffix)
-            suffix <- suffix + 1L
-        }
-        out[[i]] <- value
-        if (is.na(value)) {
-            used_na <- TRUE
-        } else if (!nzchar(value)) {
-            used_empty <- TRUE
-        } else {
-            assign(value, TRUE, envir = used)
-        }
-    }
-    out
-}
-
 # List every source field that references SCHEDULE_YEAR, including AC_SYS
 # supply-temperature fields whose legacy names omit the word SCHEDULE.
 schedule_store__reference_fields <- function(dest, table) {
@@ -338,7 +277,7 @@ schedule_store__rh_name_map <- function(dest) {
                 source,
                 NULL,
                 "NAME",
-                schedule_store__reserve_names(candidates, existing_names)
+                reserve_unique_names(candidates, existing_names)
             )
             source
         }

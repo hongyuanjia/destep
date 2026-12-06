@@ -460,14 +460,19 @@ test_that("electric humidity control is connected in the converted model", {
         unname(unlist(temp$value("maximum_supply_air_temperature"))),
         32
     )
-    transitioned <- conv__transition(model, numeric_version("23.1.0"))
-    expect_true(transitioned$is_valid())
+    direct_23 <- suppressWarnings(to_idf(
+        con,
+        "23.1",
+        options = destep_opts(run_period = c(1, 1))
+    ))
+    expect_true(direct_23$is_valid())
+    expect_identical(attr(direct_23, "conversion")$versions$transition, "none")
     expect_length(
-        transitioned$objects_in_class("Humidifier:Steam:Electric"),
+        direct_23$objects_in_class("Humidifier:Steam:Electric"),
         1L
     )
     expect_equal(
-        unname(unlist(transitioned$object(controller$name())$value(
+        unname(unlist(direct_23$object(controller$name())$value(
             "control_variable"
         ))),
         "TemperatureAndHumidityRatio"

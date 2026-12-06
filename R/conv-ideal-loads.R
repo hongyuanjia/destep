@@ -249,15 +249,24 @@ ideal_loads__humidistat_objects <- function(dest, ep, ideal) {
         return(NULL)
     }
 
+    # EnergyPlus 26.2 renamed the humidifying/dehumidifying setpoint schedule
+    # fields; resolve them from the target IDD by their stable positional indices.
+    rh_fields <- conv__idd_field_names(
+        ep,
+        "ZoneControl:Humidistat",
+        c(3L, 4L)
+    )
+    values <- list(
+        name = ideal$ENERGYPLUS_HUMIDISTAT_NAME,
+        zone_name = ideal$ROOM_NAME
+    )
+    values[[rh_fields[[1L]]]] <- ideal$HUMIDIFYING_SCHEDULE_NAME
+    values[[rh_fields[[2L]]]] <- ideal$DEHUMIDIFYING_SCHEDULE_NAME
+
     conv__add(
         dest,
         ep,
-        "ZoneControl:Humidistat" := list(
-            name = ideal$ENERGYPLUS_HUMIDISTAT_NAME,
-            zone_name = ideal$ROOM_NAME,
-            humidifying_relative_humidity_setpoint_schedule_name = ideal$HUMIDIFYING_SCHEDULE_NAME,
-            dehumidifying_relative_humidity_setpoint_schedule_name = ideal$DEHUMIDIFYING_SCHEDULE_NAME
-        )
+        "ZoneControl:Humidistat" := values
     )
 }
 

@@ -1090,3 +1090,255 @@ test_that("shares one always-on Schedule:Constant across all minimum internal ga
         c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
 })
+
+# A small source fixture isolates effective room-type references from unused
+# distribution records and avoids invoking geometry or EnergyPlus simulation.
+gains_test__distribution_source <- function() {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    DBI::dbWriteTable(dest, "ROOM", data.frame(ID = 1:2, TYPE = 1L))
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1:2,
+            O_DIST_MODE = 2L,
+            O_MINNUMBER = 0,
+            O_MAXNUMBER = 1,
+            O_HEAT_PER_PERSON = 62,
+            L_DIST_MODE = 3L,
+            L_MINPOWER = 0,
+            L_MAXPOWER = 10,
+            L_HEAT_RATE = 0.9,
+            E_DIST_MODE = 4L,
+            E_MINPOWER = 0,
+            E_MAXPOWER = 20
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DIST_MODE",
+        data.frame(
+            DIST_MODE_ID = 2:5,
+            DIST_AIR = c(0.5, 0.3, 0.7, 0),
+            DIST_AROUND = c(0.25, 0.28, 0.1, 0),
+            DIST_FLOOR = c(0.05, 0.35, 0.1, 1),
+            DIST_ROOF = c(0.2, 0.07, 0.1, 0)
+        )
+    )
+    dest
+}
+
+test_that("gain distribution diagnostics deduplicate effective source modes", {
+    dest <- gains_test__distribution_source()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    before <- DBI::dbReadTable(dest, "DIST_MODE")
+    seen <- NULL
+    expect_true(withCallingHandlers(
+        internal_gains__warn_surface_distribution(dest),
+        destep_unsupported_gain_distribution = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    ))
+    expect_s3_class(seen, "destep_unsupported_gain_distribution")
+    expect_match(
+        conditionMessage(seen),
+        "DIST_AROUND, DIST_FLOOR and DIST_ROOF"
+    )
+    expect_equal(seen$distributions$GAIN_TYPE, c("E", "L", "O"))
+    expect_equal(seen$distributions$DIST_MODE_ID, c(4L, 3L, 2L))
+    expect_equal(nrow(seen$distributions), 3L)
+    expect_equal(DBI::dbReadTable(dest, "DIST_MODE"), before)
+})
+
+test_that("unused and zero-sensible gain sources do not warn", {
+    dest <- gains_test__distribution_source()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    # Type 2 retains positive gains, but no room selects it. People with no
+    # sensible activity and lighting with zero thermal ratio are also excluded.
+    DBI::dbExecute(
+        dest,
+        paste(
+            "UPDATE ROOM_TYPE_DATA SET O_HEAT_PER_PERSON=0, L_HEAT_RATE=0,",
+            "E_MAXPOWER=0 WHERE ID=1"
+        )
+    )
+    expect_silent(expect_false(internal_gains__warn_surface_distribution(dest)))
+    DBI::dbExecute(dest, "DELETE FROM ROOM")
+    expect_silent(expect_false(internal_gains__warn_surface_distribution(dest)))
+})
+
+test_that("all-convective and absent surface-family schemas do not warn", {
+    dest <- gains_test__distribution_source()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbExecute(
+        dest,
+        paste(
+            "UPDATE DIST_MODE SET DIST_AIR=1, DIST_AROUND=0, DIST_FLOOR=0,",
+            "DIST_ROOF=0 WHERE DIST_MODE_ID IN (2,3,4)"
+        )
+    )
+    expect_silent(expect_false(internal_gains__warn_surface_distribution(dest)))
+    DBI::dbExecute(dest, "ALTER TABLE DIST_MODE DROP COLUMN DIST_FLOOR")
+    expect_silent(expect_false(internal_gains__warn_surface_distribution(dest)))
+})
+
+test_that("reduced gain-family schemas retain the applicable diagnostic", {
+    dest <- gains_test__distribution_source()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbExecute(dest, "ALTER TABLE ROOM_TYPE_DATA DROP COLUMN L_HEAT_RATE")
+    DBI::dbExecute(
+        dest,
+        "ALTER TABLE ROOM_TYPE_DATA DROP COLUMN O_HEAT_PER_PERSON"
+    )
+    expect_warning(
+        internal_gains__warn_surface_distribution(dest),
+        "mode\\(s\\) \\[4\\]",
+        class = "destep_unsupported_gain_distribution"
+    )
+})
+
+# A minimal active room type isolates source ownership and units without a
+# large model whose other changes could mask a conversion error.
+input_test__database <- function() {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    DBI::dbWriteTable(
+        db,
+        "ROOM",
+        data.frame(ID = 1L, NAME = "Input room", TYPE = 1L, AREA = 20)
+    )
+    DBI::dbWriteTable(
+        db,
+        "SCHEDULE_YEAR",
+        data.frame(SCHEDULE_ID = 1L, NAME = "Source schedule")
+    )
+    DBI::dbWriteTable(
+        db,
+        "DIST_MODE",
+        data.frame(DIST_MODE_ID = 1L, DIST_AIR = 0.87654321)
+    )
+    DBI::dbWriteTable(
+        db,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            O_SCHEDULE = 1L,
+            O_MAXNUMBER = 2,
+            O_MINNUMBER = 0.5,
+            O_PER_AREA = 0L,
+            O_HEAT_PER_PERSON = 61,
+            O_DAMP_PER_PERSON = 109,
+            O_MIN_REQUIRE_FRESH_AIR = 0,
+            O_DIST_MODE = 1L,
+            L_SCHEDULE = 1L,
+            L_MAXPOWER = 10,
+            L_MINPOWER = 0,
+            L_PER_AREA = 0L,
+            L_HEAT_RATE = 1,
+            L_DIST_MODE = 1L,
+            E_SCHEDULE = 1L,
+            E_MAXPOWER = 20,
+            E_MINPOWER = 0,
+            E_PER_AREA = 0L,
+            E_MAX_HUM = 0,
+            E_MIN_HUM = 0,
+            E_DIST_MODE = 1L
+        )
+    )
+    db
+}
+
+test_that("source radiant fractions retain all input digits", {
+    db <- input_test__database()
+    on.exit(DBI::dbDisconnect(db))
+    ep <- eplusr::empty_idf("23.1")
+    gains <- internal_gains__convert(db, ep)
+    for (class in c("People", "Lights", "ElectricEquipment")) {
+        values <- gains$value
+        actual <- values$value_num[
+            values$class_name == class & values$field_name == "Fraction Radiant"
+        ]
+        expect_true(length(actual) > 0)
+        expect_equal(
+            actual,
+            rep(1 - 0.87654321, length(actual)),
+            tolerance = 1e-14
+        )
+    }
+})
+
+test_that("people mass source preserves counts units and version restrictions", {
+    db <- input_test__database()
+    on.exit(DBI::dbDisconnect(db))
+    # Isolate occupant gains so zero-occupancy assertions check the full module.
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET L_MAXPOWER=0, E_MAXPOWER=0")
+    ep <- eplusr::empty_idf("23.1")
+    gain <- internal_gains__convert(db, ep)
+    values <- gain$value
+    lines <- values$value_chr[
+        values$class_name == "EnergyManagementSystem:Program"
+    ]
+    expect_true(any(grepl("SET MassRate =", lines, fixed = TRUE)))
+    expect_true(any(grepl("@HgAirFnWTdb", lines, fixed = TRUE)))
+    # Frozen kg/s coefficients from 0.5 and (2-0.5) persons at 109 g/h/person.
+    expect_true(
+        sprintf(
+            "SET MassRate = %.17g + %.17g * DeST_People_Moisture_1_Schedule",
+            0.5 * 109 / 1000 / 3600,
+            1.5 * 109 / 1000 / 3600
+        ) %in%
+            lines
+    )
+    expect_equal(
+        values$value_num[
+            values$class_name == "People" &
+                values$field_name == "Sensible Heat Fraction"
+        ],
+        c(1, 1)
+    )
+    expect_equal(
+        values$value_chr[
+            values$class_name == "OtherEquipment" &
+                values$field_name == "Fuel Type"
+        ],
+        "None"
+    )
+    expect_error(
+        internal_gains__convert(db, eplusr::empty_idf("9.0.1")),
+        "Nonzero people moisture requires EnergyPlus 9.1"
+    )
+
+    DBI::dbExecute(
+        db,
+        "UPDATE ROOM_TYPE_DATA SET O_PER_AREA=1, O_MAXNUMBER=0.1, O_MINNUMBER=0.025"
+    )
+    area <- internal_gains__convert(db, ep)
+    expect_true(
+        "SET MassRate = MassRate * DeST_People_Moisture_1_Area" %in%
+            area$value$value_chr
+    )
+    for (invalid in c(Inf, -1)) {
+        DBI::dbExecute(
+            db,
+            "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = ?",
+            params = list(invalid)
+        )
+        expect_error(
+            internal_gains__convert(db, ep),
+            "Invalid O_DAMP_PER_PERSON"
+        )
+    }
+    expect_error(
+        internal_gains__assert_moisture_values(
+            "Bad source",
+            NaN,
+            error_prefix = "Invalid O_DAMP_PER_PERSON"
+        ),
+        "Invalid O_DAMP_PER_PERSON"
+    )
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON=0")
+    dry <- internal_gains__convert(db, eplusr::empty_idf("9.0.1"))
+    expect_false(any(dry$object$class_name == "OtherEquipment"))
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_MAXNUMBER=0, O_MINNUMBER=0")
+    expect_null(internal_gains__convert(db, ep))
+})

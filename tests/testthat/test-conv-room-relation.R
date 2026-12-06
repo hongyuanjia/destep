@@ -497,7 +497,7 @@ test_that("rejects an inverted DeST ventilation range", {
     )
 })
 
-test_that("skips ROOM_RELATION rows that are not outdoor ventilation", {
+test_that("skips unresolved ROOM_RELATION rows and rejects unsupported interzone VENT_TYPE", {
     ep <- eplusr::empty_idf(23.1)
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
@@ -526,6 +526,7 @@ test_that("skips ROOM_RELATION rows that are not outdoor ventilation", {
             NAME = "Ventilation 0.5 ACH"
         )
     )
+    # Target 999 references neither OUTSIDE nor ROOM -> skipped with warning.
     DBI::dbWriteTable(
         dest,
         "ROOM_RELATION",
@@ -534,7 +535,7 @@ test_that("skips ROOM_RELATION rows that are not outdoor ventilation", {
             NAME = ".",
             OF_BUILDING = 1L,
             ROOM_ID = 1L,
-            RELA_ROOM_ID = 2L,
+            RELA_ROOM_ID = 999L,
             VENT_SCHEDULE_ID = 20L,
             VENT_SET_MAX = 22,
             VENT_TYPE = 1L,
@@ -548,6 +549,227 @@ test_that("skips ROOM_RELATION rows that are not outdoor ventilation", {
         expect_null(ventilation__convert(dest, ep)),
         "Skipped 1 ROOM_RELATION row"
     )
+
+    # Interzone relation (RELA_ROOM_ID = 2 in ROOM) with VENT_TYPE = 1 is
+    # rejected explicitly rather than silently dropped.
+    DBI::dbExecute(
+        dest,
+        "UPDATE ROOM_RELATION SET RELA_ROOM_ID = 2 WHERE ID = 100"
+    )
+    err <- tryCatch(ventilation__convert(dest, ep), error = identity)
+    expect_s3_class(err, "destep_unsupported_interzone_vent_type")
+    expect_match(conditionMessage(err), "VENT_TYPE = 0")
+    expect_equal(err$relations$relation_id, 100L)
+
+    # Self-mixing (ROOM_ID == RELA_ROOM_ID) is rejected explicitly.
+    DBI::dbExecute(
+        dest,
+        "UPDATE ROOM_RELATION SET RELA_ROOM_ID = 1, VENT_TYPE = 0 WHERE ID = 100"
+    )
+    expect_error(
+        ventilation__convert(dest, ep),
+        "cannot mix a room with itself",
+        class = "destep_invalid_interzone_mixing"
+    )
+})
+
+test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across EnergyPlus versions", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Office", "Corridor"),
+            OF_ROOM_GROUP = c(11L, 12L),
+            TYPE = c(1L, 1L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = c(11L, 12L), IS_AC_ROOM = c(1L, 0L))
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 10L, NAME = "DefaultOutside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(20L, 21L),
+            NAME = c("Outdoor 0.5 ACH", "Interzone 1.2 ACH"),
+            TYPE = c(4L, 4L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.5, 8760L)),
+                destep_test_schedule_blob(rep(1.2, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_RELATION",
+        data.frame(
+            ID = c(100L, 101L),
+            NAME = c(".", "."),
+            OF_BUILDING = 1L,
+            ROOM_ID = c(1L, 1L),
+            RELA_ROOM_ID = c(10L, 2L),
+            VENT_SCHEDULE_ID = c(20L, 21L),
+            VENT_SET_MAX = c(0, 0),
+            VENT_TYPE = c(0L, 0L),
+            START_POINT_ID = 0L,
+            END_POINT_ID = 0L,
+            EXT_PROPERTY = 0L
+        )
+    )
+
+    ep23 <- eplusr::empty_idf(23.1)
+    expect_no_warning(conv <- ventilation__convert(dest, ep23))
+    expect_equal(
+        conv$object$class_name,
+        c("ZoneVentilation:DesignFlowRate", "ZoneMixing")
+    )
+    tab <- attr(conv, "table")
+    expect_equal(tab$RELATION_KIND, c("outdoor", "interzone"))
+    expect_equal(
+        tab$ENERGYPLUS_CLASS,
+        c("ZoneVentilation:DesignFlowRate", "ZoneMixing")
+    )
+    expect_equal(
+        tab$ENERGYPLUS_NAME,
+        c(
+            "Office Outdoor Ventilation",
+            "Office from Corridor Interzone Mixing"
+        )
+    )
+
+    mix_vals <- conv$value[class_name == "ZoneMixing"]
+    expect_equal(
+        mix_vals[field_name == "Zone or Space Name", value_chr],
+        "Office"
+    )
+    expect_equal(
+        mix_vals[field_name == "Source Zone or Space Name", value_chr],
+        "Corridor"
+    )
+    expect_equal(
+        mix_vals[field_name == "Schedule Name", value_chr],
+        "Interzone 1.2 ACH"
+    )
+    expect_equal(
+        mix_vals[
+            field_name == "Design Flow Rate Calculation Method",
+            value_chr
+        ],
+        "AirChanges/Hour"
+    )
+    expect_equal(
+        mix_vals[field_name == "Air Changes per Hour", value_num],
+        1
+    )
+
+    mix_rec <- attr(conv, "mixing_records")
+    expect_s3_class(mix_rec, "data.table")
+    expect_equal(nrow(mix_rec), 1L)
+    expect_identical(mix_rec$zone_name, "Office")
+    expect_identical(mix_rec$source_zone_name, "Corridor")
+    expect_identical(mix_rec$schedule_name, "Interzone 1.2 ACH")
+    expect_identical(mix_rec$air_changes_per_hour, 1)
+
+    # Interzone-only ROOM_RELATION (with no outdoor ventilation rows) still
+    # emits ZoneMixing and empty typed ventilation_records/range_controls.
+    DBI::dbExecute(dest, "DELETE FROM ROOM_RELATION WHERE ID = 100")
+    expect_no_warning(mix_only <- ventilation__convert(dest, ep23))
+    expect_equal(mix_only$object$class_name, "ZoneMixing")
+    expect_equal(nrow(attr(mix_only, "ventilation_records")), 0L)
+    expect_equal(nrow(attr(mix_only, "range_controls")), 0L)
+    expect_equal(nrow(attr(mix_only, "mixing_records")), 1L)
+
+    # EnergyPlus 9.0.1 uses "Zone Name" and "Source Zone Name".
+    if ("9.0.1" %in% eplusr::avail_eplus()) {
+        ep90 <- eplusr::empty_idf("9.0.1")
+        expect_identical(
+            ventilation__mixing_field_names(ep90),
+            list(zone = "Zone Name", source_zone = "Source Zone Name")
+        )
+        conv90 <- ventilation__convert(dest, ep90)
+        mix90 <- conv90$value[class_name == "ZoneMixing"]
+        expect_equal(mix90[field_name == "Zone Name", value_chr], "Office")
+        expect_equal(
+            mix90[field_name == "Source Zone Name", value_chr],
+            "Corridor"
+        )
+    }
+
+    # Negative ACH in an interzone mixing schedule is rejected.
+    bad_ach <- rep(1.0, 8760L)
+    bad_ach[[5L]] <- -0.2
+    DBI::dbExecute(
+        dest,
+        "UPDATE SCHEDULE_YEAR SET DATA = ? WHERE SCHEDULE_ID = 21",
+        params = list(list(destep_test_schedule_blob(bad_ach)))
+    )
+    expect_error(
+        ventilation__convert(dest, ep23),
+        "negative ACH at DeST hour index 4"
+    )
+})
+
+test_that("to_idf produces a valid IDF with interzone ZoneMixing", {
+    skip_on_cran()
+    dest <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    rooms <- DBI::dbGetQuery(
+        dest,
+        "SELECT ID, NAME FROM ROOM ORDER BY ID LIMIT 2"
+    )
+    sched_id <- DBI::dbGetQuery(
+        dest,
+        "SELECT MIN(VENT_SCHEDULE_ID) AS SID FROM ROOM_RELATION"
+    )$SID[[1L]]
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO ROOM_RELATION
+         (ID, NAME, OF_BUILDING, ROOM_ID, RELA_ROOM_ID, VENT_SCHEDULE_ID,
+          VENT_SET_MAX, VENT_TYPE, START_POINT_ID, END_POINT_ID, EXT_PROPERTY)
+         VALUES (992001, '.', 101, ?, ?, ?, 0, 0, 0, 0, 0)",
+        params = list(rooms$ID[[1L]], rooms$ID[[2L]], sched_id)
+    )
+
+    versions <- intersect(
+        c("9.2.0", "23.1.0", "26.1.0", "26.2.0"),
+        as.character(eplusr::avail_eplus())
+    )
+    skip_if(
+        length(versions) == 0L,
+        "No supported EnergyPlus version installed."
+    )
+    for (ver in versions) {
+        idf <- suppressWarnings(to_idf(
+            dest,
+            ver,
+            options = destep_opts(hvac = "ideal_loads")
+        ))
+        expect_true(idf$is_valid(level = "final"), info = ver)
+        expect_equal(idf$object_num("ZoneMixing"), 1L, info = ver)
+        zm <- idf$to_table(class = "ZoneMixing", all = TRUE)
+        expect_equal(
+            zm$value[zm$field == "Design Flow Rate Calculation Method"],
+            "AirChanges/Hour",
+            info = ver
+        )
+        expect_equal(
+            as.numeric(zm$value[zm$field == "Air Changes per Hour"]),
+            1,
+            info = ver
+        )
+    }
 })
 
 test_that("can convert ROOM_RELATION from a real DeST model", {
@@ -620,7 +842,7 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
 })
 
 test_that("ventilation emits standard density and target-prediction metadata upfront", {
-    ep <- eplusr::empty_idf("26.1")
+    ep <- eplusr::empty_idf("26.2")
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 

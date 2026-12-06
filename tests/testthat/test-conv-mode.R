@@ -259,12 +259,44 @@ test_that("state control choices are explicit and validated", {
         as.character(conv__generation_version(db, "26.1", options)),
         "26.1.0"
     )
+    expect_equal(
+        as.character(conv__generation_version(db, "26.2", options)),
+        "26.2.0"
+    )
+    expect_equal(
+        as.character(conv__generation_version(
+            db,
+            "26.2",
+            destep_opts(
+                ventilation_density = "standard",
+                hvac = "physical"
+            )
+        )),
+        "26.2.0"
+    )
+    feedback_opts <- destep_opts(occupant_sensible = "temperature_feedback")
+    expect_error(conv__generation_version(db, "9.1", feedback_opts), "9.2")
+    expect_equal(
+        as.character(conv__generation_version(db, "26.2", feedback_opts)),
+        "26.2.0"
+    )
+    expect_equal(
+        as.character(conv__generation_version(
+            db,
+            "26.2",
+            destep_opts(
+                occupant_sensible = "temperature_feedback",
+                hvac = "physical"
+            )
+        )),
+        "26.2.0"
+    )
 })
 
 # Multiple People in one room share feedback, while a second room retains its
 # own state even when the source nominal activity schedule is shared.
 test_that("people feedback binds independent room states without duplicate heat", {
-    ep <- eplusr::empty_idf("26.1")
+    ep <- eplusr::empty_idf("26.2")
     ep$add(
         Zone = list(name = "A"),
         Zone = list(name = "B"),
@@ -359,8 +391,8 @@ test_that("target-state controls emit upfront fields and structured provenance",
         occupant_sensible = "temperature_feedback",
         ventilation_control = "target_prediction"
     )
-    idf <- suppressWarnings(to_idf(src, "26.1", options = opts))
-    expect_equal(as.character(idf$version()), "26.1.0")
+    idf <- suppressWarnings(to_idf(src, "26.2", options = opts))
+    expect_equal(as.character(idf$version()), "26.2.0")
     expect_true(idf$is_valid())
 
     vents <- idf$to_table(
@@ -396,6 +428,9 @@ test_that("target-state controls emit upfront fields and structured provenance",
     )))
 
     audit <- attr(idf, "conversion")
+    expect_identical(audit$versions$generation, "26.2.0")
+    expect_identical(audit$versions$target, "26.2.0")
+    expect_identical(audit$versions$transition, "none")
     expect_true(
         "people_sensible_temperature_feedback" %in% audit$ems$purpose
     )
