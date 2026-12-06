@@ -295,3 +295,35 @@ test_that("conv__combine_outputs mixes expanded objects and deferred records in 
     )
     expect_identical(ep2$object("RecA")$comment(), "Comment A")
 })
+
+test_that("conv__read_epw_lines builds a detached in-memory Epw and cleans up temp files", {
+    expect_error(conv__read_epw_lines(character()), "non-empty character")
+    expect_error(
+        conv__read_epw_lines(c("a", NA_character_)),
+        "non-empty character"
+    )
+    expect_error(conv__read_epw_lines(123L), "non-empty character")
+
+    prefix <- sprintf("destep-epw-test-%d-", Sys.getpid())
+    before <- list.files(tempdir(), pattern = paste0("^", prefix))
+
+    lines <- epw__missing_template_lines()
+    epw <- conv__read_epw_lines(lines, prefix = prefix)
+    expect_s3_class(epw, "Epw")
+    expect_null(epw$path())
+    expect_equal(nrow(epw$data()), 24L)
+    expect_equal(epw$location()$city, "DeST Template")
+
+    # Temporary backing file is removed on success.
+    expect_identical(
+        list.files(tempdir(), pattern = paste0("^", prefix)),
+        before
+    )
+
+    # Temporary backing file is also removed when eplusr parsing fails.
+    expect_error(conv__read_epw_lines("NOT A VALID EPW", prefix = prefix))
+    expect_identical(
+        list.files(tempdir(), pattern = paste0("^", prefix)),
+        before
+    )
+})

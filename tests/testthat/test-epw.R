@@ -675,3 +675,218 @@ test_that("Chebyshev solar altitude and three-bin auto intervals match direct fo
         "positive even integer"
     )
 })
+
+test_that("night-time solar pruning is bit-for-bit identical across latitudes and offset spans", {
+    # Unpruned direct reference matching the original offset accumulation loop.
+    unpruned_accumulate <- function(hour, offsets, lat, lon, tz) {
+        lat_rad <- lat * pi / 180
+        sin_lat <- sin(lat_rad)
+        cos_lat <- cos(lat_rad)
+        n <- length(hour)
+        sunlit_samples <- integer(n)
+        sunlit_sine_sum <- numeric(n)
+        for (offset in offsets) {
+            sine <- epw__solar_sine_altitude(
+                hour + offset,
+                lat,
+                lon,
+                tz,
+                sin_lat = sin_lat,
+                cos_lat = cos_lat
+            )
+            pos <- sine > 0
+            if (any(pos)) {
+                sunlit_samples <- sunlit_samples + as.integer(pos)
+                sunlit_sine_sum <- sunlit_sine_sum + ifelse(pos, sine, 0)
+            }
+        }
+        list(
+            sunlit_samples = sunlit_samples,
+            sunlit_sine_sum = sunlit_sine_sum
+        )
+    }
+
+    hours <- seq.int(0L, 8759L)
+    centered_offsets <- (seq_len(60L) - 0.5) / 60L - 0.5
+    bin3_offsets <- (seq_len(30L) - 0.5) / 60L + 0.5
+
+    sites <- list(
+        list(lat = 0, lon = 120, tz = 8),
+        list(lat = 29.58333, lon = 106.4667, tz = 8),
+        list(lat = 39.833, lon = -104.65, tz = -7),
+        list(lat = 66.5, lon = 25, tz = 2),
+        list(lat = -66.5, lon = 0, tz = 0)
+    )
+    for (site in sites) {
+        lat_rad <- site$lat * pi / 180
+        sin_lat <- sin(lat_rad)
+        cos_lat <- cos(lat_rad)
+        for (offs in list(centered_offsets, bin3_offsets)) {
+            actual <- epw__solar_accumulate_offsets(
+                hours,
+                offs,
+                site$lat,
+                site$lon,
+                site$tz,
+                sin_lat = sin_lat,
+                cos_lat = cos_lat
+            )
+            expected <- unpruned_accumulate(
+                hours,
+                offs,
+                site$lat,
+                site$lon,
+                site$tz
+            )
+            expect_identical(actual$sunlit_samples, expected$sunlit_samples)
+            expect_identical(actual$sunlit_sine_sum, expected$sunlit_sine_sum)
+        }
+    }
+
+    # Edge cases: empty hours, empty offsets, all-dark, all-sunlit, wide span (> 1 h).
+    lat_rad <- 80 * pi / 180
+    sin_lat <- sin(lat_rad)
+    cos_lat <- cos(lat_rad)
+    empty_offs <- epw__solar_accumulate_offsets(
+        hours[1:5],
+        numeric(),
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_identical(empty_offs$sunlit_samples, integer(5L))
+    expect_identical(empty_offs$sunlit_sine_sum, numeric(5L))
+
+    polar_winter <- epw__solar_accumulate_offsets(
+        0:23,
+        centered_offsets,
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_identical(polar_winter$sunlit_samples, integer(24L))
+
+    polar_summer <- epw__solar_accumulate_offsets(
+        (171L * 24L):(171L * 24L + 23L),
+        centered_offsets,
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_true(all(polar_summer$sunlit_samples == 60L))
+
+    wide_offsets <- c(-1.5, 0, 1.5)
+    wide_actual <- epw__solar_accumulate_offsets(
+        0:23,
+        wide_offsets,
+        0,
+        0,
+        0,
+        sin(0),
+        cos(0)
+    )
+    wide_expected <- unpruned_accumulate(0:23, wide_offsets, 0, 0, 0)
+    expect_identical(wide_actual$sunlit_samples, wide_expected$sunlit_samples)
+    expect_identical(wide_actual$sunlit_sine_sum, wide_expected$sunlit_sine_sum)
+})
+
+test_that("epw__expand_sparse_wind and epw__data avoid attribute side channels and unused allocations", {
+    dt <- data.table::data.table(
+        WS = c(NA_real_, NA_real_, 3.5, NA_real_),
+        WD = c(NA_real_, 4, NA_real_, NA_real_)
+    )
+    expanded <- epw__expand_sparse_wind(dt)
+    expect_named(expanded, c("climate", "wind_audit"))
+    expect_null(attr(expanded$climate, "destep_wind_audit"))
+    expect_equal(expanded$climate$WS, c(0, 0, 3.5, 3.5))
+    expect_equal(expanded$climate$WD, c(0, 4, 4, 4))
+    expect_equal(expanded$wind_audit$wind_speed_filled_hours, 3L)
+    expect_equal(expanded$wind_audit$wind_direction_filled_hours, 3L)
+
+    # All-NA series fills cleanly to zero.
+    all_na <- data.table::data.table(
+        WS = c(NA_real_, NA_real_),
+        WD = c(NA_real_, NA_real_)
+    )
+    res_na <- epw__expand_sparse_wind(all_na)
+    expect_equal(res_na$climate$WS, c(0, 0))
+    expect_equal(res_na$climate$WD, c(0, 0))
+    expect_equal(res_na$wind_audit$wind_speed_filled_hours, 2L)
+
+    # epw__data() omits unused POSIXct datetime and constant missing-code columns.
+    dest <- epw_test__database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    climate_src <- epw__climate_data(dest)
+    env <- epw__environment(dest)
+    converted <- epw__data(
+        climate_src$climate,
+        env,
+        "centered",
+        wind_audit = climate_src$wind_audit
+    )
+    expect_false("datetime" %in% names(converted$data))
+    expect_false("total_sky_cover" %in% names(converted$data))
+    expect_equal(ncol(converted$data), 11L)
+    expect_equal(converted$audit$wind_speed_filled_hours, 0L)
+
+    # epw__row_format() escapes percent characters defensively in constant fields.
+    codes <- epw__missing_codes()
+    codes_pct <- codes
+    codes_pct$present_weather_codes <- "999%99999"
+    fmt <- epw__row_format(codes_pct)
+    expect_match(fmt, "999%%99999", fixed = TRUE)
+})
+
+test_that("to_epw() scopes db_open_source() to climate, environment, and city tables", {
+    dest <- epw_test__database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    captured_tables <- NULL
+    orig_open <- db_open_source
+    local_mocked_bindings(
+        db_open_source = function(
+            path,
+            allow_access = TRUE,
+            allow_sqlite = TRUE,
+            tables = NULL
+        ) {
+            captured_tables <<- tables
+            orig_open(
+                path,
+                allow_access = allow_access,
+                allow_sqlite = allow_sqlite,
+                tables = tables
+            )
+        }
+    )
+
+    epw <- to_epw(dest)
+    expect_s3_class(epw, "Epw")
+    expect_identical(
+        captured_tables,
+        c("CLIMATE_DATA", "ENVIRONMENT", "SYS_CITY")
+    )
+})
+
+test_that("to_epw() on real Access fixture matches SQLite with 3-table scoped ingest", {
+    skip_on_cran()
+    accdb <- ensure_dest_test_file()
+    src <- ensure_dest_sqlite_file()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    epw_accdb <- to_epw(accdb)
+    epw_sql <- to_epw(src)
+
+    expect_null(epw_accdb$path())
+    expect_equal(epw_accdb$data(), epw_sql$data(), tolerance = 0)
+    expect_identical(
+        attr(epw_accdb, "destep_audit"),
+        attr(epw_sql, "destep_audit")
+    )
+})

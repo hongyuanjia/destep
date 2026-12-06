@@ -773,6 +773,23 @@ conv__detach_temporary_path <- function(object) {
     object
 }
 
+# Construct an in-memory eplusr Epw object from serialized EPW lines through a
+# scoped temporary file, then detach the deleted backing path so the returned
+# object never holds a dangling file reference (callers persist via $save()).
+conv__read_epw_lines <- function(lines, prefix = "destep-") {
+    if (!is_character(lines) || length(lines) == 0L) {
+        stop(
+            "`lines` must be a non-empty character vector without missing values.",
+            call. = FALSE
+        )
+    }
+    path <- tempfile(prefix, fileext = ".epw")
+    on.exit(unlink(path), add = TRUE)
+    writeLines(lines, path, useBytes = TRUE)
+    epw <- suppressWarnings(eplusr::read_epw(path))
+    conv__detach_temporary_path(epw)
+}
+
 # Resolve one positional IDD field name for an EnergyPlus class.
 conv__idd_field_name <- function(ep, class, field) {
     fields <- eplusr::get_idd_field(
