@@ -42,7 +42,7 @@ conv__cache_init <- function(dest) {
         return(invisible(NULL))
     }
     cache <- new.env(parent = emptyenv())
-    cache$db_tables <- DBI::dbListTables(dest)
+    cache$db_tables <- db__list_tables_uncached(dest)
     cache$db_fields <- new.env(parent = emptyenv())
     cache$db_has_rows <- new.env(parent = emptyenv())
     .conv_cache_registry[[key]] <- cache
@@ -77,6 +77,35 @@ conv__cache_get <- function(dest, key, compute) {
     value
 }
 
+# Query all visible table/view names across main, temp, and any attached SQLite
+# schemas (such as read-only `src` in working-copy overlays) because RSQLite's
+# DBI::dbListTables() only inspects main and temp.
+db__list_tables_uncached <- function(dest) {
+    tables <- DBI::dbListTables(dest)
+    if (!inherits(dest, "SQLiteConnection")) {
+        return(tables)
+    }
+    dbs <- DBI::dbGetQuery(dest, "PRAGMA database_list")$name
+    attached <- setdiff(dbs, c("main", "temp"))
+    if (length(attached) == 0L) {
+        return(tables)
+    }
+    extra <- vector("list", length(attached))
+    for (i in seq_along(attached)) {
+        schema <- as.character(DBI::dbQuoteIdentifier(dest, attached[[i]]))
+        extra[[i]] <- DBI::dbGetQuery(
+            dest,
+            paste0(
+                "SELECT name FROM ",
+                schema,
+                ".sqlite_master WHERE type IN ('table', 'view') ",
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        )$name
+    }
+    collapse::funique(c(tables, un_list(extra)))
+}
+
 # Return database table names, reusing the active per-conversion cache when
 # available so repeated schema checks avoid redundant SQLite metadata queries.
 db_list_tables <- function(dest) {
@@ -84,7 +113,13 @@ db_list_tables <- function(dest) {
     if (!is.null(cache)) {
         return(cache$db_tables)
     }
-    DBI::dbListTables(dest)
+    db__list_tables_uncached(dest)
+}
+
+# Check whether a table exists in any visible schema of a DeST connection
+# (main, temp, or attached read-only source), using the active cache if present.
+db_table_exists <- function(dest, table) {
+    is_string(table) && nzchar(table) && table %in% db_list_tables(dest)
 }
 
 # Return column names for one DeST table, caching per table during an active
@@ -123,7 +158,7 @@ db_has_rows <- function(dest, table) {
     }
 
     cache <- conv__cache_env(dest)
-    if (!is.null(cache) && nzchar(table)) {
+    if (!is.null(cache) && is_string(table) && nzchar(table)) {
         if (exists(table, envir = cache$db_has_rows, inherits = FALSE)) {
             return(get(table, envir = cache$db_has_rows, inherits = FALSE))
         }
@@ -135,7 +170,7 @@ db_has_rows <- function(dest, table) {
         assign(table, has_rows, envir = cache$db_has_rows)
         return(has_rows)
     }
-    if (!table %in% DBI::dbListTables(dest)) {
+    if (!db_table_exists(dest, table)) {
         return(FALSE)
     }
     query_has_rows(dest, table)
@@ -166,32 +201,30 @@ db_has_schema <- function(dest, required) {
 # aborting with a clear diagnostic naming missing tables or fields.
 db_assert_schema <- function(dest, required, context = NULL, class = NULL) {
     tables <- db_list_tables(dest)
-    issues <- character()
-    for (table in names(required)) {
+    req_names <- names(required)
+    issues <- character(length(req_names))
+    n_issues <- 0L
+    for (table in req_names) {
         if (!table %in% tables) {
-            issues <- c(
-                issues,
-                sprintf("%s table is missing", table)
-            )
+            n_issues <- n_issues + 1L
+            issues[[n_issues]] <- sprintf("%s table is missing", table)
             next
         }
         fields <- required[[table]]
         if (length(fields) > 0L) {
             missing <- setdiff(fields, db_list_fields(dest, table))
             if (length(missing) > 0L) {
-                issues <- c(
-                    issues,
-                    sprintf(
-                        "%s is missing required field(s): %s",
-                        table,
-                        paste(missing, collapse = ", ")
-                    )
+                n_issues <- n_issues + 1L
+                issues[[n_issues]] <- sprintf(
+                    "%s is missing required field(s): %s",
+                    table,
+                    paste(missing, collapse = ", ")
                 )
             }
         }
     }
-    if (length(issues) > 0L) {
-        detail <- paste(issues, collapse = "; ")
+    if (n_issues > 0L) {
+        detail <- paste(issues[seq_len(n_issues)], collapse = "; ")
         msg <- if (is.null(context) || !nzchar(context)) {
             detail
         } else {
@@ -202,15 +235,138 @@ db_assert_schema <- function(dest, required, context = NULL, class = NULL) {
     invisible(TRUE)
 }
 
+# Build a SQLite read-only URI (`file:...?mode=ro`) with reserved URI characters
+# percent-encoded so ATTACH DATABASE enforces disk immutability even on paths
+# containing spaces, '#', '?', '%', or Windows drive letters.
+db__sqlite_ro_uri <- function(path) {
+    norm <- normalizePath(path, winslash = "/", mustWork = TRUE)
+    norm <- gsub("%", "%25", norm, fixed = TRUE)
+    norm <- gsub("#", "%23", norm, fixed = TRUE)
+    norm <- gsub("?", "%3F", norm, fixed = TRUE)
+    if (grepl("^[A-Za-z]:/", norm)) {
+        paste0("file:///", norm, "?mode=ro")
+    } else {
+        paste0("file:", norm, "?mode=ro")
+    }
+}
+
+# Create a :memory: SQLite working copy that attaches a disk SQLite database
+# read-only as `src` and materializes TEMP tables only for existing
+# `mutable_tables`. Unqualified SELECT/JOIN queries resolve `temp` ahead of
+# `src`, while read-only BLOB tables and dead freelist pages stay untouched on
+# disk and uncopied in RAM.
+db__create_attach_working_copy <- function(path, mutable_tables) {
+    work_conn <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    succeeded <- FALSE
+    on.exit(
+        {
+            if (!succeeded && DBI::dbIsValid(work_conn)) {
+                DBI::dbDisconnect(work_conn)
+            }
+        },
+        add = TRUE
+    )
+
+    uri <- db__sqlite_ro_uri(path)
+    DBI::dbExecute(
+        work_conn,
+        paste0(
+            "ATTACH DATABASE ",
+            DBI::dbQuoteString(work_conn, uri),
+            " AS src"
+        )
+    )
+
+    mutable_tables <- unique(mutable_tables)
+    if (length(mutable_tables) > 0L) {
+        src_tables <- DBI::dbGetQuery(
+            work_conn,
+            paste0(
+                "SELECT name FROM src.sqlite_master ",
+                "WHERE type IN ('table', 'view') ",
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        )$name
+        to_copy <- intersect(mutable_tables, src_tables)
+        if (length(to_copy) > 0L) {
+            DBI::dbWithTransaction(work_conn, {
+                for (tbl in to_copy) {
+                    q_tbl <- as.character(DBI::dbQuoteIdentifier(
+                        work_conn,
+                        tbl
+                    ))
+                    DBI::dbExecute(
+                        work_conn,
+                        paste0(
+                            "CREATE TEMP TABLE ",
+                            q_tbl,
+                            " AS SELECT * FROM src.",
+                            q_tbl
+                        )
+                    )
+                }
+            })
+        }
+    }
+
+    succeeded <- TRUE
+    work_conn
+}
+
+# Clone an existing SQLite connection into a fresh :memory: database while
+# ensuring no handle leaks if copying fails.
+db__create_copied_working_copy <- function(conn) {
+    work_conn <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    succeeded <- FALSE
+    on.exit(
+        {
+            if (!succeeded && DBI::dbIsValid(work_conn)) {
+                DBI::dbDisconnect(work_conn)
+            }
+        },
+        add = TRUE
+    )
+    RSQLite::sqliteCopyDatabase(conn, work_conn)
+    succeeded <- TRUE
+    work_conn
+}
+
 # Open a DeST database source from an existing DBI connection, a SQLite path,
-# or an Access (.accdb/.mdb) path. Returns list(conn, own) so callers only
-# disconnect connections they opened.
-db_open_source <- function(path, allow_access = TRUE, allow_sqlite = TRUE) {
+# or an Access (.accdb/.mdb) path. Optional `tables` scopes Access ingestion to
+# the intersection of requested and existing tables so callers that only need a
+# subset (such as to_epw() or to_idf()) skip exporting unrelated tables.
+# Returns list(conn, own, ephemeral, path, source_type) so callers manage
+# connection lifetime and working-copy strategy without guessing provenance.
+db_open_source <- function(
+    path,
+    allow_access = TRUE,
+    allow_sqlite = TRUE,
+    tables = NULL
+) {
+    if (!is.null(tables)) {
+        if (
+            !is_character(tables) ||
+                length(tables) == 0L ||
+                any(!nzchar(tables))
+        ) {
+            abort(
+                "`tables` must be NULL or a non-empty character vector without missing or empty names."
+            )
+        }
+        tables <- unique(tables)
+    }
+
     if (inherits(path, "DBIConnection")) {
         if (!DBI::dbIsValid(path)) {
             abort("`dest` is not a valid DBI connection.")
         }
-        return(list(conn = path, own = FALSE))
+        return(list(
+            conn = path,
+            own = FALSE,
+            ephemeral = FALSE,
+            path = NULL,
+            source_type = "connection"
+        ))
     }
 
     if (!is_string(path)) {
@@ -236,7 +392,19 @@ db_open_source <- function(path, allow_access = TRUE, allow_sqlite = TRUE) {
         if (!file.exists(path)) {
             abort(paste0("DeST database does not exist: ", path))
         }
-        return(list(conn = read_dest(path), own = TRUE))
+        conn <- read__dest_tables(
+            path,
+            tables = tables,
+            sqlite = ":memory:",
+            allow_missing = !is.null(tables)
+        )
+        return(list(
+            conn = conn,
+            own = TRUE,
+            ephemeral = TRUE,
+            path = NULL,
+            source_type = "access"
+        ))
     }
 
     if (!allow_sqlite) {
@@ -251,7 +419,79 @@ db_open_source <- function(path, allow_access = TRUE, allow_sqlite = TRUE) {
         abort(paste0(prefix, path))
     }
 
-    list(conn = DBI::dbConnect(RSQLite::SQLite(), path), own = TRUE)
+    list(
+        conn = DBI::dbConnect(RSQLite::SQLite(), path),
+        own = TRUE,
+        ephemeral = FALSE,
+        path = normalizePath(path, winslash = "/", mustWork = TRUE),
+        source_type = "sqlite"
+    )
+}
+
+# Prepare an isolated mutable working copy from an opened DeST source:
+# - copy = FALSE: mutate source$conn directly (`own = FALSE`, `strategy = "direct"`).
+# - copy = TRUE on an owned ephemeral :memory: DB (from Access ingest): reuse
+#   directly with zero copy (`own = FALSE`, `strategy = "zero_copy"`).
+# - copy = TRUE on a file-backed SQLite source with explicit `mutable_tables`:
+#   attach the source file read-only and copy only existing `mutable_tables`
+#   into TEMP tables (`own = TRUE`, `strategy = "attach_temp"`).
+# - copy = TRUE on a caller-owned DBIConnection (or unspecified `mutable_tables`):
+#   clone with RSQLite::sqliteCopyDatabase() (`own = TRUE`, `strategy = "sqlite_copy"`).
+db_prepare_working_copy <- function(
+    source,
+    copy = TRUE,
+    mutable_tables = NULL
+) {
+    if (!is_flag(copy)) {
+        abort("`copy` must be a single logical value of TRUE or FALSE.")
+    }
+    if (!is.null(mutable_tables)) {
+        if (!is_character(mutable_tables) || any(!nzchar(mutable_tables))) {
+            abort(
+                "`mutable_tables` must be NULL or a character vector without missing or empty names."
+            )
+        }
+    }
+
+    if (inherits(source, "DBIConnection")) {
+        source <- list(
+            conn = source,
+            own = FALSE,
+            ephemeral = FALSE,
+            path = NULL,
+            source_type = "connection"
+        )
+    }
+    if (!is.list(source) || !inherits(source$conn, "DBIConnection")) {
+        abort(
+            "`source` must be a valid DBI connection or a source descriptor returned by db_open_source()."
+        )
+    }
+    if (!DBI::dbIsValid(source$conn)) {
+        abort("`source$conn` is not a valid DBI connection.")
+    }
+
+    if (!copy) {
+        return(list(conn = source$conn, own = FALSE, strategy = "direct"))
+    }
+    if (isTRUE(source$own) && isTRUE(source$ephemeral)) {
+        return(list(conn = source$conn, own = FALSE, strategy = "zero_copy"))
+    }
+    if (
+        isTRUE(source$own) &&
+            is_string(source$path) &&
+            nzchar(source$path) &&
+            !is.null(mutable_tables)
+    ) {
+        work_conn <- db__create_attach_working_copy(
+            source$path,
+            mutable_tables
+        )
+        return(list(conn = work_conn, own = TRUE, strategy = "attach_temp"))
+    }
+
+    work_conn <- db__create_copied_working_copy(source$conn)
+    list(conn = work_conn, own = TRUE, strategy = "sqlite_copy")
 }
 
 # Build the recurring PLANE -> GEOMETRY -> LOOP_POINT -> POINT join sequence

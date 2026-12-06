@@ -81,7 +81,43 @@ test_that("read_dest()", {
             ),
             class = "error_mdb_schema_failed"
         )
+        expect_error(
+            read__access_to_sqlite_mdbtools(
+                path,
+                tables = "NO_SUCH_DEST_TABLE",
+                allow_missing = TRUE
+            ),
+            class = "error_no_tables_to_convert"
+        )
     }
+
+    # allow_missing = TRUE intersects requested tables with existing Access tables
+    scoped <- read__dest_tables(
+        path,
+        tables = c("WINDOW", "NO_SUCH_OPTIONAL_TABLE"),
+        allow_missing = TRUE
+    )
+    on.exit(
+        if (DBI::dbIsValid(scoped)) {
+            DBI::dbDisconnect(scoped)
+        },
+        add = TRUE
+    )
+    expect_equal(DBI::dbListTables(scoped), "WINDOW")
+    expect_equal(
+        DBI::dbGetQuery(scoped, "SELECT COUNT(*) AS N FROM WINDOW")$N,
+        45L
+    )
+    DBI::dbDisconnect(scoped)
+
+    expect_error(
+        read__dest_tables(
+            path,
+            tables = "NO_SUCH_OPTIONAL_TABLE",
+            allow_missing = TRUE
+        ),
+        class = "error_no_tables_to_convert"
+    )
 })
 
 test_that("read__parse_mdb_schemas splits multi-table schema output cleanly", {
@@ -182,4 +218,24 @@ test_that("read__split_mdb_inserts preserves newlines, BLOBs, and batches single
     )
     out_multi <- read__split_mdb_inserts(multi, batch_size = 10L)
     expect_length(out_multi, 2L)
+
+    # Single-pass delimiter detection handles CRLF and compact ';' separators
+    multi_crlf <- paste(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (1,\"a\",NULL);",
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (2,\"b\",NULL);",
+        sep = "\r\n"
+    )
+    out_crlf <- read__split_mdb_inserts(multi_crlf, batch_size = 1L)
+    expect_length(out_crlf, 2L)
+    expect_true(all(startsWith(out_crlf, "INSERT INTO `T`")))
+    expect_true(all(endsWith(out_crlf, ";")))
+
+    multi_compact <- paste0(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (1,\"a\",NULL);",
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (2,\"b\",NULL);"
+    )
+    out_compact <- read__split_mdb_inserts(multi_compact, batch_size = 1L)
+    expect_length(out_compact, 2L)
+    expect_true(all(startsWith(out_compact, "INSERT INTO `T`")))
+    expect_true(all(endsWith(out_compact, ";")))
 })
