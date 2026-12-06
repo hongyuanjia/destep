@@ -378,4 +378,21 @@ test_that("surface__decompose_planes leaves input intact and splits only concave
     expect_equal(data.table::uniqueN(decomposed[PLANE == 1L]$PART), 1L)
     expect_gt(data.table::uniqueN(decomposed[PLANE == 2L]$PART), 1L)
     expect_equal(nrow(surface__decompose_planes(point[0L], combined[0L])), 0L)
+
+    # Precomputed per-plane frames match uncached decomposition identically.
+    profile <- eplus_geom__profile()
+    plane_frames <- list(
+        planes = c(1L, 2L),
+        frames = list(
+            geom__polygon_frame(point[PLANE == 1L], profile$normal_magnitude),
+            geom__polygon_frame(point[PLANE == 2L], profile$normal_magnitude)
+        )
+    )
+    with_frames <- surface__decompose_planes(
+        point,
+        combined,
+        profile = profile,
+        plane_frames = plane_frames
+    )
+    expect_equal(with_frames, decomposed)
 })

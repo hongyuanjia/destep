@@ -166,7 +166,8 @@ surface__validate_peer_references <- function(surface) {
 surface__preserve_boundaries <- function(
     surface,
     window = data.table::data.table(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    cleanup_cache = NULL
 ) {
     surface <- data.table::copy(surface)
     for (field in c(
@@ -184,7 +185,16 @@ surface__preserve_boundaries <- function(
     }
     data.table::set(surface, j = "BOUNDARY_MODE", value = "source")
     surface__validate_peer_references(surface)
-    surface <- surface__repair_local_edges(surface, window, profile)
+    surface <- if (is.null(cleanup_cache)) {
+        surface__repair_local_edges(surface, window, profile)
+    } else {
+        surface__repair_local_edges(
+            surface,
+            window,
+            profile,
+            cleanup_cache = cleanup_cache
+        )
+    }
     surface__validate_peer_references(surface)
     surface
 }
@@ -553,12 +563,14 @@ surface__convert <- function(
     window <- surface__opening_table(dest)
 
     # Normalize shared middle planes once, preferring complete source polygons.
-    # Repair only junctions that fail closure when
-    # removable vertices are cleaned as part of target geometry processing.
+    # Reuse precomputed plane cleanup results across closure repair so untouched
+    # single-part planes avoid repeated vertex simplification and key hashing.
+    cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
     surface <- surface__normalize_topology(
         surface,
         window,
-        geometry_profile
+        geometry_profile,
+        cleanup_cache = cleanup_cache
     )
     # remove the surface indicating outside environment and grounds
     surface <- collapse::ss(
@@ -568,7 +580,8 @@ surface__convert <- function(
     surface <- surface__preserve_boundaries(
         surface,
         window,
-        geometry_profile
+        geometry_profile,
+        cleanup_cache = cleanup_cache
     )
     # Construction names depend on the final boundary role because only an
     # outdoor face has an exposed exterior absorptance.
@@ -629,10 +642,13 @@ surface__convert <- function(
 # Build one canonical polygon per source middle plane. Concavity alone does
 # not require decomposition; only explicit clipping consumers select parts.
 # A failed room shell is handled later by individual, verified local cuts.
+# When `cleanup_cache` is supplied, untouched post-normalization plane matrices
+# are seeded for integer PLANE lookup in downstream closure checks.
 surface__normalize_topology <- function(
     surface,
     window = data.table::data.table(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    cleanup_cache = NULL
 ) {
     coordinate_columns <- geom__coordinate_columns()
     # Separate per-surface metadata from middle-plane coordinates so a shared
@@ -651,6 +667,9 @@ surface__normalize_topology <- function(
     # Canonical source planes already share their boundary vertices. EnergyPlus
     # accepts harmless T-junctions in its second closure pass; do not insert or
     # protect points from every other face in the room before any failure exists.
+    plane_frames <- NULL
+    pt_planes <- point$PLANE[0L]
+    plane_cleaned <- list()
     if (nrow(point) > 0L) {
         g_pt <- collapse::GRP(point$PLANE, sort = FALSE)
         pt_planes <- g_pt$groups[[1L]]
@@ -658,31 +677,17 @@ surface__normalize_topology <- function(
         pt_x <- as.double(point$POINT_X)
         pt_y <- as.double(point$POINT_Y)
         pt_z <- as.double(point$POINT_Z)
-        kept_rows <- vector("list", length(pt_planes))
-        kept_sizes <- integer(length(pt_planes))
-        for (i in seq_along(pt_planes)) {
+        n_planes <- length(pt_planes)
+        kept_rows <- vector("list", n_planes)
+        kept_sizes <- integer(n_planes)
+        frame_list <- vector("list", n_planes)
+        plane_cleaned <- vector("list", n_planes)
+        for (i in seq_len(n_planes)) {
             idx <- pt_rows[[i]]
             plane_id <- pt_planes[[i]]
             coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
             frame <- surface__validate_outline(coords, profile, plane_id)
             keep <- surface__simplify_coordinates(coords, profile)
-            if (
-                length(keep) >= 3L &&
-                    length(keep) < nrow(coords) &&
-                    abs(
-                        geom__polygon_area(coords[keep, , drop = FALSE]) -
-                            frame$area
-                    ) >
-                        profile$area
-            ) {
-                stop(
-                    sprintf(
-                        "DeST middle plane %s loses area during vertex cleanup.",
-                        plane_id
-                    ),
-                    call. = FALSE
-                )
-            }
             if (length(keep) < 3L) {
                 stop(
                     sprintf(
@@ -692,14 +697,56 @@ surface__normalize_topology <- function(
                     call. = FALSE
                 )
             }
+            if (length(keep) < nrow(coords)) {
+                kept_coords <- coords[keep, , drop = FALSE]
+                kept_frame <- geom__polygon_frame(
+                    kept_coords,
+                    profile$normal_magnitude
+                )
+                if (abs(kept_frame$area - frame$area) > profile$area) {
+                    stop(
+                        sprintf(
+                            "DeST middle plane %s loses area during vertex cleanup.",
+                            plane_id
+                        ),
+                        call. = FALSE
+                    )
+                }
+            } else {
+                kept_coords <- coords
+                kept_frame <- frame
+            }
+            frame_list[[i]] <- kept_frame
+            plane_cleaned[[i]] <- kept_coords
             kept_rows[[i]] <- idx[keep]
             kept_sizes[[i]] <- length(keep)
         }
         point <- collapse::ss(point, unlist(kept_rows, use.names = FALSE))
         data.table::set(point, NULL, "POINT_NO", sequence(kept_sizes) - 1L)
+        plane_frames <- list(planes = pt_planes, frames = frame_list)
     }
 
-    point <- surface__decompose_planes(point, surface, window, profile)
+    point <- surface__decompose_planes(
+        point,
+        surface,
+        window,
+        profile,
+        plane_frames = plane_frames
+    )
+    if (!is.null(cleanup_cache) && nrow(point) > 0L && length(pt_planes) > 0L) {
+        # Only planes left unsplit (PART_COUNT == 1L) still match their
+        # pre-decomposition simplified coordinates verbatim.
+        g_post <- collapse::GRP(point$PLANE, sort = FALSE)
+        unsplit <- point$PART_COUNT[g_post$group.starts] == 1L
+        if (any(unsplit)) {
+            unsplit_planes <- g_post$groups[[1L]][unsplit]
+            hit <- collapse::fmatch(unsplit_planes, pt_planes)
+            cleanup_cache$plane_cleaned <- list(
+                planes = pt_planes[hit],
+                coords = plane_cleaned[hit]
+            )
+        }
+    }
 
     surface <- collapse::join(
         metadata,

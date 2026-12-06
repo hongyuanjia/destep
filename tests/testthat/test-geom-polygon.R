@@ -352,3 +352,105 @@ test_that("dot-product planarity check in frame and clip matches exact plane dis
     expect_equal(nrow(clipped_edge), 4L)
     expect_true(all(clipped_edge$POINT_X > 1000))
 })
+
+test_that("prepared convex host and interior-rectangle seam preserve clipping parity", {
+    profile <- eplus_geom__profile()
+    host <- data.table::data.table(
+        POINT_NO = 0:3,
+        POINT_X = c(0, 6, 6, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 4, 4)
+    )
+    prepared <- geom__prepare_convex_host(host, profile)
+    expect_true(prepared$valid_convex)
+
+    # Interior CCW and CW rectangles return canonical permutations matching
+    # general clipping + canonicalization.
+    rect_ccw <- matrix(
+        c(1, 0, 1, 3, 0, 1, 3, 0, 3, 1, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    rect_cw <- rect_ccw[4:1, , drop = FALSE]
+    for (rect in list(rect_ccw, rect_cw)) {
+        ord <- geom__interior_rectangle_order(rect, prepared, profile)
+        expect_length(ord, 4L)
+        expected <- geom__canonicalize_polygon(
+            geom__clip_polygon(rect, host, profile),
+            profile$normal_magnitude
+        )
+        expect_equal(
+            unname(rect[ord, , drop = FALSE]),
+            unname(as.matrix(expected[, .(POINT_X, POINT_Y, POINT_Z)])),
+            tolerance = 1e-12
+        )
+        expect_true(geom__polygon_is_rectangle(
+            rect,
+            frame = geom__polygon_frame(rect, profile$normal_magnitude)
+        ))
+    }
+
+    # Boundary-touching, outside, short-edge, non-rectangular, and non-4-vertex
+    # shapes return NULL so callers fall through to general clipping.
+    touching <- matrix(
+        c(0, 0, 1, 2, 0, 1, 2, 0, 3, 0, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_null(geom__interior_rectangle_order(touching, prepared, profile))
+    outside <- matrix(
+        c(7, 0, 1, 8, 0, 1, 8, 0, 3, 7, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_null(geom__interior_rectangle_order(outside, prepared, profile))
+    short_edge <- matrix(
+        c(1, 0, 1, 1.005, 0, 1, 1.005, 0, 2, 1, 0, 2),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_null(geom__interior_rectangle_order(short_edge, prepared, profile))
+    trapezoid <- matrix(
+        c(1, 0, 1, 3, 0, 1, 2.5, 0, 3, 1, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_null(geom__interior_rectangle_order(trapezoid, prepared, profile))
+    triangle <- rect_ccw[1:3, , drop = FALSE]
+    expect_null(geom__interior_rectangle_order(triangle, prepared, profile))
+
+    # Non-coplanar subsurface preserves the exact coplanarity error contract.
+    off_plane <- rect_ccw
+    off_plane[, 2L] <- 0.005
+    expect_error(
+        geom__interior_rectangle_order(off_plane, prepared, profile),
+        "not coplanar"
+    )
+
+    # geom__clip_polygon with prepared_host matches uncached clipping.
+    expect_equal(
+        geom__clip_polygon(touching, host, profile, prepared_host = prepared),
+        geom__clip_polygon(touching, host, profile),
+        tolerance = 1e-12
+    )
+
+    # Non-convex host yields valid_convex = FALSE and rejects clipping.
+    concave_host <- data.table::data.table(
+        POINT_NO = 0:5,
+        POINT_X = c(0, 4, 4, 2, 2, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 1, 1, 3, 3)
+    )
+    bad_prepared <- geom__prepare_convex_host(concave_host, profile)
+    expect_false(bad_prepared$valid_convex)
+    expect_null(geom__interior_rectangle_order(rect_ccw, bad_prepared, profile))
+    expect_error(
+        geom__clip_polygon(
+            rect_ccw,
+            concave_host,
+            profile,
+            prepared_host = bad_prepared
+        ),
+        "host must be planar and convex"
+    )
+})

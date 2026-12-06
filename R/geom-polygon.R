@@ -301,6 +301,25 @@ geom__coordinate_columns <- function() {
     c("POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
 }
 
+# Compute the canonical vertex index permutation (counterclockwise in the
+# polygon's stable 2-D projection, starting at the lexicographically smallest
+# coordinate key). Shared by polygon canonicalization and interior fast paths.
+geom__canonical_vertex_order <- function(coordinates, frame) {
+    n <- nrow(coordinates)
+    ord <- if (frame$signed_area < 0.0) {
+        seq.int(n, 1L)
+    } else {
+        seq_len(n)
+    }
+    keys <- geom__coord_key(
+        coordinates[ord, 1L],
+        coordinates[ord, 2L],
+        coordinates[ord, 3L]
+    )
+    first <- order(keys)[[1L]]
+    ord[c(seq.int(first, n), seq_len(first - 1L))]
+}
+
 # Canonicalise polygon winding and start vertex in its stable two-dimensional
 # projection. Opposite room-side copies then produce identical partitions.
 geom__canonicalize_polygon <- function(value, normal_tolerance = 1e-12) {
@@ -310,29 +329,28 @@ geom__canonicalize_polygon <- function(value, normal_tolerance = 1e-12) {
         return(value)
     }
 
-    if (frame$signed_area < 0.0) {
-        value <- value[nrow(value):1L]
-    }
-    key <- geom__coord_key(value$POINT_X, value$POINT_Y, value$POINT_Z)
-    first <- order(key)[[1L]]
-    order <- c(seq.int(first, nrow(value)), seq_len(first - 1L))
+    order <- geom__canonical_vertex_order(frame$coordinates, frame)
     value <- value[order]
     data.table::set(value, NULL, "POINT_NO", seq_len(nrow(value)) - 1L)
     value
 }
 
 # Return whether a planar four-vertex polygon is a rectangle within the shared
-# EnergyPlus angular and distance tolerances.
+# EnergyPlus angular and distance tolerances. Accepts an optional precomputed
+# polygon frame to avoid repeated Newell and planarity calculations.
 geom__polygon_is_rectangle <- function(
     value,
     angle_tolerance = 1e-6,
     distance_tolerance = 0.01,
-    planarity_tolerance = 1e-6
+    planarity_tolerance = 1e-6,
+    frame = NULL
 ) {
     if (nrow(value) != 4L) {
         return(FALSE)
     }
-    frame <- geom__polygon_frame(value)
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(value)
+    }
     if (!frame$valid || frame$planarity_error > planarity_tolerance) {
         return(FALSE)
     }
@@ -576,6 +594,117 @@ geom__orient_polygons_by_group <- function(
     out
 }
 
+# Prepare reusable convex-host geometry once per host part so subsurface
+# clipping and interior-rectangle fast paths share the exact same frame,
+# winding, and edge equations without exposing internal frame fields to callers.
+geom__prepare_convex_host <- function(host, profile = eplus_geom__profile()) {
+    frame <- geom__polygon_frame(host, profile$normal_magnitude)
+    valid_convex <- frame$valid &&
+        frame$planarity_error <= profile$planarity_distance &&
+        geom__polygon_is_convex(host, profile$angle, frame = frame)
+    if (!valid_convex) {
+        return(list(frame = frame, valid_convex = FALSE))
+    }
+
+    host_xy <- frame$xy
+    if (frame$signed_area < 0.0) {
+        host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
+    }
+    hx <- host_xy[, 1L]
+    hy <- host_xy[, 2L]
+    h_next <- c(seq.int(2L, length(hx)), 1L)
+    hdx <- hx[h_next] - hx
+    hdy <- hy[h_next] - hy
+    hlen <- sqrt(hdx * hdx + hdy * hdy)
+    list(
+        frame = frame,
+        valid_convex = TRUE,
+        normal = frame$normal,
+        projection = frame$projection,
+        origin_dot_normal = sum(frame$coordinates[1L, ] * frame$normal),
+        host_centroid = colMeans(frame$coordinates),
+        host_xy = host_xy,
+        hx = hx,
+        hy = hy,
+        hdx = hdx,
+        hdy = hdy,
+        hlen = hlen
+    )
+}
+
+# Fast-path predicate for a strictly interior, coplanar 4-vertex rectangular
+# subsurface on a prepared convex host. Returns the canonical 1:4 vertex index
+# permutation when Sutherland-Hodgman clipping, boundary insetting, and
+# short-edge collapse are provable no-ops; returns NULL to fall through to
+# general clipping. Rejects non-coplanar subsurfaces with the same error contract.
+geom__interior_rectangle_order <- function(
+    subsurface,
+    prepared_host,
+    profile = eplus_geom__profile()
+) {
+    if (!isTRUE(prepared_host$valid_convex)) {
+        return(NULL)
+    }
+    xyz <- geom__coordinates(subsurface)
+    if (nrow(xyz) != 4L) {
+        return(NULL)
+    }
+
+    plane_error <- abs(
+        as.vector(xyz %*% prepared_host$normal) -
+            prepared_host$origin_dot_normal
+    )
+    if (any(plane_error > profile$planarity_distance)) {
+        stop(
+            "A DeST subsurface polygon is not coplanar with its converted host."
+        )
+    }
+
+    tolerance <- profile$intersection
+    win_xy <- xyz[, prepared_host$projection, drop = FALSE]
+    wx <- win_xy[, 1L]
+    wy <- win_xy[, 2L]
+    for (e_idx in seq_along(prepared_host$hx)) {
+        cross <- prepared_host$hdx[[e_idx]] *
+            (wy - prepared_host$hy[[e_idx]]) -
+            prepared_host$hdy[[e_idx]] * (wx - prepared_host$hx[[e_idx]])
+        if (
+            any(cross <= tolerance) ||
+                any(cross <= tolerance * prepared_host$hlen[[e_idx]])
+        ) {
+            return(NULL)
+        }
+    }
+
+    distance_tolerance <- profile$coordinate_distance
+    nxt4 <- c(2L, 3L, 4L, 1L)
+    d3_x <- xyz[nxt4, 1L] - xyz[, 1L]
+    d3_y <- xyz[nxt4, 2L] - xyz[, 2L]
+    d3_z <- xyz[nxt4, 3L] - xyz[, 3L]
+    if (
+        any(sqrt(d3_x * d3_x + d3_y * d3_y + d3_z * d3_z) < distance_tolerance)
+    ) {
+        return(NULL)
+    }
+
+    src_frame <- geom__polygon_frame(xyz, profile$normal_magnitude)
+    if (
+        !src_frame$valid ||
+            src_frame$area <= profile$area ||
+            !geom__polygon_is_rectangle(
+                xyz,
+                angle_tolerance = profile$angle,
+                distance_tolerance = distance_tolerance,
+                planarity_tolerance = profile$planarity_distance,
+                frame = src_frame
+            )
+    ) {
+        return(NULL)
+    }
+
+    geom__canonical_vertex_order(xyz, src_frame)
+}
+
 # Clip one planar subsurface polygon against one convex host part. Intersections are
 # interpolated in 3-D so the result stays on the original DeST middle plane even
 # when the stable clipping projection omits a non-constant coordinate.
@@ -583,38 +712,69 @@ geom__clip_polygon <- function(
     subsurface,
     host,
     profile = eplus_geom__profile(),
-    host_frame = NULL
+    host_frame = NULL,
+    prepared_host = NULL
 ) {
     tolerance <- profile$intersection
     distance_tolerance <- profile$coordinate_distance
     boundary_inset <- profile$boundary_inset_distance
-    frame <- if (is.null(host_frame)) {
-        geom__polygon_frame(host, profile$normal_magnitude)
+    if (!is.null(prepared_host)) {
+        frame <- prepared_host$frame
+        if (!isTRUE(prepared_host$valid_convex)) {
+            if (!frame$valid) {
+                geom__unit_normal(host, profile$normal_magnitude)
+            }
+            stop(
+                "A converted EnergyPlus subsurface host must be planar and convex."
+            )
+        }
+        normal <- prepared_host$normal
+        projection <- prepared_host$projection
+        host_xy <- prepared_host$host_xy
+        origin_dot_normal <- prepared_host$origin_dot_normal
+        host_centroid <- prepared_host$host_centroid
+        hx <- prepared_host$hx
+        hy <- prepared_host$hy
+        hdx <- prepared_host$hdx
+        hdy <- prepared_host$hdy
+        hlen <- prepared_host$hlen
+        host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
     } else {
-        host_frame
-    }
-    if (!frame$valid) {
-        geom__unit_normal(host, profile$normal_magnitude)
-    }
-    if (
-        frame$planarity_error > profile$planarity_distance ||
-            !geom__polygon_is_convex(host, profile$angle, frame = frame)
-    ) {
-        stop(
-            "A converted EnergyPlus subsurface host must be planar and convex."
-        )
-    }
-    normal <- frame$normal
-    projection <- frame$projection
-    host_xy <- frame$xy
-    if (frame$signed_area < 0.0) {
-        host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
+        frame <- if (is.null(host_frame)) {
+            geom__polygon_frame(host, profile$normal_magnitude)
+        } else {
+            host_frame
+        }
+        if (!frame$valid) {
+            geom__unit_normal(host, profile$normal_magnitude)
+        }
+        if (
+            frame$planarity_error > profile$planarity_distance ||
+                !geom__polygon_is_convex(host, profile$angle, frame = frame)
+        ) {
+            stop(
+                "A converted EnergyPlus subsurface host must be planar and convex."
+            )
+        }
+        normal <- frame$normal
+        projection <- frame$projection
+        host_xy <- frame$xy
+        if (frame$signed_area < 0.0) {
+            host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
+        }
+        origin_dot_normal <- sum(frame$coordinates[1L, ] * normal)
+        host_centroid <- colMeans(frame$coordinates)
+        host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
+        hx <- host_xy[, 1L]
+        hy <- host_xy[, 2L]
+        hdx <- hx[host_next] - hx
+        hdy <- hy[host_next] - hy
+        hlen <- sqrt(hdx * hdx + hdy * hdy)
     }
 
     xyz <- geom__coordinates(subsurface)
-    host_origin <- frame$coordinates[1L, ]
     plane_error <- abs(
-        as.vector(xyz %*% normal) - sum(host_origin * normal)
+        as.vector(xyz %*% normal) - origin_dot_normal
     )
     if (any(plane_error > profile$planarity_distance)) {
         stop(
@@ -639,7 +799,6 @@ geom__clip_polygon <- function(
 
     # Sutherland-Hodgman clipping is valid here because every host part passed
     # by surface conversion is either one convex face or one triangle.
-    host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
     for (edge_index in seq_len(nrow(host_xy))) {
         if (nrow(value) == 0L) {
             break
@@ -707,12 +866,6 @@ geom__clip_polygon <- function(
     # the convex host centroid. The displacement is many orders below the
     # conversion coordinate tolerance; aggregate subsurface-area invariants remain
     # enforced.
-    host_centroid <- colMeans(frame$coordinates)
-    hx <- host_xy[, 1L]
-    hy <- host_xy[, 2L]
-    hdx <- hx[host_next] - hx
-    hdy <- hy[host_next] - hy
-    hlen <- sqrt(hdx * hdx + hdy * hdy)
     vx <- value[, 4L]
     vy <- value[, 5L]
     boundary <- logical(nrow(value))

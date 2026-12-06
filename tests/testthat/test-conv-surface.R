@@ -1368,3 +1368,35 @@ test_that("convex source faces stay whole across harmless straight junctions", {
     expect_equal(geom__polygon_area(converted[converted$ID == 1L, ]), 2)
     expect_equal(surface, original)
 })
+
+test_that("surface__normalize_topology seeds cleanup cache for unsplit planes only", {
+    roof <- geometry_test__face(1L, c(0, 4, 4, 2, 2, 0), c(0, 0, 1, 1, 3, 3))
+    wall <- geometry_test__face(
+        2L,
+        c(0, 4, 4, 2, 2, 0),
+        c(10, 10, 10, 10, 10, 10),
+        c(0, 0, 1, 1, 3, 3),
+        type = "Wall"
+    )
+    combined <- data.table::rbindlist(list(roof, wall))
+    cache <- new.env(hash = TRUE, parent = emptyenv())
+    cached_norm <- surface__normalize_topology(
+        combined,
+        cleanup_cache = cache
+    )
+    uncached_norm <- surface__normalize_topology(combined)
+    expect_equal(cached_norm, uncached_norm)
+    # Unobstructed concave roof stays single-part (cached by integer PLANE);
+    # exterior concave wall splits into >1 part (excluded from plane_cleaned).
+    expect_identical(cache$plane_cleaned$planes, 1L)
+    expect_length(cache$plane_cleaned$coords, 1L)
+
+    # Empty input with cleanup_cache returns 0-row table cleanly.
+    empty_cache <- new.env(hash = TRUE, parent = emptyenv())
+    empty_out <- surface__normalize_topology(
+        combined[0L],
+        cleanup_cache = empty_cache
+    )
+    expect_equal(nrow(empty_out), 0L)
+    expect_null(empty_cache$plane_cleaned)
+})
