@@ -254,3 +254,12 @@ test_that("to_idf() includes valid ground temperatures", {
     )
     expect_true(idf$is_valid())
 })
+
+test_that("non-finite ground temperature is not converted to a monthly boundary", {
+    data <- data.table::data.table(ID = 1, HOUR = 0:8759, T = 10)
+    data.table::set(data, 1L, "T", Inf)
+    expect_error(
+        ground_temperature__validate_table(data, 1),
+        "T contains non-finite"
+    )
+})

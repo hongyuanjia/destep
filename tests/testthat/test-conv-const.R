@@ -775,3 +775,50 @@ test_that("const__opening_schedule_audit diagnoses non-zero WINDOW and DOOR open
     expect_equal(caught$schedules$SCHEDULE_ID, sid)
     expect_true(idf$is_valid(level = "final"))
 })
+
+test_that("automatic soil is idempotent per construction and leaves physical soil intact", {
+    layers <- data.table::data.table(
+        ID = c(1L, 2L),
+        KIND = 4L,
+        NAME = c("First", "Second"),
+        LAYER_NO = 0L,
+        LENGTH = 1200,
+        MATERIAL_ID = c(-900000004L, 12L),
+        MATERIAL_NAME = c("DeST Automatic Soil", "Physical soil"),
+        MATERIAL_CONDUCTIVITY = 0.93,
+        MATERIAL_DENSITY = 1800,
+        MATERIAL_SPECIFIC_HEAT = 1010
+    )
+    before <- data.table::copy(layers)
+    expect_warning(
+        result <- const__append_dest_ground_soil(layers),
+        "explicit layer matching DeST automatic soil"
+    )
+    expect_identical(layers, before)
+    expect_equal(nrow(result), 3L)
+    expect_equal(
+        result$ID[result$MATERIAL_NAME == "DeST Automatic Soil"],
+        c(1L, 2L)
+    )
+    expect_true("Physical soil" %in% result$MATERIAL_NAME)
+    expect_identical(const__append_dest_ground_soil(result), result)
+    expect_equal(nrow(const__append_dest_ground_soil(layers[0])), 0L)
+})
+
+test_that("unverified underground wall stacks have an actionable diagnostic", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbWriteTable(
+        db,
+        "MAIN_ENCLOSURE",
+        data.frame(ID = 42L, KIND = 1L, SIDE1 = 1L, SIDE2 = 2L)
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(SURFACE_ID = 1:2, TYPE = c(0L, 2L))
+    )
+    expect_error(const__assert_ground_scope(db), "42 \\(KIND=1\\)")
+    DBI::dbExecute(db, "UPDATE MAIN_ENCLOSURE SET KIND=4")
+    expect_silent(const__assert_ground_scope(db))
+})
