@@ -20,19 +20,20 @@ to_idf(dest, ver = "latest", copy = TRUE, verbose = FALSE, options = "objects")
   \[string\] A character string specifying the EnergyPlus version. It
   can be `"latest"`, which is the default, to indicate using the latest
   EnergyPlus version supported by the
-  {[eplusr](https://cran.r-project.org/package=eplusr)} package. Objects
-  are generated using the project's EnergyPlus 9.0.1 baseline. Earlier
-  targets are not maintained. Effective moisture raises the generation
-  baseline to 9.1. Effective detailed N2 source angle tables require
-  9.2. Targets must support all effective features. Higher targets are
-  produced with
-  [`eplusr::transition()`](https://hongyuanjia.github.io/eplusr/reference/transition.html),
-  not separate object writers. Physical HVAC requires the generation
-  version's local ExpandObjects; target and intermediate IDDs are
-  resolved by eplusr for transition. The generation/target versions are
-  recorded in the conversion audit. Geometry compatibility has been
-  validated against EnergyPlus 23.1; other versions currently reuse that
-  profile with an explicit warning.
+  {[eplusr](https://cran.r-project.org/package=eplusr)} package. Targets
+  earlier than 9.0.1 are not maintained. Effective moisture requires 9.1
+  or newer, effective detailed N2 source angle tables and standalone
+  occupant temperature feedback require 9.2 or newer, and
+  standard-density ventilation or target prediction require 26.1 or
+  newer. All HVAC modes (`none`, `ideal_loads`, and native direct
+  `physical` HVAC) emit objects directly at the requested target version
+  without
+  [`eplusr::transition()`](https://hongyuanjia.github.io/eplusr/reference/transition.html)
+  hops or external `ExpandObjects` binaries. The generation/target
+  versions and transition status are recorded in the conversion audit.
+  Geometry compatibility has been validated against EnergyPlus 23.1,
+  26.1, and 26.2; other versions reuse that profile with an explicit
+  warning.
 
 - copy:
 
