@@ -231,120 +231,78 @@ test_that("fan network restrictions identify only referenced systems", {
 })
 
 # Decode the emitted availability schedules independently, including frequent
-# day changes, and verify the same schedules control each coil and plant loop.
-test_that("batched water availability preserves hours and component references", {
+# day changes, and verify pure pre-computation returns the exact coil and loop
+# references plus batched Schedule:Compact and AvailabilityManager objects.
+test_that("batched two-pipe water availability builds schedules, managers, and references", {
     ep <- eplusr::empty_idf("9.1")
-    # Populate required fields so the fixture exercises normal IDF validation.
-    ep$add(`Schedule:Constant` = list(name = "Always On", hourly_value = 1))
-    for (role in c("Chilled", "Hot")) {
-        ep$add(
-            `Pipe:Adiabatic` = list(
-                name = paste(role, "Pipe"),
-                inlet_node_name = paste(role, "Pipe In"),
-                outlet_node_name = paste(role, "Pipe Out")
-            ),
-            Branch = list(
-                name = paste(role, "Branch"),
-                component_1_object_type = "Pipe:Adiabatic",
-                component_1_name = paste(role, "Pipe"),
-                component_1_inlet_node_name = paste(role, "Pipe In"),
-                component_1_outlet_node_name = paste(role, "Pipe Out")
-            ),
-            PlantEquipmentList = list(
-                name = paste(role, "Equipment"),
-                equipment_1_object_type = "DistrictHeating",
-                equipment_1_name = paste(role, "Source")
-            ),
-            DistrictHeating = list(
-                name = paste(role, "Source"),
-                hot_water_inlet_node_name = paste(role, "Source In"),
-                hot_water_outlet_node_name = paste(role, "Source Out"),
-                nominal_capacity = "Autosize"
-            ),
-            `PlantEquipmentOperation:Uncontrolled` = list(
-                name = paste(role, "Uncontrolled"),
-                equipment_list_name = paste(role, "Equipment")
-            ),
-            PlantEquipmentOperationSchemes = list(
-                name = paste(role, "Operations"),
-                control_scheme_1_object_type = "PlantEquipmentOperation:Uncontrolled",
-                control_scheme_1_name = paste(role, "Uncontrolled"),
-                control_scheme_1_schedule_name = "Always On"
-            ),
-            BranchList = list(
-                name = paste(role, "Plant Branches"),
-                branch_1_name = paste(role, "Branch")
-            ),
-            BranchList = list(
-                name = paste(role, "Demand Branches"),
-                branch_1_name = paste(role, "Branch")
-            )
-        )
-        ep$add(
-            PlantLoop = list(
-                name = paste("DeST", role, "Water Loop", role, "Water Loop"),
-                plant_equipment_operation_scheme_name = paste(
-                    role,
-                    "Operations"
-                ),
-                loop_temperature_setpoint_node_name = paste(role, "Setpoint"),
-                maximum_loop_temperature = 100,
-                minimum_loop_temperature = 0,
-                maximum_loop_flow_rate = "Autosize",
-                plant_side_inlet_node_name = paste(role, "Plant Inlet"),
-                plant_side_outlet_node_name = paste(role, "Plant Outlet"),
-                plant_side_branch_list_name = paste(role, "Plant Branches"),
-                demand_side_inlet_node_name = paste(role, "Demand Inlet"),
-                demand_side_outlet_node_name = paste(role, "Demand Outlet"),
-                demand_side_branch_list_name = paste(role, "Demand Branches")
-            )
-        )
-    }
-    for (role in c("Cooling", "Heating")) {
-        coil <- list(
-            name = paste("DeST AC_SYS 1", role, "Coil"),
-            water_inlet_node_name = paste(role, "Water Inlet"),
-            water_outlet_node_name = paste(role, "Water Outlet"),
-            air_inlet_node_name = paste(role, "Air Inlet"),
-            air_outlet_node_name = paste(role, "Air Outlet")
-        )
-        do.call(
-            ep$add,
-            stats::setNames(list(coil), paste0("Coil:", role, ":Water"))
-        )
-    }
+
+    # Four-pipe systems (all NULL water_phase) emit no two-pipe objects.
+    four_pipe <- hvac__two_pipe_availability(
+        ep,
+        list(list(system_id = 1L, water_phase = NULL))
+    )
+    expect_false(four_pipe$active)
+    expect_null(four_pipe$objects)
+    expect_null(four_pipe$coil_schedule$cooling)
+    expect_null(four_pipe$loop_manager_list$cooling)
+
     cooling <- rep(rep(c(0L, 1L), length.out = 365L), each = 24L)
     phases <- list(cooling = cooling, heating = 1L - cooling)
-    expect_invisible(hvac__apply_water_phase(
+    other_phases <- list(cooling = 1L - cooling, heating = cooling)
+    expect_error(
+        hvac__two_pipe_availability(
+            ep,
+            list(
+                list(system_id = 1L, water_phase = phases),
+                list(system_id = 2L, water_phase = other_phases)
+            )
+        ),
+        class = "destep_unsupported_hvac_water_loop_mapping"
+    )
+
+    built <- hvac__two_pipe_availability(
         ep,
         list(list(system_id = 1L, water_phase = phases))
-    ))
+    )
+    expect_true(built$active)
+    expect_identical(
+        built$coil_schedule$cooling,
+        "DeST Two Pipe Cooling Availability"
+    )
+    expect_identical(
+        built$coil_schedule$heating,
+        "DeST Two Pipe Heating Availability"
+    )
+    expect_identical(
+        built$loop_manager_list$cooling,
+        "DeST Two Pipe Cooling Availability Manager List"
+    )
+    expect_identical(
+        built$loop_manager_list$heating,
+        "DeST Two Pipe Heating Availability Manager List"
+    )
+
+    conv__commit_outputs(ep, built$objects)
     for (role in c("cooling", "heating")) {
         label <- if (role == "cooling") "Cooling" else "Heating"
         name <- paste("DeST Two Pipe", label, "Availability")
-        fields <- ep$object(name)$to_table()$value
+        sched_obj <- ep$object(name)
+        fields <- sched_obj$to_table()$value
         expect_equal(
             destep_test_expand_compact(fields),
             as.double(phases[[role]])
         )
-        coil <- ep$object(paste("DeST AC_SYS 1", label, "Coil"))
-        expect_identical(
-            unname(unlist(coil$value("availability_schedule_name"))),
-            name
+        expect_match(
+            paste(sched_obj$comment(), collapse = "\n"),
+            "Derived from source two-pipe water",
+            fixed = TRUE
         )
-        water <- if (role == "cooling") "Chilled" else "Hot"
-        loop <- ep$object(paste(
-            "DeST",
-            water,
-            "Water Loop",
-            water,
-            "Water Loop"
-        ))
         manager <- ep$object(paste(name, "Manager"))
-        expect_identical(
-            unname(unlist(loop$value("availability_manager_list_name"))),
-            paste(name, "Manager List")
-        )
         expect_identical(unname(unlist(manager$value("schedule_name"))), name)
+        mgr_list <- ep$object(paste(name, "Manager List"))
+        expect_identical(
+            unname(unlist(mgr_list$value("availability_manager_1_name"))),
+            paste(name, "Manager")
+        )
     }
 })

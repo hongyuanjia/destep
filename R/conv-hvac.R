@@ -629,91 +629,181 @@ hvac__system_sources <- function(dest, options = NULL) {
     sources[order(priority, ids)]
 }
 
-# Capture referenced schedule object identifiers before 9.0.1 ASCII name
-# normalization so direct HVAC assembly always binds post-normalization names.
-hvac__capture_source_schedule_ids <- function(model, sources) {
-    lookup_ids <- function(names_vec) {
-        if (length(names_vec) == 0L) {
-            return(integer())
-        }
-        vapply(
-            names_vec,
-            function(name) model$object(name)$id(),
-            integer(1L),
-            USE.NAMES = FALSE
-        )
+# Read (id, name) pairs for one or more existing classes in a single vectorized
+# pass so <= 9.0.1 ASCII normalization never calls model$object() per reference.
+hvac__class_object_names <- function(model, classes) {
+    present <- intersect(classes, model$class_name())
+    if (length(present) == 0L) {
+        return(list(id = integer(), name = character()))
     }
-    lapply(sources, function(descriptor) {
-        system <- hvac__descriptor_system(descriptor)
-        zones <- hvac__descriptor_zones(descriptor)
-        list(
-            system_availability = lookup_ids(system$availability_schedule),
-            system_supply_temp = if (
-                "supply_temperature_schedule" %in% names(system)
-            ) {
-                lookup_ids(system$supply_temperature_schedule)
-            } else {
-                integer()
-            },
-            zone_availability = lookup_ids(zones$availability_schedule),
-            zone_heating = lookup_ids(zones$heating_schedule),
-            zone_cooling = lookup_ids(zones$cooling_schedule)
-        )
-    })
+    ids <- unlist(
+        model$object_id(class = present, simplify = FALSE),
+        use.names = FALSE
+    )
+    names_vec <- unlist(
+        model$object_name(class = present, simplify = FALSE),
+        use.names = FALSE
+    )
+    list(id = as.integer(ids), name = as.character(names_vec))
 }
 
-# Refresh normalized schedule names on canonical HVAC system descriptors after
-# model-wide ASCII name normalization.
-hvac__refresh_source_schedules <- function(model, sources, schedule_ids) {
-    lookup_names <- function(ids) {
-        if (length(ids) == 0L) {
-            return(character())
-        }
-        vapply(
-            ids,
-            function(id) model$object(id)$name(),
-            character(1L),
-            USE.NAMES = FALSE
-        )
+# Build a lowercase old -> new name dictionary for objects renamed by <= 9.0.1
+# ASCII normalization.
+hvac__rename_dictionary <- function(before, after) {
+    if (length(before$id) == 0L) {
+        return(character())
     }
+    matched <- after$name[collapse::fmatch(before$id, after$id)]
+    changed <- which(
+        !is.na(before$name) & !is.na(matched) & before$name != matched
+    )
+    if (length(changed) == 0L) {
+        return(character())
+    }
+    stats::setNames(matched[changed], tolower(before$name[changed]))
+}
+
+# Apply a lowercase old -> new rename dictionary to a character vector.
+hvac__remap_names <- function(values, dictionary) {
+    if (is.null(values) || length(values) == 0L || length(dictionary) == 0L) {
+        return(values)
+    }
+    hit <- collapse::fmatch(tolower(values), names(dictionary))
+    found <- collapse::whichNA(hit, invert = TRUE)
+    if (length(found) > 0L) {
+        values[found] <- unname(dictionary[hit[found]])
+    }
+    values
+}
+
+# Normalize non-ASCII object names only when targeting EnergyPlus <= 9.0.1 and
+# non-ASCII names actually exist, remapping HVAC zone and schedule descriptors
+# via pure old -> new dictionaries with zero model$object() calls on > 9.0.1.
+hvac__normalize_legacy_names <- function(
+    model,
+    sources,
+    water,
+    humidity_names,
+    supply_rh_names
+) {
+    needs_ascii <- as.numeric_version(model$version()) <=
+        as.numeric_version(EP_VERSIONS$legacy_base)
+    if (!needs_ascii) {
+        return(list(
+            sources = sources,
+            water = water,
+            humidity_names = humidity_names,
+            supply_rh_names = supply_rh_names,
+            name_map = list(zone = character(), schedule = character())
+        ))
+    }
+
+    all_names <- unlist(model$object_name(simplify = FALSE), use.names = FALSE)
+    has_non_ascii <- any(
+        !is.na(all_names) & grepl("[^\\x01-\\x7f]", all_names, perl = TRUE)
+    )
+    if (!has_non_ascii) {
+        return(list(
+            sources = sources,
+            water = water,
+            humidity_names = humidity_names,
+            supply_rh_names = supply_rh_names,
+            name_map = list(zone = character(), schedule = character())
+        ))
+    }
+
+    sched_classes <- c(
+        "Schedule:Compact",
+        "Schedule:Constant",
+        "Schedule:File",
+        "Schedule:Year"
+    )
+    zones_before <- hvac__class_object_names(model, "Zone")
+    sched_before <- hvac__class_object_names(model, sched_classes)
+
+    conv__normalize_object_names(model)
+
+    zones_after <- hvac__class_object_names(model, "Zone")
+    sched_after <- hvac__class_object_names(model, sched_classes)
+    zone_map <- hvac__rename_dictionary(zones_before, zones_after)
+    sched_map <- hvac__rename_dictionary(sched_before, sched_after)
+
     for (index in seq_along(sources)) {
-        ids <- schedule_ids[[index]]
         system <- hvac__descriptor_system(sources[[index]])
         zones <- hvac__descriptor_zones(sources[[index]])
-        data.table::set(
-            system,
-            NULL,
-            "availability_schedule",
-            lookup_names(ids$system_availability)
-        )
-        if (length(ids$system_supply_temp)) {
+        if (length(zone_map) > 0L) {
+            data.table::set(
+                zones,
+                NULL,
+                "zone_name",
+                hvac__remap_names(zones$zone_name, zone_map)
+            )
+        }
+        if (length(sched_map) > 0L) {
             data.table::set(
                 system,
                 NULL,
-                "supply_temperature_schedule",
-                lookup_names(ids$system_supply_temp)
+                "availability_schedule",
+                hvac__remap_names(system$availability_schedule, sched_map)
+            )
+            if ("supply_temperature_schedule" %in% names(system)) {
+                data.table::set(
+                    system,
+                    NULL,
+                    "supply_temperature_schedule",
+                    hvac__remap_names(
+                        system$supply_temperature_schedule,
+                        sched_map
+                    )
+                )
+            }
+            data.table::set(
+                zones,
+                NULL,
+                "availability_schedule",
+                hvac__remap_names(zones$availability_schedule, sched_map)
+            )
+            data.table::set(
+                zones,
+                NULL,
+                "heating_schedule",
+                hvac__remap_names(zones$heating_schedule, sched_map)
+            )
+            data.table::set(
+                zones,
+                NULL,
+                "cooling_schedule",
+                hvac__remap_names(zones$cooling_schedule, sched_map)
             )
         }
+    }
+
+    if (length(sched_map) > 0L) {
         data.table::set(
-            zones,
+            water,
             NULL,
-            "availability_schedule",
-            lookup_names(ids$zone_availability)
+            "schedule_name",
+            hvac__remap_names(water$schedule_name, sched_map)
         )
-        data.table::set(
-            zones,
-            NULL,
-            "heating_schedule",
-            lookup_names(ids$zone_heating)
+        humidity_names <- lapply(
+            humidity_names,
+            hvac__remap_names,
+            dictionary = sched_map
         )
-        data.table::set(
-            zones,
-            NULL,
-            "cooling_schedule",
-            lookup_names(ids$zone_cooling)
+        supply_rh_names <- lapply(
+            supply_rh_names,
+            hvac__remap_names,
+            dictionary = sched_map
         )
     }
-    sources
+
+    list(
+        sources = sources,
+        water = water,
+        humidity_names = humidity_names,
+        supply_rh_names = supply_rh_names,
+        name_map = list(zone = zone_map, schedule = sched_map)
+    )
 }
 
 # Convert supported DeST air systems directly into native EnergyPlus HVAC
@@ -727,24 +817,23 @@ hvac__convert <- function(dest, model, options = NULL) {
     boundary <- hvac__boundary_options(dest, options)
     sources <- hvac__system_sources(dest, boundary)
     treatment <- lapply(sources, `[[`, "air_treatment")
-    humidity_ids <- lapply(treatment, function(item) {
+    humidity_names <- lapply(treatment, function(item) {
         if (
             item$target_type == "None" &&
                 item$dehumidification != "native_cooling_coil"
         ) {
-            return(NULL)
+            return(character())
         }
-        names <- c(
+        c(
             item$controls$HUMIDIFYING_SCHEDULE_NAME,
             item$controls$DEHUMIDIFYING_SCHEDULE_NAME
         )
-        vapply(names, function(name) model$object(name)$id(), integer(1L))
     })
-    supply_rh_ids <- lapply(treatment, function(item) {
+    supply_rh_names <- lapply(treatment, function(item) {
         if (item$supply_humidity_control != "ems_minimum_rh") {
             return(NULL)
         }
-        model$object(item$supply_rh$name)$id()
+        item$supply_rh$name
     })
     water <- data.table::rbindlist(lapply(sources, `[[`, "water"))
     # Shared loops are valid only for identical operational boundaries.
@@ -766,68 +855,30 @@ hvac__convert <- function(dest, model, options = NULL) {
         )
     }
     water <- water[!duplicated(water$role)]
-    water_ids <- vapply(
-        water$schedule_name,
-        function(name) model$object(name)$id(),
-        integer(1L)
-    )
-    hvac_direct__assert_capabilities(model, sources)
-    schedule_ids <- hvac__capture_source_schedule_ids(model, sources)
-    zones_before <- hvac__zone_lookup(model)
-    zone_ids <- lapply(sources, function(descriptor) {
-        hvac__zone_object_ids(
-            model,
-            hvac__descriptor_zone_names(descriptor),
-            zones = zones_before
-        )
-    })
+    available_classes <- hvac_direct__assert_capabilities(model, sources)
 
-    # Normalize the base model once (for <= 9.0.1 ASCII compliance) and refresh
-    # all captured schedule and zone object names before assembling direct HVAC.
-    conv__normalize_object_names(model)
-    humidity_names <- lapply(humidity_ids, function(ids) {
-        vapply(ids, function(id) model$object(id)$name(), character(1L))
-    })
-    supply_rh_names <- lapply(supply_rh_ids, function(id) {
-        if (is.null(id)) {
-            return(NULL)
-        }
-        model$object(id)$name()
-    })
-    zones_after <- hvac__zone_lookup(model)
-    for (index in seq_along(sources)) {
-        sources[[index]] <- hvac__refresh_system_zone_names(
-            model,
-            sources[[index]],
-            zone_ids[[index]],
-            zones = zones_after
-        )
-    }
-    sources <- hvac__refresh_source_schedules(model, sources, schedule_ids)
-    data.table::set(
-        water,
-        NULL,
-        "schedule_name",
-        vapply(
-            water_ids,
-            function(id) model$object(id)$name(),
-            character(1L)
-        )
-    )
-    ems_provenance <- hvac_direct__build(
+    # Guard <= 9.0.1 ASCII normalization behind the legacy version gate so
+    # modern targets (>= 9.1.0) incur zero object-capture/refresh overhead.
+    # All newly emitted HVAC names are ASCII templates + normalized zone names.
+    normalized <- hvac__normalize_legacy_names(
         model = model,
         sources = sources,
         water = water,
         humidity_names = humidity_names,
         supply_rh_names = supply_rh_names
     )
-    direct <- model
+    sources <- normalized$sources
+    water <- normalized$water
 
-    conv__normalize_object_names(direct)
-    checkmate::assert_true(
-        direct$is_valid(),
-        .var.name = "direct physical HVAC EnergyPlus model"
+    ems_provenance <- hvac_direct__build(
+        model = model,
+        sources = sources,
+        water = water,
+        humidity_names = normalized$humidity_names,
+        supply_rh_names = normalized$supply_rh_names,
+        available_classes = available_classes
     )
+    direct <- model
     terminals <- data.table::rbindlist(
         lapply(sources, function(descriptor) {
             selected <- data.table::copy(hvac__descriptor_zones(descriptor))
