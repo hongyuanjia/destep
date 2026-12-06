@@ -118,7 +118,7 @@ test_that("maps DeST surface coefficients by room-side boundary semantics", {
     )
 
     mapped <- surface_property__assign_constructions(surface)
-    convection <- surface_property__convection_values(mapped)
+    convection <- surface_property__convection_records(mapped)
 
     # Interzone outside faces are the peer's room-side faces, not the raw peer
     # columns inherited through later geometry rewiring.
@@ -131,8 +131,11 @@ test_that("maps DeST surface coefficients by room-side boundary semantics", {
         0.80
     )
     expect_match(mapped[NAME == "Exterior", CONSTRUCTION], "o-a0.55-e0.85")
-    expect_equal(convection[[1L]]$convection_coefficient_2, 23.3)
-    expect_null(convection[[2L]]$convection_coefficient_2)
+    expect_equal(
+        as.double(convection[id == 1L & index == 9L, value]),
+        23.3
+    )
+    expect_equal(nrow(convection[id == 2L & index == 9L]), 0L)
 })
 
 test_that("preserves exposed-floor zeros independently of adjacent wall values", {
@@ -488,6 +491,9 @@ test_that("EnergyPlus geometry assumptions are versioned in one profile", {
     expect_true(reference$validated)
     expect_equal(reference$coordinate_distance, 0.01)
     expect_equal(reference$closure_vertex_distance, 0.01)
+
+    expect_true(expect_silent(eplus_geom__profile("26.1"))$validated)
+    expect_true(expect_silent(eplus_geom__profile("26.2.0"))$validated)
 
     expect_warning(
         later <- eplus_geom__profile("24.1"),

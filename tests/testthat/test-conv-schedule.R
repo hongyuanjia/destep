@@ -533,3 +533,41 @@ test_that("schedule_store__read_values caches decoded BLOBs per conversion and v
         "Cannot resolve Test schedule ID"
     )
 })
+
+test_that("schedule_store__nonhumidity_reference_ids ignores unconverted DeST tables", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(1L, 99L),
+            NAME = c("Used", "Corrupted Unconverted"),
+            TYPE = c(1L, 1L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(1, 8760L)),
+                as.raw(1:4)
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(ID = 1L, O_SCHEDULE = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "HEATING_SYSTEM",
+        data.frame(HEATING_SYSTEM_ID = 1L, SUPPLY_T_SCHEDULE = 99L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ENERGY_HOTWATER",
+        data.frame(ID = 1L, SCHEDULE = 99L)
+    )
+
+    expect_identical(schedule_store__nonhumidity_reference_ids(dest), 1L)
+    out <- schedule__convert(dest, eplusr::empty_idf(23.1))
+    expect_identical(attr(out, "table")$SCHEDULE_ID, 1L)
+})

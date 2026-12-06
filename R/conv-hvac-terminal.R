@@ -280,15 +280,15 @@ hvac__refine_single_terminal <- function(model, zone) {
     if (lookup$is_adu[[1L]]) {
         unit <- model$object(lookup$adu_name[[1L]])
         old <- model$object(lookup$terminal_name[[1L]])
-        inlet <- unname(unlist(old$value("air_inlet_node_name")))
-        outlet <- unname(unlist(old$value("air_outlet_node_name")))
+        inlet <- conv__object_value(old, "air_inlet_node_name")
+        outlet <- conv__object_value(old, "air_outlet_node_name")
     } else {
         checkmate::assert_choice(
             equipment_type,
             "AirTerminal:SingleDuct:Uncontrolled"
         )
         old <- model$object(lookup$terminal_name[[1L]])
-        outlet <- unname(unlist(old$value("zone_supply_air_node_name")))
+        outlet <- conv__object_value(old, "zone_supply_air_node_name")
         inlet <- paste(zone_name, "Terminal Reheat Inlet")
         # Change only the splitter outlet feeding this zone, not references
         # to the original zone inlet used by thermostat/control objects.
@@ -300,7 +300,7 @@ hvac__refine_single_terminal <- function(model, zone) {
             stats::setNames(list(inlet), rows$field[[1L]])
         )
     }
-    availability <- unname(unlist(old$value("availability_schedule_name")))
+    availability <- conv__object_value(old, "availability_schedule_name")
     # A blank native availability field means always available. Leave it
     # blank rather than passing eplusr's NA sentinel as an IDF field value.
     if (!length(availability) || is.na(availability)) {

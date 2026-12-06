@@ -184,7 +184,7 @@ test_that("warnings promoted to errors roll back a restoration", {
 # Import an actual Access model, then mark one explicitly hosted window side
 # unbound on the disposable connection. The source file itself is never edited.
 window_public__fixture <- function() {
-    dest <- read_dest(ensure_dest_test_file())
+    dest <- destep_test__memory_fixture()
     DBI::dbExecute(
         dest,
         "UPDATE SURFACE SET OF_ROOM = -1

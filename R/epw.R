@@ -63,8 +63,7 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     epw <- suppressWarnings(eplusr::read_epw(path))
     # Detach the deleted temporary backing path so the returned in-memory Epw
     # does not carry a dangling file path; callers persist via $save().
-    private <- eplusr::get_priv_env(epw)
-    private$m_path <- NULL
+    epw <- conv__detach_temporary_path(epw)
     attr(epw, "destep_audit") <- converted$audit
     epw
 }

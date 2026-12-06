@@ -7,7 +7,8 @@ eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
         stop("An EnergyPlus geometry profile needs exactly one valid version.")
     }
     reference_version <- numeric_version(EP_VERSIONS$geom_default)
-    validated <- isTRUE(version == reference_version)
+    major_minor <- sprintf("%d.%d", version[[1L, 1L]], version[[1L, 2L]])
+    validated <- major_minor %in% EP_VERSIONS$geom_validated
     if (!validated) {
         warning(
             sprintf(
@@ -345,13 +346,6 @@ geom__polygon_is_convex <- function(
     scale <- sqrt(rowSums(incoming^2)) * sqrt(rowSums(outgoing^2))
     turn <- turn[abs(turn) > sin(angle_tolerance) * scale]
     length(turn) > 0L && (all(turn > 0.0) || all(turn < 0.0))
-}
-
-# Serialize one ordered polygon into EnergyPlus's repeated X/Y/Z vertex values.
-geom__eplus_vertex_values <- function(value) {
-    value <- value[order(value$POINT_NO)]
-    coordinate <- geom__coordinates(value)
-    as.list(as.double(t(coordinate)))
 }
 
 # Convert DeST azimuth and tilt metadata into one drawing-coordinate unit normal.

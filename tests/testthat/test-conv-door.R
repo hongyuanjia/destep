@@ -244,3 +244,162 @@ test_that("skips door conversion without DOOR records", {
 
     expect_null(door__convert(dest, ep))
 })
+
+test_that("converts default-resolved glazed doors to valid GlassDoor glazing-only constructions", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "DEFAULT_SETTING",
+        data.table::data.table(
+            TABLE_NAME = "DOOR",
+            FIELD_NAME = "DOOR_CONSTRUCTION",
+            TYPE = 2L,
+            LONG = 4L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SURFACE",
+        data.table::data.table(
+            SURFACE_ID = c(10L, 20L, 11L, 21L),
+            NAME = c(
+                "Outside Host",
+                "Room Wall",
+                "Outside Door Face",
+                "Room Door Face"
+            ),
+            TYPE = c(1L, 0L, 1L, 0L),
+            AZIMUTH = c(180, 0, 180, 0),
+            TILT = c(90, 90, 90, 90),
+            ABSORB_COEF = c(0.6, 0.6, 0.2, 0.4),
+            BLACKNESS = c(0.9, 0.9, 0.85, 0.85),
+            VENTILATION_COEF = c(21.6, 1.8, 7.9, 2.6)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "MAIN_ENCLOSURE",
+        data.table::data.table(
+            ID = 100L,
+            SIDE1 = 10L,
+            SIDE2 = 20L,
+            CONSTRUCTION = 0L,
+            KIND = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SYS_DOOR",
+        data.table::data.table(
+            DOOR_ID = 4L,
+            CNAME = "Balcony Glazed Door",
+            MATERIAL_ID = 62L,
+            GAP_LENGTH = 25.3,
+            GLASS_RAT = 0.3,
+            APP_ID = 1L,
+            APP_FLAG = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SYS_MATERIAL",
+        data.table::data.table(
+            MATERIAL_ID = 62L,
+            CNAME = "Wood Frame",
+            CONDUCTIVITY = 0.14,
+            DENSITY = 500,
+            SPECIFIC_HEAT = 2510
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SYS_APP_MATERIAL",
+        data.table::data.table(
+            APP_MATERIAL_ID = 1L,
+            CNAME = "Clear Glass",
+            THICK = 3,
+            CONDUCTIVITY = 0.9,
+            DENSITY = 2500,
+            SPECIFIC_HEAT = 750,
+            GROUP_ID = "普通玻璃",
+            EX_COEF = 0.045,
+            RF_COEF = 1.5,
+            EMISSIVITY = 0.84
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DOOR",
+        data.table::data.table(
+            ID = 200L,
+            NAME = "Glazed Door A",
+            SIDE1 = 11L,
+            SIDE2 = 21L,
+            OF_ENCLOSURE = 100L,
+            MIDDLE_PLANE = 300L,
+            DOOR_CONSTRUCTION = 0L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "PLANE",
+        data.table::data.table(PLANE_ID = 300L, GEOMETRY = 400L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "GEOMETRY",
+        data.table::data.table(GEOMETRY_ID = 400L, BOUNDARY_LOOP_ID = 500L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "LOOP_POINT",
+        data.table::data.table(LOOP_ID = 500L, POINT_NO = 0:3, POINT = 1:4)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "POINT",
+        data.table::data.table(
+            POINT_ID = 1:4,
+            X = c(1, 2, 2, 1),
+            Y = c(0, 0, 0, 0),
+            Z = c(1, 1, 3, 3)
+        )
+    )
+
+    # Default-resolved glazed door must resolve LAYER_NO = 1 via DR CTE.
+    layers <- const__door_layers(dest)
+    expect_equal(layers[layers$LAYER_NO == 1L, "MATERIAL_NAME"], "Clear Glass")
+
+    # Glazed door emits GlassDoor with glazing-only Construction (no opaque mix).
+    door_out <- door__convert(dest, ep)
+    expect_identical(
+        door_out$value[field_name == "Surface Type", value_chr],
+        "GlassDoor"
+    )
+    expect_identical(
+        unique(attr(door_out, "table")$CONSTRUCTION),
+        "Balcony Glazed Door"
+    )
+
+    # Construction table contains only glazing material and warns on partial GLASS_RAT.
+    data.table::setDT(layers)
+    data.table::set(
+        layers,
+        NULL,
+        "MATERIAL_NAME",
+        const__format_thickness_names(layers$MATERIAL_NAME, layers$LENGTH)
+    )
+    expect_warning(
+        door_obj <- const__door_objects(layers),
+        class = "destep_glazed_door_approximation"
+    )
+    expect_equal(nrow(door_obj$material), 0L)
+    expect_equal(nrow(door_obj$glazing), 1L)
+    expect_identical(
+        door_obj$construction[name == "Balcony Glazed Door", value][[1L]],
+        c("Balcony Glazed Door", "Clear Glass 3mm")
+    )
+})
