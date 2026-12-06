@@ -714,3 +714,92 @@ test_that("ventilation emits standard density and target-prediction metadata upf
     )
     expect_identical(attr(ventilation, "range_controls")$volume_m3, 120.5)
 })
+
+test_that("ventilation__range_controls checks heating > cooling only on active supplement hours and warns", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "Room",
+            OF_ROOM_GROUP = 11L,
+            TYPE = 1L,
+            VOLUME = 100
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 11L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 10L, NAME = "Outside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            SET_T_MIN_SCHEDULE = 30L,
+            SET_T_MAX_SCHEDULE = 31L
+        )
+    )
+    # Hours 1..10 have zero supplement (min == max == 0.5) and inverted T (28 > 22);
+    # hours 11..8760 have active supplement (0.5 -> 2.0) and valid T (18 <= 26).
+    min_ach <- rep(0.5, 8760L)
+    max_ach <- c(rep(0.5, 10L), rep(2.0, 8750L))
+    heat <- c(rep(28, 10L), rep(18, 8750L))
+    cool <- c(rep(22, 10L), rep(26, 8750L))
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(20L, 22L, 30L, 31L),
+            NAME = c("Minimum", "Maximum", "Heating", "Cooling"),
+            TYPE = 4L,
+            DATA = I(list(
+                destep_test_schedule_blob(min_ach),
+                destep_test_schedule_blob(max_ach),
+                destep_test_schedule_blob(heat),
+                destep_test_schedule_blob(cool)
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_RELATION",
+        data.frame(
+            ID = 100L,
+            NAME = ".",
+            OF_BUILDING = 1L,
+            ROOM_ID = 1L,
+            RELA_ROOM_ID = 10L,
+            VENT_SCHEDULE_ID = 20L,
+            VENT_SET_MAX = 22L,
+            VENT_TYPE = 1L,
+            START_POINT_ID = 0L,
+            END_POINT_ID = 0L,
+            EXT_PROPERTY = 0L
+        )
+    )
+
+    expect_no_warning(expect_no_error(ventilation__range_controls(dest)))
+
+    # Flip hour 11 (where supplement is active) so heating > cooling: warns
+    # structurally instead of aborting.
+    heat[[11L]] <- 29
+    DBI::dbExecute(
+        dest,
+        "UPDATE SCHEDULE_YEAR SET DATA = ? WHERE SCHEDULE_ID = 30",
+        params = list(list(destep_test_schedule_blob(heat)))
+    )
+    expect_warning(
+        ventilation__range_controls(dest),
+        class = "destep_ventilation_temperature_conflict"
+    )
+})

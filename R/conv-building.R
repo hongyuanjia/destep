@@ -2,7 +2,7 @@
 # azimuths. Legacy databases without ENVIRONMENT use DeST's standard direction.
 building__south_direction <- function(dest) {
     if (
-        !"ENVIRONMENT" %in% DBI::dbListTables(dest) ||
+        !"ENVIRONMENT" %in% db_list_tables(dest) ||
             !db_has_fields(dest, "ENVIRONMENT", "SOUTH_DIRECTION")
     ) {
         return(270.0)
@@ -61,10 +61,25 @@ building__convert <- function(dest, ep, which = NULL) {
                     paste(unique(bld$NAME), collapse = ", ")
                 ))
             }
-            bld <- bld[J(unique(which)), on = "NAME"]
+            bld <- collapse::ss(bld, match(unique(which), bld$NAME))
         } else {
             stop("'which' should be an integer or character vector.")
         }
+    }
+
+    if (nrow(bld) > 1L) {
+        abort(
+            sprintf(
+                paste(
+                    "Multiple BUILDING records (%i: %s) cannot be represented in one",
+                    "EnergyPlus Building object. Filter the source database to one",
+                    "building or pass a single building to building__convert(which = ...)."
+                ),
+                nrow(bld),
+                paste(bld$NAME, collapse = ", ")
+            ),
+            class = "destep_multiple_buildings"
+        )
     }
 
     # EnergyPlus measures Building North Axis clockwise from true north to the

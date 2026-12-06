@@ -63,14 +63,21 @@ destep_test_fixture_file <- function(file, envvar) {
     testthat::test_path("fixture", file)
 }
 
-# Return an explicitly unmultiplied in-memory variant for integration tests of
-# unrelated subsystems. This avoids unequal-multiplier diagnostics in tests
-# that do not exercise source boundary handling; retain the original database.
-destep_test__unmultiplied_fixture <- function() {
+# Return a disposable in-memory copy of the real SQLite fixture so tests that
+# mutate tables avoid repeated Access imports and never edit the source file.
+destep_test__memory_fixture <- function() {
     source <- ensure_dest_sqlite_file()
     on.exit(DBI::dbDisconnect(source))
     copy <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     RSQLite::sqliteCopyDatabase(source, copy)
+    copy
+}
+
+# Return an explicitly unmultiplied in-memory variant for integration tests of
+# unrelated subsystems. This avoids unequal-multiplier diagnostics in tests
+# that do not exercise source boundary handling; retain the original database.
+destep_test__unmultiplied_fixture <- function() {
+    copy <- destep_test__memory_fixture()
     DBI::dbExecute(copy, "UPDATE STOREY SET MULTIPLE = 1")
     copy
 }

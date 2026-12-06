@@ -10,7 +10,7 @@ subsurface__split_by_surface <- function(
     # one piece survives allows a valid window to lose a thin strip silently.
     expected <- subsurface[,
         .(
-            ORIGINAL_NAME = ORIGINAL_NAME[[1L]],
+            ORIGINAL_NAME = .SD[["ORIGINAL_NAME"]][[1L]],
             SOURCE_ID = if ("ID" %in% names(.SD)) {
                 .SD[["ID"]][[1L]]
             } else {
@@ -440,6 +440,16 @@ window__source_table <- function(dest) {
 # Keep host references for placement, but read heat-transfer properties from
 # the door's own faces. Native DeST uses these independently of the host wall.
 door__source_table <- function(dest) {
+    has_glazing_fields <- db_has_fields(
+        dest,
+        "SYS_DOOR",
+        c("APP_FLAG", "APP_ID")
+    )
+    surface_type_expr <- if (has_glazing_fields) {
+        "CASE WHEN COALESCE(SD.APP_FLAG, 0) = 1 AND COALESCE(SD.APP_ID, 0) != 0 THEN 'GlassDoor' ELSE 'Door' END"
+    } else {
+        "'Door'"
+    }
     door <- DBI::dbGetQuery(
         dest,
         sprintf(
@@ -460,6 +470,7 @@ door__source_table <- function(dest) {
             DR.ID          AS ID,
             DR.NAME        AS NAME,
             SD.CNAME       AS CONSTRUCTION,
+            %s             AS SURFACE_TYPE,
             E.SIDE1        AS SIDE1_SURFACE_ID,
             H1.NAME        AS SIDE1_SURFACE_NAME,
             H1.TYPE        AS SIDE1_SURFACE_TYPE,
@@ -499,6 +510,7 @@ door__source_table <- function(dest) {
         ORDER BY DR.ID, L.POINT_NO
         ",
             sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
+            surface_type_expr,
             sql__plane_loop_points_joins("DR.MIDDLE_PLANE", join = "LEFT")
         )
     )
@@ -527,6 +539,11 @@ subsurface__object_records <- function(subsurface, surface_type) {
         1L
 
     ids <- seq_len(n_obj)
+    part_surface_type <- if ("SURFACE_TYPE" %in% names(subsurface)) {
+        as.character(subsurface$SURFACE_TYPE[starts])
+    } else {
+        rep.int(surface_type, n_obj)
+    }
     boundary_obj <- subsurface$BOUNDARY_OBJECT[starts]
     has_boundary_obj <- collapse::whichNA(boundary_obj, invert = TRUE)
 
@@ -542,7 +559,7 @@ subsurface__object_records <- function(subsurface, surface_type) {
             index = rep(c(1L, 2L, 3L, 4L, 9L), each = n_obj),
             value = c(
                 as.character(subsurface$NAME[starts]),
-                rep.int(surface_type, n_obj),
+                part_surface_type,
                 as.character(subsurface$CONSTRUCTION[starts]),
                 as.character(subsurface$SURFACE_NAME[starts]),
                 as.character(n_verts)

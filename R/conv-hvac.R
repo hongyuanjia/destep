@@ -724,12 +724,10 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         min.chars = 1L,
         .var.name = "normalized physical-HVAC zone name"
     )
-    availability <- unname(unlist(
-        model$object(supply_fan_name)$value(
-            "availability_schedule_name"
-        ),
-        use.names = FALSE
-    ))
+    availability <- conv__object_value(
+        model$object(supply_fan_name),
+        "availability_schedule_name"
+    )
     checkmate::assert_string(
         availability,
         min.chars = 1L,
@@ -829,18 +827,87 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         maximum_flow_rate = supply_flow,
         air_inlet_node_name = cooling_coil_outlet
     )
-    model$object(hvac__component_name(system_name, "Main Branch"))$set(
-        component_1_object_type = "Fan:VariableVolume",
-        component_3_object_type = heating_coil_class,
-        component_3_name = hvac__component_name(system_name, "Heating Coil"),
-        component_3_inlet_node_name = mixed_air_outlet,
-        component_3_outlet_node_name = heating_coil_outlet,
-        component_4_object_type = "Coil:Cooling:Water",
-        component_4_name = hvac__component_name(system_name, "Cooling Coil"),
-        component_4_inlet_node_name = heating_coil_outlet,
-        component_4_outlet_node_name = cooling_coil_outlet,
-        component_5_inlet_node_name = cooling_coil_outlet
+    main_branch <- model$object(hvac__component_name(
+        system_name,
+        "Main Branch"
+    ))
+    slots <- hvac__branch_slots(main_branch)
+    ret_idx <- hvac__branch_find_slot(
+        main_branch,
+        hvac__component_name(system_name, "Return Fan")
     )
+    fan_idx <- hvac__branch_find_slot(main_branch, supply_fan_name)
+    cool_idx <- hvac__branch_find_slot(
+        main_branch,
+        hvac__component_name(system_name, "Cooling Coil")
+    )
+    heat_idx <- hvac__branch_find_slot(
+        main_branch,
+        hvac__component_name(system_name, "Heating Coil")
+    )
+    coil_lo <- min(cool_idx, heat_idx)
+    coil_hi <- max(cool_idx, heat_idx)
+    data.table::set(
+        slots,
+        i = ret_idx,
+        j = "object_type",
+        value = "Fan:VariableVolume"
+    )
+    data.table::set(
+        slots,
+        i = coil_lo,
+        j = "object_type",
+        value = heating_coil_class
+    )
+    data.table::set(
+        slots,
+        i = coil_lo,
+        j = "name",
+        value = hvac__component_name(system_name, "Heating Coil")
+    )
+    data.table::set(
+        slots,
+        i = coil_lo,
+        j = "inlet_node",
+        value = mixed_air_outlet
+    )
+    data.table::set(
+        slots,
+        i = coil_lo,
+        j = "outlet_node",
+        value = heating_coil_outlet
+    )
+    data.table::set(
+        slots,
+        i = coil_hi,
+        j = "object_type",
+        value = "Coil:Cooling:Water"
+    )
+    data.table::set(
+        slots,
+        i = coil_hi,
+        j = "name",
+        value = hvac__component_name(system_name, "Cooling Coil")
+    )
+    data.table::set(
+        slots,
+        i = coil_hi,
+        j = "inlet_node",
+        value = heating_coil_outlet
+    )
+    data.table::set(
+        slots,
+        i = coil_hi,
+        j = "outlet_node",
+        value = cooling_coil_outlet
+    )
+    data.table::set(
+        slots,
+        i = fan_idx,
+        j = "inlet_node",
+        value = cooling_coil_outlet
+    )
+    hvac__branch_write_slots(main_branch, slots)
     heating_coil <- model$object(hvac__component_name(
         system_name,
         "Heating Coil"
@@ -864,10 +931,10 @@ hvac__refine_single_zone_cav <- function(model, source, options) {
         system_name,
         "Economizer Air Temp Manager"
     )
-    mixed_air_managers <- unname(unlist(
+    mixed_air_managers <- un_list(
         model$object_name(class = "SetpointManager:MixedAir"),
-        use.names = FALSE
-    ))
+        recursive = TRUE
+    )
     if (stale_manager_name %in% mixed_air_managers) {
         suppressMessages(model$del(stale_manager_name, .force = TRUE))
     }
@@ -967,19 +1034,44 @@ hvac__replace_multizone_constant_volume_fans <- function(
             air_outlet_node_name = supply_fan_outlet
         )
     )
-    # Replace both fan type references atomically. The main water heating stage
-    # places the supply fan in slot 5; an intermediate stale fan type would make
-    # the whole branch invalid after deleting variable-volume fans.
-    model$object(main_branch_name)$set(
-        component_1_object_type = "Fan:ConstantVolume",
-        component_1_name = return_fan_name,
-        component_1_inlet_node_name = air_loop_inlet,
-        component_1_outlet_node_name = return_fan_outlet,
-        component_5_object_type = "Fan:ConstantVolume",
-        component_5_name = supply_fan_name,
-        component_5_inlet_node_name = inlet,
-        component_5_outlet_node_name = supply_fan_outlet
+    # Replace both fan type references atomically by dynamic slot lookup so
+    # branch positions stay coupled to component names rather than fixed indices.
+    main_branch <- model$object(main_branch_name)
+    slots <- hvac__branch_slots(main_branch)
+    ret_idx <- hvac__branch_find_slot(main_branch, return_fan_name)
+    sup_idx <- hvac__branch_find_slot(main_branch, supply_fan_name)
+    data.table::set(
+        slots,
+        i = ret_idx,
+        j = "object_type",
+        value = "Fan:ConstantVolume"
     )
+    data.table::set(
+        slots,
+        i = ret_idx,
+        j = "inlet_node",
+        value = air_loop_inlet
+    )
+    data.table::set(
+        slots,
+        i = ret_idx,
+        j = "outlet_node",
+        value = return_fan_outlet
+    )
+    data.table::set(
+        slots,
+        i = sup_idx,
+        j = "object_type",
+        value = "Fan:ConstantVolume"
+    )
+    data.table::set(slots, i = sup_idx, j = "inlet_node", value = inlet)
+    data.table::set(
+        slots,
+        i = sup_idx,
+        j = "outlet_node",
+        value = supply_fan_outlet
+    )
+    hvac__branch_write_slots(main_branch, slots)
     invisible(model)
 }
 
@@ -992,12 +1084,10 @@ hvac__refine_multizone_airside <- function(model, source, options) {
     system_name <- hvac__system_name(system$ac_system_id[[1L]])
     supply_fan_name <- hvac__component_name(system_name, "Supply Fan")
     return_fan_name <- hvac__component_name(system_name, "Return Fan")
-    availability <- unname(unlist(
-        model$object(supply_fan_name)$value(
-            "availability_schedule_name"
-        ),
-        use.names = FALSE
-    ))
+    availability <- conv__object_value(
+        model$object(supply_fan_name),
+        "availability_schedule_name"
+    )
     checkmate::assert_string(
         availability,
         min.chars = 1L,
@@ -1364,8 +1454,8 @@ hvac__assert_target_capabilities <- function(model, paths) {
 
 # Expand supported DeST air systems using an injected template-expansion
 # adapter (defaulting to the production ExpandObjects process adapter).
-# Attaches one structured attr(direct, "hvac_result") containing systems,
-# terminals, water, air_treatment, effective_options, and ems_provenance.
+# Returns list(model, result) so structured HVAC metadata never leaks as an
+# undocumented attribute on user-facing Idf objects.
 hvac__convert <- function(
     dest,
     model,
@@ -1598,7 +1688,7 @@ hvac__convert <- function(
     } else {
         hvac__empty_ems_provenance()
     }
-    attr(direct, "hvac_result") <- list(
+    result <- list(
         systems = sources,
         terminals = terminals,
         water = water,
@@ -1607,5 +1697,5 @@ hvac__convert <- function(
         ems_provenance = ems_provenance
     )
     hvac__warn_terminal_defaults(terminals)
-    direct
+    list(model = direct, result = result)
 }

@@ -189,11 +189,29 @@ schedule_store__reference_fields <- function(dest, table) {
     references
 }
 
+# Return the DeST tables whose schedule columns are actually consumed by the
+# converter (plus SCHEDULE_USAGE for synthetic schedule unit tests). Restricting
+# the scan prevents corrupted or stale schedule references in unconverted tables
+# (such as ENERGY_HOTWATER or HEATING_SYSTEM) from failing conversion.
+schedule_store__reference_tables <- function() {
+    c(
+        "ROOM_TYPE_DATA",
+        "ROOM_GROUP",
+        "ROOM_RELATION",
+        "AC_SYS",
+        "AHU",
+        "SCHEDULE_USAGE"
+    )
+}
+
 # Collect every schedule reference except the two room humidity-limit fields,
 # caching the table scan once per active conversion.
 schedule_store__nonhumidity_reference_ids <- function(dest) {
     conv__cache_get(dest, "schedule_nonhumidity_reference_ids", function() {
-        tables <- setdiff(db_list_tables(dest), "SCHEDULE_YEAR")
+        tables <- intersect(
+            db_list_tables(dest),
+            schedule_store__reference_tables()
+        )
         ids <- un_list(
             recursive = TRUE,
             lapply(

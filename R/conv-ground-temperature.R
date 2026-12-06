@@ -113,7 +113,7 @@ ground_temperature__resolve_city_data_ids <- function(dest) {
     if (
         !all(
             c("ENVIRONMENT", "SYS_CITY", "GROUND_DATA") %in%
-                DBI::dbListTables(dest)
+                db_list_tables(dest)
         )
     ) {
         return(numeric())

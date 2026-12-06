@@ -4,8 +4,8 @@ test_that("can convert 'Building'", {
     ep <- eplusr::empty_idf(23.1)
     eplusr::use_idd(23.1, "auto")
 
-    path <- ensure_dest_test_file()
-    dest <- read_dest(path, verbose = TRUE)
+    dest <- ensure_dest_sqlite_file()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     # can convert 'Building'
     expect_type(bld <- building__convert(dest, ep), "list")
@@ -54,4 +54,28 @@ test_that("building__convert formats multi-element invalid 'which' cleanly", {
         building__convert(dest, ep, c("Office", "MissingA", "MissingB")),
         "'MissingA', 'MissingB'.*Available names: Office"
     )
+})
+
+test_that("building__convert rejects multiple buildings and conv__version_comment handles missing VERSION_CONTROL", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(
+        dest,
+        "BUILDING",
+        data.frame(BUILDING_ID = 1:2, NAME = c("North Wing", "South Wing"))
+    )
+    DBI::dbWriteTable(dest, "ENVIRONMENT", data.frame(SOUTH_DIRECTION = 270))
+
+    expect_error(
+        building__convert(dest, ep),
+        class = "destep_multiple_buildings"
+    )
+    expect_error(
+        building__convert(dest, ep, c(1L, 2L)),
+        class = "destep_multiple_buildings"
+    )
+    single <- building__convert(dest, ep, "South Wing")
+    expect_identical(attr(single, "table")$NAME, "South Wing")
+    expect_null(conv__version_comment(dest, ep))
 })

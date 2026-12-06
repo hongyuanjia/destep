@@ -90,15 +90,6 @@ conv__transition <- function(model, target, verbose = FALSE) {
     result
 }
 
-# eplusr exposes no public path-reset method. Clear only the backing path via
-# its existing private-environment accessor; IDD data, object identities and
-# absolute external-file references remain intact, avoiding a costly reparse.
-conv__detach_temporary_path <- function(model) {
-    private <- eplusr::get_priv_env(model)
-    private$m_path <- NULL
-    model
-}
-
 # EnergyPlus defines blank optional sequential-fraction fields in
 # ZoneHVAC:EquipmentList as constant 1.0, while stricter eplusr validation
 # rejects empty extensible fields after version transitions. Make only that
@@ -110,23 +101,21 @@ conv__complete_equipment_lists <- function(model) {
     }
 
     pattern <- "^Zone Equipment [0-9]+ Sequential (Cooling|Heating) Fraction Schedule Name$"
-    invalid <- model$validate()$incomplete_extensible
-    invalid <- invalid[invalid$class_name == "ZoneHVAC:EquipmentList"]
-    if (nrow(invalid)) {
-        missing_invalid <- invalid[
-            is.na(invalid$value_chr) | invalid$value_chr == ""
-        ]
-        optional <- grepl(pattern, missing_invalid$field_name)
-        if (!nrow(missing_invalid) || !all(optional)) {
-            return(model)
-        }
-    }
-
     fields <- model$to_table(class = "ZoneHVAC:EquipmentList")
-    rows <- which(
-        grepl(pattern, fields$field) &
-            (is.na(fields$value) | !nzchar(fields$value))
-    )
+    is_blank <- is.na(fields$value) | !nzchar(fields$value)
+    if (!any(is_blank)) {
+        return(model)
+    }
+    # Inspect blank extensible fields directly instead of running a full-IDF
+    # model$validate() ahead of the caller's single validation check. Skip if
+    # any required equipment-list slot is missing so validation catches it.
+    blank_fields <- fields$field[is_blank]
+    allowed_blank <- grepl(pattern, blank_fields) |
+        blank_fields == "Load Distribution Scheme"
+    if (!all(allowed_blank)) {
+        return(model)
+    }
+    rows <- which(grepl(pattern, fields$field) & is_blank)
     if (length(rows) == 0L) {
         return(model)
     }

@@ -1,24 +1,3 @@
-# Read a referenced annual RH schedule in DeST's fractional units via the
-# cached schedule store. Missing controls must not be mistaken for zero demand.
-hvac__rh_schedule <- function(dest, id) {
-    checkmate::assert_integerish(id, len = 1L, lower = 1L, any.missing = FALSE)
-    id <- as.integer(id)
-    values <- schedule_store__read_values(
-        dest,
-        id,
-        context = "relative-humidity"
-    )[[as.character(id)]]
-    checkmate::assert_numeric(
-        values,
-        len = DEST_HOURS_PER_YEAR,
-        lower = 0,
-        upper = 1,
-        finite = TRUE,
-        any.missing = FALSE
-    )
-    values
-}
-
 # Validate paired bounds at matching source hours, decoding each referenced
 # schedule only once even when several rooms share it. Return extrema for
 # capability checks; extrema alone cannot detect crossing hourly bounds.
@@ -352,11 +331,11 @@ hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
     prefix <- paste0(EP_EMS_PREFIXES$supply_rh, treatment$system_id)
     humidifier <- model$object(hvac__component_name(system, "Humidifier"))
     fan <- model$object(hvac__component_name(system, "Supply Fan"))
-    inlet <- unname(unlist(fan$value("air_inlet_node_name")))
-    outlet <- unname(unlist(fan$value("air_outlet_node_name")))
+    inlet <- conv__object_value(fan, "air_inlet_node_name")
+    outlet <- conv__object_value(fan, "air_outlet_node_name")
     checkmate::assert_true(identical(
         inlet,
-        unname(unlist(humidifier$value("air_outlet_node_name")))
+        conv__object_value(humidifier, "air_outlet_node_name")
     ))
     # This is a change of moist-air coordinates, not a source solver or a
     # capacity override. Refresh during HVAC iteration as steam changes T.
@@ -495,16 +474,16 @@ hvac__refine_room_humidity <- function(model, treatment, schedules, zone_name) {
         system_name,
         "Cooling Coil Controller"
     ))
-    outlet <- unname(unlist(coil$value("air_outlet_node_name")))
+    outlet <- conv__object_value(coil, "air_outlet_node_name")
     # Verify the typed sensor and water actuator before changing control mode;
     # matching names alone cannot establish that this is the selected coil.
     checkmate::assert_true(identical(
-        unname(unlist(controller$value("sensor_node_name"))),
+        conv__object_value(controller, "sensor_node_name"),
         outlet
     ))
     checkmate::assert_true(identical(
-        unname(unlist(controller$value("actuator_node_name"))),
-        unname(unlist(coil$value("water_inlet_node_name")))
+        conv__object_value(controller, "actuator_node_name"),
+        conv__object_value(coil, "water_inlet_node_name")
     ))
     manager <- list(
         name = hvac__component_name(
@@ -555,18 +534,14 @@ hvac__refine_humidifier <- function(model, treatment, zone_name) {
     system_name <- hvac__system_name(treatment$system_id)
     name <- hvac__component_name(system_name, "Humidifier")
     fan <- model$object(hvac__component_name(system_name, "Supply Fan"))
-    inlet <- unname(unlist(fan$value("air_inlet_node_name")))
+    inlet <- conv__object_value(fan, "air_inlet_node_name")
     outlet <- hvac__component_name(system_name, "Humidifier Outlet")
-    loop_outlet <- unname(unlist(fan$value("air_outlet_node_name")))
     branch <- model$object(hvac__component_name(system_name, "Main Branch"))
-    # The supported CAV/VAV graphs place the supply fan in branch position five.
-    # Assert ownership before changing nodes; do not rely on a loose name match.
-    checkmate::assert_true(identical(
-        unname(unlist(branch$value("component_5_name"))),
-        fan$name()
-    ))
+    # Assert ownership of the supply fan slot on the branch dynamically rather
+    # than hardcoding component_5/component_6 indices.
+    hvac__branch_find_slot(branch, fan$name())
     lookup <- hvac__zone_equipment_lookup(model, zone_name)
-    availability <- unname(unlist(fan$value("availability_schedule_name")))
+    availability <- conv__object_value(fan, "availability_schedule_name")
     model$add(
         `Humidifier:Steam:Electric` = list(
             name = name,
@@ -610,15 +585,14 @@ hvac__refine_humidifier <- function(model, treatment, zone_name) {
     # The humidity manager controls the humidifier outlet; downstream fan heat
     # changes dry-bulb temperature but does not add or remove water vapour.
     fan$set(air_inlet_node_name = outlet)
-    branch$set(
-        component_5_object_type = "Humidifier:Steam:Electric",
-        component_5_name = name,
-        component_5_inlet_node_name = inlet,
-        component_5_outlet_node_name = outlet,
-        component_6_object_type = fan$class_name(),
-        component_6_name = fan$name(),
-        component_6_inlet_node_name = outlet,
-        component_6_outlet_node_name = loop_outlet
+    hvac__branch_insert_before(
+        branch = branch,
+        target_name = fan$name(),
+        object_type = "Humidifier:Steam:Electric",
+        name = name,
+        inlet_node = inlet,
+        outlet_node = outlet,
+        target_inlet_node = outlet
     )
     model$object(name)$comment(
         c(
