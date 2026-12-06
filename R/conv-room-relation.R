@@ -386,20 +386,28 @@ ventilation__convert <- function(
         return(NULL)
     }
 
-    base_values <- list()
-    supplement_values <- list()
+    base_out <- NULL
+    range_out <- NULL
     supplement <- ventilation[0L]
     if (nrow(ventilation) > 0L) {
         zone_field_name <- ventilation__zone_field_name(ep)
-        density_value <- if (emit_density_basis) density_field else NULL
-        base_values <- lapply(seq_len(nrow(ventilation)), function(i) {
-            ventilation__value(
-                ventilation,
-                i,
-                zone_field_name,
-                density_basis = density_value
-            )
-        })
+        base_fields <- list(
+            name = ventilation$ENERGYPLUS_NAME,
+            schedule_name = ventilation$SCHEDULE_NAME,
+            design_flow_rate_calculation_method = "AirChanges/Hour",
+            air_changes_per_hour = ventilation$AIR_CHANGES_PER_HOUR,
+            ventilation_type = "Natural"
+        )
+        if (emit_density_basis) {
+            base_fields$density_basis <- density_field
+        }
+        base_fields[[zone_field_name]] <- ventilation$ROOM_NAME
+        base_out <- conv__add(
+            dest,
+            ep,
+            "ZoneVentilation:DesignFlowRate" := base_fields
+        )
+
         supplement <- ventilation[
             selection$enabled &
                 ventilation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE &
@@ -407,46 +415,61 @@ ventilation__convert <- function(
                 ventilation$IS_AC_ROOM != 0L &
                 ventilation$INCREMENT_AIR_CHANGES_PER_HOUR > 0
         ]
-        supplement_values <- lapply(seq_len(nrow(supplement)), function(i) {
-            ventilation__range_value(
-                supplement,
-                i,
-                zone_field_name,
-                density_basis = density_value
+        if (nrow(supplement) > 0L) {
+            range_fields <- list(
+                name = supplement$RANGE_ENERGYPLUS_NAME,
+                schedule_name = supplement$INCREMENT_SCHEDULE_NAME,
+                design_flow_rate_calculation_method = "AirChanges/Hour",
+                air_changes_per_hour = supplement$INCREMENT_AIR_CHANGES_PER_HOUR,
+                ventilation_type = "Natural",
+                fan_pressure_rise = 0,
+                fan_total_efficiency = 1,
+                constant_term_coefficient = 1,
+                temperature_term_coefficient = 0,
+                velocity_term_coefficient = 0,
+                velocity_squared_term_coefficient = 0,
+                minimum_indoor_temperature = -100,
+                maximum_indoor_temperature = 100,
+                delta_temperature = -100,
+                minimum_outdoor_temperature_schedule_name = supplement$HEATING_SCHEDULE_NAME,
+                maximum_outdoor_temperature_schedule_name = supplement$COOLING_SCHEDULE_NAME,
+                maximum_wind_speed = 40
             )
-        })
+            if (emit_density_basis) {
+                range_fields$density_basis <- density_field
+            }
+            range_fields[[zone_field_name]] <- supplement$ROOM_NAME
+            range_out <- conv__add(
+                dest,
+                ep,
+                "ZoneVentilation:DesignFlowRate" := range_fields
+            )
+        }
     }
 
-    mixing_values <- list()
+    mixing_out <- NULL
     if (nrow(mixing) > 0L) {
         mixing_fields <- ventilation__mixing_field_names(ep)
-        mixing_values <- lapply(seq_len(nrow(mixing)), function(i) {
-            ventilation__mixing_value(mixing, i, mixing_fields)
-        })
+        # Leaving Delta Temperature at its EnergyPlus default (0) applies
+        # unconditional scheduled interzone air exchange.
+        mix_spec <- list(
+            name = mixing$ENERGYPLUS_NAME,
+            schedule_name = mixing$SCHEDULE_NAME,
+            design_flow_rate_calculation_method = "AirChanges/Hour",
+            air_changes_per_hour = mixing$AIR_CHANGES_PER_HOUR
+        )
+        mix_spec[[mixing_fields$zone]] <- mixing$ROOM_NAME
+        mix_spec[[mixing_fields$source_zone]] <- mixing$RELA_ROOM_NAME
+        mixing_out <- conv__add(dest, ep, "ZoneMixing" := mix_spec)
     }
 
-    out <- conv__combine_outputs(
+    objects <- conv__combine_outputs(
         list(
-            base = conv__add_objects(
-                dest,
-                ep,
-                "ZoneVentilation:DesignFlowRate",
-                base_values
-            ),
-            range = conv__add_objects(
-                dest,
-                ep,
-                "ZoneVentilation:DesignFlowRate",
-                supplement_values
-            ),
-            mixing = conv__add_objects(
-                dest,
-                ep,
-                "ZoneMixing",
-                mixing_values
-            )
+            base = base_out,
+            range = range_out,
+            mixing = mixing_out
         ),
-        table = relation
+        attach_table = FALSE
     )
 
     base_records <- data.table::data.table(
@@ -487,11 +510,11 @@ ventilation__convert <- function(
     } else {
         base_records[0L]
     }
-    attr(out, "ventilation_records") <- data.table::rbindlist(list(
+    ventilation_records <- data.table::rbindlist(list(
         base_records,
         supplement_records
     ))
-    attr(out, "range_controls") <- if (nrow(supplement) > 0L) {
+    range_controls <- if (nrow(supplement) > 0L) {
         data.table::data.table(
             zone_name = supplement$ROOM_NAME,
             relation_id = as.integer(supplement$ID),
@@ -530,7 +553,7 @@ ventilation__convert <- function(
             vent_type = integer()
         )
     }
-    attr(out, "mixing_records") <- data.table::data.table(
+    mixing_records <- data.table::data.table(
         zone_name = mixing$ROOM_NAME,
         source_zone_name = mixing$RELA_ROOM_NAME,
         object_name = mixing$ENERGYPLUS_NAME,
@@ -539,7 +562,17 @@ ventilation__convert <- function(
         air_changes_per_hour = as.numeric(mixing$AIR_CHANGES_PER_HOUR)
     )
 
-    out
+    conv__result(
+        objects = objects,
+        facts = list(
+            table = relation,
+            ventilation_records = ventilation_records,
+            range_controls = range_controls
+        ),
+        audit = list(
+            mixing_records = mixing_records
+        )
+    )
 }
 
 # A saved zero disables only the variable increment; fixed/minimum ventilation
@@ -968,79 +1001,4 @@ ventilation__names <- function(relation) {
     )
 
     make_unique_name(raw_name)
-}
-
-# Create the EnergyPlus ZoneMixing object value list for one interzone
-# ROOM_RELATION row (VENT_TYPE = 0). Leaving Delta Temperature at its EnergyPlus
-# default (0) applies unconditional scheduled air exchange.
-ventilation__mixing_value <- function(mixing, i, field_names) {
-    value <- list(
-        name = mixing$ENERGYPLUS_NAME[[i]],
-        schedule_name = mixing$SCHEDULE_NAME[[i]],
-        design_flow_rate_calculation_method = "AirChanges/Hour",
-        air_changes_per_hour = mixing$AIR_CHANGES_PER_HOUR[[i]]
-    )
-    value[[field_names$zone]] <- mixing$ROOM_NAME[[i]]
-    value[[field_names$source_zone]] <- mixing$RELA_ROOM_NAME[[i]]
-    value
-}
-
-# Create the EnergyPlus ventilation object value list for one external
-# ROOM_RELATION row.
-ventilation__value <- function(
-    ventilation,
-    i,
-    zone_field_name,
-    density_basis = NULL
-) {
-    value <- list(
-        name = ventilation$ENERGYPLUS_NAME[[i]],
-        schedule_name = ventilation$SCHEDULE_NAME[[i]],
-        design_flow_rate_calculation_method = "AirChanges/Hour",
-        air_changes_per_hour = ventilation$AIR_CHANGES_PER_HOUR[[i]],
-        ventilation_type = "Natural"
-    )
-    if (!is.null(density_basis)) {
-        value$density_basis <- density_basis
-    }
-    value[[zone_field_name]] <- ventilation$ROOM_NAME[[i]]
-    value
-}
-
-# Create the supplemental EnergyPlus ventilation object whose fractional
-# schedule supplies max-minus-min ACH only inside the documented outdoor band.
-ventilation__range_value <- function(
-    ventilation,
-    i,
-    zone_field_name,
-    density_basis = NULL
-) {
-    value <- list(
-        name = ventilation$RANGE_ENERGYPLUS_NAME[[i]],
-        schedule_name = ventilation$INCREMENT_SCHEDULE_NAME[[i]],
-        design_flow_rate_calculation_method = "AirChanges/Hour",
-        air_changes_per_hour = ventilation$INCREMENT_AIR_CHANGES_PER_HOUR[[i]],
-        ventilation_type = "Natural",
-        fan_pressure_rise = 0,
-        fan_total_efficiency = 1,
-        constant_term_coefficient = 1,
-        temperature_term_coefficient = 0,
-        velocity_term_coefficient = 0,
-        velocity_squared_term_coefficient = 0,
-        minimum_indoor_temperature = -100,
-        maximum_indoor_temperature = 100,
-        delta_temperature = -100,
-        minimum_outdoor_temperature_schedule_name = ventilation$HEATING_SCHEDULE_NAME[[
-            i
-        ]],
-        maximum_outdoor_temperature_schedule_name = ventilation$COOLING_SCHEDULE_NAME[[
-            i
-        ]],
-        maximum_wind_speed = 40
-    )
-    if (!is.null(density_basis)) {
-        value$density_basis <- density_basis
-    }
-    value[[zone_field_name]] <- ventilation$ROOM_NAME[[i]]
-    value
 }

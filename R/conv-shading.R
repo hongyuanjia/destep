@@ -278,6 +278,7 @@ shading__window_objects <- function(window, parameter, profile) {
     span <- range(coordinates[, span_axis])
     top <- max(coordinates[, 3L]) + parameter$B0
     objects <- list()
+    panels <- list()
     provenance <- list()
 
     # The overhang spans the window plus equal side extensions and projects W.
@@ -292,10 +293,16 @@ shading__window_objects <- function(window, parameter, profile) {
         wall_high[[span_axis]] <- outside_high[[span_axis]] <- high
         vertices <- rbind(outside_low, wall_low, wall_high, outside_high)
         name <- paste(window$NAME[[1L]], "DeST Overhang")
+        base_surface <- window$SURFACE_NAME[[1L]]
         objects[[length(objects) + 1L]] <- shading__object_values(
             name,
-            window$SURFACE_NAME[[1L]],
+            base_surface,
             vertices
+        )
+        panels[[length(panels) + 1L]] <- list(
+            name = name,
+            base_surface = base_surface,
+            vertices = vertices
         )
         provenance[[length(provenance) + 1L]] <- data.table::data.table(
             WINDOW_ID = parameter$WINDOW_ID,
@@ -325,10 +332,16 @@ shading__window_objects <- function(window, parameter, profile) {
         vertices <- rbind(outside_top, outside_bottom, wall_bottom, wall_top)
         label <- if (side == "low") "Low Fin" else "High Fin"
         name <- paste(window$NAME[[1L]], "DeST", label)
+        base_surface <- window$SURFACE_NAME[[1L]]
         objects[[length(objects) + 1L]] <- shading__object_values(
             name,
-            window$SURFACE_NAME[[1L]],
+            base_surface,
             vertices
+        )
+        panels[[length(panels) + 1L]] <- list(
+            name = name,
+            base_surface = base_surface,
+            vertices = vertices
         )
         provenance[[length(provenance) + 1L]] <- data.table::data.table(
             WINDOW_ID = parameter$WINDOW_ID,
@@ -337,20 +350,56 @@ shading__window_objects <- function(window, parameter, profile) {
             KIND = paste0(side, "_fin")
         )
     }
-    list(objects = objects, provenance = provenance)
+    list(objects = objects, panels = panels, provenance = provenance)
 }
 
-# Package one arbitrary N-vertex standalone shading polygon as EnergyPlus
-# extensible fields for Shading:Building:Detailed.
-shading__building_object_values <- function(name, vertices) {
-    shading__pack_vertices(
-        list(
-            name = name,
-            transmittance_schedule_name = "",
-            number_of_vertices = as.integer(nrow(vertices))
-        ),
-        vertices
+# Expand a batch of shading polygons (Shading:Zone:Detailed when base_surfaces
+# is supplied, Shading:Building:Detailed otherwise) through one conv__load()
+# long-table pass, avoiding per-object extensible field expansion overhead.
+shading__load_polygons <- function(
+    dest,
+    ep,
+    class,
+    names,
+    coords_list,
+    base_surfaces = NULL
+) {
+    n_obj <- length(names)
+    if (n_obj == 0L) {
+        return(NULL)
+    }
+    n_verts <- vapply(coords_list, nrow, integer(1L))
+    has_base <- !is.null(base_surfaces)
+    n_header <- if (has_base) 4L else 3L
+    field_counts <- n_header + 3L * n_verts
+
+    all_coords <- do.call(rbind, coords_list)
+    coord_str <- sprintf("%.17g", as.vector(t(all_coords)))
+
+    total_fields <- sum(field_counts)
+    offsets <- cumsum(c(0L, field_counts[-n_obj]))
+    values <- character(total_fields)
+    values[offsets + 1L] <- names
+    if (has_base) {
+        values[offsets + 2L] <- base_surfaces
+        values[offsets + 3L] <- ""
+        values[offsets + 4L] <- as.character(n_verts)
+    } else {
+        values[offsets + 2L] <- ""
+        values[offsets + 3L] <- as.character(n_verts)
+    }
+    vert_slots <- rep.int(offsets + n_header, 3L * n_verts) +
+        sequence(3L * n_verts)
+    values[vert_slots] <- coord_str
+
+    records <- data.table::data.table(
+        id = rep.int(seq_len(n_obj), field_counts),
+        class = rep.int(class, total_fields),
+        name = rep.int(names, field_counts),
+        index = sequence(field_counts),
+        value = values
     )
+    conv__load(dest, ep, records)
 }
 
 # Read standalone/neighbor shading polygons (SURFACE.TYPE = 3) whose OF_SHADING
@@ -644,7 +693,7 @@ shading__standalone_convert <- function(
     shading_names <- shading__standalone_names(meta, existing = existing_names)
     row_groups <- collapse::gsplit(seq_len(nrow(standalone)), g)
     n_surfaces <- nrow(meta)
-    objects <- vector("list", n_surfaces)
+    coords_list <- vector("list", n_surfaces)
 
     for (i in seq_len(n_surfaces)) {
         idx <- row_groups[[i]]
@@ -690,7 +739,7 @@ shading__standalone_convert <- function(
                 surface_id = surface_id
             )
         }
-        objects[[i]] <- shading__building_object_values(label, coords)
+        coords_list[[i]] <- coords
     }
 
     reflectance <- rep(NA_real_, n_surfaces)
@@ -707,11 +756,12 @@ shading__standalone_convert <- function(
         SOLAR_REFLECTANCE = reflectance
     )
     list(
-        geometry = conv__add_objects(
+        geometry = shading__load_polygons(
             dest,
             ep,
             "Shading:Building:Detailed",
-            objects
+            shading_names,
+            coords_list
         ),
         provenance = provenance
     )
@@ -825,7 +875,7 @@ shading__convert <- function(
             },
             by = "OUTPUT_PART_ID"
         ]$result
-        values <- unlist(lapply(built, `[[`, "objects"), recursive = FALSE)
+        panels <- unlist(lapply(built, `[[`, "panels"), recursive = FALSE)
         window_provenance <- data.table::rbindlist(
             unlist(lapply(built, `[[`, "provenance"), recursive = FALSE),
             fill = TRUE
@@ -855,11 +905,18 @@ shading__convert <- function(
             "SOLAR_REFLECTANCE",
             shading$ROU[win_idx]
         )
-        zone_geometry <- conv__add_objects(
+        zone_geometry <- shading__load_polygons(
             dest,
             ep,
             "Shading:Zone:Detailed",
-            values
+            names = vapply(panels, .subset2, character(1L), "name"),
+            coords_list = lapply(panels, .subset2, "vertices"),
+            base_surfaces = vapply(
+                panels,
+                .subset2,
+                character(1L),
+                "base_surface"
+            )
         )
     }
 

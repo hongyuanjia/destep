@@ -155,7 +155,9 @@ test_that("schedule options validate format, files and inclusive source days", {
     }
     opts <- destep_opts(run_period = c(59, 61))
     ep <- eplusr::empty_idf(23.1)
-    schedule__run_period(ep, opts$run_period)
+    rp <- schedule__run_period(ep, opts$run_period)
+    expect_false("RunPeriod" %in% ep$class_name())
+    conv__commit_outputs(ep, rp)
     tab <- ep$to_table(class = "RunPeriod")
     expect_equal(
         as.numeric(tab$value[
@@ -189,7 +191,7 @@ test_that("File and run periods respect the older target schema", {
         out$value$value_num[out$value$field_name == "Minutes per Item"],
         60
     )
-    schedule__run_period(ep, c(365L, 365L))
+    conv__commit_outputs(ep, schedule__run_period(ep, c(365L, 365L)))
     period <- ep$to_table(class = "RunPeriod")
     expect_equal(period$value[period$field == "Begin Day of Month"], "31")
     expect_equal(

@@ -112,95 +112,163 @@ window__angle_generation_version <- function(dest, target) {
     minimum
 }
 
-# Emit a 91-angle grey equivalent at two wavelengths. EnergyPlus table ordering
+# Emit 91-angle grey equivalents at two wavelengths for one or more distinct
+# SC values in a single batched conv__load() pass. EnergyPlus table ordering
 # makes the last dimension vary fastest, so every angle repeats at .1 and 4 um.
 # The source is not spectral: the wavelength copies and reciprocal back curve
 # are declared approximations, independent of native fixed-60-degree diffuse.
 window__angle_objects <- function(dest, ep, name, sc) {
-    solve <- window__n2_angle
-    optics <- window__n2_optics(sc)
-    curve <- vapply(
-        (0:90) * pi / 180,
-        function(angle) solve(optics[["parameter"]], angle),
-        numeric(2L)
-    )
-    if (
-        any(!is.finite(curve)) ||
-            any(curve < 0) ||
-            any(curve > 1) ||
-            any(colSums(curve) > 1 + 1e-12)
-    ) {
-        abort("Recovered N2 angle optics violate the optical energy budget.")
+    n_sc <- length(sc)
+    if (n_sc == 0L) {
+        return(list(output = NULL, names = character()))
     }
-    angle <- paste0(name, " Angle")
-    wave <- paste0(name, " Grey Wavelength")
-    axes <- paste0(name, " Axes")
-    # Construct one sorted axis with explicit limits and inline numeric values.
-    independent <- function(name, values, unit) {
-        # Positional fields expand all extensible groups in one call; named
-        # future groups cannot resolve before preceding groups are present.
+    solve <- window__n2_angle
+    angles_rad <- (0:90) * pi / 180
+    angle_str <- as.character(0:90)
+    wave_str <- c("0.1", "4")
+
+    # Each distinct SC emits 6 objects:
+    #   1: Table:IndependentVariable (Angle, 101 fields)
+    #   2: Table:IndependentVariable (Grey Wavelength, 12 fields)
+    #   3: Table:IndependentVariableList (Axes, 3 fields)
+    #   4: Table:Lookup (Tau, 192 fields)
+    #   5: Table:Lookup (Front Rho, 192 fields)
+    #   6: Table:Lookup (Back Rho, 192 fields)
+    # Total = 692 fields per unique SC.
+    obj_classes <- rep(
         c(
-            list(
-                name,
+            "Table:IndependentVariable",
+            "Table:IndependentVariable",
+            "Table:IndependentVariableList",
+            "Table:Lookup",
+            "Table:Lookup",
+            "Table:Lookup"
+        ),
+        times = n_sc
+    )
+    field_counts <- rep(c(101L, 12L, 3L, 192L, 192L, 192L), times = n_sc)
+    n_obj <- 6L * n_sc
+    obj_names <- character(n_obj)
+    values_chunks <- vector("list", n_sc)
+    lookup_names <- matrix(character(3L * n_sc), nrow = n_sc, ncol = 3L)
+
+    for (k in seq_len(n_sc)) {
+        optics <- window__n2_optics(sc[[k]])
+        curve <- vapply(
+            angles_rad,
+            function(angle) solve(optics[["parameter"]], angle),
+            numeric(2L)
+        )
+        if (
+            any(!is.finite(curve)) ||
+                any(curve < 0) ||
+                any(curve > 1) ||
+                any(colSums(curve) > 1 + 1e-12)
+        ) {
+            abort(
+                "Recovered N2 angle optics violate the optical energy budget."
+            )
+        }
+
+        stem <- name[[k]]
+        angle_nm <- paste0(stem, " Angle")
+        wave_nm <- paste0(stem, " Grey Wavelength")
+        axes_nm <- paste0(stem, " Axes")
+        tbl_nms <- paste0(stem, c(" Tau", " Front Rho", " Back Rho"))
+        lookup_names[k, ] <- tbl_nms
+
+        base_obj <- 6L * (k - 1L)
+        obj_names[base_obj + 1:6] <- c(angle_nm, wave_nm, axes_nm, tbl_nms)
+
+        tau_str <- sprintf("%.17g", rep(curve[1L, ], each = 2L))
+        rho_str <- sprintf("%.17g", rep(curve[2L, ], each = 2L))
+
+        # Older maintained engines validate this metadata using output unit
+        # names and reject Angle despite accepting it in the IDD. WindowManager
+        # supplies degrees directly; no unit conversion occurs in CurveManager,
+        # so Dimensionless retains 0:90 degrees.
+        values_chunks[[k]] <- c(
+            c(
+                angle_nm,
                 "Linear",
                 "Constant",
-                min(values),
-                max(values),
+                "0",
+                "90",
                 "",
-                unit,
-                "",
-                "",
-                ""
-            ),
-            as.list(values)
-        )
-    }
-    names <- paste0(name, c(" Tau", " Front Rho", " Back Rho"))
-    tables <- lapply(seq_along(names), function(index) {
-        values <- rep(curve[if (index == 1L) 1L else 2L, ], each = 2L)
-        c(
-            list(
-                names[index],
-                axes,
-                "None",
-                1,
-                0,
-                1,
                 "Dimensionless",
                 "",
                 "",
-                ""
+                "",
+                angle_str
             ),
-            as.list(values)
-        )
-    })
-    output <- conv__combine_outputs(list(
-        conv__add_objects(
-            dest,
-            ep,
-            "Table:IndependentVariable",
-            list(
-                # Older maintained engines validate this metadata using output
-                # unit names and reject Angle despite accepting it in the IDD.
-                # WindowManager supplies degrees directly; no unit conversion
-                # occurs in CurveManager, so Dimensionless retains 0:90 degrees.
-                independent(angle, 0:90, "Dimensionless"),
-                independent(wave, c(.1, 4), "Dimensionless")
+            c(
+                wave_nm,
+                "Linear",
+                "Constant",
+                "0.1",
+                "4",
+                "",
+                "Dimensionless",
+                "",
+                "",
+                "",
+                wave_str
+            ),
+            c(axes_nm, angle_nm, wave_nm),
+            c(
+                tbl_nms[[1L]],
+                axes_nm,
+                "None",
+                "1",
+                "0",
+                "1",
+                "Dimensionless",
+                "",
+                "",
+                "",
+                tau_str
+            ),
+            c(
+                tbl_nms[[2L]],
+                axes_nm,
+                "None",
+                "1",
+                "0",
+                "1",
+                "Dimensionless",
+                "",
+                "",
+                "",
+                rho_str
+            ),
+            c(
+                tbl_nms[[3L]],
+                axes_nm,
+                "None",
+                "1",
+                "0",
+                "1",
+                "Dimensionless",
+                "",
+                "",
+                "",
+                rho_str
             )
-        ),
-        conv__add_objects(
-            dest,
-            ep,
-            "Table:IndependentVariableList",
-            list(list(
-                name = axes,
-                independent_variable_1_name = angle,
-                independent_variable_2_name = wave
-            ))
-        ),
-        conv__add_objects(dest, ep, "Table:Lookup", tables)
-    ))
-    list(output = output, names = names)
+        )
+    }
+
+    records <- data.table::data.table(
+        id = rep.int(seq_len(n_obj), field_counts),
+        class = rep.int(obj_classes, field_counts),
+        name = rep.int(obj_names, field_counts),
+        index = sequence(field_counts),
+        value = unlist(values_chunks, use.names = FALSE)
+    )
+    output <- conv__load(dest, ep, records)
+    list(
+        output = output,
+        names = if (n_sc == 1L) lookup_names[1L, ] else lookup_names
+    )
 }
 
 # Resolve the aggregate thermal and optical properties of every DeST window.
@@ -859,8 +927,12 @@ window__effective_performance <- function(dest, value, preloaded = NULL) {
 # Emit source-angle and reciprocal single-layer equivalent glass. Reverse objects
 # swap the ordered IR emissivities; solar back reflection uses an explicit
 # symmetric assumption. Ordinary EP glazing does not represent native glass C.
+# Variants sharing the same SC share one deduplicated set of 91-point angular
+# tables while retaining distinct WindowMaterial:Glazing objects for distinct
+# conductivity or ordered emissivities.
 window__equivalent_objects <- function(dest, ep, windows) {
-    if (!nrow(windows)) {
+    n_win <- nrow(windows)
+    if (!n_win) {
         return(NULL)
     }
     if (
@@ -872,72 +944,87 @@ window__equivalent_objects <- function(dest, ep, windows) {
             class = "destep_unsupported_window_angle_target"
         )
     }
-    parts <- vector("list", 2L * nrow(windows))
-    for (i in seq_len(nrow(windows))) {
-        base_name <- windows$SIMPLE_GLAZING_NAME[[i]]
-        optical <- window__angle_objects(
-            dest,
-            ep,
-            paste0(base_name, " Source Optics"),
-            windows$SC[[i]]
+
+    # Deduplicate 91-point angular optics tables by exact SC so variants with
+    # different row K or face emissivities share identical Table:Lookup objects.
+    sc_keys <- sprintf("%.17g", windows$SC)
+    unique_keys <- collapse::funique(sc_keys)
+    first_idx <- collapse::fmatch(unique_keys, sc_keys)
+    sc_group <- collapse::fmatch(sc_keys, unique_keys)
+    optical <- window__angle_objects(
+        dest,
+        ep,
+        paste0(windows$SIMPLE_GLAZING_NAME[first_idx], " Source Optics"),
+        windows$SC[first_idx]
+    )
+    table_names <- if (length(first_idx) == 1L) {
+        matrix(optical$names, nrow = 1L, ncol = 3L)
+    } else {
+        optical$names
+    }
+
+    # Emit all normal and reciprocal WindowMaterial:Glazing objects together in
+    # a single vectorized conv__add() pass while preserving exact pair order.
+    base_names <- windows$SIMPLE_GLAZING_NAME
+    rev_names <- surface_property__reverse_construction_name(base_names)
+    side1 <- windows$SIDE1_BLACKNESS
+    side2 <- windows$SIDE2_BLACKNESS
+    pair_idx <- rep.int(seq_len(n_win), rep.int(2L, n_win))
+    sc_pair <- sc_group[pair_idx]
+    glazing_names <- as.vector(rbind(base_names, rev_names))
+    front_emiss <- as.vector(rbind(side1, side2))
+    back_emiss <- as.vector(rbind(side2, side1))
+    conductivity <- EP_WINDOW_OPTICS$equiv_thickness_m /
+        windows$GLASS_RESISTANCE[pair_idx]
+
+    glazing_output <- conv__add(
+        dest,
+        ep,
+        "WindowMaterial:Glazing" := list(
+            name = glazing_names,
+            optical_data_type = "SpectralAndAngle",
+            thickness = EP_WINDOW_OPTICS$equiv_thickness_m,
+            solar_transmittance_at_normal_incidence = windows$NORMAL_SOLAR_TAU[
+                pair_idx
+            ],
+            front_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[
+                pair_idx
+            ],
+            back_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[
+                pair_idx
+            ],
+            visible_transmittance_at_normal_incidence = windows$NORMAL_VISIBLE_TAU[
+                pair_idx
+            ],
+            front_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[
+                pair_idx
+            ],
+            back_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[
+                pair_idx
+            ],
+            infrared_transmittance_at_normal_incidence = 0,
+            front_side_infrared_hemispherical_emissivity = front_emiss,
+            back_side_infrared_hemispherical_emissivity = back_emiss,
+            conductivity = conductivity,
+            dirt_correction_factor_for_solar_and_visible_transmittance = 1,
+            solar_diffusing = "No",
+            window_glass_spectral_and_incident_angle_transmittance_data_set_table_name = table_names[
+                sc_pair,
+                1L
+            ],
+            window_glass_spectral_and_incident_angle_front_reflectance_data_set_table_name = table_names[
+                sc_pair,
+                2L
+            ],
+            window_glass_spectral_and_incident_angle_back_reflectance_data_set_table_name = table_names[
+                sc_pair,
+                3L
+            ]
         )
-        parts[[2L * i - 1L]] <- optical$output
-        side1_emissivity <- windows$SIDE1_BLACKNESS[[i]]
-        side2_emissivity <- windows$SIDE2_BLACKNESS[[i]]
-        # Emit normal and reciprocal glazing objects together so both rows share
-        # one vectorized conv__add() expansion while preserving emission order.
-        output <- conv__add(
-            dest,
-            ep,
-            "WindowMaterial:Glazing" := list(
-                name = c(
-                    base_name,
-                    surface_property__reverse_construction_name(base_name)
-                ),
-                optical_data_type = "SpectralAndAngle",
-                thickness = EP_WINDOW_OPTICS$equiv_thickness_m,
-                solar_transmittance_at_normal_incidence = windows$NORMAL_SOLAR_TAU[[
-                    i
-                ]],
-                front_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[[
-                    i
-                ]],
-                back_side_solar_reflectance_at_normal_incidence = windows$NORMAL_SOLAR_RHO[[
-                    i
-                ]],
-                visible_transmittance_at_normal_incidence = windows$NORMAL_VISIBLE_TAU[[
-                    i
-                ]],
-                front_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[[
-                    i
-                ]],
-                back_side_visible_reflectance_at_normal_incidence = windows$NORMAL_VISIBLE_RHO[[
-                    i
-                ]],
-                infrared_transmittance_at_normal_incidence = 0,
-                front_side_infrared_hemispherical_emissivity = c(
-                    side1_emissivity,
-                    side2_emissivity
-                ),
-                back_side_infrared_hemispherical_emissivity = c(
-                    side2_emissivity,
-                    side1_emissivity
-                ),
-                conductivity = EP_WINDOW_OPTICS$equiv_thickness_m /
-                    windows$GLASS_RESISTANCE[[i]],
-                dirt_correction_factor_for_solar_and_visible_transmittance = 1,
-                solar_diffusing = "No",
-                window_glass_spectral_and_incident_angle_transmittance_data_set_table_name = optical$names[[
-                    1L
-                ]],
-                window_glass_spectral_and_incident_angle_front_reflectance_data_set_table_name = optical$names[[
-                    2L
-                ]],
-                window_glass_spectral_and_incident_angle_back_reflectance_data_set_table_name = optical$names[[
-                    3L
-                ]]
-            )
-        )
+    )
+
+    comments <- vector("list", 2L * n_win)
+    for (i in seq_len(n_win)) {
         glazing_comment <- c(
             sprintf(
                 "Equivalent positive-TYPE N%d glass; not the SYS_WINDOW physical stack.",
@@ -948,8 +1035,8 @@ window__equivalent_objects <- function(dest, ep, windows) {
                 windows$TYPE_ID[[i]],
                 windows$ROW_K[[i]],
                 windows$GLASS_RESISTANCE[[i]],
-                side1_emissivity,
-                side2_emissivity
+                side1[[i]],
+                side2[[i]]
             ),
             "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
             sprintf(
@@ -961,15 +1048,11 @@ window__equivalent_objects <- function(dest, ep, windows) {
             "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
             "Native solar absorption node placement and glass heat capacity are not represented."
         )
-        data.table::set(
-            output$object,
-            NULL,
-            "comment",
-            list(glazing_comment, glazing_comment)
-        )
-        parts[[2L * i]] <- output
+        comments[[2L * i - 1L]] <- glazing_comment
+        comments[[2L * i]] <- glazing_comment
     }
-    conv__combine_outputs(parts)
+    data.table::set(glazing_output$object, NULL, "comment", comments)
+    conv__combine_outputs(list(optical$output, glazing_output))
 }
 
 # Convert the DeST whole-window K value to an EnergyPlus simple-glazing U value
@@ -1381,26 +1464,35 @@ window__convert_constructions <- function(dest, ep, options = destep_opts()) {
     # WINDOW_TYPE_DATA describes whole-window performance rather than
     # individual panes. Emit one equivalent simple glazing system per type.
     simple_glazing_output <- if (nrow(simple_glazing) > 0L) {
-        sg_names <- simple_glazing$SIMPLE_GLAZING_NAME
-        sg_u <- simple_glazing$TARGET_U_FACTOR
-        sg_shgc <- simple_glazing$SHGC
         sg_vt <- simple_glazing$LIGHT_TRANS_RATIO
-        sg_values <- lapply(seq_len(nrow(simple_glazing)), function(index) {
-            list(
-                name = sg_names[[index]],
-                u_factor = sg_u[[index]],
-                solar_heat_gain_coefficient = sg_shgc[[index]],
-                visible_transmittance = if (!is.na(sg_vt[[index]])) {
-                    sg_vt[[index]]
-                }
+        has_vt <- which(!is.na(sg_vt))
+        no_vt <- which(is.na(sg_vt))
+        build_sg_batch <- function(pos, include_vt) {
+            fields <- list(
+                name = simple_glazing$SIMPLE_GLAZING_NAME[pos],
+                u_factor = simple_glazing$TARGET_U_FACTOR[pos],
+                solar_heat_gain_coefficient = simple_glazing$SHGC[pos]
             )
-        })
-        out <- conv__add_objects(
-            dest,
-            ep,
-            "WindowMaterial:SimpleGlazingSystem",
-            sg_values
-        )
+            if (include_vt) {
+                fields$visible_transmittance <- sg_vt[pos]
+            }
+            conv__add(dest, ep, "WindowMaterial:SimpleGlazingSystem" := fields)
+        }
+        if (length(has_vt) > 0L && length(no_vt) > 0L) {
+            order_idx <- c(has_vt, no_vt)
+            out <- conv__combine_outputs(
+                list(
+                    build_sg_batch(has_vt, TRUE),
+                    build_sg_batch(no_vt, FALSE)
+                ),
+                attach_table = FALSE
+            )
+            comments <- comments[order_idx]
+        } else if (length(has_vt) > 0L) {
+            out <- build_sg_batch(has_vt, TRUE)
+        } else {
+            out <- build_sg_batch(no_vt, FALSE)
+        }
         if (nrow(out$object) != length(comments)) {
             stop(
                 "SimpleGlazing object count differs from source window types."

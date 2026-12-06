@@ -172,9 +172,14 @@ to_idf <- function(
         )
     }
 
-    # Resolve the requested output version upfront so invalid versions fail
-    # before copying the database.
-    target_version <- eplusr::empty_idf(ver)$version()
+    # Create the single target IDF upfront so invalid versions fail before
+    # copying the database, and reuse it directly after feature-gate checks.
+    ep <- if (verbose) {
+        eplusr::with_verbose(eplusr::empty_idf(ver))
+    } else {
+        eplusr::empty_idf(ver)
+    }
+    target_version <- ep$version()
 
     # Copy the DeST database into an in-memory SQLite connection because
     # binding restoration and name normalization mutate the working copy.
@@ -207,17 +212,15 @@ to_idf <- function(
         target_version,
         options
     )
-    if (verbose) {
-        ep <- eplusr::with_verbose(eplusr::empty_idf(generation_version))
-    } else {
-        ep <- eplusr::empty_idf(generation_version)
-    }
 
-    # Add GlobalGeometryRules and Timestep together in one eplusr mutation.
+    # Build GlobalGeometryRules, Timestep, and RunPeriod as pure object tables
+    # committed alongside all other sections through conv__commit_outputs().
     # Use a five-minute solver step so IdealLoads humidity control converges
     # within the converted hourly DeST control bounds. This is explicit for
     # reproducibility instead of relying on EnergyPlus's four-step default.
-    ep$add(
+    simulation_control <- conv__add(
+        tmpdb,
+        ep,
         "GlobalGeometryRules" := list(
             starting_vertex_position = "UpperLeftCorner",
             vertex_entry_direction = "Counterclockwise",
@@ -232,7 +235,7 @@ to_idf <- function(
         )
     )
     # Use calendar dates so both schedule formats retain source hour positions.
-    schedule__run_period(ep, options$run_period)
+    run_period <- schedule__run_period(ep, options$run_period)
 
     # update Version comments when VERSION_CONTROL is present
     ver <- conv__version_comment(tmpdb, ep)
@@ -275,7 +278,7 @@ to_idf <- function(
     # without mutating the committed IDF, while preserving IDF object order.
     ventilation <- ventilation__convert(tmpdb, ep, options = options)
     vent_records <- if (!is.null(ventilation)) {
-        attr(ventilation, "ventilation_records")
+        ventilation$facts$ventilation_records
     }
     keep_site_location <- identical(
         options$ventilation_control,
@@ -285,6 +288,8 @@ to_idf <- function(
         any(vent_records$role == "range_supplement")
 
     conv <- list(
+        simulation_control = simulation_control,
+        run_period = run_period,
         location = site__convert_location(
             tmpdb,
             ep,
@@ -341,19 +346,17 @@ to_idf <- function(
             options = options
         )
     }
-    combined <- conv__combine_outputs(conv, attach_table = FALSE)
-    conv__commit_outputs(ep, combined)
 
-    # Standalone EMS is assembled only after all normal objects exist, consuming
-    # structured conversion facts directly without post-commit IDF scraping.
+    # Assemble standalone state-control EMS objects from structured conversion
+    # facts and commit all sections together in one unified batch.
     state_facts <- list(
         zones = attr(conv$zone, "table"),
         people = if (!is.null(conv$internal_gains)) {
-            attr(conv$internal_gains, "people_records")
+            conv$internal_gains$facts$people_records
         },
         ventilation = vent_records,
         range_controls = if (!is.null(ventilation)) {
-            attr(ventilation, "range_controls")
+            ventilation$facts$range_controls
         },
         thermostats = if (!is.null(conv$thermostat)) {
             attr(conv$thermostat, "thermostat_records")
@@ -368,7 +371,12 @@ to_idf <- function(
             source = hvac_inventory
         )
     )
-    state_control_audit <- state_controls__apply(ep, options, state_facts)
+    state_controls <- state_controls__apply(ep, options, state_facts)
+    state_control_audit <- state_controls$audit
+    conv$state_controls <- state_controls
+
+    combined <- conv__combine_outputs(conv, attach_table = FALSE)
+    conv__commit_outputs(ep, combined)
 
     # Ordinary target windows preserve selected effective inputs, while their
     # diffuse integration, absorption placement and glass dynamics differ.
@@ -389,12 +397,12 @@ to_idf <- function(
 
     # Keep the selected saved/fallback ventilation state visible.
     if (!is.null(conv$ventilation)) {
-        attr(ep, "ventilation") <- attr(conv$ventilation, "table")
+        attr(ep, "ventilation") <- conv$ventilation$facts$table
     }
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {
-            attr(conv$internal_gains, "ems_provenance")
+            conv$internal_gains$audit$ems_provenance
         },
         state_control_audit$ems_provenance,
         if (!is.null(hvac_result)) {
@@ -440,7 +448,7 @@ to_idf <- function(
     }
     audit$opening_schedules <- attr(conv$const, "opening_schedules")
     audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
-        attr(conv$ventilation, "mixing_records")
+        conv$ventilation$audit$mixing_records
     }
     audit$schedules <- list(
         format = options$schedule_format,

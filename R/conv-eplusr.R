@@ -113,55 +113,123 @@ conv__add_objects <- function(dest, ep, class, values) {
     do.call(conv__add, c(list(dest, ep), objects))
 }
 
+# Construct an explicit converter result bundling expanded EnergyPlus objects,
+# downstream conversion facts, and audit metadata without relying on implicit
+# object attributes.
+conv__result <- function(objects = NULL, facts = list(), audit = list()) {
+    structure(
+        list(
+            objects = objects,
+            facts = facts,
+            audit = audit
+        ),
+        class = "destep_conv_result"
+    )
+}
+
+# Predicate identifying explicit conv__result() bundles during the
+# expand-contract migration away from attribute-bearing object/value lists.
+conv__is_result <- function(x) {
+    inherits(x, "destep_conv_result")
+}
+
 # Combine partial EnergyPlus expansion results and rebase their object ids so
-# independently generated sections can be appended without collisions.
+# independently generated sections can be appended without collisions. Accepts
+# both explicit conv__result() bundles (reading $objects without discarding
+# $facts/$audit) and legacy list(object, value) outputs.
 conv__combine_outputs <- function(outputs, table = NULL, attach_table = TRUE) {
-    outputs <- Filter(Negate(is.null), outputs)
-    if (length(outputs) == 0L) {
+    raw_names <- names(outputs)
+    n_in <- length(outputs)
+    if (n_in == 0L) {
         return(NULL)
     }
 
+    parts <- vector("list", n_in)
+    part_names <- character(n_in)
+    part_sources <- vector("list", n_in)
+    n_parts <- 0L
+    for (i in seq_len(n_in)) {
+        item <- outputs[[i]]
+        if (is.null(item)) {
+            next
+        }
+        obj_part <- if (conv__is_result(item)) item$objects else item
+        if (
+            is.null(obj_part) ||
+                is.null(obj_part$object) ||
+                nrow(obj_part$object) == 0L
+        ) {
+            next
+        }
+        n_parts <- n_parts + 1L
+        parts[[n_parts]] <- obj_part
+        part_sources[[n_parts]] <- item
+        if (!is.null(raw_names)) {
+            part_names[[n_parts]] <- raw_names[[i]]
+        }
+    }
+    if (n_parts == 0L) {
+        return(NULL)
+    }
+    parts <- parts[seq_len(n_parts)]
+    part_sources <- part_sources[seq_len(n_parts)]
+    part_names <- if (is.null(raw_names)) NULL else part_names[seq_len(n_parts)]
+
     num_obj <- 0L
-    for (i in seq_along(outputs)) {
+    for (i in seq_len(n_parts)) {
         if (num_obj > 0L) {
             data.table::set(
-                outputs[[i]]$object,
+                parts[[i]]$object,
                 NULL,
                 "rleid",
-                outputs[[i]]$object$rleid + num_obj
+                parts[[i]]$object$rleid + num_obj
             )
             data.table::set(
-                outputs[[i]]$value,
+                parts[[i]]$value,
                 NULL,
                 "rleid",
-                outputs[[i]]$value$rleid + num_obj
+                parts[[i]]$value$rleid + num_obj
             )
         }
-        num_obj <- max(outputs[[i]]$object$rleid)
+        num_obj <- max(parts[[i]]$object$rleid)
     }
 
     out <- list(
-        object = data.table::rbindlist(lapply(outputs, .subset2, "object")),
-        value = data.table::rbindlist(lapply(outputs, .subset2, "value"))
+        object = data.table::rbindlist(lapply(parts, .subset2, "object")),
+        value = data.table::rbindlist(lapply(parts, .subset2, "value"))
     )
 
     if (isTRUE(attach_table)) {
         if (is.null(table)) {
-            table <- data.table::rbindlist(
-                lapply(names(outputs), function(name) {
-                    tbl <- attr(outputs[[name]], "table")
-                    if (is.null(tbl)) {
-                        return(NULL)
-                    }
-                    data.table::set(
-                        data.table::copy(tbl),
-                        NULL,
-                        "SOURCE_TABLE",
-                        name
-                    )
-                }),
-                fill = TRUE
-            )
+            table <- if (is.null(part_names)) {
+                data.table::data.table()
+            } else {
+                data.table::rbindlist(
+                    lapply(seq_len(n_parts), function(i) {
+                        name <- part_names[[i]]
+                        src <- part_sources[[i]]
+                        tbl <- if (conv__is_result(src)) {
+                            if (!is.null(src$facts$table)) {
+                                src$facts$table
+                            } else {
+                                attr(src$objects, "table")
+                            }
+                        } else {
+                            attr(src, "table")
+                        }
+                        if (is.null(tbl)) {
+                            return(NULL)
+                        }
+                        data.table::set(
+                            data.table::copy(tbl),
+                            NULL,
+                            "SOURCE_TABLE",
+                            name
+                        )
+                    }),
+                    fill = TRUE
+                )
+            }
         }
         # Preserve the source snapshot for diagnostics and downstream converters.
         attr(out, "table") <- table
@@ -185,6 +253,9 @@ conv__load <- function(dest, ep, ..., .env = parent.frame()) {
 # eplusr private-environment seam, updating internal order, UUID, and unsaved
 # state atomically.
 conv__commit_outputs <- function(ep, combined) {
+    if (conv__is_result(combined)) {
+        combined <- combined$objects
+    }
     if (is.null(combined) || nrow(combined$object) == 0L) {
         return(invisible(ep))
     }

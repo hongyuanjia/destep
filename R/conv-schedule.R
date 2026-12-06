@@ -285,8 +285,7 @@ schedule__run_period <- function(ep, days) {
         values$begin_year <- ref_year
         values$end_year <- ref_year
     }
-    do.call(ep$add, list(RunPeriod = values))
-    invisible(NULL)
+    conv__add(NULL, ep, "RunPeriod" := values)
 }
 
 # Convert DeST relative-humidity fractions to the percent values required by
