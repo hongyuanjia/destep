@@ -255,21 +255,22 @@ hvac__terminal_comments <- function(terminals) {
     )
 }
 # Replace the one-room passive terminal with native constant-volume electric
-# reheat when ROOM supplies an active terminal. Preserve the zone inlet and
-# split the upstream node only for legacy Uncontrolled objects, which have
-# no separate inlet. The native terminal controls heat from zone demand;
-# source watts cap the coil and no AHU reheat is inferred.
-hvac__refine_single_terminal <- function(model, source, terminal) {
-    if (!terminal$terminal_has_reheat[[1L]]) {
+# reheat when the canonical zone record carries an active terminal. Preserve the
+# zone inlet and split the upstream node only for legacy Uncontrolled objects,
+# which have no separate inlet. The native terminal controls heat from zone
+# demand; source watts cap the coil and no AHU reheat is inferred.
+hvac__refine_single_terminal <- function(model, zone) {
+    checkmate::assert_data_table(zone, nrows = 1L)
+    if (!zone$terminal_has_reheat[[1L]]) {
         return(invisible(model))
     }
     checkmate::assert_true(
-        terminal$terminal_type[[1L]] == DEST_ROOM_REHEATER_TYPE$electric
+        zone$terminal_type[[1L]] == DEST_ROOM_REHEATER_TYPE$electric
     )
-    zone <- source$zone_name[[1L]]
+    zone_name <- zone$zone_name[[1L]]
     lookup <- hvac__zone_equipment_lookup(
         model,
-        zone,
+        zone_name,
         include_equipment_list = TRUE,
         unwrap_adu = TRUE
     )
@@ -288,7 +289,7 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
         )
         old <- model$object(lookup$terminal_name[[1L]])
         outlet <- unname(unlist(old$value("zone_supply_air_node_name")))
-        inlet <- paste(zone, "Terminal Reheat Inlet")
+        inlet <- paste(zone_name, "Terminal Reheat Inlet")
         # Change only the splitter outlet feeding this zone, not references
         # to the original zone inlet used by thermostat/control objects.
         splitter <- model$to_table(class = "AirLoopHVAC:ZoneSplitter")
@@ -306,14 +307,14 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
         availability <- NULL
     }
     name <- old$name()
-    coil <- paste(zone, "Terminal Electric Reheat")
+    coil <- paste(zone_name, "Terminal Electric Reheat")
     suppressMessages(model$del(old$id(), .force = TRUE))
     model$add(
         `Coil:Heating:Electric` = list(
             name = coil,
             availability_schedule_name = availability,
             efficiency = 1,
-            nominal_capacity = terminal$terminal_capacity_w[[1L]],
+            nominal_capacity = zone$terminal_capacity_w[[1L]],
             air_inlet_node_name = inlet,
             air_outlet_node_name = outlet
         ),
@@ -322,13 +323,13 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
             availability_schedule_name = availability,
             air_outlet_node_name = outlet,
             air_inlet_node_name = inlet,
-            maximum_air_flow_rate = source$supply_flow_m3_s[[1L]],
+            maximum_air_flow_rate = zone$maximum_supply_flow_m3_s[[1L]],
             reheat_coil_object_type = "Coil:Heating:Electric",
             reheat_coil_name = coil
         )
     )
     if (is.null(unit)) {
-        unit_name <- paste(zone, "Terminal Air Distribution Unit")
+        unit_name <- paste(zone_name, "Terminal Air Distribution Unit")
         model$add(
             `ZoneHVAC:AirDistributionUnit` = list(
                 name = unit_name,
@@ -350,9 +351,9 @@ hvac__refine_single_terminal <- function(model, source, terminal) {
         c(
             sprintf(
                 "DeST ROOM %s SET_TERMINAL_MAX=%g W; terminal type origin=%s.",
-                terminal$room_id[[1L]],
-                terminal$terminal_capacity_w[[1L]],
-                terminal$terminal_type_origin[[1L]]
+                zone$room_id[[1L]],
+                zone$terminal_capacity_w[[1L]],
+                zone$terminal_type_origin[[1L]]
             ),
             "Target electric-to-heat efficiency=1; native zone-demand control; no inferred AHU reheat."
         ),

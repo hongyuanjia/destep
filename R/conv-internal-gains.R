@@ -388,21 +388,28 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
     )
 
     parts$people <- conv__add_objects(dest, ep, "People", built$objects)
-    # Preserve nominal source inputs independently of the DeST execution mode.
-    # Keep this boundary visible when the generated IDF is saved or shared.
+    # Emit the final sensible-representation comment directly so downstream
+    # state controls never scrape or rewrite People comments after commit.
+    people_comment <- if (isTRUE(temperature_feedback)) {
+        c(
+            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
+            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
+            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced.",
+            "Standalone EMS sensible feedback uses own previous-hour endpoint approximation; moisture remains nominal."
+        )
+    } else {
+        c(
+            "People sensible heat and moisture preserve nominal source inputs; DeST occupant temperature feedback is not reproduced.",
+            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
+            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
+            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced."
+        )
+    }
     data.table::set(
         parts$people$object,
         NULL,
         "comment",
-        rep(
-            list(c(
-                "People sensible heat and moisture preserve nominal source inputs; DeST occupant temperature feedback is not reproduced.",
-                "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
-                "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
-                "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced."
-            )),
-            nrow(parts$people$object)
-        )
+        rep(list(people_comment), nrow(parts$people$object))
     )
     parts$moisture <- internal_gains__people_moisture(dest, ep, people)
 

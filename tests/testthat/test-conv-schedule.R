@@ -297,7 +297,7 @@ test_that("relative-humidity schedule conversion duplicates shared units", {
         35
     )
     expect_equal(
-        schedule__relative_humidity_reference_names(
+        schedule_store__rh_reference_names(
             dest,
             10L,
             "Shared Schedule"
@@ -439,7 +439,7 @@ test_that("fractional RH inputs use percent-compatible target limits", {
             ep <- eplusr::empty_idf("23.1")
             result <- schedule__convert(dest, ep, format, directory)
             schedules <- attr(result, "table")
-            name <- schedule__relative_humidity_reference_names(
+            name <- schedule_store__rh_reference_names(
                 dest,
                 1L,
                 "source 1"
@@ -499,4 +499,37 @@ test_that("only effective room humidity references affect schedules", {
         "UPDATE ROOM_TYPE_DATA SET AC_SCHEDULE_ID=0 WHERE ID=2"
     )
     expect_null(schedule__convert(dest, ep))
+})
+
+test_that("schedule_store__read_values caches decoded BLOBs per conversion and validates inputs", {
+    dest <- destep_test_schedule_db(list(rep(0.25, 8760L), rep(0.75, 8760L)))
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    expect_identical(
+        schedule_store__read_values(dest, integer()),
+        stats::setNames(list(), character())
+    )
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    first <- schedule_store__read_values(dest, c(2L, 1L, 2L))
+    expect_named(first, c("2", "1"))
+    expect_identical(first[["1"]], rep(0.25, 8760L))
+    expect_identical(first[["2"]], rep(0.75, 8760L))
+
+    # Mutating the underlying table after caching proves subsequent reads hit
+    # the per-conversion decoded cache instead of re-reading BLOBs.
+    DBI::dbExecute(
+        dest,
+        "UPDATE SCHEDULE_YEAR SET DATA = ? WHERE SCHEDULE_ID = 1",
+        params = list(list(destep_test_schedule_blob(rep(0.99, 8760L))))
+    )
+    second <- schedule_store__read_values(dest, 1L)
+    expect_identical(second[["1"]], rep(0.25, 8760L))
+
+    expect_error(
+        schedule_store__read_values(dest, 999L, context = "Test"),
+        "Cannot resolve Test schedule ID"
+    )
 })

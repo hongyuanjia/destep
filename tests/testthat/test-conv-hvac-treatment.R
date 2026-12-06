@@ -872,7 +872,7 @@ test_that("VAV humidification preserves flow limits and rejects active dehumidif
         class = "AirTerminal:SingleDuct:VAV:Reheat",
         wide = TRUE
     )
-    zones <- descriptor$source$zones
+    zones <- descriptor$zones
     indices <- match(paste(zones$zone_name, "VAV Reheat"), terminals$Name)
     expect_false(anyNA(indices))
     expect_equal(

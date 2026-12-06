@@ -881,15 +881,28 @@ test_that("attaches structured people records and moisture EMS provenance", {
         c("Room 101 People Moisture", "Room 101 Equipment Moisture")
     )
 
-    # Temperature-feedback option flags people_records without altering emitted
-    # Phase-1 IDF objects.
+    # Temperature-feedback option flags people_records and emits the feedback
+    # People comment upfront without post-commit comment rewriting.
     feedback <- internal_gains__convert(
         dest,
         ep,
         options = destep_opts(occupant_sensible = "temperature_feedback")
     )
-    expect_identical(feedback$object, nominal$object)
     expect_identical(feedback$value, nominal$value)
+    fb_people_comments <- unlist(
+        feedback$object[class_name == "People", comment],
+        use.names = FALSE
+    )
+    expect_false(any(grepl(
+        "temperature feedback is not reproduced",
+        fb_people_comments,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "Standalone EMS sensible feedback",
+        fb_people_comments,
+        fixed = TRUE
+    )))
     expect_identical(
         attr(feedback, "people_records")$temperature_feedback,
         c(TRUE, TRUE)

@@ -356,46 +356,40 @@ conv__conversion_options <- function(options) {
     )
 }
 
-# Inventory necessary moisture EMS programs. Unknown programs stay unclassified.
-conv__mode_audit <- function(ep, options) {
-    # Guard class presence before querying object names so EMS-free models work
-    # across all eplusr versions without materializing the full IDF table.
-    programs <- if ("EnergyManagementSystem:Program" %in% ep$class_name()) {
-        unname(as.character(ep$object_name(
-            class = "EnergyManagementSystem:Program",
-            simplify = TRUE
-        )))
-    } else {
-        character()
+# Inventory converter-owned EMS programs from structured provenance records
+# supplied by internal gains, HVAC air treatment, and target-state controls.
+conv__mode_audit <- function(
+    options,
+    ems_provenance = NULL,
+    hvac_result = NULL
+) {
+    if (inherits(options, "destep_options")) {
+        options <- conv__conversion_options(options)
     }
-    purpose <- rep("unclassified", length(programs))
-    requirement <- rep("unclassified", length(programs))
-    moisture <- startsWith(programs, EP_EMS_PREFIXES$moisture)
-    people_moisture <- startsWith(programs, EP_EMS_PREFIXES$people_moisture)
-    purpose[moisture] <- "equipment_moisture"
-    purpose[people_moisture] <- "people_moisture"
-    requirement[moisture | people_moisture] <- "source_input"
-    # Supply-RH coordinate conversion is source-input EMS owned by HVAC.
-    # Keep unrelated caller programs unclassified rather than inferring intent.
-    supply_humidity <- startsWith(programs, EP_EMS_PREFIXES$supply_rh)
-    purpose[supply_humidity] <- "supply_humidity"
-    requirement[supply_humidity] <- "source_input"
-    people_feedback <- startsWith(programs, EP_EMS_PREFIXES$people_feedback)
-    prediction <- startsWith(programs, EP_EMS_PREFIXES$vent_predict)
-    purpose[people_feedback] <- "people_sensible_temperature_feedback"
-    purpose[prediction] <- "natural_ventilation_target_prediction"
-    requirement[
-        people_feedback | prediction
-    ] <- "selected_target_state_approximation"
+    hvac_prov <- if (is.list(hvac_result)) {
+        hvac_result$ems_provenance
+    } else {
+        NULL
+    }
+    prov <- ems__combine_provenance(ems_provenance, hvac_prov)
+    if (nrow(prov) > 0L) {
+        # Collapse duplicate program records if a caller passed both
+        # pre-combined provenance and hvac_result$ems_provenance.
+        dup <- collapse::fduplicated(prov$program)
+        if (any(dup)) {
+            prov <- collapse::ss(prov, which(!dup))
+        }
+        # Normalize HVAC supply-RH purpose label to the canonical audit label.
+        supply_idx <- collapse::whichv(prov$purpose, "supply_rh")
+        if (length(supply_idx) > 0L) {
+            data.table::set(prov, supply_idx, "purpose", "supply_humidity")
+        }
+    }
     effective <- options[setdiff(names(options), "mode")]
     list(
         preset = options$mode,
         effective = effective,
-        ems = data.frame(
-            program = programs,
-            purpose = purpose,
-            requirement = requirement
-        ),
+        ems = prov,
         equipment_moisture_policy = "preserve_source_input"
     )
 }

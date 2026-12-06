@@ -1,14 +1,13 @@
-# Read a referenced annual RH schedule in DeST's fractional units. Missing
-# controls must not be mistaken for a zero humidification requirement.
+# Read a referenced annual RH schedule in DeST's fractional units via the
+# cached schedule store. Missing controls must not be mistaken for zero demand.
 hvac__rh_schedule <- function(dest, id) {
     checkmate::assert_integerish(id, len = 1L, lower = 1L, any.missing = FALSE)
-    row <- DBI::dbGetQuery(
+    id <- as.integer(id)
+    values <- schedule_store__read_values(
         dest,
-        "SELECT NAME, DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-        params = list(id)
-    )
-    checkmate::assert_data_frame(row, nrows = 1L)
-    values <- schedule__decode(row$DATA[[1L]], row$NAME[[1L]])
+        id,
+        context = "relative-humidity"
+    )[[as.character(id)]]
     checkmate::assert_numeric(
         values,
         len = DEST_HOURS_PER_YEAR,
@@ -36,17 +35,32 @@ hvac__rh_bounds <- function(dest, minimum_ids, maximum_ids, labels) {
         len = length(minimum_ids),
         any.missing = FALSE
     )
-    ids <- unique(c(minimum_ids, maximum_ids))
-    schedules <- lapply(ids, function(id) hvac__rh_schedule(dest, id))
-    lower_index <- collapse::fmatch(minimum_ids, ids)
-    upper_index <- collapse::fmatch(maximum_ids, ids)
+    ids <- unique(as.integer(c(minimum_ids, maximum_ids)))
+    decoded <- schedule_store__read_values(
+        dest,
+        ids,
+        context = "relative-humidity"
+    )
+    for (key in names(decoded)) {
+        checkmate::assert_numeric(
+            decoded[[key]],
+            len = DEST_HOURS_PER_YEAR,
+            lower = 0,
+            upper = 1,
+            finite = TRUE,
+            any.missing = FALSE,
+            .var.name = paste("relative-humidity schedule", key)
+        )
+    }
+    min_keys <- as.character(as.integer(minimum_ids))
+    max_keys <- as.character(as.integer(maximum_ids))
     # Each pair owns a separate diagnostic; vectors compare all 8760 hours.
     extrema <- vapply(
         seq_along(minimum_ids),
         function(i) {
             control__assert_rh_bounds(
-                schedules[[lower_index[[i]]]],
-                schedules[[upper_index[[i]]]],
+                decoded[[min_keys[[i]]]],
+                decoded[[max_keys[[i]]]],
                 context_label = labels[[i]],
                 min_id = minimum_ids[[i]],
                 max_id = maximum_ids[[i]],
@@ -56,50 +70,6 @@ hvac__rh_bounds <- function(dest, minimum_ids, maximum_ids, labels) {
         numeric(2L)
     )
     list(maximum_lower = extrema[1L, ], minimum_upper = extrema[2L, ])
-}
-
-# Resolve a named AC_SYS extension through its reachable linked list. Catalogue
-# rows and properties owned by other systems cannot provide control values.
-hvac__system_property <- function(dest, system_id, name) {
-    root <- DBI::dbGetQuery(
-        dest,
-        "SELECT EXT_PROPERTY FROM AC_SYS WHERE AC_SYS_ID=?",
-        params = list(system_id)
-    )
-    checkmate::assert_data_frame(root, nrows = 1L)
-    if (is.na(root$EXT_PROPERTY[[1L]])) {
-        abort(
-            "Missing AC_SYS extended-property terminator.",
-            class = "destep_unresolved_hvac_property"
-        )
-    }
-    # Share strict pointer and integer validation with the room source reader;
-    # a fractional DATA_LONG must never be truncated into another schedule ID.
-    value <- hvac__linked_integer_property(dest, root$EXT_PROPERTY, name)
-    if (is.na(value)) {
-        abort(
-            paste("Cannot resolve AC_SYS", system_id, name),
-            class = "destep_unresolved_hvac_property"
-        )
-    }
-    value
-}
-
-# Extended properties store schedule IDs in DATA_LONG, outside the generic
-# schedule-column scan. Resolve only the selected systems' reachable bounds.
-hvac__supply_rh_schedule_ids <- function(dest, system_ids) {
-    unique(as.integer(unlist(
-        lapply(system_ids, function(id) {
-            vapply(
-                c("AC_SYS_MINF_SCH", "AC_SYS_MAXF_SCH"),
-                function(name) {
-                    hvac__system_property(dest, id, name)
-                },
-                integer(1L)
-            )
-        }),
-        use.names = FALSE
-    )))
 }
 
 # A schedule shared with room RH can already be scaled to percent. Keep that
@@ -112,8 +82,8 @@ hvac__supply_rh_reference <- function(dest, id) {
     )
     checkmate::assert_data_frame(row, nrows = 1L)
     percent_ids <- setdiff(
-        schedule__relative_humidity_ids(dest),
-        schedule__shared_relative_humidity_ids(dest)
+        schedule_store__rh_ids(dest),
+        schedule_store__shared_rh_ids(dest)
     )
     list(name = row$NAME[[1L]], divisor = if (id %in% percent_ids) 100 else 1)
 }
@@ -358,12 +328,25 @@ hvac__air_treatment_comments <- function(treatment) {
     )
 }
 
+# Return an empty typed EMS provenance table matching the schema shared with
+# moisture and state-control modules.
+hvac__empty_ems_provenance <- function() {
+    data.table::data.table(
+        program = character(),
+        purpose = character(),
+        requirement = character(),
+        zone_name = character(),
+        object_name = character()
+    )
+}
+
 # Convert a source supply RH lower bound at the final supply node into the
 # existing humidifier's W setpoint. Fan heat changes RH but leaves W unchanged.
 # Cache native room demand before overriding its node to avoid feedback drift.
+# Returns a typed EMS provenance data.table describing any emitted programs.
 hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
     if (treatment$supply_humidity_control != "ems_minimum_rh") {
-        return(invisible(model))
+        return(invisible(hvac__empty_ems_provenance()))
     }
     system <- hvac__system_name(treatment$system_id)
     prefix <- paste0(EP_EMS_PREFIXES$supply_rh, treatment$system_id)
@@ -397,6 +380,7 @@ hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
         ),
         "ENDIF"
     )
+    program_names <- c(paste0(prefix, "_Cache"), paste0(prefix, "_Convert"))
     ems__add_to_model(
         model,
         list(
@@ -430,7 +414,7 @@ hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
                 actuated_component_control_type = "Humidity Ratio Minimum Setpoint"
             ),
             `EnergyManagementSystem:Program` = list(
-                name = paste0(prefix, "_Cache"),
+                name = program_names[[1L]],
                 lines = sprintf(
                     "SET %s_RoomTarget = %s_RoomMinimum",
                     prefix,
@@ -438,26 +422,29 @@ hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
                 )
             ),
             `EnergyManagementSystem:Program` = list(
-                name = paste0(prefix, "_Convert"),
+                name = program_names[[2L]],
                 lines = convert_lines
             ),
             `EnergyManagementSystem:ProgramCallingManager` = list(
                 name = paste0(prefix, "_AfterManagers"),
                 energyplus_model_calling_point = "AfterPredictorAfterHVACManagers",
-                programs = c(
-                    paste0(prefix, "_Cache"),
-                    paste0(prefix, "_Convert")
-                )
+                programs = program_names
             ),
             `EnergyManagementSystem:ProgramCallingManager` = list(
                 name = paste0(prefix, "_Iterations"),
                 energyplus_model_calling_point = "InsideHVACSystemIterationLoop",
-                programs = paste0(prefix, "_Convert")
+                programs = program_names[[2L]]
             )
         ),
         .default = FALSE
     )
-    invisible(model)
+    invisible(data.table::data.table(
+        program = program_names,
+        purpose = rep("supply_humidity", length(program_names)),
+        requirement = rep("source_input", length(program_names)),
+        zone_name = rep(NA_character_, length(program_names)),
+        object_name = rep(system, length(program_names))
+    ))
 }
 
 # Map the room's paired RH schedules once for both native moisture controls.

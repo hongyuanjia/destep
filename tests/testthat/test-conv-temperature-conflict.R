@@ -70,16 +70,17 @@ test_that("temperature diagnostics accept equal bounds and handle full-year conf
         SCHEDULE_ID = 1:2,
         DATA = list(rep(20, 8760), rep(20, 8760))
     )
-    expect_equal(nrow(schedule__temperature_conflicts(dest, data)), 0L)
+    expect_equal(nrow(control__temperature_conflicts(dest, data)), 0L)
+    expect_equal(nrow(control__temperature_conflicts(dest)), 0L)
     data.table::set(data, 1L, "DATA", list(list(rep(21, 8760))))
-    conflicts <- schedule__temperature_conflicts(dest, data)
+    conflicts <- control__temperature_conflicts(dest, data)
     expect_equal(conflicts$HOURS, 8760L)
     expect_equal(conflicts$FIRST_HOUR_INDEX, 0L)
     # Unresolved IDs are not converted into zeros by the supplementary check.
-    expect_equal(nrow(schedule__temperature_conflicts(dest, data[1L])), 0L)
-    expect_equal(nrow(schedule__temperature_conflicts(dest, data[0L])), 0L)
+    expect_equal(nrow(control__temperature_conflicts(dest, data[1L])), 0L)
+    expect_equal(nrow(control__temperature_conflicts(dest, data[0L])), 0L)
     DBI::dbExecute(dest, "DELETE FROM ROOM")
-    expect_equal(nrow(schedule__temperature_conflicts(dest, data)), 0L)
+    expect_equal(nrow(control__temperature_conflicts(dest, data)), 0L)
 })
 
 test_that("unused and disabled pairs do not emit temperature conflict warnings", {

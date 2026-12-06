@@ -124,6 +124,22 @@ test_that("can convert ROOM_TYPE_DATA setpoints with shared dual setpoints", {
         ] ==
             "DeST Dual Setpoint Control Type"
     ))
+    records <- attr(thermostat, "thermostat_records")
+    expect_s3_class(records, "data.table")
+    expect_named(
+        records,
+        c(
+            "zone_name",
+            "control_name",
+            "control_type_schedule",
+            "setpoint_name",
+            "heating_schedule",
+            "cooling_schedule"
+        )
+    )
+    expect_identical(records$zone_name, c("Room 1", "Room 3"))
+    expect_identical(records$heating_schedule, c("Heating 18C", "Heating 20C"))
+    expect_identical(records$cooling_schedule, c("Cooling 26C", "Cooling 24C"))
 })
 
 test_that("stops when ROOM_TYPE_DATA setpoint schedules cannot be resolved", {
