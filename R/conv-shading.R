@@ -330,124 +330,569 @@ shading__window_objects <- function(window, parameter, profile) {
     list(objects = objects, provenance = provenance)
 }
 
+# Package one arbitrary N-vertex standalone shading polygon as EnergyPlus
+# extensible fields for Shading:Building:Detailed.
+shading__building_object_values <- function(name, vertices) {
+    n_verts <- nrow(vertices)
+    value <- list(
+        name = name,
+        transmittance_schedule_name = "",
+        number_of_vertices = as.integer(n_verts)
+    )
+    for (vertex in seq_len(n_verts)) {
+        for (axis in seq_len(3L)) {
+            value[[paste0(
+                "vertex_",
+                vertex,
+                "_",
+                c("x", "y", "z")[[axis]],
+                "_coordinate"
+            )]] <- vertices[vertex, axis]
+        }
+    }
+    value
+}
+
+# Read standalone/neighbor shading polygons (SURFACE.TYPE = 3) whose OF_SHADING
+# is not referenced by any WINDOW.SHADINGID (including inactive windows so stale
+# window-attached shades are never double-counted as standalone building shades).
+shading__standalone_source_table <- function(dest) {
+    if (!db_has_schema(dest, list(SURFACE = c("SURFACE_ID", "TYPE")))) {
+        return(data.table::data.table())
+    }
+
+    has_of_shading <- db_has_fields(dest, "SURFACE", "OF_SHADING")
+    has_window_shading <- db_has_schema(dest, list(WINDOW = "SHADINGID"))
+    exclude_window_sql <- if (has_of_shading && has_window_shading) {
+        paste(
+            "AND (S.OF_SHADING IS NULL OR S.OF_SHADING = 0",
+            "OR S.OF_SHADING NOT IN (",
+            "SELECT SHADINGID FROM WINDOW",
+            "WHERE SHADINGID IS NOT NULL AND SHADINGID != 0",
+            "))"
+        )
+    } else {
+        ""
+    }
+
+    probe <- DBI::dbGetQuery(
+        dest,
+        sprintf(
+            "SELECT S.SURFACE_ID FROM SURFACE S WHERE S.TYPE = %d %s LIMIT 1",
+            DEST_SURFACE_TYPE$shading,
+            exclude_window_sql
+        )
+    )
+    if (nrow(probe) == 0L) {
+        return(data.table::data.table())
+    }
+
+    db_assert_schema(
+        dest,
+        list(
+            SURFACE = c("SURFACE_ID", "TYPE", "GEOMETRY"),
+            GEOMETRY = c("GEOMETRY_ID", "BOUNDARY_LOOP_ID"),
+            LOOP_POINT = c("LOOP_ID", "POINT_NO", "POINT"),
+            POINT = c("POINT_ID", "X", "Y", "Z")
+        ),
+        context = "Standalone DeST shading requires stored shading geometry"
+    )
+
+    surf_name_expr <- if (db_has_fields(dest, "SURFACE", "NAME")) {
+        "S.NAME"
+    } else {
+        "NULL"
+    }
+    of_shading_expr <- if (has_of_shading) "S.OF_SHADING" else "0"
+    has_shading_tbl <- db_has_schema(dest, list(SHADING = "ID"))
+    has_shading_tao <- has_shading_tbl && db_has_fields(dest, "SHADING", "TAO")
+    has_shading_rou <- has_shading_tbl && db_has_fields(dest, "SHADING", "ROU")
+    if (has_shading_tbl && has_of_shading) {
+        sh_id_expr <- "SH.ID"
+        sh_name_expr <- if (db_has_fields(dest, "SHADING", "NAME")) {
+            "SH.NAME"
+        } else {
+            "NULL"
+        }
+        sh_tao_expr <- if (has_shading_tao) "SH.TAO" else "NULL"
+        sh_rou_expr <- if (has_shading_rou) "SH.ROU" else "NULL"
+        sh_join <- "LEFT JOIN SHADING SH ON S.OF_SHADING = SH.ID"
+    } else {
+        sh_id_expr <- "NULL"
+        sh_name_expr <- "NULL"
+        sh_tao_expr <- "NULL"
+        sh_rou_expr <- "NULL"
+        sh_join <- ""
+    }
+
+    standalone <- data.table::setDT(DBI::dbGetQuery(
+        dest,
+        sprintf(
+            "
+        SELECT
+            S.SURFACE_ID,
+            %s AS SURFACE_NAME,
+            %s AS OF_SHADING,
+            %s AS SHADING_ROW_ID,
+            %s AS SHADING_RECORD_NAME,
+            %s AS TAO,
+            %s AS ROU,
+            L.POINT_NO,
+            P.X AS POINT_X,
+            P.Y AS POINT_Y,
+            P.Z AS POINT_Z
+        FROM SURFACE S
+        %s
+        %s
+        WHERE S.TYPE = %d
+        %s
+        ORDER BY S.SURFACE_ID, L.POINT_NO
+    ",
+            surf_name_expr,
+            of_shading_expr,
+            sh_id_expr,
+            sh_name_expr,
+            sh_tao_expr,
+            sh_rou_expr,
+            sh_join,
+            sql__plane_loop_points_joins(
+                geom_col = "S.GEOMETRY",
+                join = "LEFT"
+            ),
+            DEST_SURFACE_TYPE$shading,
+            exclude_window_sql
+        )
+    ))
+    if (nrow(standalone) == 0L) {
+        return(standalone)
+    }
+
+    dt_force_numeric(
+        standalone,
+        c(
+            "SURFACE_ID",
+            "OF_SHADING",
+            "SHADING_ROW_ID",
+            "TAO",
+            "ROU",
+            "POINT_NO",
+            "POINT_X",
+            "POINT_Y",
+            "POINT_Z"
+        )
+    )
+    data.table::set(
+        standalone,
+        NULL,
+        "SURFACE_ID",
+        as.integer(standalone$SURFACE_ID)
+    )
+    data.table::set(
+        standalone,
+        NULL,
+        "OF_SHADING",
+        as.integer(standalone$OF_SHADING)
+    )
+    data.table::set(
+        standalone,
+        NULL,
+        "SURFACE_NAME",
+        as.character(standalone$SURFACE_NAME)
+    )
+    data.table::set(
+        standalone,
+        NULL,
+        "SHADING_RECORD_NAME",
+        as.character(standalone$SHADING_RECORD_NAME)
+    )
+    attr(standalone, "has_shading_tbl") <- has_shading_tbl && has_of_shading
+    attr(standalone, "has_shading_tao") <- has_shading_tao && has_of_shading
+    attr(standalone, "has_shading_rou") <- has_shading_rou && has_of_shading
+    standalone
+}
+
+# Build deterministic, unique Shading:Building:Detailed names for standalone
+# shading polygons while avoiding collisions with window-attached shades.
+shading__standalone_names <- function(meta, existing = character()) {
+    surf_name <- meta$SURFACE_NAME
+    shad_name <- meta$SHADING_RECORD_NAME
+    surf_valid <- !is.na(surf_name) & nzchar(surf_name) & surf_name != "."
+    shad_valid <- !is.na(shad_name) & nzchar(shad_name) & shad_name != "."
+    surf_generic <- surf_valid & grepl("^Surface( [0-9]+)?$", surf_name)
+
+    candidates <- sprintf("Standalone Shading %d", meta$SURFACE_ID)
+    use_surf <- surf_valid & !(shad_valid & surf_generic)
+    candidates[use_surf] <- surf_name[use_surf]
+    use_shad <- shad_valid & (!surf_valid | surf_generic)
+    candidates[use_shad] <- shad_name[use_shad]
+
+    schedule_store__reserve_names(candidates, existing = existing)
+}
+
+# Validate standalone shading metadata (dangling SHADING links, opaque-only TAO,
+# bounded ROU) and emit Shading:Building:Detailed objects from validated planar
+# polygons.
+shading__standalone_convert <- function(
+    dest,
+    ep,
+    standalone,
+    profile,
+    existing_names = character(),
+    tolerance = 1e-7
+) {
+    if (nrow(standalone) == 0L) {
+        return(NULL)
+    }
+
+    g <- collapse::GRP(standalone$SURFACE_ID, sort = FALSE)
+    starts <- g$group.starts
+    meta <- collapse::ss(
+        standalone,
+        starts,
+        c(
+            "SURFACE_ID",
+            "SURFACE_NAME",
+            "OF_SHADING",
+            "SHADING_ROW_ID",
+            "SHADING_RECORD_NAME",
+            "TAO",
+            "ROU"
+        )
+    )
+
+    has_shading_tbl <- isTRUE(attr(standalone, "has_shading_tbl"))
+    has_shading_tao <- isTRUE(attr(standalone, "has_shading_tao"))
+    has_shading_rou <- isTRUE(attr(standalone, "has_shading_rou"))
+
+    if (has_shading_tbl) {
+        missing_link <- !is.na(meta$OF_SHADING) &
+            meta$OF_SHADING != 0L &
+            is.na(meta$SHADING_ROW_ID)
+        if (any(missing_link)) {
+            rows <- which(missing_link)
+            diagnostic <- data.frame(
+                surface_id = meta$SURFACE_ID[rows],
+                surface_name = meta$SURFACE_NAME[rows],
+                shading_id = meta$OF_SHADING[rows]
+            )
+            abort(
+                sprintf(
+                    "Standalone DeST shading surface(s) reference missing SHADING record(s): %s.",
+                    paste(
+                        sprintf(
+                            "surface %s (OF_SHADING=%s)",
+                            diagnostic$surface_id,
+                            diagnostic$shading_id
+                        ),
+                        collapse = "; "
+                    )
+                ),
+                class = "destep_invalid_standalone_shading",
+                shading = diagnostic
+            )
+        }
+    }
+
+    linked <- !is.na(meta$SHADING_ROW_ID)
+    non_opaque <- if (has_shading_tao) {
+        linked & (!is.finite(meta$TAO) | abs(meta$TAO) > tolerance)
+    } else {
+        !is.na(meta$TAO) & (!is.finite(meta$TAO) | abs(meta$TAO) > tolerance)
+    }
+    if (any(non_opaque)) {
+        rows <- which(non_opaque)
+        diagnostic <- data.frame(
+            surface_id = meta$SURFACE_ID[rows],
+            surface_name = meta$SURFACE_NAME[rows],
+            shading_id = meta$OF_SHADING[rows],
+            tao = meta$TAO[rows]
+        )
+        abort(
+            paste0(
+                "Unsupported translucent standalone DeST shading: ",
+                paste(
+                    sprintf(
+                        "surface %s (OF_SHADING=%s, TAO=%s)",
+                        diagnostic$surface_id,
+                        diagnostic$shading_id,
+                        diagnostic$tao
+                    ),
+                    collapse = "; "
+                ),
+                ". Only opaque standalone shading (TAO=0) is currently supported."
+            ),
+            class = "destep_unsupported_standalone_shading",
+            shading = diagnostic
+        )
+    }
+
+    if (has_shading_rou) {
+        invalid_rou <- linked &
+            (!is.finite(meta$ROU) | meta$ROU < 0 | meta$ROU > 1)
+        if (any(invalid_rou)) {
+            rows <- which(invalid_rou)
+            stop(
+                sprintf(
+                    "Invalid DeST shading reflectance ROU for standalone shading surface(s): %s. Expected a finite value from 0 to 1.",
+                    paste(meta$SURFACE_ID[rows], collapse = ", ")
+                ),
+                call. = FALSE
+            )
+        }
+    }
+
+    shading_names <- shading__standalone_names(meta, existing = existing_names)
+    row_groups <- collapse::gsplit(seq_len(nrow(standalone)), g)
+    n_surfaces <- nrow(meta)
+    objects <- vector("list", n_surfaces)
+
+    for (i in seq_len(n_surfaces)) {
+        idx <- row_groups[[i]]
+        pts <- collapse::ss(
+            standalone,
+            idx,
+            c("POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
+        )
+        surface_id <- meta$SURFACE_ID[[i]]
+        label <- shading_names[[i]]
+        invalid_geom <- nrow(pts) < 3L ||
+            anyNA(pts) ||
+            collapse::any_duplicated(pts$POINT_NO)
+        coords <- if (!invalid_geom) {
+            collapse::qM(pts[,
+                c("POINT_X", "POINT_Y", "POINT_Z"),
+                with = FALSE
+            ])
+        }
+        if (!invalid_geom && !all(is.finite(coords))) {
+            invalid_geom <- TRUE
+        }
+        if (!invalid_geom) {
+            frame <- geom__polygon_frame(coords, profile$normal_magnitude)
+            if (
+                !frame$valid ||
+                    !is.finite(frame$area) ||
+                    frame$area <= profile$area ||
+                    !is.finite(frame$planarity_error) ||
+                    frame$planarity_error > profile$planarity_distance
+            ) {
+                invalid_geom <- TRUE
+            }
+        }
+        if (invalid_geom) {
+            abort(
+                sprintf(
+                    "Invalid standalone DeST shading polygon for surface %d ('%s'): expected a finite, non-degenerate planar polygon with at least 3 distinct vertices.",
+                    surface_id,
+                    label
+                ),
+                class = "destep_invalid_standalone_shading_geometry",
+                surface_id = surface_id
+            )
+        }
+        objects[[i]] <- shading__building_object_values(label, coords)
+    }
+
+    reflectance <- rep(NA_real_, n_surfaces)
+    if (has_shading_rou) {
+        reflectance[linked] <- meta$ROU[linked]
+    }
+    provenance <- data.table::data.table(
+        WINDOW_ID = rep(NA_integer_, n_surfaces),
+        WINDOW_NAME = rep(NA_character_, n_surfaces),
+        SURFACE_ID = meta$SURFACE_ID,
+        SHADING_ID = meta$OF_SHADING,
+        SHADING_NAME = shading_names,
+        KIND = rep("standalone", n_surfaces),
+        SOLAR_REFLECTANCE = reflectance
+    )
+    list(
+        geometry = conv__add_objects(
+            dest,
+            ep,
+            "Shading:Building:Detailed",
+            objects
+        ),
+        provenance = provenance
+    )
+}
+
 # Preserve the scalar reflectance of validated opaque panels as diffuse solar
 # reflectance. No glazed/specular fraction or visible reflectance is inferred;
 # reflection calculations are still selected by the Building solar method.
-shading__reflectance_objects <- function(dest, ep, provenance, shading) {
+shading__reflectance_objects <- function(dest, ep, provenance) {
     if (nrow(provenance) == 0L) {
         return(NULL)
     }
-    reflectance <- shading$ROU[collapse::fmatch(
-        provenance$WINDOW_ID,
-        shading$WINDOW_ID
-    )]
+    has_refl <- which(is.finite(provenance$SOLAR_REFLECTANCE))
+    if (length(has_refl) == 0L) {
+        return(NULL)
+    }
     conv__add(
         dest,
         ep,
         "ShadingProperty:Reflectance" := list(
-            shading_surface_name = provenance$SHADING_NAME,
-            diffuse_solar_reflectance_of_unglazed_part_of_shading_surface = reflectance,
+            shading_surface_name = provenance$SHADING_NAME[has_refl],
+            diffuse_solar_reflectance_of_unglazed_part_of_shading_surface = provenance$SOLAR_REFLECTANCE[
+                has_refl
+            ],
             fraction_of_shading_surface_that_is_glazed = 0.0
         )
     )
 }
 
-# Convert the validated active WINDOW -> SHADING -> LIB_SHADING chain into
-# opaque zone-attached EnergyPlus polygons after final window clipping.
+# Convert both the validated active WINDOW -> SHADING -> LIB_SHADING chain
+# (Shading:Zone:Detailed) and standalone opaque shading polygons
+# (SURFACE.TYPE = 3 not attached to WINDOW.SHADINGID -> Shading:Building:Detailed).
 shading__convert <- function(
     dest,
     ep,
-    window,
+    window = NULL,
     geometry_profile = eplus_geom__profile(ep$version())
 ) {
     shading <- shading__source_table(dest)
-    if (nrow(shading) == 0L) {
+    standalone_source <- shading__standalone_source_table(dest)
+    if (nrow(shading) == 0L && nrow(standalone_source) == 0L) {
         return(NULL)
     }
-    shading__validate_parameters(shading)
-    if (is.null(window) || nrow(window) == 0L) {
-        stop("Active DeST window shading could not resolve a converted window.")
-    }
 
-    mapped <- window[
-        shading,
-        on = c("ID" = "WINDOW_ID"),
-        nomatch = 0L,
-        allow.cartesian = TRUE
-    ]
-    resolved <- collapse::funique(mapped$ID)
-    missing <- shading$WINDOW_NAME[!shading$WINDOW_ID %in% resolved]
-    if (length(missing) > 0L) {
-        stop(
-            sprintf(
-                "Active DeST shading could not resolve exterior window(s): %s.",
-                paste(missing, collapse = ", ")
-            ),
-            call. = FALSE
-        )
-    }
-    invalid_window <- collapse::funique(
-        mapped$WINDOW_NAME[mapped$INTERZONE | mapped$PART_COUNT != 1L]
-    )
-    if (length(invalid_window) > 0L) {
-        stop(
-            sprintf(
-                paste(
-                    "Unsupported DeST shading host for window(s): %s.",
-                    "Only one-piece exterior windows are currently validated."
+    zone_geometry <- NULL
+    window_provenance <- data.table::data.table()
+    if (nrow(shading) > 0L) {
+        shading__validate_parameters(shading)
+        if (is.null(window) || nrow(window) == 0L) {
+            stop(
+                "Active DeST window shading could not resolve a converted window."
+            )
+        }
+
+        mapped <- window[
+            shading,
+            on = c("ID" = "WINDOW_ID"),
+            nomatch = 0L,
+            allow.cartesian = TRUE
+        ]
+        resolved <- collapse::funique(mapped$ID)
+        missing <- shading$WINDOW_NAME[!shading$WINDOW_ID %in% resolved]
+        if (length(missing) > 0L) {
+            stop(
+                sprintf(
+                    "Active DeST shading could not resolve exterior window(s): %s.",
+                    paste(missing, collapse = ", ")
                 ),
-                paste(invalid_window, collapse = ", ")
-            ),
-            call. = FALSE
+                call. = FALSE
+            )
+        }
+        invalid_window <- collapse::funique(
+            mapped$WINDOW_NAME[mapped$INTERZONE | mapped$PART_COUNT != 1L]
+        )
+        if (length(invalid_window) > 0L) {
+            stop(
+                sprintf(
+                    paste(
+                        "Unsupported DeST shading host for window(s): %s.",
+                        "Only one-piece exterior windows are currently validated."
+                    ),
+                    paste(invalid_window, collapse = ", ")
+                ),
+                call. = FALSE
+            )
+        }
+
+        stored_geometry <- shading__stored_geometry(dest)
+        built <- mapped[,
+            {
+                parameter <- collapse::ss(
+                    shading,
+                    collapse::fmatch(.SD$ID[[1L]], shading$WINDOW_ID)
+                )
+                objects <- shading__window_objects(
+                    .SD,
+                    parameter,
+                    geometry_profile
+                )
+                shading__check_stored_geometry(
+                    .SD,
+                    parameter,
+                    objects$objects,
+                    stored_geometry,
+                    geometry_profile
+                )
+                list(result = list(objects))
+            },
+            by = "OUTPUT_PART_ID"
+        ]$result
+        values <- unlist(lapply(built, `[[`, "objects"), recursive = FALSE)
+        window_provenance <- data.table::rbindlist(
+            unlist(lapply(built, `[[`, "provenance"), recursive = FALSE),
+            fill = TRUE
+        )
+        assert_unique_name(window_provenance$SHADING_NAME, "window shading")
+        win_idx <- collapse::fmatch(
+            window_provenance$WINDOW_ID,
+            shading$WINDOW_ID
+        )
+        data.table::set(
+            window_provenance,
+            NULL,
+            "SURFACE_ID",
+            rep(NA_integer_, nrow(window_provenance))
+        )
+        data.table::set(
+            window_provenance,
+            NULL,
+            "SHADING_ID",
+            as.integer(shading$SHADINGID[win_idx])
+        )
+        # Emit the property on every generated piece, including both side fins.
+        # It remains an ordinary input object in either conversion preset.
+        data.table::set(
+            window_provenance,
+            NULL,
+            "SOLAR_REFLECTANCE",
+            shading$ROU[win_idx]
+        )
+        zone_geometry <- conv__add_objects(
+            dest,
+            ep,
+            "Shading:Zone:Detailed",
+            values
         )
     }
 
-    stored_geometry <- shading__stored_geometry(dest)
-    built <- mapped[,
-        {
-            parameter <- collapse::ss(
-                shading,
-                collapse::fmatch(.SD$ID[[1L]], shading$WINDOW_ID)
-            )
-            objects <- shading__window_objects(.SD, parameter, geometry_profile)
-            shading__check_stored_geometry(
-                .SD,
-                parameter,
-                objects$objects,
-                stored_geometry,
-                geometry_profile
-            )
-            list(result = list(objects))
-        },
-        by = "OUTPUT_PART_ID"
-    ]$result
-    values <- unlist(lapply(built, `[[`, "objects"), recursive = FALSE)
+    standalone <- shading__standalone_convert(
+        dest,
+        ep,
+        standalone_source,
+        geometry_profile,
+        existing_names = if (nrow(window_provenance) > 0L) {
+            window_provenance$SHADING_NAME
+        } else {
+            character()
+        }
+    )
+
     provenance <- data.table::rbindlist(
-        unlist(lapply(built, `[[`, "provenance"), recursive = FALSE),
+        Filter(
+            function(dt) !is.null(dt) && nrow(dt) > 0L,
+            list(
+                window_provenance,
+                if (!is.null(standalone)) standalone$provenance
+            )
+        ),
+        use.names = TRUE,
         fill = TRUE
     )
-    assert_unique_name(provenance$SHADING_NAME, "window shading")
-    # Emit the property on every generated piece, including both side fins.
-    # It remains an ordinary input object in either conversion preset.
-    data.table::set(
-        provenance,
-        NULL,
-        "SOLAR_REFLECTANCE",
-        shading$ROU[collapse::fmatch(provenance$WINDOW_ID, shading$WINDOW_ID)]
-    )
+    assert_unique_name(provenance$SHADING_NAME, "shading")
+
     conv__combine_outputs(
         list(
-            geometry = conv__add_objects(
-                dest,
-                ep,
-                "Shading:Zone:Detailed",
-                values
-            ),
+            geometry = zone_geometry,
+            building_geometry = if (!is.null(standalone)) standalone$geometry,
             reflectance = shading__reflectance_objects(
                 dest,
                 ep,
-                provenance,
-                shading
+                provenance
             )
         ),
         table = provenance

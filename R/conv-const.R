@@ -556,6 +556,31 @@ const__convert <- function(
     ))
 
     attr(out, "windows") <- window_const$diagnostics
+    opening_schedules <- const__opening_schedule_audit(dest)
+    if (nrow(opening_schedules) > 0L) {
+        warn(
+            sprintf(
+                paste(
+                    "DeST opening schedule(s) on %i window/door record(s) are not",
+                    "mapped to EnergyPlus FenestrationSurface:Detailed (no",
+                    "AirflowNetwork opening model is generated): %s."
+                ),
+                nrow(opening_schedules),
+                paste(
+                    sprintf(
+                        "%s %d (SCHEDULE=%d)",
+                        opening_schedules$OBJECT_TYPE,
+                        opening_schedules$OBJECT_ID,
+                        opening_schedules$SCHEDULE_ID
+                    ),
+                    collapse = "; "
+                )
+            ),
+            class = "destep_unconverted_opening_schedule",
+            schedules = opening_schedules
+        )
+    }
+    attr(out, "opening_schedules") <- opening_schedules
 
     # always attach the table to the output in case it is useful later
     attr(out, "table") <- data.table::rbindlist(
@@ -570,10 +595,87 @@ const__convert <- function(
     out
 }
 
+# Audit non-zero DeST WINDOW.SCHEDULE / DOOR.SCHEDULE opening-schedule
+# references so unconverted opening-control metadata is reported explicitly
+# instead of being silently ignored.
+const__opening_schedule_audit <- function(dest) {
+    empty <- data.table::data.table(
+        OBJECT_TYPE = character(),
+        OBJECT_ID = integer(),
+        OBJECT_NAME = character(),
+        SCHEDULE_ID = integer(),
+        SCHEDULE_NAME = character()
+    )
+    has_sched_tbl <- db_has_schema(
+        dest,
+        list(SCHEDULE_YEAR = c("SCHEDULE_ID", "NAME"))
+    )
+    sched_join <- if (has_sched_tbl) {
+        "LEFT JOIN SCHEDULE_YEAR S ON T.SCHEDULE = S.SCHEDULE_ID"
+    } else {
+        ""
+    }
+    sched_name_expr <- if (has_sched_tbl) "S.NAME" else "NULL"
+
+    rows <- lapply(c("WINDOW", "DOOR"), function(tbl) {
+        if (
+            !db_has_schema(
+                dest,
+                stats::setNames(list(c("ID", "SCHEDULE")), tbl)
+            )
+        ) {
+            return(NULL)
+        }
+        name_expr <- if (db_has_fields(dest, tbl, "NAME")) "T.NAME" else "NULL"
+        res <- data.table::setDT(DBI::dbGetQuery(
+            dest,
+            sprintf(
+                "
+            SELECT
+                '%s' AS OBJECT_TYPE,
+                T.ID AS OBJECT_ID,
+                %s AS OBJECT_NAME,
+                T.SCHEDULE AS SCHEDULE_ID,
+                %s AS SCHEDULE_NAME
+            FROM %s T
+            %s
+            WHERE T.SCHEDULE IS NOT NULL AND T.SCHEDULE != 0
+            ORDER BY T.ID
+        ",
+                tbl,
+                name_expr,
+                sched_name_expr,
+                tbl,
+                sched_join
+            )
+        ))
+        if (nrow(res) == 0L) {
+            return(NULL)
+        }
+        data.table::set(res, NULL, "OBJECT_ID", as.integer(res$OBJECT_ID))
+        data.table::set(res, NULL, "OBJECT_NAME", as.character(res$OBJECT_NAME))
+        data.table::set(res, NULL, "SCHEDULE_ID", as.integer(res$SCHEDULE_ID))
+        data.table::set(
+            res,
+            NULL,
+            "SCHEDULE_NAME",
+            as.character(res$SCHEDULE_NAME)
+        )
+        res
+    })
+    rows <- Filter(Negate(is.null), rows)
+    if (length(rows) == 0L) {
+        return(empty)
+    }
+    data.table::rbindlist(rows, use.names = TRUE)
+}
+
 # Ground contact is a surface boundary, not a construction-library name.
-# A wall construction may also be used above ground; adding soil to that shared
-# stack would damage those surfaces. Reject the unevidenced case explicitly
-# until native wall order and boundary-specific construction splitting are tested.
+# Calload's automatic 1200 mm soil layer is verified only for KIND=4 ground
+# floors (SYS_GROUNDFLOOR). For KIND=1 exterior walls touching GROUND
+# (SURFACE.TYPE=2), native soil-layer thickness, layer orientation, and
+# shared-construction splitting remain unverified; reject explicitly with a
+# structured diagnostic instead of inventing unverified wall soil physics.
 const__assert_ground_scope <- function(dest) {
     if (
         !db_has_fields(
@@ -585,31 +687,43 @@ const__assert_ground_scope <- function(dest) {
     ) {
         return(invisible(NULL))
     }
-    unsupported <- DBI::dbGetQuery(
+    has_const <- db_has_fields(dest, "MAIN_ENCLOSURE", "CONSTRUCTION")
+    const_expr <- if (has_const) "E.CONSTRUCTION" else "NULL"
+    unsupported <- data.table::setDT(DBI::dbGetQuery(
         dest,
         sprintf(
             "
-        SELECT DISTINCT E.ID, E.KIND FROM MAIN_ENCLOSURE E
+        SELECT DISTINCT
+            E.ID,
+            E.KIND,
+            %s AS CONSTRUCTION,
+            S.SURFACE_ID AS GROUND_SURFACE_ID,
+            CASE WHEN S.SURFACE_ID = E.SIDE1 THEN 1 ELSE 2 END AS GROUND_SIDE
+        FROM MAIN_ENCLOSURE E
         JOIN SURFACE S ON S.SURFACE_ID = E.SIDE1 OR S.SURFACE_ID = E.SIDE2
-        WHERE S.TYPE = %d AND E.KIND != %d ORDER BY E.ID
+        WHERE S.TYPE = %d AND E.KIND != %d
+        ORDER BY E.ID, S.SURFACE_ID
     ",
+            const_expr,
             DEST_SURFACE_TYPE$ground,
             DEST_ENCLOSURE_KIND$floor
         )
-    )
+    ))
     if (nrow(unsupported)) {
-        stop(
+        summary_rows <- unique(unsupported[, c("ID", "KIND"), with = FALSE])
+        abort(
             sprintf(
                 paste(
                     "Automatic soil is currently verified only for KIND=4 ground floors.",
                     "Ground-contact enclosure(s) require verified boundary-specific soil stacks: %s."
                 ),
                 paste(
-                    sprintf("%s (KIND=%s)", unsupported$ID, unsupported$KIND),
+                    sprintf("%s (KIND=%s)", summary_rows$ID, summary_rows$KIND),
                     collapse = "; "
                 )
             ),
-            call. = FALSE
+            class = "destep_unsupported_ground_enclosure",
+            enclosures = unsupported
         )
     }
     invisible(NULL)

@@ -172,6 +172,21 @@ test_that("DeST schema catalog has the expected shape", {
         ) %in%
             converted_tables
     ))
+    expect_match(
+        tables$energyplus_classes[tables$table == "ROOM_RELATION"],
+        "ZoneMixing",
+        fixed = TRUE
+    )
+    expect_match(
+        tables$energyplus_classes[tables$table == "SHADING"],
+        "Shading:Building:Detailed",
+        fixed = TRUE
+    )
+    expect_match(
+        tables$energyplus_classes[tables$table == "SURFACE"],
+        "Shading:Building:Detailed",
+        fixed = TRUE
+    )
 
     for (table_name in tables$table) {
         expect_true(grepl("^[A-Z0-9_]+$", table_name))

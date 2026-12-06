@@ -451,3 +451,340 @@ test_that("public conversion rejects stale ordinary geometry without editing inp
         expect_identical(tools::md5sum(path_sql), before_file)
     }
 })
+
+# Build a minimal SQLite database containing standalone shading polygons
+# (SURFACE.TYPE = 3 not referenced by WINDOW.SHADINGID), optionally linked to a
+# SHADING record with TAO/ROU metadata.
+shading__standalone_test_db <- function(
+    of_shading = 500L,
+    tao = 0.0,
+    rou = 0.35,
+    vertices = rbind(
+        c(20.0, 0.0, 12.0),
+        c(20.0, 0.0, 0.0),
+        c(20.0, 10.0, 0.0),
+        c(20.0, 10.0, 12.0)
+    ),
+    include_shading_table = TRUE
+) {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    n_verts <- nrow(vertices)
+    DBI::dbWriteTable(
+        dest,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 501L,
+            NAME = "Neighbor West Facade",
+            TYPE = 3L,
+            OF_SHADING = of_shading,
+            GEOMETRY = 501L
+        )
+    )
+    if (include_shading_table) {
+        DBI::dbWriteTable(
+            dest,
+            "SHADING",
+            data.frame(
+                ID = 500L,
+                NAME = "Neighbor Building",
+                TAO = tao,
+                ROU = rou,
+                LIB_SHADING_ID = 0L
+            )
+        )
+    }
+    DBI::dbWriteTable(
+        dest,
+        "GEOMETRY",
+        data.frame(GEOMETRY_ID = 501L, BOUNDARY_LOOP_ID = 501L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "LOOP_POINT",
+        data.frame(
+            LOOP_ID = rep(501L, n_verts),
+            POINT_NO = seq_len(n_verts) - 1L,
+            POINT = seq_len(n_verts)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "POINT",
+        data.frame(
+            POINT_ID = seq_len(n_verts),
+            X = vertices[, 1L],
+            Y = vertices[, 2L],
+            Z = vertices[, 3L]
+        )
+    )
+    dest
+}
+
+test_that("converts standalone opaque shading polygons to Shading:Building:Detailed", {
+    # Linked standalone SHADING record emits both Shading:Building:Detailed and
+    # ShadingProperty:Reflectance with exact vertex coordinates.
+    dest <- shading__standalone_test_db(
+        of_shading = 500L,
+        tao = 0.0,
+        rou = 0.35
+    )
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    converted <- shading__convert(dest, eplusr::empty_idf(23.1), window = NULL)
+    expect_equal(
+        converted$object$class_name,
+        c("Shading:Building:Detailed", "ShadingProperty:Reflectance")
+    )
+    prov <- attr(converted, "table")
+    expect_equal(prov$KIND, "standalone")
+    expect_equal(prov$SURFACE_ID, 501L)
+    expect_equal(prov$SHADING_ID, 500L)
+    expect_equal(prov$SHADING_NAME, "Neighbor West Facade")
+    expect_equal(prov$SOLAR_REFLECTANCE, 0.35)
+
+    coords <- converted$value[
+        class_name == "Shading:Building:Detailed" &
+            grepl("coordinate", field_name),
+        value_num
+    ]
+    expect_equal(
+        matrix(coords, ncol = 3L, byrow = TRUE),
+        rbind(
+            c(20, 0, 12),
+            c(20, 0, 0),
+            c(20, 10, 0),
+            c(20, 10, 12)
+        )
+    )
+    expect_equal(
+        converted$value[
+            field_name ==
+                "Diffuse Solar Reflectance of Unglazed Part of Shading Surface",
+            value_num
+        ],
+        0.35
+    )
+
+    # Unlinked standalone polygon (OF_SHADING = 0) with 5 vertices emits
+    # Shading:Building:Detailed only, without inventing ShadingProperty:Reflectance.
+    pentagon <- rbind(
+        c(15.0, 0.0, 10.0),
+        c(15.0, 0.0, 0.0),
+        c(15.0, 8.0, 0.0),
+        c(15.0, 8.0, 8.0),
+        c(15.0, 4.0, 12.0)
+    )
+    bare <- shading__standalone_test_db(
+        of_shading = 0L,
+        vertices = pentagon,
+        include_shading_table = FALSE
+    )
+    on.exit(DBI::dbDisconnect(bare), add = TRUE)
+
+    bare_conv <- shading__convert(bare, eplusr::empty_idf(23.1), window = NULL)
+    expect_equal(bare_conv$object$class_name, "Shading:Building:Detailed")
+    expect_equal(
+        bare_conv$value[field_name == "Number of Vertices", value_num],
+        5
+    )
+    expect_true(is.na(attr(bare_conv, "table")$SOLAR_REFLECTANCE))
+
+    # Standalone Shading:Building:Detailed also works on EnergyPlus 9.0.1.
+    if ("9.0.1" %in% eplusr::avail_eplus()) {
+        conv_901 <- suppressWarnings(shading__convert(
+            dest,
+            eplusr::empty_idf("9.0.1"),
+            window = NULL
+        ))
+        expect_equal(
+            conv_901$object$class_name,
+            c("Shading:Building:Detailed", "ShadingProperty:Reflectance")
+        )
+    }
+})
+
+test_that("standalone shading rejects translucent, invalid reflectance, missing link, and degenerate/non-planar geometry", {
+    # Translucent standalone shading (TAO != 0) must fail with structured error.
+    translucent <- shading__standalone_test_db(tao = 0.25)
+    on.exit(DBI::dbDisconnect(translucent), add = TRUE)
+    err <- tryCatch(
+        shading__convert(translucent, eplusr::empty_idf(23.1)),
+        error = identity
+    )
+    expect_s3_class(err, "destep_unsupported_standalone_shading")
+    expect_match(conditionMessage(err), "TAO=0.25")
+    expect_equal(err$shading$surface_id, 501L)
+
+    # Invalid reflectance ROU rejected.
+    bad_rou <- shading__standalone_test_db(rou = 1.4)
+    on.exit(DBI::dbDisconnect(bad_rou), add = TRUE)
+    expect_error(
+        shading__convert(bad_rou, eplusr::empty_idf(23.1)),
+        "Invalid DeST shading reflectance ROU"
+    )
+
+    # Missing SHADING record for non-zero OF_SHADING rejected.
+    dangling <- shading__standalone_test_db(of_shading = 999L)
+    on.exit(DBI::dbDisconnect(dangling), add = TRUE)
+    expect_error(
+        shading__convert(dangling, eplusr::empty_idf(23.1)),
+        "missing SHADING record",
+        class = "destep_invalid_standalone_shading"
+    )
+
+    # Degenerate collinear polygon rejected.
+    collinear <- shading__standalone_test_db(
+        of_shading = 0L,
+        vertices = rbind(c(0, 0, 0), c(1, 0, 0), c(2, 0, 0)),
+        include_shading_table = FALSE
+    )
+    on.exit(DBI::dbDisconnect(collinear), add = TRUE)
+    expect_error(
+        shading__convert(collinear, eplusr::empty_idf(23.1)),
+        "Invalid standalone DeST shading polygon",
+        class = "destep_invalid_standalone_shading_geometry"
+    )
+
+    # Non-planar polygon rejected.
+    nonplanar <- shading__standalone_test_db(
+        of_shading = 0L,
+        vertices = rbind(
+            c(20, 0, 12),
+            c(20, 0, 0),
+            c(20, 10, 0),
+            c(21.5, 10, 12)
+        ),
+        include_shading_table = FALSE
+    )
+    on.exit(DBI::dbDisconnect(nonplanar), add = TRUE)
+    expect_error(
+        shading__convert(nonplanar, eplusr::empty_idf(23.1)),
+        "Invalid standalone DeST shading polygon",
+        class = "destep_invalid_standalone_shading_geometry"
+    )
+})
+
+test_that("combines window-attached and standalone shading without double-counting", {
+    dest <- shading__test_database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    # Add one standalone neighbor shading surface alongside active window shading.
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO SHADING (ID, TAO, ROU, LIB_SHADING_ID) VALUES (99, 0.0, 0.4, 0)"
+    )
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO SURFACE (SURFACE_ID, TYPE, OF_SHADING, GEOMETRY) VALUES (301, 3, 99, 5)"
+    )
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO GEOMETRY (GEOMETRY_ID, BOUNDARY_LOOP_ID) VALUES (5, 5)"
+    )
+    DBI::dbAppendTable(
+        dest,
+        "LOOP_POINT",
+        data.frame(LOOP_ID = rep(5L, 4L), POINT_NO = 0:3, POINT = 17:20)
+    )
+    DBI::dbAppendTable(
+        dest,
+        "POINT",
+        data.frame(
+            POINT_ID = 17:20,
+            X = c(25, 25, 25, 25),
+            Y = c(0, 0, 8, 8),
+            Z = c(10, 0, 0, 10)
+        )
+    )
+
+    converted <- shading__convert(
+        dest,
+        eplusr::empty_idf(23.1),
+        shading__test_window()
+    )
+    expect_equal(
+        sum(converted$object$class_name == "Shading:Zone:Detailed"),
+        3L
+    )
+    expect_equal(
+        sum(converted$object$class_name == "Shading:Building:Detailed"),
+        1L
+    )
+    expect_equal(
+        sum(converted$object$class_name == "ShadingProperty:Reflectance"),
+        4L
+    )
+    prov <- attr(converted, "table")
+    expect_equal(sum(prov$KIND == "standalone"), 1L)
+    expect_equal(prov$SOLAR_REFLECTANCE[prov$KIND == "standalone"], 0.4)
+})
+
+test_that("to_idf produces a valid IDF with standalone Shading:Building:Detailed", {
+    skip_on_cran()
+    dest <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO SHADING (ID, NAME, TAO, ROU, LIB_SHADING_ID)
+         VALUES (991001, 'Neighbor Tower Shade', 0.0, 0.3, 0)"
+    )
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO SURFACE (SURFACE_ID, NAME, TYPE, OF_SHADING, GEOMETRY)
+         VALUES (1991000001, '.', 3, 991001, 1991000001)"
+    )
+    DBI::dbExecute(
+        dest,
+        "INSERT INTO GEOMETRY (GEOMETRY_ID, BOUNDARY_LOOP_ID)
+         VALUES (1991000001, 1991000001)"
+    )
+    DBI::dbAppendTable(
+        dest,
+        "LOOP_POINT",
+        data.frame(
+            LOOP_ID = rep(1991000001L, 4L),
+            POINT_NO = 0:3,
+            POINT = 1991000001:1991000004
+        )
+    )
+    DBI::dbAppendTable(
+        dest,
+        "POINT",
+        data.frame(
+            POINT_ID = 1991000001:1991000004,
+            X = c(120, 120, 120, 120),
+            Y = c(20, 20, 40, 40),
+            Z = c(15, 0, 0, 15)
+        )
+    )
+
+    for (ver in c("9.2", "23.1", "26.2")) {
+        skip_if_not(ver %in% substr(eplusr::avail_eplus(), 1, nchar(ver)))
+        idf <- suppressWarnings(to_idf(
+            dest,
+            ver,
+            options = destep_opts(hvac = "ideal_loads")
+        ))
+        expect_true(idf$is_valid(level = "final"), info = ver)
+        expect_equal(
+            idf$object_num("Shading:Building:Detailed"),
+            1L,
+            info = ver
+        )
+        expect_equal(
+            idf$object_num("ShadingProperty:Reflectance"),
+            1L,
+            info = ver
+        )
+        refl <- idf$to_table(class = "ShadingProperty:Reflectance", all = TRUE)
+        expect_equal(
+            as.numeric(refl$value[
+                refl$field ==
+                    "Diffuse Solar Reflectance of Unglazed Part of Shading Surface"
+            ]),
+            0.3,
+            info = ver
+        )
+    }
+})
