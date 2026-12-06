@@ -1,0 +1,460 @@
+# Construct a source relation with three windows of the same type but distinct
+# material-area factors and ordered emissivities; geometry is deliberately absent.
+window_test__performance_db <- function() {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = 1:3,
+            TYPE = 46L,
+            WINDOW_CONSTRUCTION = 4L,
+            K = c(1, 2, 1),
+            SIDE1 = 1:3,
+            SIDE2 = 4:6
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = 46L,
+            NAME = "Native two-layer",
+            K = 1.9,
+            SC = .883,
+            LIGHT_TRANS_RATIO = .703,
+            LIGHT_REFLECT_RATIO = .128,
+            LAYER_NUM = 2L
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(SURFACE_ID = 1:6, BLACKNESS = c(.84, .84, .2, .84, .84, .84))
+    )
+    db
+}
+
+test_that("native normal and fixed-60-degree optics agree with independently retained evidence", {
+    # These constants were recovered and independently checked against original
+    # PE instructions and native diffuse QT before the converter implementation.
+    optical <- window__n2_optics(.883)
+    expect_equal(
+        unname(optical[c("tau", "rho", "diffuse_tau", "diffuse_alpha")]),
+        c(
+            .7515969409937324,
+            .1380098240762757,
+            .6100395965174817,
+            .13129574489050247
+        ),
+        tolerance = 1e-12
+    )
+    expect_gt(optical[["nominal_tau"]], optical[["tau"]])
+})
+
+test_that("source angular branch and grazing endpoint preserve independent N2 evidence", {
+    # Retained Python reconstruction from the native PE checks uses an explicit
+    # per-layer absorption flux, independently of this R backward recurrence.
+    expected <- rbind(
+        c(.74674010936077295, .13723058000687838),
+        c(.74200723722993178, .14159751114135555),
+        c(.74097577549888072, .14223144649944885),
+        c(.61003959651748174, .25866465859201571),
+        c(.0056647250982294235, .93352465317546918),
+        c(0, 1)
+    )
+    parameter <- window__n2_optics(.883)[["parameter"]]
+    actual <- t(vapply(
+        c(29, 30, 31, 60, 89, 90) * pi / 180,
+        function(angle) unname(window__n2_angle(parameter, angle)),
+        numeric(2L)
+    ))
+    expect_equal(actual, expected, tolerance = 1e-12)
+    # A high, unreachable nominal SC retains the bounded source search rather
+    # than rescaling the angle curve to hit .87*SC or an annual load target.
+    expect_lt(window__n2_optics(1.2)[["tau"]], .87 * 1.2)
+    for (sc in c(0, .1, .480459770114943, .883, 1.2)) {
+        parameter <- window__n2_optics(sc)[["parameter"]]
+        curve <- vapply(
+            0:90 * pi / 180,
+            function(angle) {
+                window__n2_angle(parameter, angle)
+            },
+            numeric(2L)
+        )
+        expect_true(all(is.finite(curve)))
+        expect_true(all(curve >= 0 & curve <= 1))
+        expect_true(all(colSums(curve) <= 1 + 1e-12))
+    }
+})
+
+test_that("only emitted N2 source angle tables require the newer table schema", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    expect_identical(
+        window__angle_generation_version(db, "26.1"),
+        numeric_version("9.2.0")
+    )
+    expect_error(
+        window__angle_generation_version(db, "9.1"),
+        class = "destep_unsupported_window_angle_target"
+    )
+    glazing <- window__type_objects(window__type_performance(
+        db
+    ))$glazing
+    expect_error(
+        window__equivalent_objects(db, eplusr::empty_idf("9.1"), glazing),
+        class = "destep_unsupported_window_angle_target"
+    )
+    # The unsupported-layer fallback is unchanged; an unused N2 catalogue row
+    # must not raise the generation version of actual N1 windows.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=1")
+    expect_null(window__angle_generation_version(db, "9.0.1"))
+    DBI::dbExecute(db, "DELETE FROM WINDOW")
+    expect_null(window__angle_generation_version(db, "9.0.1"))
+})
+
+test_that("source angle table order and references survive EnergyPlus serialization", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    ep <- eplusr::empty_idf("9.2")
+    ep$add(
+        Building = list(name = "Angle fixture"),
+        GlobalGeometryRules = list(
+            starting_vertex_position = "UpperLeftCorner",
+            vertex_entry_direction = "Counterclockwise",
+            coordinate_system = "Relative"
+        )
+    )
+    converted <- window__equivalent_objects(
+        db,
+        ep,
+        window__type_objects(window__type_performance(db))$glazing
+    )
+    table <- conv__combine_outputs(list(converted))
+    # Add all related classes together through the single eplusr commit seam so
+    # the IDD validates every named curve and independent axis reference.
+    conv__commit_outputs(ep, table)
+    expect_true(ep$is_valid())
+    fragment <- tempfile(fileext = ".idf")
+    on.exit(unlink(fragment))
+    ep$save(fragment, overwrite = TRUE)
+    reread <- eplusr::read_idf(fragment)
+    expect_true(reread$is_valid())
+    objects <- reread$to_table()
+    expect_true(all(
+        objects$value[objects$field == "Optical Data Type"] ==
+            "SpectralAndAngle"
+    ))
+    values <- reread$Table_Lookup[[1L]]$to_table()
+    # Two wavelengths repeat within each angle; transposing these dimensions
+    # used to produce valid IDF syntax but the wrong optical response.
+    tau <- as.numeric(values$value[values$index >= 11L])
+    expected <- vapply(
+        0:90 * pi / 180,
+        function(angle) {
+            window__n2_angle(window__n2_optics(.883)[["parameter"]], angle)[[
+                "tau"
+            ]]
+        },
+        numeric(1L)
+    )
+    expect_equal(tau, rep(expected, each = 2L), tolerance = 1e-12)
+    expect_equal(length(tau), 182L)
+    front <- reread$Table_Lookup[[2L]]$to_table()
+    back <- reread$Table_Lookup[[3L]]$to_table()
+    front <- as.numeric(front$value[front$index >= 11L])
+    back <- as.numeric(back$value[back$index >= 11L])
+    expect_equal(front, back)
+    expect_true(all(tau + front <= 1 + 1e-12))
+    angle <- reread$Table_IndependentVariable[[1L]]$to_table()
+    wave <- reread$Table_IndependentVariable[[2L]]$to_table()
+    expect_equal(as.numeric(angle$value[angle$index >= 11L]), 0:90)
+    expect_equal(as.numeric(wave$value[wave$index >= 11L]), c(.1, 4))
+    # Runtime 9.2/23.1 use output-unit validation for independent axes. Their
+    # WindowManager still passes the first coordinate as degrees, independently
+    # of this metadata; both axes must use the compatible Dimensionless value.
+    expect_identical(angle$value[angle$field == "Unit Type"], "Dimensionless")
+    expect_identical(wave$value[wave$field == "Unit Type"], "Dimensionless")
+})
+
+test_that("row K and ordered emissivities prevent incorrect same-type merging", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    source <- window__type_performance(db)
+    source <- source[order(source$WINDOW_ID)]
+    expect_true(all(source$DETAILED_EQUIVALENT))
+    expect_equal(
+        source$GLASS_RESISTANCE,
+        c(.36845478947368415, .18422739473684208, .36845478947368415)
+    )
+    expect_equal(length(unique(source$TYPE_CONSTRUCTION_NAME)), 3L)
+    object <- window__type_objects(source)
+    expect_equal(nrow(object$glazing), 3L)
+    expect_equal(nrow(object$construction), 6L)
+    ep <- eplusr::empty_idf("9.2.0")
+    converted <- window__equivalent_objects(db, ep, object$glazing)
+    expect_equal(nrow(converted$object), 24L)
+    fields <- converted$value
+    front <- fields[
+        fields$field_name == "Front Side Infrared Hemispherical Emissivity",
+        "value_num"
+    ][[1L]]
+    back <- fields[
+        fields$field_name == "Back Side Infrared Hemispherical Emissivity",
+        "value_num"
+    ][[1L]]
+    expect_equal(front, c(.84, .84, .84, .84, .2, .84))
+    expect_equal(back, c(.84, .84, .84, .84, .84, .2))
+    conductivity <- fields[fields$field_name == "Conductivity", "value_num"][[
+        1L
+    ]]
+    expect_equal(
+        conductivity,
+        rep(
+            c(.016284223116140367, .032568446232280734, .016284223116140367),
+            each = 2L
+        )
+    )
+    expect_false(any(
+        converted$object$class_name == "WindowMaterial:SimpleGlazingSystem"
+    ))
+    DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=.84 WHERE SURFACE_ID=3")
+    shared <- window__type_performance(db)
+    expect_equal(length(unique(shared$TYPE_CONSTRUCTION_NAME)), 2L)
+})
+
+test_that("invalid saved row factors and emissivities are refused", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    for (invalid in c("0", "-1", "NULL")) {
+        DBI::dbExecute(
+            db,
+            paste0("UPDATE WINDOW SET K=", invalid, " WHERE ID=2")
+        )
+        expect_error(
+            window__type_performance(db),
+            class = "destep_invalid_window_factor"
+        )
+    }
+    DBI::dbExecute(db, "UPDATE WINDOW SET K=2 WHERE ID=2")
+    DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=1.2 WHERE SURFACE_ID=3")
+    expect_error(
+        window__type_performance(db),
+        class = "destep_invalid_window_emissivity"
+    )
+})
+
+test_that("other layer counts remain an explicit aggregate approximation", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=3")
+    source <- window__type_performance(db)
+    expect_false(any(source$DETAILED_EQUIVALENT))
+    expect_equal(length(unique(source$TYPE_CONSTRUCTION_NAME)), 2L)
+    expect_equal(
+        source$GLASS_RESISTANCE[source$WINDOW_ID == 2L],
+        (1 / 1.9 - 1 / 8.7 - 1 / 23.3) / 2
+    )
+    expect_true(all(is.finite(
+        window__type_objects(source)$glazing$TARGET_U_FACTOR
+    )))
+})
+
+test_that("saved visible fields do not control the verified positive N2 optics", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbExecute(
+        db,
+        paste(
+            "UPDATE WINDOW_TYPE_DATA SET SC=.480459770114943,",
+            "LIGHT_TRANS_RATIO=.78, LIGHT_REFLECT_RATIO=.8"
+        )
+    )
+    source <- window__type_performance(db)
+    expect_true(all(source$DETAILED_EQUIVALENT))
+    expect_equal(source$SOURCE_LIGHT_TRANS_RATIO, rep(.78, 3L))
+    expect_equal(source$SOURCE_LIGHT_REFLECT_RATIO, rep(.8, 3L))
+    expect_equal(
+        source$NORMAL_VISIBLE_TAU,
+        rep(.418044085369104, 3L),
+        tolerance = 1e-12
+    )
+    expect_equal(
+        source$NORMAL_VISIBLE_RHO,
+        rep(.471562679700904, 3L),
+        tolerance = 1e-12
+    )
+    ep <- eplusr::empty_idf("9.2.0")
+    fields <- window__equivalent_objects(
+        db,
+        ep,
+        window__type_objects(source)$glazing
+    )$value
+    vt <- fields[
+        fields$field_name == "Visible Transmittance at Normal Incidence",
+        "value_num"
+    ][[1L]]
+    expect_equal(vt, rep(.418044085369104, 6L), tolerance = 1e-12)
+    vr <- fields[
+        grepl(
+            "Side Visible Reflectance at Normal Incidence$",
+            fields$field_name
+        ),
+        "value_num"
+    ][[1L]]
+    expect_equal(vr, rep(.471562679700904, 12L), tolerance = 1e-12)
+    expect_true(all(grepl("not_used", source$SOURCE_VISIBLE_USAGE)))
+    # Even nonphysical saved placeholders are metadata on this source branch.
+    DBI::dbExecute(
+        db,
+        "UPDATE WINDOW_TYPE_DATA SET LIGHT_TRANS_RATIO=-2, LIGHT_REFLECT_RATIO=10"
+    )
+    changed <- window__type_performance(db)
+    expect_equal(changed$NORMAL_VISIBLE_TAU, source$NORMAL_VISIBLE_TAU)
+    expect_equal(changed$NORMAL_VISIBLE_RHO, source$NORMAL_VISIBLE_RHO)
+    expect_equal(changed$GLASS_RESISTANCE, source$GLASS_RESISTANCE)
+    expect_equal(changed$SOURCE_LIGHT_TRANS_RATIO, rep(-2, 3L))
+    expect_equal(changed$SOURCE_LIGHT_REFLECT_RATIO, rep(10, 3L))
+})
+
+test_that("absent saved visible fields cannot block a complete positive N2 type", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbExecute(
+        db,
+        "ALTER TABLE WINDOW_TYPE_DATA DROP COLUMN LIGHT_TRANS_RATIO"
+    )
+    DBI::dbExecute(
+        db,
+        "ALTER TABLE WINDOW_TYPE_DATA DROP COLUMN LIGHT_REFLECT_RATIO"
+    )
+    source <- window__type_performance(db)
+    expect_true(all(source$DETAILED_EQUIVALENT))
+    expect_true(all(is.na(source$SOURCE_LIGHT_TRANS_RATIO)))
+    expect_true(all(is.na(source$SOURCE_LIGHT_REFLECT_RATIO)))
+    expect_equal(source$NORMAL_VISIBLE_TAU, source$NORMAL_SOLAR_TAU)
+    expect_equal(source$NORMAL_VISIBLE_RHO, source$NORMAL_SOLAR_RHO)
+})
+
+test_that("positive N2 aggregate fallback retains SC-derived visible transmission", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbExecute(db, "UPDATE SURFACE SET BLACKNESS=0")
+    source <- window__type_performance(db)
+    expect_false(any(source$DETAILED_EQUIVALENT))
+    # Losing a target emissivity representation does not change the native
+    # thermal branch. Its exact film constant still applies to the fallback.
+    expect_equal(
+        source$GLASS_RESISTANCE,
+        (1 / 1.9 - .157861) / c(1, 2, 1),
+        tolerance = 1e-12
+    )
+    expect_equal(
+        source$LIGHT_TRANS_RATIO,
+        rep(window__n2_optics(.883)[["tau"]], 3L)
+    )
+    expect_equal(source$SOURCE_LIGHT_TRANS_RATIO, rep(.703, 3L))
+    expect_true(all(is.na(source$NORMAL_SOLAR_TAU)))
+    # Only the verified two-layer branch substitutes the saved visible input.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=3")
+    other <- window__type_performance(db)
+    expect_equal(other$LIGHT_TRANS_RATIO, rep(.703, 3L))
+    expect_true(all(is.na(other$NORMAL_VISIBLE_TAU)))
+    expect_true(all(
+        other$SOURCE_VISIBLE_USAGE == "unverified_native_visible_path"
+    ))
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET ID=-46, LAYER_NUM=2")
+    DBI::dbExecute(db, "UPDATE WINDOW SET TYPE=-46")
+    negative <- window__type_performance(db)
+    expect_false(any(negative$DETAILED_EQUIVALENT))
+    expect_equal(negative$LIGHT_TRANS_RATIO, rep(.703, 3L))
+    expect_true(all(is.na(negative$NORMAL_VISIBLE_TAU)))
+})
+
+test_that("missing active window types cannot create an unverified stack fallback", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbExecute(db, "DROP TABLE WINDOW_TYPE_DATA")
+    expect_error(
+        window__type_performance(db),
+        "missing WINDOW_TYPE_DATA table or required fields"
+    )
+    # A different saved construction cannot silently replace active K/SC data.
+    DBI::dbExecute(db, "UPDATE WINDOW SET WINDOW_CONSTRUCTION=100")
+    expect_error(
+        window__type_performance(db),
+        "missing WINDOW_TYPE_DATA table or required fields"
+    )
+})
+
+test_that("window__convert_constructions owns glazing objects, comments and warnings", {
+    db <- window_test__performance_db()
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+
+    # Detailed positive-TYPE N2 branch emits EquivalentGlazing + angle tables.
+    detailed <- window__convert_constructions(db, eplusr::empty_idf("9.2.0"))
+    expect_equal(nrow(detailed$effective_glazing), 3L)
+    expect_equal(nrow(detailed$simple_glazing), 0L)
+    expect_equal(nrow(detailed$construction), 6L)
+    expect_equal(nrow(detailed$diagnostics), 3L)
+    expect_length(detailed$comments, 0L)
+    expect_setequal(
+        unique(detailed$glazing$object$class_name),
+        c(
+            "Table:IndependentVariable",
+            "Table:IndependentVariableList",
+            "Table:Lookup",
+            "WindowMaterial:Glazing"
+        )
+    )
+
+    # Aggregate fallback branch emits SimpleGlazingSystem with IDF comments
+    # and warns on EnergyPlus 9.0-9.3 targets.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM = 3")
+    expect_warning(
+        simple <- window__convert_constructions(db, eplusr::empty_idf("9.2.0")),
+        "corrected in EnergyPlus 9.4"
+    )
+    expect_equal(nrow(simple$simple_glazing), 2L)
+    expect_equal(nrow(simple$effective_glazing), 0L)
+    expect_equal(nrow(simple$construction), 4L)
+    expect_equal(
+        unique(simple$glazing$object$class_name),
+        "WindowMaterial:SimpleGlazingSystem"
+    )
+    expect_length(simple$comments, 2L)
+    expect_equal(simple$glazing$object$comment, simple$comments)
+    expect_true(all(vapply(
+        simple$comments,
+        function(lines) any(grepl("BLACKNESS", lines, fixed = TRUE)),
+        logical(1L)
+    )))
+
+    # Approximate-window warning helper emits structured warning when non-empty.
+    caught <- NULL
+    withCallingHandlers(
+        expect_true(window__warn_approximate(simple$diagnostics)),
+        warning = function(cond) {
+            caught <<- cond
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(caught, "destep_approximate_windows")
+    expect_equal(caught$windows, simple$diagnostics)
+    expect_no_warning(expect_false(window__warn_approximate(NULL)))
+    expect_no_warning(expect_false(window__warn_approximate(
+        data.table::data.table()
+    )))
+
+    # Missing WINDOW table yields a clean empty bundle.
+    empty_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(empty_db), add = TRUE)
+    empty_res <- window__convert_constructions(
+        empty_db,
+        eplusr::empty_idf("9.2.0")
+    )
+    expect_null(empty_res$glazing)
+    expect_equal(nrow(empty_res$construction), 0L)
+    expect_equal(nrow(empty_res$diagnostics), 0L)
+})

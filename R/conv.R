@@ -9,16 +9,18 @@
 #'        It can be `"latest"`, which is the default, to indicate using the
 #'        latest EnergyPlus version supported by the
 #'        \{[eplusr](https://cran.r-project.org/package=eplusr)\} package.
-#'        Objects are generated using the project's EnergyPlus 9.0.1 baseline.
-#'        Earlier targets are not maintained. Effective moisture raises the generation
-#'        baseline to 9.1. Effective detailed N2 source angle tables require 9.2.
-#'        Targets must support all effective features. Higher targets
-#'        are produced with [eplusr::transition()], not separate object writers.
-#'        Physical HVAC requires the generation version's local ExpandObjects;
-#'        target and intermediate IDDs are resolved by eplusr for transition.
-#'        The generation/target versions are recorded in the conversion audit.
-#'        Geometry compatibility has been validated against EnergyPlus 23.1;
-#'        other versions currently reuse that profile with an explicit warning.
+#'        Targets earlier than 9.0.1 are not maintained. Effective moisture
+#'        requires 9.1 or newer, effective detailed N2 source angle tables and
+#'        standalone occupant temperature feedback require 9.2 or newer, and
+#'        standard-density ventilation or target prediction require 26.1 or
+#'        newer. All HVAC modes (`none`, `ideal_loads`, and native direct
+#'        `physical` HVAC) emit objects directly at the requested target
+#'        version without [eplusr::transition()] hops or external
+#'        `ExpandObjects` binaries. The generation/target versions and
+#'        transition status are recorded in the conversion audit.
+#'        Geometry compatibility has been validated against EnergyPlus 23.1,
+#'        26.1, and 26.2; other versions reuse that profile with an explicit
+#'        warning.
 #'
 #' @param copy \[logical\] Whether to copy the input DeST database to a
 #'        temporary SQLite database. Note that if `FALSE`, the input database
@@ -198,8 +200,8 @@ to_idf <- function(
     conv__cache_init(tmpdb)
     on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
 
-    # Generate common old syntax when required; eplusr owns upward transitions
-    # after all objects are built.
+    # Emit directly at the requested target version for all HVAC modes after
+    # validating feature minimum-version gates.
     generation_version <- conv__generation_version(
         tmpdb,
         target_version,
@@ -260,7 +262,12 @@ to_idf <- function(
         tmpdb,
         ep,
         attr(window, "table"),
-        geometry_profile
+        geometry_profile,
+        existing_names = unique(c(
+            if (!is.null(surface)) attr(surface, "table")$NAME,
+            if (!is.null(window)) attr(window, "table")$NAME,
+            if (!is.null(door)) attr(door, "table")$NAME
+        ))
     )
 
     # Convert ventilation before Site:Location so target_prediction with active
@@ -385,9 +392,6 @@ to_idf <- function(
     if (!is.null(conv$ventilation)) {
         attr(ep, "ventilation") <- attr(conv$ventilation, "table")
     }
-    # Audit the actual returned schema. Transition can rename default choices
-    # (for example the ShadowCalculation method) and add or remove objects.
-    ep <- conv__transition(ep, target_version, verbose)
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {
@@ -406,11 +410,7 @@ to_idf <- function(
     audit$versions <- list(
         generation = as.character(generation_version),
         target = as.character(target_version),
-        transition = if (generation_version == target_version) {
-            "none"
-        } else {
-            "eplusr"
-        }
+        transition = "none"
     )
     audit$options <- options
     audit$state_controls <- state_control_audit
@@ -438,6 +438,10 @@ to_idf <- function(
         data.table::data.table()
     } else {
         data.table::copy(window_diagnostics)
+    }
+    audit$opening_schedules <- attr(conv$const, "opening_schedules")
+    audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
+        attr(conv$ventilation, "mixing_records")
     }
     audit$schedules <- list(
         format = options$schedule_format,

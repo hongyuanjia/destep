@@ -67,6 +67,67 @@ make_unique_name <- function(name) {
     collapse::greorder(un_list(spl_name), name)
 }
 
+# Allocate deterministic unique names without renaming any existing object that
+# already occupies a candidate or suffixed name.
+reserve_unique_names <- function(names, existing = character()) {
+    n <- length(names)
+    if (n == 0L) {
+        return(character())
+    }
+    existing_clean <- existing[!is.na(existing) & nzchar(existing)]
+    # Fast path when candidates are distinct and disjoint from existing names.
+    if (
+        !anyNA(names) &&
+            !collapse::any_duplicated(names) &&
+            (length(existing_clean) == 0L ||
+                collapse::allNA(collapse::fmatch(names, existing_clean)))
+    ) {
+        return(names)
+    }
+
+    # Track occupied names in a hash environment so collision checks stay O(1)
+    # amortized even when suffixed names like "Name (2)" are already reserved.
+    used <- new.env(
+        hash = TRUE,
+        parent = emptyenv(),
+        size = length(existing_clean) + n
+    )
+    for (name in existing_clean) {
+        assign(name, TRUE, envir = used)
+    }
+    used_empty <- FALSE
+    used_na <- FALSE
+    out <- character(n)
+    for (i in seq_len(n)) {
+        root <- names[[i]]
+        value <- root
+        suffix <- 2L
+        repeat {
+            taken <- if (is.na(value)) {
+                used_na
+            } else if (!nzchar(value)) {
+                used_empty
+            } else {
+                exists(value, envir = used, inherits = FALSE)
+            }
+            if (!taken) {
+                break
+            }
+            value <- sprintf("%s (%i)", root, suffix)
+            suffix <- suffix + 1L
+        }
+        out[[i]] <- value
+        if (is.na(value)) {
+            used_na <- TRUE
+        } else if (!nzchar(value)) {
+            used_empty <- TRUE
+        } else {
+            assign(value, TRUE, envir = used)
+        }
+    }
+    out
+}
+
 # Flatten list values with package-wide defaults that avoid accidental names.
 un_list <- function(lst, recursive = FALSE, use.names = FALSE) {
     unlist(lst, recursive = recursive, use.names = use.names)

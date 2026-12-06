@@ -485,28 +485,29 @@ test_that("descriptor accessors and zone-name refresh handle canonical single-zo
         c("Zone_A_ASCII", "Zone_B_ASCII")
     )
 
-    expect_invisible(hvac__refine_heat_recovery(
-        ep,
-        2L,
-        list(type = "None"),
-        hvac__descriptor_zone_names(multi)
-    ))
     expect_error(
-        hvac__refine_heat_recovery(
-            ep,
-            2L,
-            list(type = "Sensible", sensible_effectiveness = 0.7),
-            hvac__descriptor_zone_names(multi)
+        hvac__validate_air_treatment_path(
+            list(
+                target_type = "None",
+                controls = data.table::data.table(ROOM_ID = 1:2),
+                supply_humidity_control = "none",
+                dehumidification = "none",
+                heat_recovery = list(
+                    type = "Sensible",
+                    sensible_effectiveness = 0.7
+                )
+            ),
+            "multizone_cav"
         ),
-        "single-zone heat-recovery exhaust zone name"
+        class = "destep_unsupported_hvac_heat_recovery"
     )
 })
 
-# Exercise hvac__convert() end-to-end via the injected in-memory expander
-# adapter across single-zone CAV (with two-pipe phase, terminal reheat,
-# heat recovery, humidification, dehumidification, and supply-RH EMS),
-# multizone CAV, and multizone VAV.
-test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and humidity via in-memory adapter", {
+# Exercise hvac__convert() end-to-end via the pure-R native direct HVAC builder
+# across single-zone CAV (with two-pipe phase, terminal reheat, heat recovery,
+# humidification, dehumidification, and supply-RH EMS), multizone CAV, and
+# multizone VAV.
+test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and humidity directly", {
     con <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
         n_rooms = 1L,
@@ -531,12 +532,7 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
 
     base <- hvac_test__base_idf(con, "9.1.0")
     expect_warning(
-        hvac_out <- hvac__convert(
-            con,
-            base,
-            options = NULL,
-            expander = hvac_test__in_memory_expander
-        ),
+        hvac_out <- hvac__convert(con, base, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct <- hvac_out$model
@@ -644,7 +640,7 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
     expect_identical(prov$object_name, c("DeST AC_SYS 1", "DeST AC_SYS 1"))
 })
 
-test_that("hvac__convert assembles multizone CAV and VAV via in-memory adapter", {
+test_that("hvac__convert assembles multizone CAV and VAV directly", {
     # Multizone CAV with mixed reheat/no-reheat terminals and room humidification + dehumidification.
     con_cav <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
@@ -659,12 +655,7 @@ test_that("hvac__convert assembles multizone CAV and VAV via in-memory adapter",
     on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
     base_cav <- hvac_test__base_idf(con_cav, "9.1.0")
     expect_warning(
-        cav_out <- hvac__convert(
-            con_cav,
-            base_cav,
-            options = NULL,
-            expander = hvac_test__in_memory_expander
-        ),
+        cav_out <- hvac__convert(con_cav, base_cav, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct_cav <- cav_out$model
@@ -713,8 +704,7 @@ test_that("hvac__convert assembles multizone CAV and VAV via in-memory adapter",
         vav_out <- hvac__convert(
             con_vav,
             base_vav,
-            options = list(return_fan_power_coefficient_1 = 0.25),
-            expander = hvac_test__in_memory_expander
+            options = list(return_fan_power_coefficient_1 = 0.25)
         ),
         class = "destep_assumed_hvac_terminal_type"
     )
@@ -742,164 +732,4 @@ test_that("hvac__convert assembles multizone CAV and VAV via in-memory adapter",
         2L
     )
     expect_equal(direct_vav$object_num(class = "Fan:ZoneExhaust"), 2L)
-})
-
-# Exercise the default production ExpandObjects adapter when an EnergyPlus
-# installation with ExpandObjects is available locally.
-test_that("hvac__convert works end-to-end with the live ExpandObjects adapter", {
-    skip_on_cran()
-    installed <- tryCatch(eplusr::avail_eplus(), error = function(e) NULL)
-    candidate <- NULL
-    if (length(installed) > 0L) {
-        for (v in as.character(installed)) {
-            if (numeric_version(v) < numeric_version("9.0.1")) {
-                next
-            }
-            exe <- tryCatch(
-                eplusr::path_eplus_processor(v, "ExpandObjects"),
-                error = function(e) ""
-            )
-            if (nzchar(exe) && file.exists(exe)) {
-                candidate <- v
-                break
-            }
-        }
-    }
-    skip_if(is.null(candidate), "No local EnergyPlus ExpandObjects installed")
-
-    con <- hvac_test__synthetic_dest(
-        ac_sys_type = 0L,
-        n_rooms = 1L,
-        fresh_air_type = 1L,
-        water_type = 2L,
-        terminal_max = 1200,
-        heat_recover = 2L,
-        recovery_eff = 0.5
-    )
-    on.exit(DBI::dbDisconnect(con), add = TRUE)
-    base <- hvac_test__base_idf(con, candidate)
-    expect_warning(
-        live_out <- hvac__convert(con, base),
-        class = "destep_assumed_hvac_terminal_type"
-    )
-    direct <- live_out$model
-    result <- live_out$result
-    expect_true(direct$is_valid())
-    expect_null(attr(direct, "hvac_result"))
-    sizing_dst <- direct$to_table(class = "SizingPeriod:WeatherFileDays")
-    expect_identical(
-        sizing_dst$value[
-            sizing_dst$field == "Use Weather File Daylight Saving Period"
-        ],
-        "No"
-    )
-    expect_identical(result$systems[[1L]]$path, "single_zone_cav")
-    expect_equal(
-        direct$object_num(class = "PlantComponent:TemperatureSource"),
-        2L
-    )
-    expect_equal(
-        direct$object_num(
-            class = "AirTerminal:SingleDuct:ConstantVolume:Reheat"
-        ),
-        1L
-    )
-    expect_equal(
-        direct$object_num(class = "HeatExchanger:AirToAir:SensibleAndLatent"),
-        1L
-    )
-})
-
-test_that("dynamic Branch slot helpers locate and insert components without fixed indices", {
-    ep <- eplusr::empty_idf("9.1.0")
-    ep$add(
-        `Schedule:Constant` = list(name = "Always On", hourly_value = 1),
-        `Fan:ConstantVolume` = list(
-            name = "Return Fan",
-            availability_schedule_name = "Always On",
-            fan_total_efficiency = 0.7,
-            pressure_rise = 100,
-            maximum_flow_rate = 1,
-            motor_efficiency = 0.9,
-            motor_in_airstream_fraction = 1,
-            air_inlet_node_name = "Inlet",
-            air_outlet_node_name = "Ret Out"
-        ),
-        `Coil:Cooling:Water` = list(
-            name = "Cooling Coil",
-            availability_schedule_name = "Always On",
-            design_water_flow_rate = "Autosize",
-            design_air_flow_rate = "Autosize",
-            design_inlet_water_temperature = 7,
-            design_inlet_air_temperature = 26,
-            design_outlet_air_temperature = 14,
-            design_inlet_air_humidity_ratio = 0.012,
-            design_outlet_air_humidity_ratio = 0.008,
-            water_inlet_node_name = "ChW In",
-            water_outlet_node_name = "ChW Out",
-            air_inlet_node_name = "Ret Out",
-            air_outlet_node_name = "Cool Out"
-        ),
-        `Humidifier:Steam:Electric` = list(
-            name = "Humidifier",
-            availability_schedule_name = "Always On",
-            rated_capacity = "Autosize",
-            rated_power = "Autosize",
-            rated_fan_power = 0,
-            standby_power = 0,
-            air_inlet_node_name = "Cool Out",
-            air_outlet_node_name = "Hum Out"
-        ),
-        `Fan:ConstantVolume` = list(
-            name = "Supply Fan",
-            availability_schedule_name = "Always On",
-            fan_total_efficiency = 0.7,
-            pressure_rise = 200,
-            maximum_flow_rate = 1,
-            motor_efficiency = 0.9,
-            motor_in_airstream_fraction = 1,
-            air_inlet_node_name = "Cool Out",
-            air_outlet_node_name = "Outlet"
-        ),
-        Branch = list(
-            name = "Demo Main Branch",
-            component_1_object_type = "Fan:ConstantVolume",
-            component_1_name = "Return Fan",
-            component_1_inlet_node_name = "Inlet",
-            component_1_outlet_node_name = "Ret Out",
-            component_2_object_type = "Coil:Cooling:Water",
-            component_2_name = "Cooling Coil",
-            component_2_inlet_node_name = "Ret Out",
-            component_2_outlet_node_name = "Cool Out",
-            component_3_object_type = "Fan:ConstantVolume",
-            component_3_name = "Supply Fan",
-            component_3_inlet_node_name = "Cool Out",
-            component_3_outlet_node_name = "Outlet"
-        )
-    )
-    branch <- ep$object("Demo Main Branch")
-    expect_identical(hvac__branch_find_slot(branch, "Supply Fan"), 3L)
-    expect_error(
-        hvac__branch_find_slot(branch, "Missing Component"),
-        "found 0"
-    )
-
-    ep$object("Supply Fan")$set(air_inlet_node_name = "Hum Out")
-    hvac__branch_insert_before(
-        branch = branch,
-        target_name = "Supply Fan",
-        object_type = "Humidifier:Steam:Electric",
-        name = "Humidifier",
-        inlet_node = "Cool Out",
-        outlet_node = "Hum Out"
-    )
-    slots <- hvac__branch_slots(branch)
-    expect_identical(
-        slots$name,
-        c("Return Fan", "Cooling Coil", "Humidifier", "Supply Fan")
-    )
-    expect_identical(slots$inlet_node[[3L]], "Cool Out")
-    expect_identical(slots$outlet_node[[3L]], "Hum Out")
-    expect_identical(slots$inlet_node[[4L]], "Hum Out")
-    expect_identical(slots$outlet_node[[4L]], "Outlet")
 })

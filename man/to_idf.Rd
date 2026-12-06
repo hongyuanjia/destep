@@ -14,16 +14,18 @@ DBIConnection object.}
 It can be \code{"latest"}, which is the default, to indicate using the
 latest EnergyPlus version supported by the
 \{\href{https://cran.r-project.org/package=eplusr}{eplusr}\} package.
-Objects are generated using the project's EnergyPlus 9.0.1 baseline.
-Earlier targets are not maintained. Effective moisture raises the generation
-baseline to 9.1. Effective detailed N2 source angle tables require 9.2.
-Targets must support all effective features. Higher targets
-are produced with \code{\link[eplusr:transition]{eplusr::transition()}}, not separate object writers.
-Physical HVAC requires the generation version's local ExpandObjects;
-target and intermediate IDDs are resolved by eplusr for transition.
-The generation/target versions are recorded in the conversion audit.
-Geometry compatibility has been validated against EnergyPlus 23.1;
-other versions currently reuse that profile with an explicit warning.}
+Targets earlier than 9.0.1 are not maintained. Effective moisture
+requires 9.1 or newer, effective detailed N2 source angle tables and
+standalone occupant temperature feedback require 9.2 or newer, and
+standard-density ventilation or target prediction require 26.1 or
+newer. All HVAC modes (\code{none}, \code{ideal_loads}, and native direct
+\code{physical} HVAC) emit objects directly at the requested target
+version without \code{\link[eplusr:transition]{eplusr::transition()}} hops or external
+\code{ExpandObjects} binaries. The generation/target versions and
+transition status are recorded in the conversion audit.
+Geometry compatibility has been validated against EnergyPlus 23.1,
+26.1, and 26.2; other versions reuse that profile with an explicit
+warning.}
 
 \item{copy}{[logical] Whether to copy the input DeST database to a
 temporary SQLite database. Note that if \code{FALSE}, the input database

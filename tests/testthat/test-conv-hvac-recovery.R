@@ -80,9 +80,9 @@ test_that("heat recovery distinguishes seasonal and latent coefficients", {
     expect_identical(hvac__heat_recovery_source(con, handler)$type, "None")
 })
 
-# Exercise the public path and inspect the expanded graph. Template defaults
+# Exercise the public path and inspect the direct graph. Native emission
 # must not add an efficiency increment or unrequested auxiliary electricity.
-test_that("constant sensible recovery survives expansion and transition", {
+test_that("constant sensible recovery emits cleanly across target versions", {
     skip_on_cran()
     path <- Sys.getenv("DESTEP_TEST_HVAC_SINGLE_SQLITE", unset = "")
     skip_if(!file.exists(path), "Archived single-zone source is required")
@@ -140,8 +140,13 @@ test_that("constant sensible recovery survives expansion and transition", {
         attr(model, "conversion")$hvac$air_treatment[[1L]]$heat_recovery$status,
         "constant_sensible"
     )
-    upgraded <- conv__transition(model, numeric_version("23.1.0"))
+    upgraded <- suppressWarnings(to_idf(
+        con,
+        "23.1",
+        options = destep_opts(run_period = c(1, 1))
+    ))
     expect_true(upgraded$is_valid())
+    expect_identical(attr(upgraded, "conversion")$versions$transition, "none")
     expect_identical(
         unname(unlist(upgraded$objects_in_class(
             "HeatExchanger:AirToAir:SensibleAndLatent"
