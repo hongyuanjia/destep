@@ -71,6 +71,41 @@ hvac_direct__assert_capabilities <- function(model, sources) {
         logical(1L)
     ))
 
+    has_single_humidity <- any(vapply(
+        sources,
+        function(d) {
+            length(hvac__descriptor_zone_names(d)) == 1L &&
+                (!identical(d$air_treatment$target_type, "None") ||
+                    identical(
+                        d$air_treatment$dehumidification,
+                        "native_cooling_coil"
+                    ))
+        },
+        logical(1L)
+    ))
+    has_multi_humidity <- any(vapply(
+        sources,
+        function(d) {
+            length(hvac__descriptor_zone_names(d)) > 1L &&
+                (!identical(d$air_treatment$target_type, "None") ||
+                    identical(
+                        d$air_treatment$dehumidification,
+                        "native_cooling_coil"
+                    ))
+        },
+        logical(1L)
+    ))
+    has_supply_rh_ems <- any(vapply(
+        sources,
+        function(d) {
+            identical(
+                d$air_treatment$supply_humidity_control,
+                "ems_minimum_rh"
+            )
+        },
+        logical(1L)
+    ))
+
     available <- model$class_name(all = TRUE)
     single_no_reheat_cls <- if (
         "AirTerminal:SingleDuct:Uncontrolled" %in% available
@@ -160,7 +195,28 @@ hvac_direct__assert_capabilities <- function(model, sources) {
         },
         if (has_recovery) "HeatExchanger:AirToAir:SensibleAndLatent",
         if (has_humidifier) "Humidifier:Steam:Electric",
-        if (has_humidity_control) "ZoneControl:Humidistat"
+        if (has_humidity_control) "ZoneControl:Humidistat",
+        if (has_single_humidity) {
+            c(
+                "SetpointManager:SingleZone:Humidity:Minimum",
+                "SetpointManager:SingleZone:Humidity:Maximum"
+            )
+        },
+        if (has_multi_humidity) {
+            c(
+                "SetpointManager:MultiZone:Humidity:Minimum",
+                "SetpointManager:MultiZone:Humidity:Maximum"
+            )
+        },
+        if (has_supply_rh_ems) {
+            c(
+                "EnergyManagementSystem:Sensor",
+                "EnergyManagementSystem:Actuator",
+                "EnergyManagementSystem:GlobalVariable",
+                "EnergyManagementSystem:Program",
+                "EnergyManagementSystem:ProgramCallingManager"
+            )
+        }
     ))
 
     missing <- setdiff(required, available)
@@ -786,6 +842,12 @@ hvac_direct__add_air_system <- function(
         hr_exh_out <- hvac__component_name(
             system_name,
             "Heat Recovery Relief Outlet"
+        )
+        checkmate::assert_character(
+            zone_nodes$exhaust_outlets,
+            len = 1L,
+            any.missing = FALSE,
+            .var.name = "single-zone heat-recovery exhaust outlet"
         )
         hr_record <- hvac_direct__heat_recovery_record(
             model = model,

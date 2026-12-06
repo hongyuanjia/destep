@@ -262,7 +262,12 @@ to_idf <- function(
         tmpdb,
         ep,
         attr(window, "table"),
-        geometry_profile
+        geometry_profile,
+        existing_names = unique(c(
+            if (!is.null(surface)) attr(surface, "table")$NAME,
+            if (!is.null(window)) attr(window, "table")$NAME,
+            if (!is.null(door)) attr(door, "table")$NAME
+        ))
     )
 
     # Convert ventilation before Site:Location so target_prediction with active
@@ -387,8 +392,8 @@ to_idf <- function(
     if (!is.null(conv$ventilation)) {
         attr(ep, "ventilation") <- attr(conv$ventilation, "table")
     }
-    # Audit the actual returned schema. Transition can rename default choices
-    # (for example the ShadowCalculation method) and add or remove objects.
+    # All modes now emit directly at target_version so this is normally a no-op;
+    # retain the hook for any explicit legacy baseline requiring upward transition.
     ep <- conv__transition(ep, target_version, verbose)
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
@@ -440,6 +445,10 @@ to_idf <- function(
         data.table::data.table()
     } else {
         data.table::copy(window_diagnostics)
+    }
+    audit$opening_schedules <- attr(conv$const, "opening_schedules")
+    audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
+        attr(conv$ventilation, "mixing_records")
     }
     audit$schedules <- list(
         format = options$schedule_format,

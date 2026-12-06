@@ -324,7 +324,7 @@ ventilation__convert <- function(
         relation,
         NULL,
         "RANGE_ENERGYPLUS_NAME",
-        schedule_store__reserve_names(
+        reserve_unique_names(
             supplement_candidates,
             existing = relation$ENERGYPLUS_NAME
         )
@@ -766,7 +766,7 @@ ventilation__range_controls <- function(dest) {
                 pairs,
                 NULL,
                 "INCREMENT_SCHEDULE_NAME",
-                schedule_store__reserve_names(
+                reserve_unique_names(
                     candidates,
                     existing = existing_names
                 )

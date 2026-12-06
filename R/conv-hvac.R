@@ -1607,16 +1607,10 @@ hvac__convert <- function(
     zone_ids <- vector("list", length(sources))
     zones_before <- hvac__zone_lookup(model)
 
-    if (is.null(expander)) {
-        hvac_direct__assert_capabilities(model, sources)
-        schedule_ids <- hvac__capture_source_schedule_ids(model, sources)
-        for (index in seq_along(sources)) {
-            zone_ids[[index]] <- hvac__zone_object_ids(
-                model,
-                hvac__descriptor_zone_names(sources[[index]]),
-                zones = zones_before
-            )
-        }
+    # Normalize the base model once (for <= 9.0.1 ASCII compliance) and refresh
+    # all captured object names (humidity schedules, supply RH, zones, water
+    # loop schedules, and optional source schedules) via one shared helper.
+    refresh_normalized_names <- function(schedule_ids = NULL) {
         conv__normalize_object_names(model)
         humidity_names <- lapply(humidity_ids, function(ids) {
             vapply(ids, function(id) model$object(id)$name(), character(1L))
@@ -1629,14 +1623,20 @@ hvac__convert <- function(
         })
         zones_after <- hvac__zone_lookup(model)
         for (index in seq_along(sources)) {
-            sources[[index]] <- hvac__refresh_system_zone_names(
+            sources[[index]] <<- hvac__refresh_system_zone_names(
                 model,
                 sources[[index]],
                 zone_ids[[index]],
                 zones = zones_after
             )
         }
-        sources <- hvac__refresh_source_schedules(model, sources, schedule_ids)
+        if (!is.null(schedule_ids)) {
+            sources <<- hvac__refresh_source_schedules(
+                model,
+                sources,
+                schedule_ids
+            )
+        }
         data.table::set(
             water,
             NULL,
@@ -1647,12 +1647,29 @@ hvac__convert <- function(
                 character(1L)
             )
         )
+        list(
+            humidity_names = humidity_names,
+            supply_rh_names = supply_rh_names
+        )
+    }
+
+    if (is.null(expander)) {
+        hvac_direct__assert_capabilities(model, sources)
+        schedule_ids <- hvac__capture_source_schedule_ids(model, sources)
+        for (index in seq_along(sources)) {
+            zone_ids[[index]] <- hvac__zone_object_ids(
+                model,
+                hvac__descriptor_zone_names(sources[[index]]),
+                zones = zones_before
+            )
+        }
+        refreshed <- refresh_normalized_names(schedule_ids = schedule_ids)
         ems_provenance <- hvac_direct__build(
             model = model,
             sources = sources,
             water = water,
-            humidity_names = humidity_names,
-            supply_rh_names = supply_rh_names
+            humidity_names = refreshed$humidity_names,
+            supply_rh_names = refreshed$supply_rh_names
         )
         direct <- model
     } else {
@@ -1690,38 +1707,9 @@ hvac__convert <- function(
             )
         }
 
-        # Normalize the base model and every HVAC template as one reference graph
-        # before the template-expansion adapter expands the objects.
-        conv__normalize_object_names(model)
-        humidity_names <- lapply(humidity_ids, function(ids) {
-            vapply(ids, function(id) model$object(id)$name(), character(1L))
-        })
-        supply_rh_names <- lapply(supply_rh_ids, function(id) {
-            if (is.null(id)) {
-                return(NULL)
-            }
-            model$object(id)$name()
-        })
-        zones_after <- hvac__zone_lookup(model)
-        for (index in seq_along(sources)) {
-            sources[[index]] <- hvac__refresh_system_zone_names(
-                model,
-                sources[[index]],
-                zone_ids[[index]],
-                zones = zones_after
-            )
-        }
-
-        data.table::set(
-            water,
-            NULL,
-            "schedule_name",
-            vapply(
-                water_ids,
-                function(id) model$object(id)$name(),
-                character(1L)
-            )
-        )
+        refreshed <- refresh_normalized_names()
+        humidity_names <- refreshed$humidity_names
+        supply_rh_names <- refreshed$supply_rh_names
         direct <- expander(model)
         checkmate::assert_class(
             direct,

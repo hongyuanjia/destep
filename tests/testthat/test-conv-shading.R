@@ -788,3 +788,53 @@ test_that("to_idf produces a valid IDF with standalone Shading:Building:Detailed
         )
     }
 })
+
+test_that("standalone shading avoids collisions with BuildingSurface names in AllShadingAndHTSurfNames", {
+    ep <- eplusr::empty_idf("23.1")
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "SHADING",
+        data.frame(ID = 1L, NAME = "Room 1 Wall", TAO = 0, ROU = 0.2)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 10L,
+            NAME = "Surface 10",
+            TYPE = 3L,
+            OF_SHADING = 1L,
+            GEOMETRY = 100L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "GEOMETRY",
+        data.frame(GEOMETRY_ID = 100L, BOUNDARY_LOOP_ID = 200L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "LOOP_POINT",
+        data.frame(LOOP_ID = 200L, POINT_NO = 0:3, POINT = 1:4)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "POINT",
+        data.frame(
+            POINT_ID = 1:4,
+            X = c(10, 10, 10, 10),
+            Y = c(0, 0, 5, 5),
+            Z = c(4, 0, 0, 4)
+        )
+    )
+
+    out <- shading__convert(
+        dest,
+        ep,
+        existing_names = c("Room 1 Wall", "Room 1 Window")
+    )
+    expect_identical(attr(out, "table")$SHADING_NAME, "Room 1 Wall (2)")
+})

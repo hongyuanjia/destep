@@ -53,7 +53,8 @@ conv__generation_version <- function(
         )
     }
     if (
-        options$ventilation_density == "standard" &&
+        (options$ventilation_density == "standard" ||
+            options$ventilation_control == "target_prediction") &&
             target < state_control_min
     ) {
         abort(

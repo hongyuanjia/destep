@@ -212,26 +212,36 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
     invisible(shading)
 }
 
-# Package one four-vertex shading polygon as EnergyPlus extensible fields.
-shading__object_values <- function(name, base_surface, vertices) {
-    value <- list(
-        name = name,
-        base_surface_name = base_surface,
-        transmittance_schedule_name = "",
-        number_of_vertices = 4L
-    )
-    for (vertex in seq_len(4L)) {
+# Pack an N x 3 vertex matrix into EnergyPlus extensible vertex_*_coordinate
+# fields on an existing object value list.
+shading__pack_vertices <- function(value, vertices) {
+    n_verts <- nrow(vertices)
+    axes <- c("x", "y", "z")
+    for (vertex in seq_len(n_verts)) {
         for (axis in seq_len(3L)) {
             value[[paste0(
                 "vertex_",
                 vertex,
                 "_",
-                c("x", "y", "z")[[axis]],
+                axes[[axis]],
                 "_coordinate"
             )]] <- vertices[vertex, axis]
         }
     }
     value
+}
+
+# Package one four-vertex shading polygon as EnergyPlus extensible fields.
+shading__object_values <- function(name, base_surface, vertices) {
+    shading__pack_vertices(
+        list(
+            name = name,
+            base_surface_name = base_surface,
+            transmittance_schedule_name = "",
+            number_of_vertices = 4L
+        ),
+        vertices
+    )
 }
 
 # Build the validated EnergyPlus overhang and symmetric side-fin polygons for
@@ -333,24 +343,14 @@ shading__window_objects <- function(window, parameter, profile) {
 # Package one arbitrary N-vertex standalone shading polygon as EnergyPlus
 # extensible fields for Shading:Building:Detailed.
 shading__building_object_values <- function(name, vertices) {
-    n_verts <- nrow(vertices)
-    value <- list(
-        name = name,
-        transmittance_schedule_name = "",
-        number_of_vertices = as.integer(n_verts)
+    shading__pack_vertices(
+        list(
+            name = name,
+            transmittance_schedule_name = "",
+            number_of_vertices = as.integer(nrow(vertices))
+        ),
+        vertices
     )
-    for (vertex in seq_len(n_verts)) {
-        for (axis in seq_len(3L)) {
-            value[[paste0(
-                "vertex_",
-                vertex,
-                "_",
-                c("x", "y", "z")[[axis]],
-                "_coordinate"
-            )]] <- vertices[vertex, axis]
-        }
-    }
-    value
 }
 
 # Read standalone/neighbor shading polygons (SURFACE.TYPE = 3) whose OF_SHADING
@@ -526,7 +526,7 @@ shading__standalone_names <- function(meta, existing = character()) {
     use_shad <- shad_valid & (!surf_valid | surf_generic)
     candidates[use_shad] <- shad_name[use_shad]
 
-    schedule_store__reserve_names(candidates, existing = existing)
+    reserve_unique_names(candidates, existing = existing)
 }
 
 # Validate standalone shading metadata (dangling SHADING links, opaque-only TAO,
@@ -748,7 +748,8 @@ shading__convert <- function(
     dest,
     ep,
     window = NULL,
-    geometry_profile = eplus_geom__profile(ep$version())
+    geometry_profile = eplus_geom__profile(ep$version()),
+    existing_names = character()
 ) {
     shading <- shading__source_table(dest)
     standalone_source <- shading__standalone_source_table(dest)
@@ -860,16 +861,39 @@ shading__convert <- function(
         )
     }
 
+    # Reserve against the full EnergyPlus AllShadingAndHTSurfNames namespace:
+    # caller-provided surface/subsurface names, already-loaded IDF surfaces, and
+    # window-attached shades emitted above.
+    idf_surface_classes <- intersect(
+        c(
+            "BuildingSurface:Detailed",
+            "FenestrationSurface:Detailed",
+            "Shading:Zone:Detailed",
+            "Shading:Building:Detailed"
+        ),
+        ep$class_name()
+    )
+    idf_existing <- if (length(idf_surface_classes) > 0L) {
+        un_list(ep$object_name(class = idf_surface_classes), recursive = TRUE)
+    } else {
+        character()
+    }
+    reserved_names <- unique(c(
+        existing_names,
+        idf_existing,
+        if (!is.null(window) && "NAME" %in% names(window)) {
+            unique(window$NAME)
+        },
+        if (nrow(window_provenance) > 0L) {
+            window_provenance$SHADING_NAME
+        }
+    ))
     standalone <- shading__standalone_convert(
         dest,
         ep,
         standalone_source,
         geometry_profile,
-        existing_names = if (nrow(window_provenance) > 0L) {
-            window_provenance$SHADING_NAME
-        } else {
-            character()
-        }
+        existing_names = reserved_names
     )
 
     provenance <- data.table::rbindlist(
