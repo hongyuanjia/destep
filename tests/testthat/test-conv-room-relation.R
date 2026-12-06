@@ -179,6 +179,9 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
     )
     expect_identical(range_controls$min_outdoor_temp, "Heating Setpoint")
     expect_identical(range_controls$max_outdoor_temp, "Cooling Setpoint")
+    # Active range supplement consumes base ACH (20) and outdoor-temp gates
+    # (30, 31); VENT_SET_MAX (22) is represented by the derived increment only.
+    expect_identical(ventilation$facts$schedule_ids, c(20L, 30L, 31L))
 
     # A non-AC zone keeps the minimum even when its maximum and temperature
     # schedules would otherwise allow the supplement. Fixed ventilation is
@@ -210,6 +213,7 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         non_ac_schedules$facts$table$NAME
     )))
     expect_false(any(non_ac$facts$table$HVAC_AVAILABILITY_GATED))
+    expect_identical(non_ac$facts$schedule_ids, 20L)
 
     # A shared min/max pair must still yield a derived schedule when its first
     # room is non-AC and a later room is AC-enabled.
@@ -381,6 +385,7 @@ test_that("normalizes a varying DeST ventilation range increment", {
         disabled$facts$table$VARIANT_VENT_SELECTION,
         "saved_option"
     )
+    expect_identical(disabled$facts$schedule_ids, 20L)
 
     # Re-enabling range ventilation must validate the missing dependencies.
     DBI::dbExecute(dest, "UPDATE OPTION SET OPTION_STRING = '1'")
@@ -684,6 +689,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     expect_identical(mix_rec$source_zone_name, "Corridor")
     expect_identical(mix_rec$schedule_name, "Interzone 1.2 ACH")
     expect_identical(mix_rec$air_changes_per_hour, 1)
+    expect_identical(conv$facts$schedule_ids, c(20L, 21L))
 
     # Interzone-only ROOM_RELATION (with no outdoor ventilation rows) still
     # emits ZoneMixing and empty typed ventilation_records/range_controls.
@@ -843,6 +849,7 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
     expect_identical(unique(tab$DENSITY_BASIS), "outdoor")
     expect_equal(nrow(ventilation$facts$ventilation_records), 51L)
     expect_equal(nrow(ventilation$facts$range_controls), 23L)
+    expect_identical(ventilation$facts$schedule_ids, c(4628L, 4630L, 4643L))
 })
 
 test_that("ventilation emits standard density and target-prediction metadata upfront", {
@@ -1041,4 +1048,95 @@ test_that("ventilation__range_controls checks heating > cooling only on active s
         ventilation__range_controls(dest),
         class = "destep_ventilation_temperature_conflict"
     )
+})
+
+test_that("ventilation range helpers reuse cached schedule_store__index without re-querying SCHEDULE_YEAR names/IDs", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "Room 1",
+            VOLUME = 50,
+            OF_ROOM_GROUP = 11L,
+            TYPE = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 11L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 10L, NAME = "Outside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            SET_T_MIN_SCHEDULE = 30L,
+            SET_T_MAX_SCHEDULE = 31L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(20L, 22L, 30L, 31L),
+            NAME = c("Min", "Max", "Heat", "Cool"),
+            TYPE = 4L,
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.5, 8760L)),
+                destep_test_schedule_blob(rep(5.0, 8760L)),
+                destep_test_schedule_blob(rep(18, 8760L)),
+                destep_test_schedule_blob(rep(26, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_RELATION",
+        data.frame(
+            ID = 100L,
+            NAME = ".",
+            OF_BUILDING = 1L,
+            ROOM_ID = 1L,
+            RELA_ROOM_ID = 10L,
+            VENT_SCHEDULE_ID = 20L,
+            VENT_SET_MAX = 22L,
+            VENT_TYPE = 1L,
+            START_POINT_ID = 0L,
+            END_POINT_ID = 0L,
+            EXT_PROPERTY = 0L
+        )
+    )
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    # Warm the schedule index cache, then inject a conflicting derived name and
+    # negative ID into SCHEDULE_YEAR directly; cached index lookups must ignore
+    # the post-cache DB mutation.
+    invisible(schedule_store__index(dest))
+    DBI::dbExecute(
+        dest,
+        paste(
+            "INSERT INTO SCHEDULE_YEAR (SCHEDULE_ID, NAME, TYPE, DATA)",
+            "VALUES (-100, 'DeST Derived Ventilation Range 22 Minus 20', 1, NULL)"
+        )
+    )
+
+    ctrl <- ventilation__range_controls(dest)
+    rows <- ventilation__range_schedule_rows(dest)
+    expect_identical(
+        ctrl$INCREMENT_SCHEDULE_NAME,
+        "DeST Derived Ventilation Range 22 Minus 20"
+    )
+    expect_identical(rows$SCHEDULE_ID, -1L)
 })

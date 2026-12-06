@@ -57,12 +57,13 @@ ideal_loads__convert <- function(dest, ep) {
     use_sequential_fraction <-
         ideal_loads__supports_sequential_fraction(ep)
 
+    humidistat_rows <- converted[converted$HUMIDITY_CONTROL]
     out <- conv__combine_outputs(
         list(
             humidistat = ideal_loads__humidistat_objects(
                 dest,
                 ep,
-                converted[converted$HUMIDITY_CONTROL]
+                humidistat_rows
             ),
             ideal_loads = ideal_loads__objects(dest, ep, converted),
             sequential_fraction = ideal_loads__sequential_fraction_schedule(
@@ -88,12 +89,18 @@ ideal_loads__convert <- function(dest, ep) {
         object_name = converted$ENERGYPLUS_IDEAL_LOADS_NAME,
         availability_schedule = converted$AC_SCHEDULE_NAME
     )
+    schedule_ids <- schedule_store__clean_ids(
+        converted$AC_SCHEDULE_ID,
+        humidistat_rows$SET_RH_MIN_SCHEDULE,
+        humidistat_rows$SET_RH_MAX_SCHEDULE
+    )
 
     conv__result(
         objects = out,
         facts = list(
             table = ideal,
-            ideal_loads_records = ideal_loads_records
+            ideal_loads_records = ideal_loads_records,
+            schedule_ids = schedule_ids
         )
     )
 }

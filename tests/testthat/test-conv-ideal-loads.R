@@ -193,6 +193,10 @@ test_that("can convert ROOM_TYPE_DATA ideal loads for air-conditioned rooms", {
         records$availability_schedule,
         c("AC Weekday", "AC Weekend")
     )
+    expect_identical(
+        ideal$facts$schedule_ids,
+        c(100L, 101L, 200L, 201L, 210L, 211L)
+    )
 })
 
 
@@ -325,6 +329,7 @@ test_that("ideal loads disable synthetic latent control without humidity setpoin
         ] ==
             "None"
     ))
+    expect_identical(ideal$facts$schedule_ids, c(100L, 101L))
 })
 
 test_that("ideal loads reference ROOM_TYPE_DATA outdoor-air requirements", {
@@ -519,6 +524,10 @@ test_that("can convert ROOM_TYPE_DATA ideal loads from a real DeST model", {
             ideal$objects$object$class_name == "ZoneHVAC:EquipmentConnections"
         ),
         27L
+    )
+    expect_identical(
+        ideal$facts$schedule_ids,
+        c(1771L, 1772L, 4637L, 4646L)
     )
 })
 

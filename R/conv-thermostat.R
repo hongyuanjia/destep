@@ -78,11 +78,17 @@ thermostat__convert <- function(dest, ep) {
         cooling_schedule = converted$COOLING_SCHEDULE_NAME
     )
 
+    schedule_ids <- schedule_store__clean_ids(
+        setpoint$SET_T_MIN_SCHEDULE,
+        setpoint$SET_T_MAX_SCHEDULE
+    )
+
     conv__result(
         objects = out,
         facts = list(
             table = thermostat,
-            thermostat_records = thermostat_records
+            thermostat_records = thermostat_records,
+            schedule_ids = schedule_ids
         )
     )
 }
