@@ -67,6 +67,17 @@ thermostat__convert <- function(dest, ep) {
         ),
         table = thermostat
     )
+    attr(out, "thermostat_records") <- data.table::data.table(
+        zone_name = converted$ROOM_NAME,
+        control_name = converted$ENERGYPLUS_ZONE_CONTROL_NAME,
+        control_type_schedule = rep(
+            "DeST Dual Setpoint Control Type",
+            nrow(converted)
+        ),
+        setpoint_name = converted$ENERGYPLUS_SETPOINT_NAME,
+        heating_schedule = converted$HEATING_SCHEDULE_NAME,
+        cooling_schedule = converted$COOLING_SCHEDULE_NAME
+    )
 
     out
 }

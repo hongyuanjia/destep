@@ -1,64 +1,3 @@
-# Preserve the physical window-face inputs that SimpleGlazing cannot express,
-# alongside the aggregate K/SC values used to create each target material.
-const__window_diagnostics <- function(dest, window_type) {
-    if (nrow(window_type) == 0L) {
-        return(data.table::data.table())
-    }
-    face <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        "SELECT W.ID AS WINDOW_ID,
-                S1.BLACKNESS AS SIDE1_BLACKNESS,
-                S2.BLACKNESS AS SIDE2_BLACKNESS
-         FROM WINDOW W
-         LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID
-         LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
-    ))
-    index <- collapse::fmatch(window_type$WINDOW_ID, face$WINDOW_ID)
-    if (anyNA(index) || collapse::any_duplicated(face$WINDOW_ID)) {
-        stop(
-            "Could not resolve one source face pair per WINDOW.ID.",
-            call. = FALSE
-        )
-    }
-    output <- data.table::data.table(
-        WINDOW_ID = window_type$WINDOW_ID,
-        TYPE_ID = window_type$TYPE_ID,
-        TYPE_NAME = window_type$TYPE_NAME,
-        SIMPLE_GLAZING_NAME = window_type$SIMPLE_GLAZING_NAME,
-        K = window_type$K,
-        SC = window_type$SC,
-        NOMINAL_SHGC = window_type$SHGC,
-        SIDE1_BLACKNESS = as.double(face$SIDE1_BLACKNESS[index]),
-        SIDE2_BLACKNESS = as.double(face$SIDE2_BLACKNESS[index]),
-        REPRESENTATION = window_type$REPRESENTATION,
-        UNREPRESENTED = data.table::fifelse(
-            window_type$DETAILED_EQUIVALENT,
-            "physical panes; angular interpolation; grey spectra; diffuse integration; absorption location; glass heat capacity; asymmetric back optics; native daylighting room reflection",
-            "physical panes; angular/diffuse optics; absorption location; glass heat capacity; two face BLACKNESS values"
-        )
-    )
-    for (name in c(
-        "ROW_K",
-        "SOURCE_ROW_K_PRESENT",
-        "LAYER_NUM",
-        "DETAILED_EQUIVALENT",
-        "GLASS_RESISTANCE",
-        "NORMAL_SOLAR_TAU",
-        "NORMAL_SOLAR_RHO",
-        "SOURCE_LIGHT_TRANS_RATIO",
-        "SOURCE_LIGHT_REFLECT_RATIO",
-        "SOURCE_VISIBLE_USAGE",
-        "NORMAL_VISIBLE_TAU",
-        "NORMAL_VISIBLE_RHO",
-        "NATIVE_DIFFUSE_TAU",
-        "NATIVE_DIFFUSE_ALPHA",
-        "TYPE_CONSTRUCTION_NAME"
-    )) {
-        data.table::set(output, NULL, name, window_type[[name]])
-    }
-    output
-}
-
 # Read opaque and transparent layers for every distinct DeST door
 # construction referenced directly or through the default setting.
 const__door_layers <- function(dest) {
@@ -301,16 +240,12 @@ const__append_dest_ground_soil <- function(layer) {
     data.table::rbindlist(list(layer, soil), use.names = TRUE, fill = TRUE)
 }
 
-# Normalize the referenced DeST layers before EnergyPlus object tables are
-# derived from them. Active windows use validated aggregate type inputs.
+# Normalize the referenced opaque and door DeST layers before EnergyPlus
+# object tables are derived from them.
 const__prepare_layers <- function(dest) {
     const__assert_ground_scope(dest)
     const <- const__opaque_layers(dest)
     const <- const__append_dest_ground_soil(const)
-
-    # Detailed SYS_WINDOW records are not proven to replace an invalid active
-    # WINDOW_TYPE_DATA row. Never load them as an implicit fallback.
-    window_type <- window__type_performance(dest)
 
     # DOOR -> SYS_DOOR -> SYS_MATERIAL
     # TODO: GlazedDoor or Door?
@@ -357,7 +292,6 @@ const__prepare_layers <- function(dest) {
 
     list(
         const = const,
-        window_type = window_type,
         door = door
     )
 }
@@ -395,9 +329,9 @@ const__layered_constructions <- function(layer, by, kind = NULL) {
     reverse <- layer[,
         by = by,
         list(
-            name = paste0(NAME[[1L]], EP_SURFACE_PROP$reverse_suffix),
+            name = surface_property__reverse_construction_name(NAME[[1L]]),
             value = list(c(
-                paste0(NAME[[1L]], EP_SURFACE_PROP$reverse_suffix),
+                surface_property__reverse_construction_name(NAME[[1L]]),
                 rev(MATERIAL_NAME)
             ))
         )
@@ -426,115 +360,8 @@ const__material_table <- function(layer, rows = NULL) {
     )
 }
 
-# Build one construction per effective window property variant; ordered side
-# emissivities and row K must not be discarded by deduplicating solely by TYPE.
-const__window_type_objects <- function(window_type) {
-    window_type <- data.table::copy(window_type)
-    if (!"DETAILED_EQUIVALENT" %in% names(window_type)) {
-        data.table::set(
-            window_type,
-            NULL,
-            "DETAILED_EQUIVALENT",
-            rep(FALSE, nrow(window_type))
-        )
-    }
-    glazing <- unique(
-        collapse::ss(
-            window_type,
-            collapse::whichv(window_type$TYPE_DATA_VALID, TRUE)
-        ),
-        by = "TYPE_CONSTRUCTION_NAME"
-    )
-    if (nrow(glazing) == 0L) {
-        return(list(
-            construction = data.table::data.table(),
-            glazing = glazing
-        ))
-    }
-
-    # Validate one thermal mapping per distinct source type before generating
-    # objects, retaining the window IDs in errors from target U-factor bounds.
-    target_u <- vapply(
-        seq_len(nrow(glazing)),
-        function(index) {
-            if (glazing$DETAILED_EQUIVALENT[[index]]) {
-                return(NA_real_)
-            }
-            tryCatch(
-                const__simple_glazing_u_factor(
-                    glazing$K[[index]],
-                    if ("GLASS_RESISTANCE" %in% names(glazing)) {
-                        glazing$GLASS_RESISTANCE[[index]]
-                    }
-                ),
-                error = function(condition) {
-                    type_id <- glazing$TYPE_ID[[index]]
-                    stop(
-                        sprintf(
-                            "WINDOW_TYPE_DATA.ID=%s (WINDOW.ID=%s): %s",
-                            type_id,
-                            paste(
-                                window_type$WINDOW_ID[collapse::whichv(
-                                    window_type$TYPE_ID,
-                                    type_id
-                                )],
-                                collapse = ","
-                            ),
-                            conditionMessage(condition)
-                        ),
-                        call. = FALSE
-                    )
-                }
-            )
-        },
-        numeric(1L)
-    )
-    data.table::set(glazing, NULL, "TARGET_U_FACTOR", target_u)
-
-    assert_unique_name(
-        glazing$TYPE_CONSTRUCTION_NAME,
-        "window type construction"
-    )
-    assert_unique_name(
-        glazing$SIMPLE_GLAZING_NAME,
-        "simple glazing material"
-    )
-    normal <- data.table::data.table(
-        ID = glazing$TYPE_ID,
-        KIND = -3L,
-        name = glazing$TYPE_CONSTRUCTION_NAME,
-        value = Map(
-            c,
-            glazing$TYPE_CONSTRUCTION_NAME,
-            glazing$SIMPLE_GLAZING_NAME
-        )
-    )
-    # Reciprocal detailed windows need a material with swapped emissivities;
-    # the aggregate simple model remains direction-independent.
-    reverse_material <- data.table::fifelse(
-        glazing$DETAILED_EQUIVALENT,
-        paste0(glazing$SIMPLE_GLAZING_NAME, EP_SURFACE_PROP$reverse_suffix),
-        glazing$SIMPLE_GLAZING_NAME
-    )
-    reverse_name <- paste0(
-        glazing$TYPE_CONSTRUCTION_NAME,
-        EP_SURFACE_PROP$reverse_suffix
-    )
-    reverse <- data.table::data.table(
-        ID = glazing$TYPE_ID,
-        KIND = -3L,
-        name = reverse_name,
-        value = Map(c, reverse_name, reverse_material)
-    )
-
-    list(
-        construction = data.table::rbindlist(list(normal, reverse)),
-        glazing = glazing
-    )
-}
-
 # Build door constructions and separate their opaque body from the optional
-# glazing layer used by WindowMaterial:Glazing.
+# glazing layer used by WindowMaterial:Glazing:RefractionExtinctionMethod.
 const__door_objects <- function(door) {
     if (nrow(door) == 0L) {
         empty <- data.table::data.table()
@@ -557,27 +384,30 @@ const__door_objects <- function(door) {
 }
 
 # Derive deduplicated EnergyPlus construction and material tables from the
-# normalized DeST source layers.
-const__object_tables <- function(source) {
+# normalized opaque and door layers, splicing optional window constructions
+# in deterministic (opaque, window, door) order before property cloning.
+const__object_tables <- function(source, window_construction = NULL) {
     opaque_const <- const__layered_constructions(
         source$const,
         c("ID", "KIND")
     )
-    window_type <- const__window_type_objects(source$window_type)
     door <- const__door_objects(source$door)
 
-    dt_const <- unique(
-        data.table::rbindlist(
+    dt_const <- data.table::rbindlist(
+        Filter(
+            Negate(is.null),
             list(
                 opaque_const,
-                window_type$construction,
+                window_construction,
                 door$construction
-            ),
-            use.names = TRUE,
-            fill = TRUE
+            )
         ),
-        by = c("ID", "KIND", "name")
+        use.names = TRUE,
+        fill = TRUE
     )
+    if (nrow(dt_const) > 0L) {
+        dt_const <- unique(dt_const, by = c("ID", "KIND", "name"))
+    }
     dt_mat <- unique(
         data.table::rbindlist(
             list(
@@ -616,434 +446,54 @@ const__object_tables <- function(source) {
         construction = dt_const,
         material = dt_mat,
         glazing = door$glazing,
-        air = data.table::data.table(),
-        simple_glazing = window_type$glazing[
-            !window_type$glazing$DETAILED_EQUIVALENT
-        ],
-        effective_glazing = window_type$glazing[
-            window_type$glazing$DETAILED_EQUIVALENT
-        ]
+        air = data.table::data.table()
     )
-}
-
-# Clone only the exposed layers needed by distinct DeST surface properties.
-# Original materials and constructions remain available to windows, doors, or
-# other surfaces that do not request the same absorptance tuple.
-const__apply_surface_properties <- function(object, surface) {
-    if (
-        is.null(surface) ||
-            nrow(surface) == 0L ||
-            !"BASE_CONSTRUCTION" %in% names(surface)
-    ) {
-        return(object)
-    }
-
-    variant_cols <- c(
-        "BASE_CONSTRUCTION",
-        "CONSTRUCTION",
-        "INSIDE_SOLAR_ABSORPTANCE",
-        "INSIDE_THERMAL_ABSORPTANCE",
-        "OUTSIDE_SOLAR_ABSORPTANCE",
-        "OUTSIDE_THERMAL_ABSORPTANCE"
-    )
-    changed_rows <- which(surface$CONSTRUCTION != surface$BASE_CONSTRUCTION)
-    if (length(changed_rows) == 0L) {
-        return(object)
-    }
-    variant <- unique(
-        collapse::ss(surface, changed_rows, variant_cols)
-    )
-    n_var <- nrow(variant)
-    if (n_var == 0L) {
-        return(object)
-    }
-
-    material <- data.table::copy(object$material)
-    construction <- data.table::copy(object$construction)
-    n_orig_mat <- nrow(material)
-    n_orig_const <- nrow(construction)
-
-    # Pre-index base construction and material names in O(N) hash environments
-    # (-1L marks duplicates) so cloning V variants runs in O(V) with one final
-    # rbindlist() per table instead of quadratic repeated scans and copies.
-    const_map <- new.env(hash = TRUE, parent = emptyenv())
-    const_names <- construction$name
-    for (k in seq_len(n_orig_const)) {
-        nm <- const_names[[k]]
-        if (!is.na(nm) && nzchar(nm)) {
-            const_map[[nm]] <- if (
-                exists(nm, envir = const_map, inherits = FALSE)
-            ) {
-                -1L
-            } else {
-                k
-            }
-        }
-    }
-    mat_map <- new.env(hash = TRUE, parent = emptyenv())
-    mat_names <- material$MATERIAL_NAME
-    for (k in seq_len(n_orig_mat)) {
-        nm <- mat_names[[k]]
-        if (!is.na(nm) && nzchar(nm)) {
-            mat_map[[nm]] <- if (
-                exists(nm, envir = mat_map, inherits = FALSE)
-            ) {
-                -1L
-            } else {
-                k
-            }
-        }
-    }
-
-    # Preallocate append buffers: each variant adds 1 construction and <= 2 materials.
-    max_new_mat <- 2L * n_var
-    mat_src_idx <- integer(max_new_mat)
-    mat_new_name <- character(max_new_mat)
-    mat_new_len <- numeric(max_new_mat)
-    mat_new_solar <- numeric(max_new_mat)
-    mat_new_thermal <- numeric(max_new_mat)
-    n_new_mat <- 0L
-
-    const_src_idx <- integer(n_var)
-    const_new_name <- character(n_var)
-    const_new_value <- vector("list", n_var)
-
-    v_base <- variant$BASE_CONSTRUCTION
-    v_const <- variant$CONSTRUCTION
-    v_in_s <- variant$INSIDE_SOLAR_ABSORPTANCE
-    v_in_t <- variant$INSIDE_THERMAL_ABSORPTANCE
-    v_out_s <- variant$OUTSIDE_SOLAR_ABSORPTANCE
-    v_out_t <- variant$OUTSIDE_THERMAL_ABSORPTANCE
-    orig_const_values <- construction$value
-    orig_mat_lengths <- material$LENGTH
-
-    lookup_map <- function(env, nm) {
-        if (is.na(nm) || !nzchar(nm)) {
-            return(NULL)
-        }
-        if (exists(nm, envir = env, inherits = FALSE)) {
-            get(nm, envir = env, inherits = FALSE)
-        } else {
-            NULL
-        }
-    }
-
-    for (index in seq_len(n_var)) {
-        base_const <- v_base[[index]]
-        source_index <- lookup_map(const_map, base_const)
-        if (is.null(source_index) || source_index < 0L) {
-            stop(
-                sprintf(
-                    "Could not resolve one base construction named '%s'.",
-                    base_const
-                ),
-                call. = FALSE
-            )
-        }
-
-        source_val <- if (source_index <= n_orig_const) {
-            orig_const_values[[source_index]]
-        } else {
-            const_new_value[[source_index - n_orig_const]]
-        }
-        layer <- source_val[-1L]
-        source_layer <- layer
-        in_solar <- v_in_s[[index]]
-        in_thermal <- v_in_t[[index]]
-        out_solar <- v_out_s[[index]]
-        out_thermal <- v_out_t[[index]]
-        has_outside <- is.finite(out_solar) && is.finite(out_thermal)
-        split_single_layer <- length(layer) == 1L &&
-            has_outside &&
-            (out_solar != in_solar || out_thermal != in_thermal)
-        if (split_single_layer) {
-            # Two half-thickness clones preserve total resistance and heat
-            # capacity while exposing independent material properties.
-            base_name <- source_layer[[1L]]
-            material_index <- lookup_map(mat_map, base_name)
-            if (is.null(material_index) || material_index < 0L) {
-                stop(
-                    sprintf(
-                        "Could not resolve one base material named '%s'.",
-                        base_name
-                    ),
-                    call. = FALSE
-                )
-            }
-            base_src <- if (material_index <= n_orig_mat) {
-                material_index
-            } else {
-                mat_src_idx[[material_index - n_orig_mat]]
-            }
-            base_len <- if (material_index <= n_orig_mat) {
-                orig_mat_lengths[[material_index]]
-            } else {
-                mat_new_len[[material_index - n_orig_mat]]
-            }
-            face_labels <- c("Outside", "Inside")
-            face_solar <- c(out_solar, in_solar)
-            face_thermal <- c(out_thermal, in_thermal)
-            layer <- character(2L)
-            for (face_index in 1:2) {
-                clone_name <- sprintf(
-                    "%s [DeST %s a%.15g-e%.15g]",
-                    base_name,
-                    face_labels[[face_index]],
-                    face_solar[[face_index]],
-                    face_thermal[[face_index]]
-                )
-                if (is.null(lookup_map(mat_map, clone_name))) {
-                    n_new_mat <- n_new_mat + 1L
-                    mat_src_idx[[n_new_mat]] <- base_src
-                    mat_new_name[[n_new_mat]] <- clone_name
-                    mat_new_len[[n_new_mat]] <- base_len / 2.0
-                    mat_new_solar[[n_new_mat]] <- face_solar[[face_index]]
-                    mat_new_thermal[[n_new_mat]] <- face_thermal[[face_index]]
-                    mat_map[[clone_name]] <- n_orig_mat + n_new_mat
-                }
-                layer[[face_index]] <- clone_name
-            }
-            exposed_pos <- integer()
-        } else if (has_outside) {
-            exposed_pos <- c(1L, length(layer))
-            exposed_solar <- c(out_solar, in_solar)
-            exposed_thermal <- c(out_thermal, in_thermal)
-        } else {
-            exposed_pos <- length(layer)
-            exposed_solar <- in_solar
-            exposed_thermal <- in_thermal
-        }
-
-        for (f_i in seq_along(exposed_pos)) {
-            # Read from the immutable source stack because a one-layer
-            # construction can expose the same material on both faces.
-            pos <- exposed_pos[[f_i]]
-            base_name <- source_layer[[pos]]
-            material_index <- lookup_map(mat_map, base_name)
-            if (is.null(material_index) || material_index < 0L) {
-                stop(
-                    sprintf(
-                        "Could not resolve one base material named '%s'.",
-                        base_name
-                    ),
-                    call. = FALSE
-                )
-            }
-            clone_name <- sprintf(
-                "%s [DeST a%.15g-e%.15g]",
-                base_name,
-                exposed_solar[[f_i]],
-                exposed_thermal[[f_i]]
-            )
-            existing <- lookup_map(mat_map, clone_name)
-            if (is.null(existing)) {
-                base_src <- if (material_index <= n_orig_mat) {
-                    material_index
-                } else {
-                    mat_src_idx[[material_index - n_orig_mat]]
-                }
-                base_len <- if (material_index <= n_orig_mat) {
-                    orig_mat_lengths[[material_index]]
-                } else {
-                    mat_new_len[[material_index - n_orig_mat]]
-                }
-                n_new_mat <- n_new_mat + 1L
-                mat_src_idx[[n_new_mat]] <- base_src
-                mat_new_name[[n_new_mat]] <- clone_name
-                mat_new_len[[n_new_mat]] <- base_len
-                mat_new_solar[[n_new_mat]] <- exposed_solar[[f_i]]
-                mat_new_thermal[[n_new_mat]] <- exposed_thermal[[f_i]]
-                mat_map[[clone_name]] <- n_orig_mat + n_new_mat
-            } else if (existing < 0L) {
-                stop(
-                    sprintf(
-                        "Duplicated cloned material name '%s'.",
-                        clone_name
-                    ),
-                    call. = FALSE
-                )
-            }
-            layer[[pos]] <- clone_name
-        }
-
-        const_name <- v_const[[index]]
-        const_src_idx[[index]] <- if (source_index <= n_orig_const) {
-            source_index
-        } else {
-            const_src_idx[[source_index - n_orig_const]]
-        }
-        const_new_name[[index]] <- const_name
-        const_new_value[[index]] <- c(const_name, layer)
-        if (!is.na(const_name) && nzchar(const_name)) {
-            const_map[[const_name]] <- if (
-                exists(const_name, envir = const_map, inherits = FALSE)
-            ) {
-                -1L
-            } else {
-                n_orig_const + index
-            }
-        }
-    }
-
-    if (n_new_mat > 0L) {
-        m_seq <- seq_len(n_new_mat)
-        added_mat <- collapse::ss(material, mat_src_idx[m_seq])
-        data.table::set(added_mat, NULL, "LENGTH", mat_new_len[m_seq])
-        data.table::set(added_mat, NULL, "MATERIAL_NAME", mat_new_name[m_seq])
-        data.table::set(
-            added_mat,
-            NULL,
-            "SOLAR_ABSORPTANCE",
-            mat_new_solar[m_seq]
-        )
-        data.table::set(
-            added_mat,
-            NULL,
-            "THERMAL_ABSORPTANCE",
-            mat_new_thermal[m_seq]
-        )
-        material <- data.table::rbindlist(
-            list(material, added_mat),
-            use.names = TRUE,
-            fill = TRUE
-        )
-    }
-
-    added_const <- collapse::ss(construction, const_src_idx)
-    data.table::set(added_const, NULL, "name", const_new_name)
-    data.table::set(added_const, NULL, "value", const_new_value)
-    construction <- data.table::rbindlist(
-        list(construction, added_const),
-        use.names = TRUE,
-        fill = TRUE
-    )
-
-    object$material <- material
-    object$construction <- construction
-    object
 }
 
 # MAIN_ENCLOSURE$CONSTRUCTION -> Construction -> Material
+# Accepts either a pre-extracted surface_properties spec table (from
+# surface_property__extract_specs()) or raw surface/subsurface tables for
+# compatibility until conv.R passes extracted specs directly.
 const__convert <- function(
     dest,
     ep,
     surface = NULL,
-    subsurface = NULL
+    subsurface = NULL,
+    surface_properties = NULL
 ) {
     if (!db_has_rows(dest, "MAIN_ENCLOSURE")) {
         return(NULL)
     }
 
     source <- const__prepare_layers(dest)
-    object <- const__object_tables(source)
-    property <- data.table::rbindlist(
-        Filter(Negate(is.null), list(surface, subsurface)),
-        use.names = TRUE,
-        fill = TRUE
-    )
-    object <- const__apply_surface_properties(object, property)
+    window_const <- window__convert_constructions(dest, ep)
+    object <- const__object_tables(source, window_const$construction)
+    specs <- if (!is.null(surface_properties)) {
+        surface_property__extract_specs(surface_properties)
+    } else {
+        surface_property__extract_specs(surface, subsurface)
+    }
+    object <- surface_property__apply_constructions(object, specs)
     out <- const__assemble_objects(
         dest,
         ep,
         object$material,
-        object$simple_glazing,
         object$glazing,
         object$air,
         object$construction
     )
-    out <- conv__combine_outputs(Filter(
-        Negate(is.null),
-        list(
-            out,
-            window__equivalent_objects(dest, ep, object$effective_glazing)
-        )
+    out <- conv__combine_outputs(list(
+        out,
+        window_const$glazing
     ))
 
-    # Retain one source row per window in the conversion audit; the target
-    # SimpleGlazing object has no fields for the two source face emissivities.
-    windows <- const__window_diagnostics(dest, source$window_type)
-    by_type <- if (nrow(windows)) {
-        windows[,
-            .(
-                WINDOW_IDS = paste(.SD[["WINDOW_ID"]], collapse = ","),
-                SOURCE_BLACKNESS = paste(
-                    sprintf(
-                        "%s:%s/%s",
-                        .SD[["WINDOW_ID"]],
-                        .SD[["SIDE1_BLACKNESS"]],
-                        .SD[["SIDE2_BLACKNESS"]]
-                    ),
-                    collapse = "; "
-                )
-            ),
-            by = c("TYPE_ID", "SIMPLE_GLAZING_NAME", "K", "SC", "NOMINAL_SHGC"),
-            .SDcols = c("WINDOW_ID", "SIDE1_BLACKNESS", "SIDE2_BLACKNESS")
-        ]
-    } else {
-        data.table::data.table()
-    }
-
-    # Aggregate K/SC does not identify physical panes or their absorptance.
-    # Persist the chosen equivalence in the IDF, not only in an R attribute.
-    simple <- collapse::whichv(
-        out$object$class_name,
-        "WindowMaterial:SimpleGlazingSystem"
-    )
-    if (length(simple)) {
-        if (length(simple) != nrow(object$simple_glazing)) {
-            stop("SimpleGlazing object count differs from source window types.")
-        }
-        type_index <- collapse::fmatch(
-            object$simple_glazing$SIMPLE_GLAZING_NAME,
-            by_type$SIMPLE_GLAZING_NAME
-        )
-        if (anyNA(type_index)) {
-            stop(
-                "SimpleGlazing object cannot be matched to a source window type."
-            )
-        }
-        bt_type_id <- by_type$TYPE_ID
-        bt_win_ids <- by_type$WINDOW_IDS
-        bt_k <- by_type$K
-        bt_sc <- by_type$SC
-        bt_shgc <- by_type$NOMINAL_SHGC
-        bt_black <- by_type$SOURCE_BLACKNESS
-        data.table::set(
-            out$object,
-            simple,
-            "comment",
-            lapply(type_index, function(index) {
-                c(
-                    sprintf(
-                        "DeST WINDOW_TYPE_DATA.ID=%s; WINDOW.ID=%s; K=%.9g W/(m2 K); SC=%.9g; nominal SHGC=%.9g.",
-                        bt_type_id[[index]],
-                        bt_win_ids[[index]],
-                        bt_k[[index]],
-                        bt_sc[[index]],
-                        bt_shgc[[index]]
-                    ),
-                    "Equivalent glazing from active WINDOW.TYPE -> WINDOW_TYPE_DATA K/SC.",
-                    "Positive TYPE N2 glass resistance is max(1/type_U - .157861, 1e-6)/row_K; other branches use (1/type_U - 1/8.7 - 1/23.3)/row_K.",
-                    "SHGC = 0.87 * SC is an assumed aggregate mapping; it is not verified native solar transmittance.",
-                    "Physical panes, angular/diffuse response and absorption location are not recovered from K/SC.",
-                    "Verified positive TYPE N2 uses SC-derived visible transmittance even when SimpleGlazing remains necessary; other native visible branches are unverified.",
-                    paste0(
-                        "Source WINDOW face BLACKNESS (WINDOW.ID:side1/side2) = ",
-                        bt_black[[index]],
-                        "; neither value is expressed by SimpleGlazing."
-                    )
-                )
-            })
-        )
-    }
-
-    attr(out, "windows") <- windows
+    attr(out, "windows") <- window_const$diagnostics
 
     # always attach the table to the output in case it is useful later
     attr(out, "table") <- data.table::rbindlist(
         list(
             source$const,
-            object$simple_glazing,
+            window_const$simple_glazing,
             source$door
         ),
         fill = TRUE
@@ -1158,104 +608,12 @@ const__is_refraction_glazing <- function(glazing) {
         glazing$MATERIAL_EMISSIVITY < 1.0
 }
 
-# Warn when SimpleGlazingSystem will be simulated by EnergyPlus releases that
-# predate the angular-reflectance correction introduced in version 9.4.
-const__warn_simple_glazing_version <- function(ep, glazing_count) {
-    if (glazing_count == 0L) {
-        return(invisible(NULL))
-    }
-
-    version <- numeric_version(as.character(ep$version()))
-    if (
-        version >= numeric_version("9.0.0") &&
-            version < numeric_version("9.4.0")
-    ) {
-        warning(
-            paste(
-                "EnergyPlus 9.0-9.3 contain a known",
-                "WindowMaterial:SimpleGlazingSystem angular-reflectance",
-                "defect that was corrected in EnergyPlus 9.4.",
-                "Transition the converted IDF to EnergyPlus 9.4 or later",
-                "before using its simulation results."
-            ),
-            call. = FALSE
-        )
-    }
-    invisible(NULL)
-}
-
-# Convert the DeST whole-window K value to an EnergyPlus simple-glazing U value
-# with the same glass-to-glass thermal resistance. DeST removes nominal films
-# of 1/8.7 + 1/23.3 m2 K/W; EnergyPlus uses U-dependent winter-film correlations
-# (Engineering Reference, Simple Window Model, step 1). Copying K directly
-# therefore changes material resistance even when actual surface films match.
-const__simple_glazing_u_factor <- function(k, resistance = NULL) {
-    # These are the correlations used by MaterialGlass in EnergyPlus, before
-    # the separate user-supplied surface convection coefficients are applied.
-    glass_resistance <- function(u) {
-        inside <- data.table::fifelse(
-            u < 5.85,
-            1 / (0.359073 * log(u) + 6.949915),
-            1 / (1.788041 * u - 2.886625)
-        )
-        1 / u - inside - 1 / (0.025342 * u + 29.163853)
-    }
-    target <- if (is.null(resistance)) {
-        1 / k - EP_WINDOW_OPTICS$dest_film_r
-    } else {
-        resistance
-    }
-    # The winter-film fit changes branches at U=5.85 and is not globally
-    # monotonic. Prefer the lower-U root; use the second branch only for the
-    # small resistance interval below the first branch's minimum.
-    lower <- 1e-6
-    first_upper <- 5.85 - 1e-10
-    second_lower <- 5.85
-    second_upper <- 6.4
-    valid <- is.finite(k) &
-        k > 0 &
-        is.finite(target) &
-        target >= glass_resistance(second_lower) &
-        target <= glass_resistance(lower)
-    if (any(!valid)) {
-        stop(
-            sprintf(
-                paste(
-                    "DeST window K value(s) cannot preserve glass thermal",
-                    "resistance in EnergyPlus SimpleGlazingSystem: %s.",
-                    "Provide a supported detailed glazing construction."
-                ),
-                paste(k[!valid], collapse = ", ")
-            ),
-            call. = FALSE
-        )
-    }
-    vapply(
-        target,
-        function(resistance) {
-            interval <- if (resistance >= glass_resistance(first_upper)) {
-                c(lower, first_upper)
-            } else {
-                c(second_lower, second_upper)
-            }
-            stats::uniroot(
-                function(u) glass_resistance(u) - resistance,
-                interval,
-                tol = 1e-12
-            )$root
-        },
-        numeric(1L),
-        USE.NAMES = FALSE
-    )
-}
-
-# Assemble the heterogeneous material and construction classes after the
-# converter has normalized every source table and resolved its fallbacks.
+# Assemble opaque, door-glazing, gas, and construction classes after source
+# layers and surface-property clones have been resolved.
 const__assemble_objects <- function(
     dest,
     ep,
     dt_mat,
-    win_type_glazing,
     dt_glaze,
     dt_air,
     dt_const
@@ -1264,7 +622,6 @@ const__assemble_objects <- function(
     no_mass <- dt_mat[no_mass_row]
     dt_mat <- dt_mat[!no_mass_row]
 
-    const__warn_simple_glazing_version(ep, nrow(win_type_glazing))
     refraction_row <- const__is_refraction_glazing(dt_glaze)
     refraction_glazing <- dt_glaze[refraction_row]
     unsupported_glazing <- dt_glaze[!refraction_row]
@@ -1309,31 +666,6 @@ const__assemble_objects <- function(
                 # DeST has no separately evidenced visible absorptance field.
                 visible_absorptance = dt_mat$VISIBLE_ABSORPTANCE
             )
-        )
-    }
-
-    # WINDOW_TYPE_DATA describes whole-window performance rather than
-    # individual panes. Emit one equivalent simple glazing system per type.
-    simple_glazing_output <- if (nrow(win_type_glazing) > 0L) {
-        sg_names <- win_type_glazing$SIMPLE_GLAZING_NAME
-        sg_u <- win_type_glazing$TARGET_U_FACTOR
-        sg_shgc <- win_type_glazing$SHGC
-        sg_vt <- win_type_glazing$LIGHT_TRANS_RATIO
-        sg_values <- lapply(seq_len(nrow(win_type_glazing)), function(index) {
-            list(
-                name = sg_names[[index]],
-                u_factor = sg_u[[index]],
-                solar_heat_gain_coefficient = sg_shgc[[index]],
-                visible_transmittance = if (!is.na(sg_vt[[index]])) {
-                    sg_vt[[index]]
-                }
-            )
-        })
-        conv__add_objects(
-            dest,
-            ep,
-            "WindowMaterial:SimpleGlazingSystem",
-            sg_values
         )
     }
 
@@ -1407,7 +739,6 @@ const__assemble_objects <- function(
 
     conv__combine_outputs(list(
         material = material_output,
-        simple_glazing = simple_glazing_output,
         refraction_glazing = refraction_output,
         air = air_output,
         construction = construction_output,

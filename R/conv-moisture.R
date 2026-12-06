@@ -6,7 +6,14 @@
 # can still leave a one-zone-step residual, rather than fixed-enthalpy bias.
 # People passes nominal occupant moisture; equipment passes its mass source.
 # Neither source is adjusted to reproduce DeST's humidity cap or human model.
-moisture__objects <- function(dest, ep, source, prefix_base, label) {
+moisture__objects <- function(
+    dest,
+    ep,
+    source,
+    prefix_base,
+    label,
+    purpose = paste0(tolower(label), "_moisture")
+) {
     max_hum <- collapse::copyv(as.numeric(source$MAX_HUM), NA_real_, 0)
     min_hum <- collapse::copyv(as.numeric(source$MIN_HUM), NA_real_, 0)
     rows <- which(max_hum > 0)
@@ -131,5 +138,17 @@ moisture__objects <- function(dest, ep, source, prefix_base, label) {
     })
 
     specs <- unlist(bundles, recursive = FALSE)
-    ems__build_objects(dest, ep, specs, class_order = classes)
+    out <- ems__build_objects(dest, ep, specs, class_order = classes)
+    if (!is.null(out)) {
+        # Record emitted moisture EMS provenance so callers and audits can read
+        # structured program identities without re-scraping the EnergyPlus IDF.
+        attr(out, "ems_provenance") <- data.table::data.table(
+            program = paste0(prefix_base, rows, "_Control"),
+            purpose = rep.int(purpose, length(rows)),
+            requirement = rep.int("source_input", length(rows)),
+            zone_name = as.character(source$ROOM_NAME[rows]),
+            object_name = paste(source$NAME[rows], "Moisture")
+        )
+    }
+    out
 }

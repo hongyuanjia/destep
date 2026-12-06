@@ -1,85 +1,284 @@
+# Authoritative room-control resolver and schedule-pair validator.
+# Sits directly above conv-schedule-store.R with zero calls into conv-schedule.R
+# or conv-room-relation.R.
+
+# Construct an empty room-control table with the canonical column schema so
+# callers and tests observe identical columns on empty or partial fixtures.
+control__empty_room_table <- function() {
+    data.table::data.table(
+        ROOM_ID = integer(),
+        ROOM_NAME = character(),
+        ROOM_VOLUME = numeric(),
+        ROOM_TYPE_ID = integer(),
+        ROOM_TYPE_DATA_ID = integer(),
+        ROOM_TYPE_NAME = character(),
+        OF_ROOM_GROUP = integer(),
+        ROOM_GROUP_ID = integer(),
+        ROOM_GROUP_NAME = character(),
+        OF_AC_SYS = integer(),
+        IS_AC_ROOM = integer(),
+        AC_SCHEDULE_ID = integer(),
+        AC_SCHEDULE_NAME = character(),
+        SET_T_MIN_SCHEDULE = integer(),
+        HEATING_SCHEDULE_NAME = character(),
+        SET_T_MAX_SCHEDULE = integer(),
+        COOLING_SCHEDULE_NAME = character(),
+        SET_RH_MIN_SCHEDULE = integer(),
+        HUMIDIFYING_SCHEDULE_NAME = character(),
+        SET_RH_MAX_SCHEDULE = integer(),
+        DEHUMIDIFYING_SCHEDULE_NAME = character(),
+        AC_T_MIN_SCHEDULE = integer(),
+        AC_T_MAX_SCHEDULE = integer(),
+        ROOM_GROUP_AC_SCHEDULE_ID = integer(),
+        ROOM_GROUP_SET_T_MIN_SCHEDULE = integer(),
+        ROOM_GROUP_SET_T_MAX_SCHEDULE = integer(),
+        ROOM_GROUP_SET_RH_MIN_SCHEDULE = integer(),
+        ROOM_GROUP_SET_RH_MAX_SCHEDULE = integer(),
+        ROOM_GROUP_AC_T_MIN_SCHEDULE = integer(),
+        ROOM_GROUP_AC_T_MAX_SCHEDULE = integer()
+    )
+}
+
 # Resolve the room-function control schedules that DeST Calload serializes for
 # each room. ROOM_GROUP retains zone membership and the air-conditioned flag,
 # while ROOM.TYPE selects the effective ROOM_TYPE_DATA schedule definitions.
+# Optional columns omitted by minimal unit-test fixtures resolve to typed NAs
+# so every downstream control, schedule, and ventilation consumer shares this
+# single ROOM + ROOM_GROUP + ROOM_TYPE_DATA query.
 control__room_table <- function(dest) {
     # Return a copy because downstream converters (thermostat, ideal loads)
     # annotate the returned data.table in place via data.table::set().
     data.table::copy(conv__cache_get(dest, "control_room_table", function() {
-        control <- DBI::dbGetQuery(
-            dest,
-            "
-            SELECT
-                R.ID AS ROOM_ID,
-                R.NAME AS ROOM_NAME,
-                R.TYPE AS ROOM_TYPE_ID,
-                T.ID AS ROOM_TYPE_DATA_ID,
-                T.NAME AS ROOM_TYPE_NAME,
-                R.OF_ROOM_GROUP,
-                G.ROOM_GROUP_ID,
-                G.NAME AS ROOM_GROUP_NAME,
-                G.OF_AC_SYS,
-                G.IS_AC_ROOM,
-                T.AC_SCHEDULE_ID,
-                S_AC.NAME AS AC_SCHEDULE_NAME,
-                T.SET_T_MIN_SCHEDULE,
-                S_T_MIN.NAME AS HEATING_SCHEDULE_NAME,
-                T.SET_T_MAX_SCHEDULE,
-                S_T_MAX.NAME AS COOLING_SCHEDULE_NAME,
-                T.SET_RH_MIN_SCHEDULE,
-                S_RH_MIN.NAME AS HUMIDIFYING_SCHEDULE_NAME,
-                T.SET_RH_MAX_SCHEDULE,
-                S_RH_MAX.NAME AS DEHUMIDIFYING_SCHEDULE_NAME,
-                T.AC_T_MIN_SCHEDULE,
-                T.AC_T_MAX_SCHEDULE,
-                G.AC_SCHEDULE_ID AS ROOM_GROUP_AC_SCHEDULE_ID,
-                G.SET_T_MIN_SCHEDULE AS ROOM_GROUP_SET_T_MIN_SCHEDULE,
-                G.SET_T_MAX_SCHEDULE AS ROOM_GROUP_SET_T_MAX_SCHEDULE,
-                G.SET_RH_MIN_SCHEDULE AS ROOM_GROUP_SET_RH_MIN_SCHEDULE,
-                G.SET_RH_MAX_SCHEDULE AS ROOM_GROUP_SET_RH_MAX_SCHEDULE,
-                G.AC_T_MIN_SCHEDULE AS ROOM_GROUP_AC_T_MIN_SCHEDULE,
-                G.AC_T_MAX_SCHEDULE AS ROOM_GROUP_AC_T_MAX_SCHEDULE
-            FROM ROOM R
-            LEFT JOIN ROOM_GROUP G
-            ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID
-            LEFT JOIN ROOM_TYPE_DATA T
-            ON R.TYPE = T.ID
-            LEFT JOIN SCHEDULE_YEAR S_AC
-            ON T.AC_SCHEDULE_ID = S_AC.SCHEDULE_ID
-            LEFT JOIN SCHEDULE_YEAR S_T_MIN
-            ON T.SET_T_MIN_SCHEDULE = S_T_MIN.SCHEDULE_ID
-            LEFT JOIN SCHEDULE_YEAR S_T_MAX
-            ON T.SET_T_MAX_SCHEDULE = S_T_MAX.SCHEDULE_ID
-            LEFT JOIN SCHEDULE_YEAR S_RH_MIN
-            ON T.SET_RH_MIN_SCHEDULE = S_RH_MIN.SCHEDULE_ID
-            LEFT JOIN SCHEDULE_YEAR S_RH_MAX
-            ON T.SET_RH_MAX_SCHEDULE = S_RH_MAX.SCHEDULE_ID
-            ORDER BY R.ID
-            "
+        required <- list(
+            ROOM = c("ID", "TYPE", "OF_ROOM_GROUP"),
+            ROOM_GROUP = c("ROOM_GROUP_ID"),
+            ROOM_TYPE_DATA = c("ID")
         )
-        data.table::setDT(control)
+        if (!db_has_schema(dest, required)) {
+            return(control__empty_room_table())
+        }
+
+        room_fields <- db_list_fields(dest, "ROOM")
+        group_fields <- db_list_fields(dest, "ROOM_GROUP")
+        type_fields <- db_list_fields(dest, "ROOM_TYPE_DATA")
+        has_schedule_year <- "SCHEDULE_YEAR" %in%
+            db_list_tables(dest) &&
+            db_has_fields(dest, "SCHEDULE_YEAR", c("SCHEDULE_ID", "NAME"))
+
+        opt_col <- function(fields, alias, col, out_name, sql_type) {
+            if (col %in% fields) {
+                sprintf("%s.%s AS %s", alias, col, out_name)
+            } else {
+                sprintf("CAST(NULL AS %s) AS %s", sql_type, out_name)
+            }
+        }
+        sched_col <- function(present, sched_alias, out_name) {
+            if (present && has_schedule_year) {
+                sprintf("%s.NAME AS %s", sched_alias, out_name)
+            } else {
+                sprintf("CAST(NULL AS TEXT) AS %s", out_name)
+            }
+        }
+
+        has_ac <- "AC_SCHEDULE_ID" %in% type_fields
+        has_t_min <- "SET_T_MIN_SCHEDULE" %in% type_fields
+        has_t_max <- "SET_T_MAX_SCHEDULE" %in% type_fields
+        has_rh_min <- "SET_RH_MIN_SCHEDULE" %in% type_fields
+        has_rh_max <- "SET_RH_MAX_SCHEDULE" %in% type_fields
+
+        select_cols <- c(
+            "R.ID AS ROOM_ID",
+            opt_col(room_fields, "R", "NAME", "ROOM_NAME", "TEXT"),
+            if ("VOLUME" %in% room_fields) {
+                "ROUND(R.VOLUME, 3) AS ROOM_VOLUME"
+            } else {
+                "CAST(NULL AS REAL) AS ROOM_VOLUME"
+            },
+            "R.TYPE AS ROOM_TYPE_ID",
+            "T.ID AS ROOM_TYPE_DATA_ID",
+            opt_col(type_fields, "T", "NAME", "ROOM_TYPE_NAME", "TEXT"),
+            "R.OF_ROOM_GROUP",
+            "G.ROOM_GROUP_ID",
+            opt_col(group_fields, "G", "NAME", "ROOM_GROUP_NAME", "TEXT"),
+            opt_col(group_fields, "G", "OF_AC_SYS", "OF_AC_SYS", "INTEGER"),
+            opt_col(group_fields, "G", "IS_AC_ROOM", "IS_AC_ROOM", "INTEGER"),
+            opt_col(
+                type_fields,
+                "T",
+                "AC_SCHEDULE_ID",
+                "AC_SCHEDULE_ID",
+                "INTEGER"
+            ),
+            sched_col(has_ac, "S_AC", "AC_SCHEDULE_NAME"),
+            opt_col(
+                type_fields,
+                "T",
+                "SET_T_MIN_SCHEDULE",
+                "SET_T_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            sched_col(has_t_min, "S_T_MIN", "HEATING_SCHEDULE_NAME"),
+            opt_col(
+                type_fields,
+                "T",
+                "SET_T_MAX_SCHEDULE",
+                "SET_T_MAX_SCHEDULE",
+                "INTEGER"
+            ),
+            sched_col(has_t_max, "S_T_MAX", "COOLING_SCHEDULE_NAME"),
+            opt_col(
+                type_fields,
+                "T",
+                "SET_RH_MIN_SCHEDULE",
+                "SET_RH_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            sched_col(has_rh_min, "S_RH_MIN", "HUMIDIFYING_SCHEDULE_NAME"),
+            opt_col(
+                type_fields,
+                "T",
+                "SET_RH_MAX_SCHEDULE",
+                "SET_RH_MAX_SCHEDULE",
+                "INTEGER"
+            ),
+            sched_col(has_rh_max, "S_RH_MAX", "DEHUMIDIFYING_SCHEDULE_NAME"),
+            opt_col(
+                type_fields,
+                "T",
+                "AC_T_MIN_SCHEDULE",
+                "AC_T_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                type_fields,
+                "T",
+                "AC_T_MAX_SCHEDULE",
+                "AC_T_MAX_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "AC_SCHEDULE_ID",
+                "ROOM_GROUP_AC_SCHEDULE_ID",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "SET_T_MIN_SCHEDULE",
+                "ROOM_GROUP_SET_T_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "SET_T_MAX_SCHEDULE",
+                "ROOM_GROUP_SET_T_MAX_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "SET_RH_MIN_SCHEDULE",
+                "ROOM_GROUP_SET_RH_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "SET_RH_MAX_SCHEDULE",
+                "ROOM_GROUP_SET_RH_MAX_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "AC_T_MIN_SCHEDULE",
+                "ROOM_GROUP_AC_T_MIN_SCHEDULE",
+                "INTEGER"
+            ),
+            opt_col(
+                group_fields,
+                "G",
+                "AC_T_MAX_SCHEDULE",
+                "ROOM_GROUP_AC_T_MAX_SCHEDULE",
+                "INTEGER"
+            )
+        )
+
+        joins <- c(
+            "FROM ROOM R",
+            "LEFT JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID",
+            "LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID"
+        )
+        if (has_schedule_year) {
+            if (has_ac) {
+                joins <- c(
+                    joins,
+                    "LEFT JOIN SCHEDULE_YEAR S_AC ON T.AC_SCHEDULE_ID = S_AC.SCHEDULE_ID"
+                )
+            }
+            if (has_t_min) {
+                joins <- c(
+                    joins,
+                    "LEFT JOIN SCHEDULE_YEAR S_T_MIN ON T.SET_T_MIN_SCHEDULE = S_T_MIN.SCHEDULE_ID"
+                )
+            }
+            if (has_t_max) {
+                joins <- c(
+                    joins,
+                    "LEFT JOIN SCHEDULE_YEAR S_T_MAX ON T.SET_T_MAX_SCHEDULE = S_T_MAX.SCHEDULE_ID"
+                )
+            }
+            if (has_rh_min) {
+                joins <- c(
+                    joins,
+                    "LEFT JOIN SCHEDULE_YEAR S_RH_MIN ON T.SET_RH_MIN_SCHEDULE = S_RH_MIN.SCHEDULE_ID"
+                )
+            }
+            if (has_rh_max) {
+                joins <- c(
+                    joins,
+                    "LEFT JOIN SCHEDULE_YEAR S_RH_MAX ON T.SET_RH_MAX_SCHEDULE = S_RH_MAX.SCHEDULE_ID"
+                )
+            }
+        }
+
+        query <- paste(
+            "SELECT",
+            paste(select_cols, collapse = ",\n    "),
+            paste(joins, collapse = "\n"),
+            "ORDER BY R.ID",
+            sep = "\n"
+        )
+        control <- data.table::setDT(DBI::dbGetQuery(dest, query))
+
         # Resolve shared-unit names once for both bounds. Each resolution scans
         # source references, so separate calls repeat the same database work.
         n <- nrow(control)
-        humidity_names <- schedule__relative_humidity_reference_names(
-            dest,
-            c(control$SET_RH_MIN_SCHEDULE, control$SET_RH_MAX_SCHEDULE),
-            c(
-                control$HUMIDIFYING_SCHEDULE_NAME,
-                control$DEHUMIDIFYING_SCHEDULE_NAME
+        if (n > 0L && has_schedule_year && (has_rh_min || has_rh_max)) {
+            humidity_names <- schedule_store__rh_reference_names(
+                dest,
+                c(control$SET_RH_MIN_SCHEDULE, control$SET_RH_MAX_SCHEDULE),
+                c(
+                    control$HUMIDIFYING_SCHEDULE_NAME,
+                    control$DEHUMIDIFYING_SCHEDULE_NAME
+                )
             )
-        )
-        data.table::set(
-            control,
-            NULL,
-            "HUMIDIFYING_SCHEDULE_NAME",
-            humidity_names[seq_len(n)]
-        )
-        data.table::set(
-            control,
-            NULL,
-            "DEHUMIDIFYING_SCHEDULE_NAME",
-            humidity_names[n + seq_len(n)]
-        )
+            data.table::set(
+                control,
+                NULL,
+                "HUMIDIFYING_SCHEDULE_NAME",
+                humidity_names[seq_len(n)]
+            )
+            data.table::set(
+                control,
+                NULL,
+                "DEHUMIDIFYING_SCHEDULE_NAME",
+                humidity_names[n + seq_len(n)]
+            )
+        }
         control
     }))
 }
@@ -242,4 +441,215 @@ control__assert_rh_bounds <- function(
         maximum_lower = collapse::fmax(lower, na.rm = FALSE),
         minimum_upper = collapse::fmin(upper, na.rm = FALSE)
     )
+}
+
+# Check effective conditioned-room humidity pairs hour by hour using decoded
+# DeST fractional [0, 1] values from schedule_store__read_values().
+control__assert_relative_humidity_bounds <- function(dest, values = NULL) {
+    rooms <- control__room_table(dest)
+    if (nrow(rooms) == 0L) {
+        return(invisible(NULL))
+    }
+    keep <- !is.na(rooms$ROOM_GROUP_ID) &
+        !is.na(rooms$ROOM_TYPE_DATA_ID) &
+        !is.na(rooms$IS_AC_ROOM) &
+        rooms$IS_AC_ROOM != 0L &
+        !is.na(rooms$AC_SCHEDULE_ID) &
+        rooms$AC_SCHEDULE_ID != 0L &
+        !is.na(rooms$SET_RH_MIN_SCHEDULE) &
+        rooms$SET_RH_MIN_SCHEDULE != 0L &
+        !is.na(rooms$SET_RH_MAX_SCHEDULE) &
+        rooms$SET_RH_MAX_SCHEDULE != 0L
+    if (!any(keep)) {
+        return(invisible(NULL))
+    }
+
+    pairs <- unique(data.table::data.table(
+        MIN_ID = rooms$SET_RH_MIN_SCHEDULE[keep],
+        MAX_ID = rooms$SET_RH_MAX_SCHEDULE[keep]
+    ))
+    value_map <- if (is.null(values)) {
+        schedule_store__read_values(
+            dest,
+            unique(c(pairs$MIN_ID, pairs$MAX_ID)),
+            context = "Relative-humidity"
+        )
+    } else if (is.data.frame(values)) {
+        stats::setNames(values$DATA, as.character(values$SCHEDULE_ID))
+    } else {
+        values
+    }
+
+    for (i in seq_len(nrow(pairs))) {
+        min_id <- pairs$MIN_ID[[i]]
+        max_id <- pairs$MAX_ID[[i]]
+        control__assert_rh_bounds(
+            value_map[[as.character(min_id)]],
+            value_map[[as.character(max_id)]],
+            context_label = "Relative-humidity",
+            min_id = min_id,
+            max_id = max_id
+        )
+    }
+    invisible(NULL)
+}
+
+# Diagnose effective conditioned-room temperature pairs using control__room_table()
+# and decoded hourly values from schedule_store__read_values() (or an optional
+# pre-decoded map/schedule table). Shared control triples are compared once;
+# neither source schedules nor target values are changed to repair conflicts.
+control__temperature_conflicts <- function(dest, values = NULL) {
+    empty <- data.table::data.table(
+        HEATING_ID = integer(),
+        COOLING_ID = integer(),
+        AC_SCHEDULE_ID = integer(),
+        ROOM_IDS = list(),
+        ROOM_NAMES = list(),
+        HOURS = integer(),
+        FIRST_HOUR_INDEX = integer(),
+        HEATING_C = double(),
+        COOLING_C = double()
+    )
+    rooms <- control__room_table(dest)
+    if (nrow(rooms) == 0L) {
+        return(empty)
+    }
+
+    active <- !is.na(rooms$ROOM_GROUP_ID) &
+        !is.na(rooms$ROOM_TYPE_DATA_ID) &
+        !is.na(rooms$IS_AC_ROOM) &
+        rooms$IS_AC_ROOM != 0L &
+        !is.na(rooms$AC_SCHEDULE_ID) &
+        rooms$AC_SCHEDULE_ID != 0L &
+        !is.na(rooms$SET_T_MIN_SCHEDULE) &
+        rooms$SET_T_MIN_SCHEDULE != 0L &
+        !is.na(rooms$SET_T_MAX_SCHEDULE) &
+        rooms$SET_T_MAX_SCHEDULE != 0L
+    if (!any(active)) {
+        return(empty)
+    }
+    rooms <- rooms[active]
+    pairs <- unique(data.table::data.table(
+        HEATING_ID = rooms$SET_T_MIN_SCHEDULE,
+        COOLING_ID = rooms$SET_T_MAX_SCHEDULE,
+        AC_SCHEDULE_ID = rooms$AC_SCHEDULE_ID,
+        HAS_HEAT = !is.na(rooms$HEATING_SCHEDULE_NAME),
+        HAS_COOL = !is.na(rooms$COOLING_SCHEDULE_NAME),
+        HAS_AC = !is.na(rooms$AC_SCHEDULE_NAME)
+    ))
+
+    value_map <- if (is.null(values)) {
+        # Skip unresolved references here; missing references remain the owning
+        # thermostat/ideal-loads converter's error rather than an invented value.
+        resolved_pairs <- pairs[pairs$HAS_HEAT & pairs$HAS_COOL & pairs$HAS_AC]
+        if (nrow(resolved_pairs) == 0L) {
+            return(empty)
+        }
+        needed_ids <- unique(c(
+            resolved_pairs$HEATING_ID,
+            resolved_pairs$COOLING_ID,
+            resolved_pairs$AC_SCHEDULE_ID
+        ))
+        schedule_store__read_values(dest, needed_ids)
+    } else if (is.data.frame(values)) {
+        if (nrow(values) == 0L) {
+            return(empty)
+        }
+        stats::setNames(values$DATA, as.character(values$SCHEDULE_ID))
+    } else {
+        values
+    }
+    if (length(value_map) == 0L) {
+        return(empty)
+    }
+
+    records <- vector("list", nrow(pairs))
+    for (i in seq_len(nrow(pairs))) {
+        heat_key <- as.character(pairs$HEATING_ID[[i]])
+        cool_key <- as.character(pairs$COOLING_ID[[i]])
+        ac_key <- as.character(pairs$AC_SCHEDULE_ID[[i]])
+        heat <- value_map[[heat_key]]
+        cool <- value_map[[cool_key]]
+        availability <- value_map[[ac_key]]
+        if (is.null(heat) || is.null(cool) || is.null(availability)) {
+            next
+        }
+        inverted <- collapse::whichv(availability > 0 & heat > cool, TRUE)
+        if (!length(inverted)) {
+            next
+        }
+        first <- inverted[[1L]]
+        selected <- rooms$SET_T_MIN_SCHEDULE == pairs$HEATING_ID[[i]] &
+            rooms$SET_T_MAX_SCHEDULE == pairs$COOLING_ID[[i]] &
+            rooms$AC_SCHEDULE_ID == pairs$AC_SCHEDULE_ID[[i]]
+        records[[i]] <- data.table::data.table(
+            HEATING_ID = pairs$HEATING_ID[[i]],
+            COOLING_ID = pairs$COOLING_ID[[i]],
+            AC_SCHEDULE_ID = pairs$AC_SCHEDULE_ID[[i]],
+            ROOM_IDS = list(rooms$ROOM_ID[selected]),
+            ROOM_NAMES = list(rooms$ROOM_NAME[selected]),
+            HOURS = length(inverted),
+            FIRST_HOUR_INDEX = first - 1L,
+            HEATING_C = heat[[first]],
+            COOLING_C = cool[[first]]
+        )
+    }
+    data.table::rbindlist(c(list(empty), records))
+}
+
+# Warn before EnergyPlus is run, including a bounded readable sample and the
+# complete structured pair diagnostics on the condition for batch callers.
+control__warn_temperature_conflicts <- function(conflicts) {
+    if (!nrow(conflicts)) {
+        return(invisible(NULL))
+    }
+    sample <- seq_len(min(nrow(conflicts), 8L))
+    details <- vapply(
+        sample,
+        function(i) {
+            index <- conflicts$FIRST_HOUR_INDEX[[i]]
+            date <- format(DEST_REF_YEAR_START + index %/% 24L, "%m-%d")
+            sprintf(
+                paste0(
+                    "H%s/C%s/A%s: heating %g C > cooling %g C at %s %02d:00-%02d:00",
+                    " (DeST hour index %i; %i conflicting hour(s)); rooms: %s"
+                ),
+                conflicts$HEATING_ID[[i]],
+                conflicts$COOLING_ID[[i]],
+                conflicts$AC_SCHEDULE_ID[[i]],
+                conflicts$HEATING_C[[i]],
+                conflicts$COOLING_C[[i]],
+                date,
+                index %% 24L,
+                index %% 24L + 1L,
+                index,
+                conflicts$HOURS[[i]],
+                paste(
+                    utils::head(conflicts$ROOM_NAMES[[i]], 5L),
+                    collapse = ", "
+                )
+            )
+        },
+        character(1L)
+    )
+    warn(
+        paste0(
+            "Heating setpoint exceeds cooling setpoint in ",
+            nrow(conflicts),
+            " effective temperature control schedule group(s) during AC availability > 0. ",
+            "Source values are preserved; EnergyPlus may reject these controls. ",
+            paste(details, collapse = "; ")
+        ),
+        class = "destep_thermostat_conflict",
+        conflicts = conflicts
+    )
+    invisible(NULL)
+}
+
+# Diagnose and warn on effective conditioned-room heating/cooling setpoint
+# inversions, returning the complete structured conflict table.
+control__assert_temperature_conflicts <- function(dest, values = NULL) {
+    conflicts <- control__temperature_conflicts(dest, values = values)
+    control__warn_temperature_conflicts(conflicts)
+    conflicts
 }

@@ -194,7 +194,6 @@ test_that("maps ordinary SYS_WINDOW glass from refraction inputs", {
         TRUE,
         ep,
         material,
-        data.table::data.table(),
         glazing,
         data.table::data.table(),
         construction
@@ -224,20 +223,20 @@ test_that("maps ordinary SYS_WINDOW glass from refraction inputs", {
 
 test_that("warns about SimpleGlazingSystem in EnergyPlus 9.0 through 9.3", {
     expect_warning(
-        const__warn_simple_glazing_version(
+        window__warn_simple_glazing_version(
             eplusr::empty_idf("9.0.1"),
             1L
         ),
         "corrected in EnergyPlus 9.4"
     )
     expect_warning(
-        const__warn_simple_glazing_version(
+        window__warn_simple_glazing_version(
             eplusr::empty_idf("9.3.0"),
             1L
         ),
         "corrected in EnergyPlus 9.4"
     )
-    expect_no_warning(const__warn_simple_glazing_version(
+    expect_no_warning(window__warn_simple_glazing_version(
         eplusr::empty_idf("9.4.0"),
         1L
     ))
@@ -327,7 +326,7 @@ test_that("unrepresentable K reports its source window IDs", {
         LIGHT_TRANS_RATIO = 0.5
     )
     expect_error(
-        const__window_type_objects(type),
+        window__type_objects(type),
         "WINDOW_TYPE_DATA.ID=5 \\(WINDOW.ID=11,12\\)"
     )
 })
@@ -353,7 +352,6 @@ test_that("rejects glazing whose optical inputs do not support a material", {
             TRUE,
             ep,
             material,
-            data.table::data.table(),
             glazing,
             data.table::data.table(),
             data.table::data.table()
@@ -377,7 +375,7 @@ test_that("returns a stable aggregate window type schema without windows", {
 
     type <- window__type_performance(dest)
     expect_equal(nrow(type), 0L)
-    expect_equal(nrow(const__window_diagnostics(dest, type)), 0L)
+    expect_equal(nrow(window__diagnostics(dest, type)), 0L)
     expect_true(all(
         c(
             "TYPE_DATA_VALID",
@@ -456,7 +454,6 @@ test_that("maps DeST's thermally massless sentinel to Material:NoMass", {
         material,
         data.table::data.table(),
         data.table::data.table(),
-        data.table::data.table(),
         construction
     )
     no_mass <- converted$value[class_name == "Material:NoMass"]
@@ -510,7 +507,6 @@ test_that("maps DeST's near-zero heat capacity layers to Material:NoMass", {
         material,
         data.table::data.table(),
         data.table::data.table(),
-        data.table::data.table(),
         construction
     )
     no_mass <- converted$value[class_name == "Material:NoMass"]
@@ -528,7 +524,7 @@ test_that("whole-window K preserves glass resistance across nominal film convent
     # These values follow independently verified native k=1,2,4 load increments
     # and EnergyPlus's documented glass resistance, not fitted annual loads.
     expect_equal(
-        const__simple_glazing_u_factor(c(1, 2, 4, 5.8)),
+        window__simple_glazing_u_factor(c(1, 2, 4, 5.8)),
         c(
             0.979973204612678,
             1.939886612478319,
@@ -537,10 +533,10 @@ test_that("whole-window K preserves glass resistance across nominal film convent
         ),
         tolerance = 1e-10
     )
-    expect_length(const__simple_glazing_u_factor(numeric()), 0L)
+    expect_length(window__simple_glazing_u_factor(numeric()), 0L)
     # The EnergyPlus film correlation has a small discontinuity at U=5.85.
     # Verify a resistance in that branch gap instead of rejecting a valid input.
-    branch_u <- const__simple_glazing_u_factor(
+    branch_u <- window__simple_glazing_u_factor(
         1 / (0.0049 + 1 / 8.7 + 1 / 23.3)
     )
     expect_gt(branch_u, 5.85)
@@ -554,17 +550,17 @@ test_that("whole-window K preserves glass resistance across nominal film convent
         tolerance = 1e-10
     )
     expect_error(
-        const__simple_glazing_u_factor(c(2, NA_real_)),
+        window__simple_glazing_u_factor(c(2, NA_real_)),
         "cannot preserve glass thermal resistance"
     )
     expect_error(
-        const__simple_glazing_u_factor(0),
+        window__simple_glazing_u_factor(0),
         "cannot preserve glass thermal resistance"
     )
     # A nominal K of 6.3 requires U above the simple-window limit; silent
     # clamping would create a different construction.
     expect_error(
-        const__simple_glazing_u_factor(6.3),
+        window__simple_glazing_u_factor(6.3),
         "cannot preserve glass thermal resistance"
     )
 })

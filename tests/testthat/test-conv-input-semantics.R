@@ -70,8 +70,10 @@ test_that("source radiant fractions retain all input digits", {
 test_that("people mass source preserves counts units and version restrictions", {
     db <- input_test__database()
     on.exit(DBI::dbDisconnect(db))
+    # Isolate occupant gains so zero-occupancy assertions check the full module.
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET L_MAXPOWER=0, E_MAXPOWER=0")
     ep <- eplusr::empty_idf("23.1")
-    gain <- people__convert(db, ep)
+    gain <- internal_gains__convert(db, ep)
     values <- gain$value
     lines <- values$value_chr[
         values$class_name == "EnergyManagementSystem:Program"
@@ -102,7 +104,7 @@ test_that("people mass source preserves counts units and version restrictions", 
         "None"
     )
     expect_error(
-        people__convert(db, eplusr::empty_idf("9.0.1")),
+        internal_gains__convert(db, eplusr::empty_idf("9.0.1")),
         "Nonzero people moisture requires EnergyPlus 9.1"
     )
 
@@ -110,31 +112,35 @@ test_that("people mass source preserves counts units and version restrictions", 
         db,
         "UPDATE ROOM_TYPE_DATA SET O_PER_AREA=1, O_MAXNUMBER=0.1, O_MINNUMBER=0.025"
     )
-    area <- people__convert(db, ep)
+    area <- internal_gains__convert(db, ep)
     expect_true(
         "SET MassRate = MassRate * DeST_People_Moisture_1_Area" %in%
             area$value$value_chr
     )
-    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON=-1")
-    expect_error(people__convert(db, ep), "Invalid O_DAMP_PER_PERSON")
-    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON=0")
-    dry <- people__convert(db, eplusr::empty_idf("9.0.1"))
-    expect_false(any(dry$object$class_name == "OtherEquipment"))
-    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_MAXNUMBER=0, O_MINNUMBER=0")
-    expect_null(people__convert(db, ep))
-    for (invalid in c(Inf, NaN, -1)) {
+    for (invalid in c(Inf, -1)) {
+        DBI::dbExecute(
+            db,
+            "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = ?",
+            params = list(invalid)
+        )
         expect_error(
-            people__moisture_objects(
-                db,
-                ep,
-                data.table::data.table(
-                    NAME = "Bad source",
-                    MOISTURE_GRAMS_PER_HOUR = invalid
-                )
-            ),
+            internal_gains__convert(db, ep),
             "Invalid O_DAMP_PER_PERSON"
         )
     }
+    expect_error(
+        internal_gains__assert_moisture_values(
+            "Bad source",
+            NaN,
+            error_prefix = "Invalid O_DAMP_PER_PERSON"
+        ),
+        "Invalid O_DAMP_PER_PERSON"
+    )
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON=0")
+    dry <- internal_gains__convert(db, eplusr::empty_idf("9.0.1"))
+    expect_false(any(dry$object$class_name == "OtherEquipment"))
+    DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_MAXNUMBER=0, O_MINNUMBER=0")
+    expect_null(internal_gains__convert(db, ep))
 })
 
 test_that("automatic soil is idempotent per construction and leaves physical soil intact", {
