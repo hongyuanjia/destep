@@ -1837,22 +1837,28 @@ hvac_direct__air_system_objects <- function(
     )
     specs <- hvac_direct__flatten_class_batches(class_batches)
 
-    comments_by_name <- list()
-    for (i in seq_along(hx_recs)) {
-        comments_by_name[[hx_recs[[i]]$name]] <- hx_comments[[i]]
-    }
-    for (i in seq_along(hum_recs)) {
-        comments_by_name[[hum_recs[[i]]$name]] <- hum_comments[[i]]
-    }
-    for (i in seq_along(water_ctrl_recs)) {
-        if (!is.null(water_ctrl_comments[[i]])) {
-            comments_by_name[[
-                water_ctrl_recs[[i]]$name
-            ]] <- water_ctrl_comments[[
-                i
-            ]]
-        }
-    }
+    has_wc_comment <- which(
+        !vapply(water_ctrl_comments, is.null, logical(1L))
+    )
+    comments_by_name <- c(
+        stats::setNames(
+            hx_comments,
+            vapply(hx_recs, `[[`, character(1L), "name")
+        ),
+        stats::setNames(
+            hum_comments,
+            vapply(hum_recs, `[[`, character(1L), "name")
+        ),
+        stats::setNames(
+            water_ctrl_comments[has_wc_comment],
+            vapply(
+                water_ctrl_recs[has_wc_comment],
+                `[[`,
+                character(1L),
+                "name"
+            )
+        )
+    )
 
     ems_specs <- unlist(ems_specs_by_sys, recursive = FALSE)
     ems_out <- if (length(ems_specs) > 0L) {

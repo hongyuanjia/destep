@@ -1040,9 +1040,11 @@ surface__decompose_planes <- function(
             pt_z <- as.double(point$POINT_Z)
             empty_window <- window[0L]
             window_by_plane <- NULL
-            split_list <- list()
-            split_planes <- cand_planes[0L]
-            for (i in seq_along(cand_planes)) {
+            n_cand <- length(cand_planes)
+            split_list <- vector("list", n_cand)
+            split_planes <- vector(typeof(cand_planes), n_cand)
+            n_split <- 0L
+            for (i in seq_len(n_cand)) {
                 idx <- cand_groups[[i]]
                 coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
                 if (!geom__polygon_is_convex(coords, profile$angle)) {
@@ -1086,14 +1088,17 @@ surface__decompose_planes <- function(
                         avoid_points,
                         profile
                     )
-                    split_list[[length(split_list) + 1L]] <- collapse::ss(
+                    n_split <- n_split + 1L
+                    split_list[[n_split]] <- collapse::ss(
                         part_dt,
                         j = c("PLANE", coordinate_columns, "PART")
                     )
-                    split_planes[[length(split_planes) + 1L]] <- plane_id
+                    split_planes[[n_split]] <- plane_id
                 }
             }
-            if (length(split_list) > 0L) {
+            if (n_split > 0L) {
+                split_list <- split_list[seq_len(n_split)]
+                split_planes <- split_planes[seq_len(n_split)]
                 keep_rows <- collapse::whichNA(
                     collapse::fmatch(point$PLANE, split_planes)
                 )
