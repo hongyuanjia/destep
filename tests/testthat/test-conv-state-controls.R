@@ -48,7 +48,6 @@ test_that("state_controls__apply returns pure conv__result without mutating mode
 
     # Commit upfront-bound People together with state-control EMS in one batch.
     people_objs <- conv__add(
-        NULL,
         ep,
         "People" := list(
             name = c("A Minimum", "A Scheduled", "B People"),

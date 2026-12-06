@@ -400,7 +400,7 @@ test_that("source radiation errors are distinguished from hour interpretation", 
     original <- DBI::dbReadTable(dest, "CLIMATE_DATA")
     for (choice in c("centered", "hour_start", "auto")) {
         error <- tryCatch(to_epw(dest, choice), error = identity)
-        expect_s3_class(error, "error")
+        expect_s3_class(error, "destep_invalid_climate_data")
         expect_false(inherits(error, "destep_radiation_time_error"))
         message <- conditionMessage(error)
         expect_match(message, "Source weather data error:", fixed = TRUE)
@@ -513,18 +513,30 @@ test_that("to_epw() selects a city-linked climate series", {
 test_that("to_epw() rejects ambiguous or incomplete climate series", {
     ambiguous <- epw_test__database(ids = c(1L, 2L), offsets = c(0, 10))
     on.exit(DBI::dbDisconnect(ambiguous), add = TRUE)
-    expect_error(to_epw(ambiguous), "Cannot choose CLIMATE_DATA ID")
+    expect_error(
+        to_epw(ambiguous),
+        "Cannot choose CLIMATE_DATA ID",
+        class = "destep_ambiguous_climate_id"
+    )
 
     missing_hour <- epw_test__database()
     on.exit(DBI::dbDisconnect(missing_hour), add = TRUE)
     DBI::dbExecute(missing_hour, "DELETE FROM CLIMATE_DATA WHERE HOUR = 8759")
-    expect_error(to_epw(missing_hour), "missing HOUR")
+    expect_error(
+        to_epw(missing_hour),
+        "missing HOUR",
+        class = "destep_invalid_climate_data"
+    )
 
     duplicate_hour <- epw_test__database()
     on.exit(DBI::dbDisconnect(duplicate_hour), add = TRUE)
     row <- epw_test__climate()[1L, ]
     DBI::dbWriteTable(duplicate_hour, "CLIMATE_DATA", row, append = TRUE)
-    expect_error(to_epw(duplicate_hour), "duplicate HOUR")
+    expect_error(
+        to_epw(duplicate_hour),
+        "duplicate HOUR",
+        class = "destep_invalid_climate_data"
+    )
 })
 
 test_that("to_epw() audits small radiation rounding and rejects larger inversions", {
@@ -550,7 +562,11 @@ test_that("to_epw() audits small radiation rounding and rejects larger inversion
             "HORI_SCATTER_RAD = 100 WHERE HOUR = 12"
         )
     )
-    expect_error(to_epw(invalid), "exceeds HORI_TOTAL_RAD by more than 1")
+    expect_error(
+        to_epw(invalid),
+        "exceeds HORI_TOTAL_RAD by more than 1",
+        class = "destep_invalid_climate_data"
+    )
 })
 
 test_that("to_epw() caps mild supersaturation and rejects larger violations", {

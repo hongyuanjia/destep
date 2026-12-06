@@ -4,7 +4,7 @@ read__normalize_tables <- function(tables) {
     if (!is.character(tables) || anyNA(tables)) {
         abort(
             "'tables' should be a character vector with no missing values",
-            "error_invalid_table_names"
+            "destep_invalid_table_names"
         )
     }
 
@@ -26,7 +26,7 @@ read__normalize_tables <- function(tables) {
         )
     )
     if (length(tables) == 0L) {
-        abort("No tables to convert", "error_no_tables_to_convert")
+        abort("No tables to convert", "destep_no_tables_to_convert")
     }
     tables
 }
@@ -139,7 +139,7 @@ read__dest_tables <- function(
     if (!is_string(accdb)) {
         abort(
             "'accdb' should be a single file path string",
-            "error_invalid_accdb_path"
+            "destep_invalid_accdb_path"
         )
     }
 
@@ -147,32 +147,35 @@ read__dest_tables <- function(
     if (!file.exists(accdb)) {
         abort(
             sprintf("Input 'accdb' file '%s' did not exist", accdb),
-            "error_accdb_file_not_found"
+            "destep_accdb_file_not_found"
         )
     }
 
     if (!is.null(tables) && !is_character(tables)) {
-        abort("'tables' should be a character vector", "error_invalid_argument")
+        abort(
+            "'tables' should be a character vector",
+            "destep_invalid_argument"
+        )
     }
 
     if (!is_flag(drop)) {
         abort(
             "'drop' should be a single logical value of 'TRUE' or 'FALSE'",
-            "error_invalid_argument"
+            "destep_invalid_argument"
         )
     }
 
     if (!is_flag(verbose)) {
         abort(
             "'verbose' should be a single logical value of 'TRUE' or 'FALSE'",
-            "error_invalid_argument"
+            "destep_invalid_argument"
         )
     }
 
     if (!is_flag(allow_missing)) {
         abort(
             "'allow_missing' should be a single logical value of 'TRUE' or 'FALSE'",
-            "error_invalid_argument"
+            "destep_invalid_argument"
         )
     }
 
@@ -217,10 +220,10 @@ read__dest_tables <- function(
                 verbose,
                 allow_missing = allow_missing
             ),
-            error_odbc_driver_missing = fall_back,
-            error_odbc_connection_failed = fall_back,
-            error_list_tables_failed = fall_back,
-            error_invalid_attribute_option_identifier = fall_back
+            destep_odbc_driver_missing = fall_back,
+            destep_odbc_connection_failed = fall_back,
+            destep_list_tables_failed = fall_back,
+            destep_invalid_attribute_option_identifier = fall_back
         )
     }
 }
@@ -290,7 +293,7 @@ read__access_to_sqlite_odbc <- function(
                 )
             }
         }
-        abort(msg, "error_odbc_driver_missing")
+        abort(msg, "destep_odbc_driver_missing")
     }
 
     if (verbose) {
@@ -306,7 +309,7 @@ read__access_to_sqlite_odbc <- function(
         error = function(e) {
             abort(
                 paste0("Failed to connect using ODBC: ", e$message),
-                class = "error_odbc_connection_failed"
+                class = "destep_odbc_connection_failed"
             )
         }
     )
@@ -323,7 +326,7 @@ read__access_to_sqlite_odbc <- function(
                         "Failed to list tables from Access database: ",
                         e$message
                     ),
-                    class = "error_list_tables_failed"
+                    class = "destep_list_tables_failed"
                 )
             }
         )
@@ -340,7 +343,7 @@ read__access_to_sqlite_odbc <- function(
                         "None of the requested table(s) were found in '%s'",
                         accdb
                     ),
-                    "error_no_tables_to_convert"
+                    "destep_no_tables_to_convert"
                 )
             }
         }
@@ -391,7 +394,7 @@ read__access_to_sqlite_odbc <- function(
                             "Failed to convert Microsoft Access database to SQLite: %s",
                             e$message
                         ),
-                        "error_invalid_attribute_option_identifier"
+                        "destep_invalid_attribute_option_identifier"
                     )
                 } else {
                     stop(e)
@@ -478,7 +481,7 @@ read__dump_mdb_schemas <- function(mdb_schema, mdb_schema_args, accdb) {
                 accdb,
                 paste(schema, collapse = "\n")
             ),
-            "error_mdb_schema_failed"
+            "destep_mdb_schema_failed"
         )
     }
     read__parse_mdb_schemas(schema)
@@ -616,7 +619,7 @@ read__export_mdb_table <- function(mdb_export, accdb, tbl, sql_file, err_file) {
                 accdb,
                 err_msg
             ),
-            "error_mdb_export_failed"
+            "destep_mdb_export_failed"
         )
     }
     sql_file
@@ -655,7 +658,7 @@ read__access_to_sqlite_mdbtools <- function(
                 ),
                 names(miss)[miss][[1L]]
             ),
-            "error_mdbtools_not_found"
+            "destep_mdbtools_not_found"
         )
     }
 
@@ -673,7 +676,7 @@ read__access_to_sqlite_mdbtools <- function(
     if (!is.null(attr(mdb_schema_ver, "status"))) {
         abort(
             "Failed to get the version of 'mdb-schema'.",
-            "error_mdbtools_schema_version_failed"
+            "destep_mdbtools_schema_version_failed"
         )
     }
     mdb_schema_ver <- numeric_version(sub(
@@ -718,7 +721,7 @@ read__access_to_sqlite_mdbtools <- function(
         if (!is.null(attr(tables, "status"))) {
             abort(
                 sprintf("Failed to list tables from '%s': %s", accdb, tables),
-                "error_mdb_tables_failed"
+                "destep_mdb_tables_failed"
             )
         }
     }
@@ -739,7 +742,7 @@ read__access_to_sqlite_mdbtools <- function(
                     "None of the requested table(s) were found in '%s'",
                     accdb
                 ),
-                "error_no_tables_to_convert"
+                "destep_no_tables_to_convert"
             )
         }
     } else {
@@ -751,7 +754,7 @@ read__access_to_sqlite_mdbtools <- function(
                     missing_tables[[1L]],
                     accdb
                 ),
-                "error_mdb_schema_failed"
+                "destep_mdb_schema_failed"
             )
         }
     }

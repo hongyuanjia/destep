@@ -431,3 +431,14 @@ test_that("destep_schema_coverage reports real fixture coverage", {
     ]
     expect_equal(nrow(missing_catalog_fields), 0L)
 })
+
+test_that("destep_schema_coverage() signals destep_* error classes on invalid input", {
+    expect_error(
+        destep_schema_coverage(123),
+        class = "destep_invalid_source"
+    )
+    expect_error(
+        destep_schema_coverage(tempfile(fileext = ".sqlite")),
+        class = "destep_source_file_not_found"
+    )
+})

@@ -58,11 +58,16 @@ test_that("retired solver adapter options cannot silently alter a model", {
         )
     }
     expect_error(destep_opts(c("objects", "dest")), "preset")
-    expect_error(destep_opts("objects", "constant"), "Unknown or unnamed")
+    expect_error(
+        destep_opts("objects", "constant"),
+        "Unknown or unnamed",
+        class = "destep_invalid_options"
+    )
     expect_s3_class(destep_opts(hvac_options = list()), "destep_options")
     expect_error(
         destep_opts(hvac = "ideal_loads", hvac_options = list()),
-        "hvac_options"
+        "hvac_options",
+        class = "destep_invalid_options"
     )
     expect_s3_class(destep_opts(hvac = "physical"), "destep_options")
     expect_error(
@@ -91,7 +96,11 @@ test_that("retired solver adapter options cannot silently alter a model", {
         invalid$window_model <- method
         expect_error(to_idf(NULL, options = invalid), "fields")
     }
-    expect_error(to_idf(NULL, options = list()), "destep_opts")
+    expect_error(
+        to_idf(NULL, options = list()),
+        "destep_opts",
+        class = "destep_invalid_options"
+    )
 })
 
 test_that("destep_opts eagerly validates hvac_options overrides at construction time", {
@@ -352,7 +361,8 @@ test_that("state control choices are explicit and validated", {
     expect_identical(destep_opts()$ventilation_control, "outdoor_band")
     expect_error(
         destep_opts(ventilation_control = "target_prediction"),
-        "standard"
+        "standard",
+        class = "destep_invalid_options"
     )
     expect_error(
         destep_opts(occupant_sensible = "native_replay"),
@@ -360,7 +370,11 @@ test_that("state control choices are explicit and validated", {
     )
     db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(db))
-    expect_error(conv__generation_version(db, "23.1", options), "26.1")
+    expect_error(
+        conv__generation_version(db, "23.1", options),
+        "26.1",
+        class = "destep_unsupported_target_version"
+    )
     expect_equal(
         as.character(conv__generation_version(db, "26.1", options)),
         "26.1.0"
@@ -381,7 +395,11 @@ test_that("state control choices are explicit and validated", {
         "26.2.0"
     )
     feedback_opts <- destep_opts(occupant_sensible = "temperature_feedback")
-    expect_error(conv__generation_version(db, "9.1", feedback_opts), "9.2")
+    expect_error(
+        conv__generation_version(db, "9.1", feedback_opts),
+        "9.2",
+        class = "destep_unsupported_target_version"
+    )
     expect_equal(
         as.character(conv__generation_version(db, "26.2", feedback_opts)),
         "26.2.0"

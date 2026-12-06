@@ -67,7 +67,7 @@ test_that("ems__compile_records and ems__build_objects compile all EMS classes a
     # Verify single-pass compilation works identically across 9.0.1 through 26.2.0.
     for (ver in c("9.0.1", "9.1.0", "23.1.0", "26.2.0")) {
         ep <- suppressMessages(eplusr::empty_idf(ver))
-        out <- ems__build_objects(NULL, ep, specs)
+        out <- ems__build_objects(ep, specs)
         conv__commit_outputs(ep, out)
 
         expect_equal(nrow(out$object), 10L)
@@ -110,7 +110,7 @@ test_that("ems__compile_records handles class_order, NULLs, empty input, and err
     empty <- ems__compile_records(list(NULL, NULL))
     expect_equal(nrow(empty), 0L)
     expect_identical(names(empty), c("id", "class", "index", "value"))
-    expect_null(ems__build_objects(NULL, eplusr::empty_idf("23.1"), list()))
+    expect_null(ems__build_objects(eplusr::empty_idf("23.1"), list()))
 
     specs <- list(
         `EnergyManagementSystem:Program` = list(

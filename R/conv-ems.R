@@ -331,12 +331,12 @@ ems__compile_records <- function(specs, class_order = NULL) {
 # Compile a batch of EMS (and companion) object specifications directly into
 # one long field table and expand through a single conv__load() call,
 # preserving deterministic class and input order with one IDD lookup.
-ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
+ems__build_objects <- function(ep, specs, class_order = NULL) {
     records <- ems__compile_records(specs, class_order = class_order)
     if (nrow(records) == 0L) {
         return(NULL)
     }
-    conv__load(dest, ep, records)
+    conv__load(ep, records)
 }
 
 # Return an empty typed EMS provenance table matching the canonical schema

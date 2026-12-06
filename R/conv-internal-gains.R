@@ -122,7 +122,7 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
     ))
     conv <- if (has_min) {
         c(
-            list(MINIMUM_SCHEDULE = internal_gains__always_on(dest, ep)),
+            list(MINIMUM_SCHEDULE = internal_gains__always_on(ep)),
             families
         )
     } else {
@@ -398,7 +398,7 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             slot_design[pos]
         }
         fields[[field_names[["area_per_person"]]]] <- NULL
-        conv__add(dest, ep, "People" := fields)
+        conv__add(ep, "People" := fields)
     }
 
     n_total <- length(total_idx)
@@ -460,7 +460,6 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             sort = FALSE
         )
         parts$activity <- conv__add(
-            dest,
             ep,
             # TODO: handle the case when a generated activity-level schedule
             #       name already exists in the converted model.
@@ -472,7 +471,7 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
         )
     }
     parts$people <- people_out
-    parts$moisture <- internal_gains__people_moisture(dest, ep, people)
+    parts$moisture <- internal_gains__people_moisture(ep, people)
 
     out <- conv__combine_outputs(parts)
     people_records <- if (length(slot_names) == 0L) {
@@ -568,7 +567,7 @@ internal_gains__convert_lights <- function(dest, ep) {
         } else {
             expanded$design_val[pos]
         }
-        conv__add(dest, ep, "Lights" := fields)
+        conv__add(ep, "Lights" := fields)
     }
 
     lights_parts <- list(
@@ -586,7 +585,6 @@ internal_gains__convert_lights <- function(dest, ep) {
     parts <- list(
         lights = lights_out,
         heat_ratio = internal_gains__lights_ratio_objects(
-            dest,
             ep,
             lights,
             expanded
@@ -651,7 +649,7 @@ internal_gains__convert_equipment <- function(dest, ep) {
         } else {
             expanded$design_val[pos]
         }
-        conv__add(dest, ep, "ElectricEquipment" := fields)
+        conv__add(ep, "ElectricEquipment" := fields)
     }
 
     equip_parts <- list(
@@ -672,7 +670,6 @@ internal_gains__convert_equipment <- function(dest, ep) {
         # by room floor area only for E_PER_AREA = 1. Sensible watts stay
         # independent.
         moisture = moisture__objects(
-            dest,
             ep,
             equipment,
             EP_EMS_PREFIXES$moisture,
@@ -716,7 +713,7 @@ internal_gains__people_field_names <- function(ep) {
 # People carries sensible heat only; the unmetered latent companion therefore
 # preserves prescribed water input without a second sensible or electric source.
 # This is not a reproduction of DeST's temperature-dependent occupant model.
-internal_gains__people_moisture <- function(dest, ep, people) {
+internal_gains__people_moisture <- function(ep, people) {
     damp <- internal_gains__assert_moisture_values(
         people$NAME,
         people$MOISTURE_GRAMS_PER_HOUR,
@@ -743,7 +740,6 @@ internal_gains__people_moisture <- function(dest, ep, people) {
         MIN_HUM = minimum * damp / 1000
     )
     moisture__objects(
-        dest,
         ep,
         source,
         EP_EMS_PREFIXES$people_moisture,
@@ -768,7 +764,7 @@ internal_gains__empty_people_records <- function() {
 # Native lighting heat equals scheduled electrical power times HEAT_RATE; keep
 # Lights electricity unchanged and emit all non-unity corrections in a single
 # vectorized conv__add("OtherEquipment" := ...) pass.
-internal_gains__lights_ratio_objects <- function(dest, ep, lights, expanded) {
+internal_gains__lights_ratio_objects <- function(ep, lights, expanded) {
     ratios <- lights$HEAT_TO_ELECTRIC_RATIO
     bad_ratio <- which(!is.finite(ratios) | ratios < 0)
     if (length(bad_ratio) > 0L) {
@@ -824,7 +820,7 @@ internal_gains__lights_ratio_objects <- function(dest, ep, lights, expanded) {
         end_use_subcategory = "DeST Lighting Heat Ratio"
     )
     fields[[zone_field]] <- lights$ROOM_NAME[src]
-    conv__add(dest, ep, "OtherEquipment" := fields)
+    conv__add(ep, "OtherEquipment" := fields)
 }
 
 # Query, validate references, filter active rows, and coerce numeric columns for
@@ -1137,12 +1133,10 @@ internal_gains__zone_field_name <- function(ep, class) {
 
 # Create the constant-1 schedule shared by minimum gain components.
 internal_gains__always_on <- function(
-    dest,
     ep,
     name = DEST_INTERNAL_GAIN_ALWAYS_ON
 ) {
     conv__add(
-        dest,
         ep,
         "Schedule:Constant" := list(
             name = name,

@@ -77,7 +77,10 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
 # Select and validate the single complete non-leap CLIMATE_DATA series.
 epw__climate_data <- function(dest) {
     if (!db_has_rows(dest, "CLIMATE_DATA")) {
-        stop("No CLIMATE_DATA rows found in the DeST model.", call. = FALSE)
+        abort(
+            "No CLIMATE_DATA rows found in the DeST model.",
+            class = "destep_missing_climate_data"
+        )
     }
     required <- c(
         "ID",
@@ -161,12 +164,12 @@ epw__select_climate_id <- function(dest) {
         return(resolved[[1L]])
     }
     if (length(resolved) > 1L) {
-        stop(
+        abort(
             sprintf(
                 "Multiple CLIMATE_DATA IDs are referenced by ENVIRONMENT/SYS_CITY: %s",
                 paste(resolved, collapse = ", ")
             ),
-            call. = FALSE
+            class = "destep_ambiguous_climate_id"
         )
     }
 
@@ -178,7 +181,7 @@ epw__select_climate_id <- function(dest) {
     if (length(ids) == 1L) {
         return(ids[[1L]])
     }
-    stop(
+    abort(
         sprintf(
             paste(
                 "Cannot choose CLIMATE_DATA ID; multiple IDs are present and",
@@ -186,7 +189,7 @@ epw__select_climate_id <- function(dest) {
             ),
             paste(ids, collapse = ", ")
         ),
-        call. = FALSE
+        class = "destep_ambiguous_climate_id"
     )
 }
 
@@ -311,7 +314,7 @@ epw__validate_climate <- function(climate, climate_id) {
         issues <- c(issues, "B contains value(s) outside (31000, 120000) Pa")
     }
     if (length(issues)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Source weather data validation failed.",
@@ -321,7 +324,7 @@ epw__validate_climate <- function(climate, climate_id) {
                 climate_id,
                 paste(issues, collapse = "; ")
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
     invisible(climate)
@@ -330,7 +333,10 @@ epw__validate_climate <- function(climate, climate_id) {
 # Read the unique site metadata row required by the EPW LOCATION header.
 epw__environment <- function(dest) {
     if (!db_has_rows(dest, "ENVIRONMENT")) {
-        stop("No ENVIRONMENT rows found in the DeST model.", call. = FALSE)
+        abort(
+            "No ENVIRONMENT rows found in the DeST model.",
+            class = "destep_missing_environment_data"
+        )
     }
     required <- c(
         "CITY_ID",
@@ -351,12 +357,12 @@ epw__environment <- function(dest) {
         )
     ))
     if (nrow(environment) != 1L) {
-        stop(
+        abort(
             sprintf(
                 "Expected one ENVIRONMENT row but found %i.",
                 nrow(environment)
             ),
-            call. = FALSE
+            class = "destep_invalid_environment_data"
         )
     }
     dt_force_numeric(
@@ -375,9 +381,9 @@ epw__environment <- function(dest) {
             is.na(environment$LONGITUDE) ||
             abs(environment$LONGITUDE) > 180
     ) {
-        stop(
+        abort(
             "ENVIRONMENT contains an invalid latitude or longitude.",
-            call. = FALSE
+            class = "destep_invalid_environment_data"
         )
     }
     environment
@@ -416,7 +422,7 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
     supersaturated <- raw_rh > 100 | raw_dew_point > dry_bulb
     excessive <- raw_rh > 101.5 | raw_dew_point - dry_bulb > 0.25
     if (any(excessive)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "CLIMATE_DATA supersaturation exceeds supported rounding bounds at",
@@ -426,7 +432,7 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
                 max(raw_rh),
                 max(raw_dew_point - dry_bulb)
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
 
@@ -619,7 +625,10 @@ epw__solar_interval_sine <- function(
             samples < 1L ||
             samples != as.integer(samples)
     ) {
-        stop("`samples` must be one positive integer.", call. = FALSE)
+        abort(
+            "`samples` must be one positive integer.",
+            class = "destep_invalid_argument"
+        )
     }
     samples <- as.integer(samples)
     offsets <- (seq_len(samples) - 0.5) / samples - 0.5
@@ -661,7 +670,10 @@ epw__solar_auto_intervals <- function(
             samples != as.integer(samples) ||
             samples %% 2L != 0L
     ) {
-        stop("`samples` must be one positive even integer.", call. = FALSE)
+        abort(
+            "`samples` must be one positive even integer.",
+            class = "destep_invalid_argument"
+        )
     }
     samples <- as.integer(samples)
     half <- samples %/% 2L
@@ -812,7 +824,7 @@ epw__radiation <- function(
     radiation_time <- match.arg(radiation_time)
     discrepancy <- climate$HORI_SCATTER_RAD - climate$HORI_TOTAL_RAD
     if (any(discrepancy > 1)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Source weather data error:",
@@ -824,7 +836,7 @@ epw__radiation <- function(
                 sum(discrepancy > 1),
                 max(discrepancy)
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
     global <- pmax(climate$HORI_TOTAL_RAD, climate$HORI_SCATTER_RAD)
@@ -869,7 +881,7 @@ epw__radiation <- function(
     daylight <- solar_interval$daylight
     unrepresented <- beam_horizontal > 0 & !daylight
     if (any(unrepresented)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Positive horizontal beam radiation without sunlight at",
@@ -883,12 +895,12 @@ epw__radiation <- function(
                 fmt_integer_sample(climate$HOUR[unrepresented]),
                 radiation_time
             ),
-            call. = FALSE
+            class = "destep_invalid_radiation"
         )
     }
     direct_normal <- selected$direct_normal
     if (any(direct_normal > 1500)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Derived direct normal radiation exceeds 1500 W/m2;",
@@ -902,7 +914,7 @@ epw__radiation <- function(
                 climate$HOUR[[which.max(direct_normal)]],
                 radiation_time
             ),
-            call. = FALSE
+            class = "destep_invalid_radiation"
         )
     }
 

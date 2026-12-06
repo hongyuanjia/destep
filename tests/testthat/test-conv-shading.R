@@ -972,7 +972,6 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
     # base_surface presence across a single batch.
     ep <- eplusr::empty_idf("23.1")
     expect_null(shading__load_polygons(
-        dest,
         ep,
         "Shading:Zone:Detailed",
         list()
@@ -987,7 +986,6 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
     )
     expect_error(
         shading__load_polygons(
-            dest,
             ep,
             "Shading:Zone:Detailed",
             mixed_panels

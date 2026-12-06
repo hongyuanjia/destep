@@ -405,7 +405,6 @@ ventilation__convert <- function(
         }
         base_fields[[zone_field_name]] <- ventilation$ROOM_NAME
         base_out <- conv__add(
-            dest,
             ep,
             "ZoneVentilation:DesignFlowRate" := base_fields
         )
@@ -442,7 +441,6 @@ ventilation__convert <- function(
             }
             range_fields[[zone_field_name]] <- supplement$ROOM_NAME
             range_out <- conv__add(
-                dest,
                 ep,
                 "ZoneVentilation:DesignFlowRate" := range_fields
             )
@@ -462,7 +460,7 @@ ventilation__convert <- function(
         )
         mix_spec[[mixing_fields$zone]] <- mixing$ROOM_NAME
         mix_spec[[mixing_fields$source_zone]] <- mixing$RELA_ROOM_NAME
-        mixing_out <- conv__add(dest, ep, "ZoneMixing" := mix_spec)
+        mixing_out <- conv__add(ep, "ZoneMixing" := mix_spec)
     }
 
     objects <- conv__combine_outputs(

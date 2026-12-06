@@ -199,7 +199,12 @@ db_has_schema <- function(dest, required) {
 
 # Validate that all required tables and columns exist in a DeST connection,
 # aborting with a clear diagnostic naming missing tables or fields.
-db_assert_schema <- function(dest, required, context = NULL, class = NULL) {
+db_assert_schema <- function(
+    dest,
+    required,
+    context = NULL,
+    class = "destep_invalid_source_schema"
+) {
     tables <- db_list_tables(dest)
     req_names <- names(required)
     issues <- character(length(req_names))
@@ -230,7 +235,14 @@ db_assert_schema <- function(dest, required, context = NULL, class = NULL) {
         } else {
             paste0(context, ": ", detail)
         }
-        abort(msg, class = class)
+        abort(
+            msg,
+            class = if (is.null(class)) {
+                "destep_invalid_source_schema"
+            } else {
+                class
+            }
+        )
     }
     invisible(TRUE)
 }
@@ -350,7 +362,8 @@ db_open_source <- function(
                 any(!nzchar(tables))
         ) {
             abort(
-                "`tables` must be NULL or a non-empty character vector without missing or empty names."
+                "`tables` must be NULL or a non-empty character vector without missing or empty names.",
+                class = "destep_invalid_table_names"
             )
         }
         tables <- unique(tables)
@@ -358,7 +371,10 @@ db_open_source <- function(
 
     if (inherits(path, "DBIConnection")) {
         if (!DBI::dbIsValid(path)) {
-            abort("`dest` is not a valid DBI connection.")
+            abort(
+                "`dest` is not a valid DBI connection.",
+                class = "destep_invalid_source_connection"
+            )
         }
         return(list(
             conn = path,
@@ -377,20 +393,26 @@ db_open_source <- function(
         } else {
             "`dest` must be a DBI connection or a path to an Access database."
         }
-        abort(msg)
+        abort(msg, class = "destep_invalid_source")
     }
 
     ext <- tolower(tools::file_ext(path))
     is_access <- ext %in% c("accdb", "mdb")
     if (is_access) {
         if (!allow_access) {
-            abort(paste(
-                "`dest` must be a DBI connection or a SQLite database.",
-                "Convert Access files with read_dest() first."
-            ))
+            abort(
+                paste(
+                    "`dest` must be a DBI connection or a SQLite database.",
+                    "Convert Access files with read_dest() first."
+                ),
+                class = "destep_unsupported_source_format"
+            )
         }
         if (!file.exists(path)) {
-            abort(paste0("DeST database does not exist: ", path))
+            abort(
+                paste0("DeST database does not exist: ", path),
+                class = "destep_source_file_not_found"
+            )
         }
         conn <- read__dest_tables(
             path,
@@ -408,7 +430,10 @@ db_open_source <- function(
     }
 
     if (!allow_sqlite) {
-        abort("`dest` must be a DBI connection or a DeST Access database.")
+        abort(
+            "`dest` must be a DBI connection or a DeST Access database.",
+            class = "destep_unsupported_source_format"
+        )
     }
     if (!file.exists(path)) {
         prefix <- if (allow_access) {
@@ -416,7 +441,7 @@ db_open_source <- function(
         } else {
             "SQLite database does not exist: "
         }
-        abort(paste0(prefix, path))
+        abort(paste0(prefix, path), class = "destep_source_file_not_found")
     }
 
     list(
@@ -443,12 +468,16 @@ db_prepare_working_copy <- function(
     mutable_tables = NULL
 ) {
     if (!is_flag(copy)) {
-        abort("`copy` must be a single logical value of TRUE or FALSE.")
+        abort(
+            "`copy` must be a single logical value of TRUE or FALSE.",
+            class = "destep_invalid_argument"
+        )
     }
     if (!is.null(mutable_tables)) {
         if (!is_character(mutable_tables) || any(!nzchar(mutable_tables))) {
             abort(
-                "`mutable_tables` must be NULL or a character vector without missing or empty names."
+                "`mutable_tables` must be NULL or a character vector without missing or empty names.",
+                class = "destep_invalid_table_names"
             )
         }
     }
@@ -464,11 +493,15 @@ db_prepare_working_copy <- function(
     }
     if (!is.list(source) || !inherits(source$conn, "DBIConnection")) {
         abort(
-            "`source` must be a valid DBI connection or a source descriptor returned by db_open_source()."
+            "`source` must be a valid DBI connection or a source descriptor returned by db_open_source().",
+            class = "destep_invalid_source"
         )
     }
     if (!DBI::dbIsValid(source$conn)) {
-        abort("`source$conn` is not a valid DBI connection.")
+        abort(
+            "`source$conn` is not a valid DBI connection.",
+            class = "destep_invalid_source_connection"
+        )
     }
 
     if (!copy) {

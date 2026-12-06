@@ -1108,3 +1108,22 @@ test_that("to_idf() converges physical HVAC with demand-driven schedules on mode
         }
     }
 })
+
+test_that("to_idf() signals destep_* condition classes for invalid public inputs", {
+    expect_error(
+        to_idf(NULL, copy = NA),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        to_idf(NULL, verbose = "yes"),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        to_idf(123, ver = "23.1"),
+        class = "destep_invalid_source"
+    )
+    expect_error(
+        to_idf(tempfile(fileext = ".sqlite"), ver = "23.1"),
+        class = "destep_source_file_not_found"
+    )
+})

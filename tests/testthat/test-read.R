@@ -1,11 +1,11 @@
 test_that("Access backends reject empty table selections consistently", {
     expect_error(
         read__normalize_tables(character()),
-        class = "error_no_tables_to_convert"
+        class = "destep_no_tables_to_convert"
     )
     expect_error(
         read__normalize_tables(c("ROOM", NA_character_)),
-        class = "error_invalid_table_names"
+        class = "destep_invalid_table_names"
     )
     expect_equal(
         read__normalize_tables(c("ROOM", "ROOM", "MSysObjects")),
@@ -37,10 +37,32 @@ test_that("read_dest()", {
     path <- ensure_dest_test_file()
 
     # can stop if invalid file input
-    expect_error(dest <- read_dest(1), "single file path")
+    expect_error(
+        dest <- read_dest(1),
+        "single file path",
+        class = "destep_invalid_accdb_path"
+    )
 
     # can stop if file does not exist
-    expect_error(dest <- read_dest(tempfile()), "did not exist")
+    expect_error(
+        dest <- read_dest(tempfile()),
+        "did not exist",
+        class = "destep_accdb_file_not_found"
+    )
+
+    # invalid flags and table arguments use destep_invalid_argument
+    expect_error(
+        read_dest(path, tables = 1L),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        read_dest(path, drop = NA),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        read_dest(path, verbose = "yes"),
+        class = "destep_invalid_argument"
+    )
 
     # can read specific tables
     expect_s4_class(dest <- read_dest(path, "WINDOW"), "SQLiteConnection")
@@ -71,7 +93,7 @@ test_that("read_dest()", {
     )
     DBI::dbDisconnect(dest)
 
-    # requesting a missing table fails with error_mdb_schema_failed when
+    # requesting a missing table fails with destep_mdb_schema_failed when
     # mdbtools CLI utilities are available (macOS/Linux)
     if (all(nzchar(Sys.which(c("mdb-tables", "mdb-schema", "mdb-export"))))) {
         expect_error(
@@ -79,7 +101,7 @@ test_that("read_dest()", {
                 path,
                 tables = "NO_SUCH_DEST_TABLE"
             ),
-            class = "error_mdb_schema_failed"
+            class = "destep_mdb_schema_failed"
         )
         expect_error(
             read__access_to_sqlite_mdbtools(
@@ -87,7 +109,7 @@ test_that("read_dest()", {
                 tables = "NO_SUCH_DEST_TABLE",
                 allow_missing = TRUE
             ),
-            class = "error_no_tables_to_convert"
+            class = "destep_no_tables_to_convert"
         )
     }
 
@@ -116,7 +138,7 @@ test_that("read_dest()", {
             tables = "NO_SUCH_OPTIONAL_TABLE",
             allow_missing = TRUE
         ),
-        class = "error_no_tables_to_convert"
+        class = "destep_no_tables_to_convert"
     )
 })
 

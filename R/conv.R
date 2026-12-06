@@ -150,10 +150,16 @@ to_idf <- function(
     surface_convection <- options$surface_convection
 
     if (!is_flag(copy)) {
-        stop("'copy' should be a single logical value of 'TRUE' or 'FALSE'")
+        abort(
+            "'copy' should be a single logical value of 'TRUE' or 'FALSE'",
+            class = "destep_invalid_argument"
+        )
     }
     if (!is_flag(verbose)) {
-        stop("'verbose' should be a single logical value of 'TRUE' or 'FALSE'")
+        abort(
+            "'verbose' should be a single logical value of 'TRUE' or 'FALSE'",
+            class = "destep_invalid_argument"
+        )
     }
 
     # Create the single target IDF upfront so invalid versions fail before
@@ -237,7 +243,6 @@ to_idf <- function(
     # within the converted hourly DeST control bounds. This is explicit for
     # reproducibility instead of relying on EnergyPlus's four-step default.
     simulation_control <- conv__add(
-        tmpdb,
         ep,
         "GlobalGeometryRules" := list(
             starting_vertex_position = "UpperLeftCorner",

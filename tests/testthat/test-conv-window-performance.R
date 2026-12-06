@@ -103,7 +103,7 @@ test_that("only emitted N2 source angle tables require the newer table schema", 
         db
     ))$glazing
     expect_error(
-        window__equivalent_objects(db, eplusr::empty_idf("9.1"), glazing),
+        window__equivalent_objects(eplusr::empty_idf("9.1"), glazing),
         class = "destep_unsupported_window_angle_target"
     )
     # The unsupported-layer fallback is unchanged; an unused N2 catalogue row
@@ -127,7 +127,6 @@ test_that("source angle table order and references survive EnergyPlus serializat
         )
     )
     converted <- window__equivalent_objects(
-        db,
         ep,
         window__type_objects(window__type_performance(db))$glazing
     )
@@ -193,7 +192,7 @@ test_that("row K and ordered emissivities prevent incorrect same-type merging", 
     expect_equal(nrow(object$glazing), 3L)
     expect_equal(nrow(object$construction), 6L)
     ep <- eplusr::empty_idf("9.2.0")
-    converted <- window__equivalent_objects(db, ep, object$glazing)
+    converted <- window__equivalent_objects(ep, object$glazing)
     # All three variants share SC = 0.883: 6 deduplicated angular tables +
     # 6 normal/reverse WindowMaterial:Glazing objects = 12 objects total.
     expect_equal(nrow(converted$object), 12L)
@@ -294,7 +293,6 @@ test_that("saved visible fields do not control the verified positive N2 optics",
     )
     ep <- eplusr::empty_idf("9.2.0")
     fields <- window__equivalent_objects(
-        db,
         ep,
         window__type_objects(source)$glazing
     )$value
@@ -576,7 +574,7 @@ test_that("window__equivalent_objects deduplicates angular tables by SC across v
     glazing <- window__type_objects(window__type_performance(db))$glazing
     expect_equal(nrow(glazing), 3L)
 
-    converted <- window__equivalent_objects(db, ep, glazing)
+    converted <- window__equivalent_objects(ep, glazing)
     # 2 distinct SCs (0.85, 0.45) -> 2 * 6 = 12 angular table objects +
     # 3 * 2 = 6 glazing objects = 18 objects total.
     expect_equal(nrow(converted$object), 18L)

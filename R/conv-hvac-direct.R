@@ -472,13 +472,12 @@ hvac_direct__add_specs <- function(model, specs, comments_by_name = NULL) {
     env <- new.env(parent = emptyenv())
     env$ep <- model
     spec_classes <- names(specs)
-    call_args <- vector("list", n_specs + 2L)
-    call_args[[1L]] <- quote(NULL)
-    call_args[[2L]] <- quote(ep)
+    call_args <- vector("list", n_specs + 1L)
+    call_args[[1L]] <- quote(ep)
     for (i in seq_len(n_specs)) {
         sym_name <- paste0("s", i)
         assign(sym_name, specs[[i]], envir = env)
-        call_args[[i + 2L]] <- call(
+        call_args[[i + 1L]] <- call(
             ":=",
             spec_classes[[i]],
             as.name(sym_name)
@@ -748,7 +747,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
     if (length(idx) > 0L) {
         n_out <- n_out + 1L
         outputs[[n_out]] <- conv__add(
-            NULL,
             model,
             "AirTerminal:SingleDuct:Uncontrolled" := list(
                 name = paste(zone_name[idx], "Air Terminal"),
@@ -764,7 +762,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
         term_names <- paste(zone_name[idx], "CV")
         n_out <- n_out + 1L
         outputs[[n_out]] <- conv__add(
-            NULL,
             model,
             "AirTerminal:SingleDuct:ConstantVolume:NoReheat" := list(
                 name = term_names,
@@ -799,7 +796,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
         })
         coil_out <- hvac_direct__set_comments(
             conv__add(
-                NULL,
                 model,
                 "Coil:Heating:Electric" := list(
                     name = coil_names,
@@ -813,7 +809,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
             coil_comments
         )
         term_out <- conv__add(
-            NULL,
             model,
             "AirTerminal:SingleDuct:ConstantVolume:Reheat" := list(
                 name = term_names,
@@ -842,7 +837,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
         term_names <- paste(zone_name[idx], "VAV")
         n_out <- n_out + 1L
         outputs[[n_out]] <- conv__add(
-            NULL,
             model,
             "AirTerminal:SingleDuct:VAV:NoReheat" := list(
                 name = term_names,
@@ -870,7 +864,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
         term_names <- paste(zone_name[idx], "VAV Reheat")
         n_out <- n_out + 1L
         outputs[[n_out]] <- conv__add(
-            NULL,
             model,
             "Coil:Heating:Electric" := list(
                 name = coil_names,
@@ -937,7 +930,6 @@ hvac_direct__zone_objects <- function(model, sources, target_profile) {
     # Expand all 8 shared per-zone classes across all Z zones in one pass.
     n_out <- n_out + 1L
     outputs[[n_out]] <- conv__add(
-        NULL,
         model,
         "Fan:ZoneExhaust" := list(
             name = exhaust_fan_name,
@@ -2125,7 +2117,7 @@ hvac_direct__air_system_objects <- function(
             ),
             c("name", "zone_name", target_profile$humidistat_rh_fields)
         )
-        conv__add(NULL, model, "ZoneControl:Humidistat" := hm_values)
+        conv__add(model, "ZoneControl:Humidistat" := hm_values)
     } else {
         NULL
     }

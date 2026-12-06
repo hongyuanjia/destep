@@ -12,7 +12,6 @@ test_that("moisture__objects emits equivalent EMS objects and provenance across 
     for (ver in c("9.1.0", "23.1.0", "26.2.0")) {
         ep <- suppressMessages(eplusr::empty_idf(ver))
         res <- moisture__objects(
-            NULL,
             ep,
             source_dt,
             prefix_base = "DeST_People_Moist_",
@@ -68,7 +67,6 @@ test_that("moisture__objects returns NULL for zero moisture and guards legacy 9.
     )
     ep_901 <- suppressMessages(eplusr::empty_idf("9.0.1"))
     expect_null(moisture__objects(
-        NULL,
         ep_901,
         zero_src,
         "DeST_People_Moist_",
@@ -79,7 +77,6 @@ test_that("moisture__objects returns NULL for zero moisture and guards legacy 9.
     data.table::set(nonzero_src, 1L, "MAX_HUM", 0.5)
     expect_error(
         moisture__objects(
-            NULL,
             ep_901,
             nonzero_src,
             "DeST_People_Moist_",

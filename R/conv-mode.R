@@ -237,9 +237,9 @@ destep_opts <- function(
     ventilation_control = "outdoor_band"
 ) {
     if (length(list(...))) {
-        stop(
+        abort(
             "Unknown or unnamed options. Use full argument names in destep_opts().",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     checkmate::assert_choice(preset, "objects")
@@ -250,9 +250,9 @@ destep_opts <- function(
         null.ok = schedule_format == "compact"
     )
     if (schedule_format == "compact" && !is.null(schedule_directory)) {
-        stop(
+        abort(
             "schedule_directory requires schedule_format = 'file'.",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     checkmate::assert_integerish(
@@ -263,7 +263,10 @@ destep_opts <- function(
         any.missing = FALSE
     )
     if (run_period[[1L]] > run_period[[2L]]) {
-        stop("run_period start day must not exceed its end day.", call. = FALSE)
+        abort(
+            "run_period start day must not exceed its end day.",
+            class = "destep_invalid_options"
+        )
     }
     run_period <- as.integer(run_period)
     checkmate::assert_choice(hvac, c("auto", "ideal_loads", "physical"))
@@ -281,15 +284,15 @@ destep_opts <- function(
         ventilation_control == "target_prediction" &&
             ventilation_density != "standard"
     ) {
-        stop(
+        abort(
             "target_prediction requires ventilation_density = 'standard'.",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     if (hvac == "ideal_loads" && !is.null(hvac_options)) {
-        stop(
+        abort(
             "'hvac_options' can only be supplied when hvac = 'auto' or 'physical'.",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     if (!is.null(hvac_options)) {
@@ -320,9 +323,9 @@ conv__resolve_options <- function(options) {
         return(destep_opts(options))
     }
     if (!inherits(options, "destep_options") || !is.list(options)) {
-        stop(
+        abort(
             "'options' must be a preset string or an object created by destep_opts().",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     fields <- setdiff(names(formals(destep_opts)), "...")
@@ -331,9 +334,9 @@ conv__resolve_options <- function(options) {
             collapse::any_duplicated(names(options)) ||
             !setequal(names(options), fields)
     ) {
-        stop(
+        abort(
             "Invalid destep_options fields; recreate the object with destep_opts().",
-            call. = FALSE
+            class = "destep_invalid_options"
         )
     }
     do.call(destep_opts, unclass(options))
@@ -440,7 +443,8 @@ conv__validate_target_version <- function(
             target < window_angle_min
     ) {
         abort(
-            "Selected density/state controls require EnergyPlus 9.2 or newer."
+            "Selected density/state controls require EnergyPlus 9.2 or newer.",
+            class = "destep_unsupported_target_version"
         )
     }
     if (
@@ -449,7 +453,8 @@ conv__validate_target_version <- function(
             target < state_control_min
     ) {
         abort(
-            "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
+            "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer.",
+            class = "destep_unsupported_target_version"
         )
     }
     target

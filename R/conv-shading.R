@@ -325,7 +325,7 @@ shading__window_objects <- function(window, parameter, profile) {
 # into Shading:Zone:Detailed (when base_surface is non-NULL) or
 # Shading:Building:Detailed (when base_surface is NULL) through one
 # conv__load() long-table pass, avoiding per-object extensible field expansion.
-shading__load_polygons <- function(dest, ep, class, panels) {
+shading__load_polygons <- function(ep, class, panels) {
     n_obj <- length(panels)
     if (n_obj == 0L) {
         return(NULL)
@@ -378,7 +378,7 @@ shading__load_polygons <- function(dest, ep, class, panels) {
         index = sequence(field_counts),
         value = values
     )
-    conv__load(dest, ep, records)
+    conv__load(ep, records)
 }
 
 # Read standalone/neighbor shading polygons (SURFACE.TYPE = 3) whose OF_SHADING
@@ -569,7 +569,6 @@ shading__standalone_names <- function(meta, existing = character()) {
 # bounded ROU) and emit Shading:Building:Detailed objects from validated planar
 # polygons.
 shading__standalone_convert <- function(
-    dest,
     ep,
     standalone_source,
     profile,
@@ -749,7 +748,6 @@ shading__standalone_convert <- function(
     )
     list(
         geometry = shading__load_polygons(
-            dest,
             ep,
             "Shading:Building:Detailed",
             panels
@@ -761,7 +759,7 @@ shading__standalone_convert <- function(
 # Preserve the scalar reflectance of validated opaque panels as diffuse solar
 # reflectance. No glazed/specular fraction or visible reflectance is inferred;
 # reflection calculations are still selected by the Building solar method.
-shading__reflectance_objects <- function(dest, ep, provenance) {
+shading__reflectance_objects <- function(ep, provenance) {
     if (nrow(provenance) == 0L) {
         return(NULL)
     }
@@ -770,7 +768,6 @@ shading__reflectance_objects <- function(dest, ep, provenance) {
         return(NULL)
     }
     conv__add(
-        dest,
         ep,
         "ShadingProperty:Reflectance" := list(
             shading_surface_name = provenance$SHADING_NAME[has_refl],
@@ -897,7 +894,6 @@ shading__convert <- function(
             shading$ROU[win_idx]
         )
         zone_geometry <- shading__load_polygons(
-            dest,
             ep,
             "Shading:Zone:Detailed",
             panels
@@ -932,7 +928,6 @@ shading__convert <- function(
         }
     ))
     standalone <- shading__standalone_convert(
-        dest,
         ep,
         standalone_source,
         geometry_profile,
@@ -957,7 +952,6 @@ shading__convert <- function(
             geometry = zone_geometry,
             building_geometry = if (!is.null(standalone)) standalone$geometry,
             reflectance = shading__reflectance_objects(
-                dest,
                 ep,
                 provenance
             )

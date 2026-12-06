@@ -7,7 +7,6 @@
 # People passes nominal occupant moisture; equipment passes its mass source.
 # Neither source is adjusted to reproduce DeST's humidity cap or human model.
 moisture__objects <- function(
-    dest,
     ep,
     source,
     prefix_base,
@@ -138,7 +137,7 @@ moisture__objects <- function(
     })
 
     specs <- unlist(bundles, recursive = FALSE)
-    out <- ems__build_objects(dest, ep, specs, class_order = classes)
+    out <- ems__build_objects(ep, specs, class_order = classes)
     if (is.null(out)) {
         return(NULL)
     }

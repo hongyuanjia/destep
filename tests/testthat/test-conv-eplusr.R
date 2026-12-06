@@ -1,7 +1,6 @@
 test_that("conv__result wraps objects, facts, and audit with S3 class", {
     ep <- eplusr::empty_idf("23.1")
     objs <- conv__add(
-        NULL,
         ep,
         "Schedule:Constant" := list(name = "S1", hourly_value = 1)
     )
@@ -22,13 +21,11 @@ test_that("conv__result wraps objects, facts, and audit with S3 class", {
 test_that("conv__combine_outputs combines conv__result bundles and raw fragments cleanly", {
     ep <- eplusr::empty_idf("23.1")
     fragment <- conv__add(
-        NULL,
         ep,
         "Schedule:Constant" := list(name = "Fragment", hourly_value = 1)
     )
 
     modern_objs <- conv__add(
-        NULL,
         ep,
         "Schedule:Constant" := list(
             name = c("Modern A", "Modern B"),
@@ -242,7 +239,6 @@ test_that("conv__combine_outputs mixes expanded objects and deferred records in 
         value = c("RecA", "10")
     )
     obj_b <- conv__add(
-        NULL,
         ep,
         "Schedule:Constant" := list(name = "ObjB", hourly_value = 20)
     )

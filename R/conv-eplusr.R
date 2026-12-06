@@ -64,7 +64,7 @@ conv__normalize_object_names <- function(ep, target_version = ep$version()) {
 }
 
 # Attach single-line comments to existing IDF objects selected by class or id.
-conv__comment <- function(dest, ep, class = NULL, object = NULL, comment) {
+conv__comment <- function(ep, class = NULL, object = NULL, comment) {
     obj <- eplusr::get_idf_object(
         eplusr::get_priv_env(ep)$idd_env(),
         eplusr::get_priv_env(ep)$idf_env(),
@@ -104,7 +104,7 @@ conv__comment <- function(dest, ep, class = NULL, object = NULL, comment) {
 }
 
 # Expand named EnergyPlus object specifications into eplusr object/value tables.
-conv__add <- function(dest, ep, ..., .env = parent.frame()) {
+conv__add <- function(ep, ..., .env = parent.frame()) {
     .env <- force(.env)
     eplusr::expand_idf_dots_value(
         eplusr::get_priv_env(ep)$idd_env(),
@@ -444,7 +444,7 @@ conv__compile_record_entries <- function(ep, entries) {
         data.table::rbindlist(rebased_tables, use.names = FALSE)
     }
 
-    out <- conv__load(NULL, ep, all_records)
+    out <- conv__load(ep, all_records)
     if (has_comments) {
         all_comments <- vector("list", offset)
         pos <- 0L
@@ -718,7 +718,7 @@ conv__combine_outputs <- function(outputs, ep = NULL) {
 }
 
 # Expand literal EnergyPlus IDF strings into eplusr object/value tables.
-conv__load <- function(dest, ep, ..., .env = parent.frame()) {
+conv__load <- function(ep, ..., .env = parent.frame()) {
     .env <- force(.env)
     eplusr::expand_idf_dots_literal(
         eplusr::get_priv_env(ep)$idd_env(),
@@ -823,7 +823,6 @@ conv__version_comment <- function(dest, ep) {
         return(NULL)
     }
     conv__comment(
-        dest,
         ep,
         "Version",
         comment = sprintf(

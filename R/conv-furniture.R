@@ -73,7 +73,6 @@ furniture__convert <- function(dest, ep) {
     # The IDD requires strictly positive absorptance for this storage slab.
     absorptance <- EP_SURFACE_PROP$thermal_abs_min
     out <- conv__add(
-        dest,
         ep,
         "Material" := list(
             name = "DeST Furniture Material",

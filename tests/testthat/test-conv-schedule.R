@@ -852,7 +852,6 @@ test_that("demand-driven schedule compilation on CoA_Chongqin_2015 drops unused 
     )
 
     sim_ctrl <- conv__add(
-        dest,
         ep,
         "GlobalGeometryRules" := list(
             starting_vertex_position = "UpperLeftCorner",

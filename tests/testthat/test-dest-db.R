@@ -14,16 +14,45 @@ test_that("db_open_source validates inputs and tracks source provenance", {
     expect_null(src_conn$path)
     expect_equal(src_conn$source_type, "connection")
 
-    expect_error(db_open_source(mem, tables = character()), "`tables`")
+    expect_error(
+        db_open_source(mem, tables = character()),
+        "`tables`",
+        class = "destep_invalid_table_names"
+    )
     expect_error(
         db_open_source(mem, tables = c("ROOM", NA_character_)),
-        "`tables`"
+        "`tables`",
+        class = "destep_invalid_table_names"
     )
-    expect_error(db_open_source(mem, tables = c("ROOM", "")), "`tables`")
-    expect_error(db_open_source(mem, tables = 1L), "`tables`")
+    expect_error(
+        db_open_source(mem, tables = c("ROOM", "")),
+        "`tables`",
+        class = "destep_invalid_table_names"
+    )
+    expect_error(
+        db_open_source(mem, tables = 1L),
+        "`tables`",
+        class = "destep_invalid_table_names"
+    )
+    expect_error(
+        db_open_source(123),
+        class = "destep_invalid_source"
+    )
+    expect_error(
+        db_open_source(tempfile(fileext = ".sqlite")),
+        class = "destep_source_file_not_found"
+    )
+    expect_error(
+        db_open_source(tempfile(fileext = ".accdb"), allow_access = FALSE),
+        class = "destep_unsupported_source_format"
+    )
 
     DBI::dbDisconnect(mem)
-    expect_error(db_open_source(mem), "valid DBI connection")
+    expect_error(
+        db_open_source(mem),
+        "valid DBI connection",
+        class = "destep_invalid_source_connection"
+    )
 
     sqlite_path <- tempfile("destep-src-", fileext = ".sqlite")
     on.exit(unlink(sqlite_path), add = TRUE)
@@ -132,7 +161,8 @@ test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATT
             ),
             context = "test check"
         ),
-        "test check: NO_SUCH_TABLE table is missing; BUILDING is missing required field\\(s\\): MISSING_COL"
+        "test check: NO_SUCH_TABLE table is missing; BUILDING is missing required field\\(s\\): MISSING_COL",
+        class = "destep_invalid_source_schema"
     )
 
     # Mutating a TEMP table inside a transaction updates only the working copy
@@ -342,7 +372,7 @@ test_that("db_open_source scopes Access tables and prepares zero-copy working co
             allow_sqlite = TRUE,
             tables = c("NO_SUCH_TABLE_A", "NO_SUCH_TABLE_B")
         ),
-        class = "error_no_tables_to_convert"
+        class = "destep_no_tables_to_convert"
     )
 })
 

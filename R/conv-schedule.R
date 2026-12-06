@@ -113,7 +113,7 @@ schedule__convert <- function(
 
     schedule__validate(schedule)
     temperature_conflicts <- control__assert_temperature_conflicts(dest)
-    type_limits <- schedule__convert_type_limits(dest, ep, schedule)
+    type_limits <- schedule__convert_type_limits(schedule)
     data.table::set(
         type_limits,
         NULL,
@@ -327,7 +327,7 @@ schedule__run_period <- function(ep, days) {
         values$end_year <- ref_year
     }
     conv__result(
-        objects = conv__add(NULL, ep, "RunPeriod" := values)
+        objects = conv__add(ep, "RunPeriod" := values)
     )
 }
 
@@ -473,7 +473,7 @@ schedule__scale_relative_humidity <- function(
 }
 
 # Retain the DeST schedule type checks in the target object references.
-schedule__convert_type_limits <- function(dest, ep, schedule) {
+schedule__convert_type_limits <- function(schedule) {
     types <- schedule$TYPE
     types[types == 5L] <- 4L
     types <- unique.default(types)
