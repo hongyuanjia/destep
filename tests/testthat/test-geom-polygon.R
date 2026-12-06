@@ -1,0 +1,292 @@
+test_that("geom__newell_by_group matches scalar Newell vectors across layouts", {
+    # Mix horizontal, vertical, tilted, and degenerate polygons across both
+    # contiguous and interleaved row orders.
+    polys <- data.table::data.table(
+        ID = c(
+            rep("wall", 4L),
+            rep("roof", 4L),
+            rep("tilted", 3L),
+            rep("degen", 2L)
+        ),
+        POINT_X = c(
+            0,
+            4,
+            4,
+            0,
+            0,
+            3,
+            3,
+            0,
+            0,
+            2,
+            0,
+            1,
+            2
+        ),
+        POINT_Y = c(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            2,
+            0,
+            0,
+            2,
+            1,
+            1
+        ),
+        POINT_Z = c(
+            0,
+            0,
+            3,
+            3,
+            5,
+            5,
+            5,
+            5,
+            0,
+            0,
+            2,
+            0,
+            0
+        )
+    )
+
+    g <- collapse::GRP(polys$ID, sort = FALSE)
+    vec <- geom__newell_by_group(polys$POINT_X, polys$POINT_Y, polys$POINT_Z, g)
+    raw_vec <- geom__newell_by_group(
+        polys$POINT_X,
+        polys$POINT_Y,
+        polys$POINT_Z,
+        polys$ID
+    )
+    expect_equal(raw_vec, vec)
+    expect_equal(vec$n_vertices, c(4L, 4L, 3L, 2L))
+
+    ids <- g$groups[[1L]]
+    for (i in seq_along(ids)) {
+        sub <- polys[ID == ids[[i]]]
+        expected_nv <- geom__newell_vector(sub)
+        expect_equal(
+            c(vec$nx[[i]], vec$ny[[i]], vec$nz[[i]]),
+            expected_nv,
+            tolerance = 1e-12
+        )
+        expect_equal(vec$area[[i]], geom__polygon_area(sub), tolerance = 1e-12)
+    }
+
+    # Non-contiguous rows must preserve per-group relative vertex order.
+    interleaved <- polys[c(
+        1L,
+        5L,
+        9L,
+        2L,
+        6L,
+        10L,
+        3L,
+        7L,
+        11L,
+        4L,
+        8L,
+        12L,
+        13L
+    )]
+    vec_interleaved <- geom__newell_by_group(
+        interleaved$POINT_X,
+        interleaved$POINT_Y,
+        interleaved$POINT_Z,
+        interleaved$ID
+    )
+    expect_equal(vec_interleaved, vec, tolerance = 1e-12)
+
+    # Empty input returns zero-length typed vectors.
+    empty <- geom__newell_by_group(numeric(), numeric(), numeric(), character())
+    expect_identical(empty$nx, numeric())
+    expect_identical(empty$area, numeric())
+    expect_identical(empty$n_vertices, integer())
+})
+
+test_that("geom__orient_polygons_by_group matches per-polygon orientation", {
+    faces <- data.table::data.table(
+        ID = c(rep(1L, 4L), rep(2L, 4L), rep(3L, 4L), rep(4L, 4L)),
+        OUTPUT_ID = c(
+            rep("wall-cw", 4L),
+            rep("wall-ccw", 4L),
+            rep("floor", 4L),
+            rep("roof", 4L)
+        ),
+        NAME = c(
+            rep("Wall CW", 4L),
+            rep("Wall CCW", 4L),
+            rep("Floor", 4L),
+            rep("Roof", 4L)
+        ),
+        AZIMUTH = c(
+            rep(0.0, 4L),
+            rep(0.0, 4L),
+            rep(DEST_AZIMUTH_SENTINEL$floor_down, 4L),
+            rep(DEST_AZIMUTH_SENTINEL$roof_up, 4L)
+        ),
+        TILT = c(rep(90.0, 8L), rep(0.0, 8L)),
+        POINT_NO = rep(0:3, 4L),
+        POINT_X = c(
+            0,
+            4,
+            4,
+            0,
+            0,
+            0,
+            4,
+            4,
+            0,
+            3,
+            3,
+            0,
+            0,
+            0,
+            3,
+            3
+        ),
+        POINT_Y = c(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            2,
+            2,
+            0,
+            2,
+            2,
+            0
+        ),
+        POINT_Z = c(
+            0,
+            0,
+            3,
+            3,
+            0,
+            3,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            3,
+            3,
+            3
+        )
+    )
+
+    profile <- eplus_geom__profile()
+    expected <- faces[,
+        geom__orient_surface_polygon(.SD, 270.0, profile),
+        by = "OUTPUT_ID"
+    ]
+    actual <- geom__orient_polygons_by_group(faces, "OUTPUT_ID", 270.0, profile)
+    expect_equal(actual, expected, tolerance = 1e-12)
+
+    # Interleaved rows produce the same first-appearance group order and vertices.
+    perm <- c(
+        1L,
+        5L,
+        9L,
+        13L,
+        2L,
+        6L,
+        10L,
+        14L,
+        3L,
+        7L,
+        11L,
+        15L,
+        4L,
+        8L,
+        12L,
+        16L
+    )
+    actual_interleaved <- geom__orient_polygons_by_group(
+        faces[perm],
+        "OUTPUT_ID",
+        270.0,
+        profile
+    )
+    expect_equal(actual_interleaved, expected, tolerance = 1e-12)
+
+    # Empty table preserves schema with group column first.
+    empty_out <- geom__orient_polygons_by_group(
+        faces[0L],
+        "OUTPUT_ID",
+        270.0,
+        profile
+    )
+    expect_equal(nrow(empty_out), 0L)
+    expect_identical(names(empty_out)[[1L]], "OUTPUT_ID")
+
+    # Error contracts match scalar geom__orient_surface_polygon().
+    bad_az <- data.table::copy(faces[1:4])
+    data.table::set(bad_az, j = "AZIMUTH", value = NA_real_)
+    expect_error(
+        geom__orient_polygons_by_group(bad_az, "OUTPUT_ID", 270.0, profile),
+        "azimuth and tilt"
+    )
+
+    degen <- data.table::copy(faces[1:3])
+    data.table::set(degen, j = "POINT_Z", value = 0.0)
+    expect_error(
+        geom__orient_polygons_by_group(degen, "OUTPUT_ID", 270.0, profile),
+        "degenerate polygon"
+    )
+
+    inconsistent <- data.table::copy(faces[1:4])
+    data.table::set(inconsistent, j = "AZIMUTH", value = 90.0)
+    expect_error(
+        geom__orient_polygons_by_group(
+            inconsistent,
+            "OUTPUT_ID",
+            270.0,
+            profile
+        ),
+        "inconsistent with its azimuth and tilt"
+    )
+})
+
+test_that("dot-product planarity check in frame and clip matches exact plane distance", {
+    # Large offset coordinates stress numerical precision of dot-product form.
+    host <- data.table::data.table(
+        POINT_NO = 0:3,
+        POINT_X = c(1000, 1004, 1004, 1000),
+        POINT_Y = c(2000, 2000, 2000, 2000),
+        POINT_Z = c(500, 500, 503, 503)
+    )
+    frame <- geom__polygon_frame(host)
+    expect_true(frame$valid)
+    expect_lte(frame$planarity_error, 1e-12)
+
+    win <- data.table::data.table(
+        POINT_NO = 0:3,
+        POINT_X = c(1001, 1003, 1003, 1001),
+        POINT_Y = c(2000, 2000, 2000, 2000),
+        POINT_Z = c(501, 501, 502, 502)
+    )
+    clipped_default <- geom__clip_polygon(win, host)
+    clipped_cached <- geom__clip_polygon(win, host, host_frame = frame)
+    expect_equal(clipped_cached, clipped_default, tolerance = 1e-12)
+
+    # Touching host boundary triggers exact boundary inset consistently.
+    win_edge <- data.table::copy(win)
+    data.table::set(win_edge, i = c(1L, 4L), j = "POINT_X", value = 1000)
+    clipped_edge <- geom__clip_polygon(win_edge, host, host_frame = frame)
+    expect_equal(nrow(clipped_edge), 4L)
+    expect_true(all(clipped_edge$POINT_X > 1000))
+})

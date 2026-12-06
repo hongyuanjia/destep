@@ -309,10 +309,12 @@ surface__convert <- function(
     # Orient every polygon from DeST's source azimuth and tilt. This also makes
     # exposed floors face downward without relying on enclosure side numbers.
     south_direction <- building__south_direction(dest)
-    surface <- surface[,
-        geom__orient_surface_polygon(.SD, south_direction, geometry_profile),
-        by = "OUTPUT_ID"
-    ]
+    surface <- geom__orient_polygons_by_group(
+        surface,
+        "OUTPUT_ID",
+        south_direction,
+        geometry_profile
+    )
 
     # TODO: how does DeST handle the case when the surface is both a floor and a ceiling?
     # TODO: how does EnergyPlus handle "empty floor slab"?
@@ -386,83 +388,141 @@ surface__normalize_topology <- function(
     # Canonical source planes already share their boundary vertices. EnergyPlus
     # accepts harmless T-junctions in its second closure pass; do not insert or
     # protect points from every other face in the room before any failure exists.
-    point <- point[,
-        {
-            surface__validate_outline(.SD, profile, .BY$PLANE)
-            value <- surface__simplify_polygon(.SD, profile)
+    if (nrow(point) > 0L) {
+        g_pt <- collapse::GRP(point$PLANE, sort = FALSE)
+        pt_planes <- g_pt$groups[[1L]]
+        pt_rows <- collapse::gsplit(seq_len(nrow(point)), g_pt)
+        pt_x <- as.double(point$POINT_X)
+        pt_y <- as.double(point$POINT_Y)
+        pt_z <- as.double(point$POINT_Z)
+        kept_rows <- vector("list", length(pt_planes))
+        kept_sizes <- integer(length(pt_planes))
+        for (i in seq_along(pt_planes)) {
+            idx <- pt_rows[[i]]
+            plane_id <- pt_planes[[i]]
+            coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
+            frame <- surface__validate_outline(coords, profile, plane_id)
+            keep <- surface__simplify_coordinates(coords, profile)
             if (
-                nrow(value) >= 3L &&
+                length(keep) >= 3L &&
+                    length(keep) < nrow(coords) &&
                     abs(
-                        geom__polygon_area(value) -
-                            geom__polygon_area(.SD)
+                        geom__polygon_area(coords[keep, , drop = FALSE]) -
+                            frame$area
                     ) >
                         profile$area
             ) {
                 stop(
                     sprintf(
                         "DeST middle plane %s loses area during vertex cleanup.",
-                        .BY$PLANE
+                        plane_id
                     ),
                     call. = FALSE
                 )
             }
-            if (nrow(value) < 3L) {
+            if (length(keep) < 3L) {
                 stop(
                     sprintf(
                         "DeST middle plane %s collapses under EnergyPlus vertex cleanup; the source face cannot be silently omitted.",
-                        .BY$PLANE
+                        plane_id
                     ),
                     call. = FALSE
                 )
             }
-            value
-        },
-        by = "PLANE"
-    ]
-    empty_window <- window[0L]
-    window_by_plane <- if (nrow(window) > 0L) {
-        g_win <- collapse::GRP(window$PLANE, sort = FALSE)
-        list(
-            planes = g_win$groups[[1L]],
-            rows = collapse::gsplit(seq_len(nrow(window)), g_win)
-        )
+            kept_rows[[i]] <- idx[keep]
+            kept_sizes[[i]] <- length(keep)
+        }
+        point <- collapse::ss(point, unlist(kept_rows, use.names = FALSE))
+        data.table::set(point, NULL, "POINT_NO", sequence(kept_sizes) - 1L)
     }
-    point <- point[,
-        {
-            concave <- !geom__polygon_is_convex(.SD, profile$angle)
-            if (concave && .BY$PLANE %in% convex_planes) {
-                # Only consumers requiring convex clipping enter this branch.
-                # Prefer direct convex regions for shadow geometry. A protected
-                # point alone does not require this split: the later closure
-                # check decides which convex faces need junction repair.
-                avoid_points <- if (is.null(window_by_plane)) {
-                    empty_window
-                } else {
-                    win_idx <- collapse::fmatch(
-                        .BY$PLANE,
-                        window_by_plane$planes
-                    )
-                    if (is.na(win_idx)) {
+
+    # Non-candidate planes never require convexity tests or decomposition; mark
+    # PART = 1L in place and test convexity only on explicit convex_planes.
+    data.table::setalloccol(point)
+    data.table::set(
+        point,
+        NULL,
+        "PART",
+        if (nrow(point) > 0L) 1L else integer()
+    )
+    if (nrow(point) > 0L && length(convex_planes) > 0L) {
+        cand_rows <- collapse::whichNA(
+            collapse::fmatch(point$PLANE, convex_planes),
+            invert = TRUE
+        )
+        if (length(cand_rows) > 0L) {
+            g_cand <- collapse::GRP(point$PLANE[cand_rows], sort = FALSE)
+            cand_planes <- g_cand$groups[[1L]]
+            cand_groups <- collapse::gsplit(cand_rows, g_cand)
+            pt_x <- as.double(point$POINT_X)
+            pt_y <- as.double(point$POINT_Y)
+            pt_z <- as.double(point$POINT_Z)
+            empty_window <- window[0L]
+            window_by_plane <- NULL
+            split_list <- list()
+            split_planes <- cand_planes[0L]
+            for (i in seq_along(cand_planes)) {
+                idx <- cand_groups[[i]]
+                coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
+                if (!geom__polygon_is_convex(coords, profile$angle)) {
+                    # Only consumers requiring convex clipping enter this branch.
+                    # Prefer direct convex regions for shadow geometry. A protected
+                    # point alone does not require this split: the later closure
+                    # check decides which convex faces need junction repair.
+                    if (is.null(window_by_plane) && nrow(window) > 0L) {
+                        g_win <- collapse::GRP(window$PLANE, sort = FALSE)
+                        window_by_plane <- list(
+                            planes = g_win$groups[[1L]],
+                            rows = collapse::gsplit(
+                                seq_len(nrow(window)),
+                                g_win
+                            )
+                        )
+                    }
+                    plane_id <- cand_planes[[i]]
+                    avoid_points <- if (is.null(window_by_plane)) {
                         empty_window
                     } else {
-                        collapse::ss(window, window_by_plane$rows[[win_idx]])
+                        win_idx <- collapse::fmatch(
+                            plane_id,
+                            window_by_plane$planes
+                        )
+                        if (is.na(win_idx)) {
+                            empty_window
+                        } else {
+                            collapse::ss(
+                                window,
+                                window_by_plane$rows[[win_idx]]
+                            )
+                        }
                     }
+                    part_dt <- surface__partition_polygon(
+                        collapse::ss(
+                            point,
+                            idx,
+                            c("PLANE", coordinate_columns)
+                        ),
+                        avoid_points,
+                        profile
+                    )
+                    split_list[[length(split_list) + 1L]] <- collapse::ss(
+                        part_dt,
+                        j = c("PLANE", coordinate_columns, "PART")
+                    )
+                    split_planes[[length(split_planes) + 1L]] <- plane_id
                 }
-                surface__partition_polygon(.SD, avoid_points, profile)
-            } else {
-                copy <- data.table::copy(.SD)
-                data.table::set(copy, NULL, "PART", 1L)
-                data.table::set(
-                    copy,
-                    NULL,
-                    "POINT_NO",
-                    seq_len(nrow(copy)) - 1L
-                )
-                copy
             }
-        },
-        by = "PLANE"
-    ]
+            if (length(split_list) > 0L) {
+                keep_rows <- collapse::whichNA(
+                    collapse::fmatch(point$PLANE, split_planes)
+                )
+                point <- data.table::rbindlist(
+                    c(list(collapse::ss(point, keep_rows)), split_list),
+                    use.names = TRUE
+                )
+            }
+        }
+    }
     # Delete only triangulation diagonals whose removal leaves a planar convex
     # face; both room-side copies inherit the same deterministic partition.
     # Skip single-part planes without entering per-plane merge overhead.

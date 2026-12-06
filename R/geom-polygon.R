@@ -47,6 +47,9 @@ geom__coordinates <- function(value) {
         if (ncol(value) != 3L) {
             stop("A polygon coordinate matrix must have exactly three columns.")
         }
+        if (is.double(value)) {
+            return(value)
+        }
         return(matrix(as.double(value), ncol = 3L))
     }
 
@@ -83,6 +86,78 @@ geom__newell_vector <- function(value) {
             (coordinate[, 1L] - coordinate[following, 1L]) *
                 (coordinate[, 2L] + coordinate[following, 2L])
         )
+    )
+}
+
+# Calculate unnormalised Newell vectors, magnitudes, and areas for all grouped
+# 3-D polygons in a single vectorized C pass via collapse::fsum(). Accepts a
+# pre-built collapse::GRP object or any grouping vector/list, and handles both
+# contiguous and non-contiguous group layouts without per-group .SD copies.
+geom__newell_by_group <- function(x, y, z, g) {
+    n <- length(x)
+    if (n == 0L) {
+        return(list(
+            nx = numeric(),
+            ny = numeric(),
+            nz = numeric(),
+            magnitude = numeric(),
+            area = numeric(),
+            n_vertices = integer()
+        ))
+    }
+    if (!collapse::is_GRP(g)) {
+        g <- collapse::GRP(g, sort = FALSE, return.groups = FALSE)
+    }
+    x <- as.double(x)
+    y <- as.double(y)
+    z <- as.double(z)
+    sizes <- g$group.sizes
+    ends <- cumsum(sizes)
+    starts <- ends - sizes + 1L
+
+    if (isFALSE(is.unsorted(g$group.id))) {
+        # Contiguous groups in group-id order: wrap each group's last vertex
+        # back to its first vertex with zero coordinate copies.
+        nxt <- seq_len(n) + 1L
+        nxt[ends] <- starts
+    } else {
+        # Stable sort by group id preserves intra-group vertex order while
+        # mapping each row directly to its cyclic successor in original order.
+        ord <- collapse::radixorderv(g$group.id)
+        p_next <- seq_len(n) + 1L
+        p_next[ends] <- starts
+        nxt <- integer(n)
+        nxt[ord] <- ord[p_next]
+    }
+
+    sums <- collapse::fsum(
+        list(
+            nx = (y - y[nxt]) * (z + z[nxt]),
+            ny = (z - z[nxt]) * (x + x[nxt]),
+            nz = (x - x[nxt]) * (y + y[nxt])
+        ),
+        g = g,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    )
+    nx <- sums$nx
+    ny <- sums$ny
+    nz <- sums$nz
+
+    small <- which(sizes < 3L)
+    if (length(small) > 0L) {
+        nx[small] <- 0.0
+        ny[small] <- 0.0
+        nz[small] <- 0.0
+    }
+    magnitude <- sqrt(nx * nx + ny * ny + nz * nz)
+    list(
+        nx = nx,
+        ny = ny,
+        nz = nz,
+        magnitude = magnitude,
+        area = magnitude / 2.0,
+        n_vertices = sizes
     )
 }
 
@@ -176,9 +251,9 @@ geom__polygon_frame <- function(value, normal_tolerance = 1e-12) {
     projection <- setdiff(1:3, which.max(abs(normal)))
     xy <- coordinate[, projection, drop = FALSE]
     origin <- coordinate[1L, ]
-    planarity_error <- max(abs(as.vector(
-        sweep(coordinate, 2L, origin, "-") %*% normal
-    )))
+    planarity_error <- max(abs(
+        as.vector(coordinate %*% normal) - sum(origin * normal)
+    ))
     list(
         valid = TRUE,
         coordinates = coordinate,
@@ -409,24 +484,207 @@ geom__orient_surface_polygon <- function(
     )
 }
 
+# Vectorized orientation and UpperLeftCorner rotation across all grouped
+# polygons in one pass. Replaces per-group .SD copies and repeated polygon
+# frame construction while preserving exact winding, start vertex, and errors.
+geom__orient_polygons_by_group <- function(
+    surface,
+    group_col,
+    south_direction,
+    profile = eplus_geom__profile()
+) {
+    n <- nrow(surface)
+    if (n == 0L) {
+        out <- data.table::copy(surface)
+        if (group_col %in% names(out)) {
+            data.table::setcolorder(
+                out,
+                c(group_col, setdiff(names(out), group_col))
+            )
+        }
+        return(out)
+    }
+
+    g <- collapse::GRP(surface[[group_col]], sort = FALSE)
+    n_grp <- g$N.groups
+    starts <- g$group.starts
+    sizes <- g$group.sizes
+
+    az <- surface$AZIMUTH[starts]
+    ti <- surface$TILT[starts]
+    if (anyNA(az) || anyNA(ti)) {
+        stop(
+            "A DeST surface must have one azimuth and tilt to determine its orientation."
+        )
+    }
+
+    newell <- geom__newell_by_group(
+        surface$POINT_X,
+        surface$POINT_Y,
+        surface$POINT_Z,
+        g
+    )
+    valid <- sizes >= 3L &
+        is.finite(newell$magnitude) &
+        newell$magnitude > profile$normal_magnitude
+    if (!all(valid)) {
+        bad <- which(!valid)[[1L]]
+        name <- if ("NAME" %in% names(surface)) {
+            surface$NAME[[starts[[bad]]]]
+        } else {
+            "<unknown>"
+        }
+        stop(sprintf("DeST surface '%s' has a degenerate polygon.", name))
+    }
+
+    direction <- (south_direction - 180.0 - az) * pi / 180.0
+    inclination <- ti * pi / 180.0
+    ex <- cos(direction) * sin(inclination)
+    ey <- sin(direction) * sin(inclination)
+    ez <- cos(inclination)
+    is_floor <- az == DEST_AZIMUTH_SENTINEL$floor_down
+    if (any(is_floor)) {
+        ex[is_floor] <- 0.0
+        ey[is_floor] <- 0.0
+        ez[is_floor] <- -1.0
+    }
+    is_roof <- az == DEST_AZIMUTH_SENTINEL$roof_up
+    if (any(is_roof)) {
+        ex[is_roof] <- 0.0
+        ey[is_roof] <- 0.0
+        ez[is_roof] <- 1.0
+    }
+
+    ux <- newell$nx / newell$magnitude
+    uy <- newell$ny / newell$magnitude
+    uz <- newell$nz / newell$magnitude
+    alignment <- ux * ex + uy * ey + uz * ez
+    bad_align <- which(abs(alignment) <= profile$plane_distance)
+    if (length(bad_align) > 0L) {
+        stop(sprintf(
+            "DeST surface '%s' polygon is inconsistent with its azimuth and tilt.",
+            surface$NAME[[starts[[bad_align[[1L]]]]]]
+        ))
+    }
+
+    # Reversing a polygon's winding negates its unit normal directly, avoiding
+    # a second Newell pass for UpperLeftCorner rotation.
+    rev_grp <- alignment < 0.0
+    if (any(rev_grp)) {
+        ux[rev_grp] <- -ux[rev_grp]
+        uy[rev_grp] <- -uy[rev_grp]
+        uz[rev_grp] <- -uz[rev_grp]
+    }
+
+    coord_tol <- profile$plane_distance
+    is_non_horiz <- abs(uz) < 1.0 - coord_tol
+    up_ref_y <- data.table::fifelse(is_non_horiz, 0.0, sign(uz))
+    up_ref_z <- data.table::fifelse(is_non_horiz, 1.0, 0.0)
+    dot_up_n <- up_ref_y * uy + up_ref_z * uz
+    up_x <- -dot_up_n * ux
+    up_y <- up_ref_y - dot_up_n * uy
+    up_z <- up_ref_z - dot_up_n * uz
+    up_len <- sqrt(up_x * up_x + up_y * up_y + up_z * up_z)
+    up_x <- up_x / up_len
+    up_y <- up_y / up_len
+    up_z <- up_z / up_len
+
+    # A viewer faces inward along -normal; inward cross up is screen-right.
+    right_x <- -uy * up_z + uz * up_y
+    right_y <- -uz * up_x + ux * up_z
+    right_z <- -ux * up_y + uy * up_x
+
+    # Build contiguous row ordering with reversed polygons already flipped.
+    base_ord <- if (isFALSE(is.unsorted(g$group.id))) {
+        seq_len(n)
+    } else {
+        collapse::radixorderv(g$group.id)
+    }
+    grp_ends <- cumsum(sizes)
+    grp_starts <- grp_ends - sizes + 1L
+    gid_contig <- rep.int(seq_len(n_grp), sizes)
+    pos_in_grp <- sequence(sizes)
+    if (any(rev_grp)) {
+        is_rev_row <- rev_grp[gid_contig]
+        flipped_pos <- data.table::fifelse(
+            is_rev_row,
+            sizes[gid_contig] - pos_in_grp + 1L,
+            pos_in_grp
+        )
+        row_ord <- base_ord[grp_starts[gid_contig] + flipped_pos - 1L]
+    } else {
+        row_ord <- base_ord
+    }
+
+    px <- as.double(surface$POINT_X)[row_ord]
+    py <- as.double(surface$POINT_Y)[row_ord]
+    pz <- as.double(surface$POINT_Z)[row_ord]
+    up_score <- px *
+        up_x[gid_contig] +
+        py * up_y[gid_contig] +
+        pz * up_z[gid_contig]
+    right_score <- px *
+        right_x[gid_contig] +
+        py * right_y[gid_contig] +
+        pz * right_z[gid_contig]
+
+    g_contig <- collapse::qG(gid_contig, sort = FALSE, na.exclude = FALSE)
+    max_up <- collapse::fmax(
+        up_score,
+        g = g_contig,
+        TRA = "fill",
+        na.rm = FALSE
+    )
+    is_top <- (max_up - up_score) <= coord_tol
+    masked_right <- data.table::fifelse(is_top, right_score, Inf)
+    min_right <- collapse::fmin(
+        masked_right,
+        g = g_contig,
+        TRA = "fill",
+        na.rm = FALSE
+    )
+    is_first_cand <- is_top & (masked_right == min_right)
+    first_pos <- collapse::fmin(
+        data.table::fifelse(is_first_cand, pos_in_grp, sizes[gid_contig] + 1L),
+        g = g_contig,
+        na.rm = FALSE,
+        use.g.names = FALSE
+    )
+
+    rot_pos <- ((pos_in_grp - 1L + first_pos[gid_contig] - 1L) %%
+        sizes[gid_contig]) +
+        1L
+    final_ord <- row_ord[grp_starts[gid_contig] + rot_pos - 1L]
+
+    out <- collapse::ss(surface, final_ord)
+    data.table::set(out, NULL, "POINT_NO", pos_in_grp - 1L)
+    data.table::setcolorder(out, c(group_col, setdiff(names(out), group_col)))
+    out
+}
+
 # Clip one planar subsurface polygon against one convex host part. Intersections are
 # interpolated in 3-D so the result stays on the original DeST middle plane even
 # when the stable clipping projection omits a non-constant coordinate.
 geom__clip_polygon <- function(
     subsurface,
     host,
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    host_frame = NULL
 ) {
     tolerance <- profile$intersection
     distance_tolerance <- profile$coordinate_distance
     boundary_inset <- profile$boundary_inset_distance
-    frame <- geom__polygon_frame(host, profile$normal_magnitude)
+    frame <- if (is.null(host_frame)) {
+        geom__polygon_frame(host, profile$normal_magnitude)
+    } else {
+        host_frame
+    }
     if (!frame$valid) {
         geom__unit_normal(host, profile$normal_magnitude)
     }
     if (
         frame$planarity_error > profile$planarity_distance ||
-            !geom__polygon_is_convex(host, profile$angle)
+            !geom__polygon_is_convex(host, profile$angle, frame = frame)
     ) {
         stop(
             "A converted EnergyPlus subsurface host must be planar and convex."
@@ -441,7 +699,9 @@ geom__clip_polygon <- function(
 
     xyz <- geom__coordinates(subsurface)
     host_origin <- frame$coordinates[1L, ]
-    plane_error <- abs(as.vector(sweep(xyz, 2L, host_origin, "-") %*% normal))
+    plane_error <- abs(
+        as.vector(xyz %*% normal) - sum(host_origin * normal)
+    )
     if (any(plane_error > profile$planarity_distance)) {
         stop(
             "A DeST subsurface polygon is not coplanar with its converted host."
@@ -534,27 +794,23 @@ geom__clip_polygon <- function(
     # conversion coordinate tolerance; aggregate subsurface-area invariants remain
     # enforced.
     host_centroid <- colMeans(frame$coordinates)
-    boundary <- vapply(
-        seq_len(nrow(value)),
-        function(index) {
-            any(vapply(
-                seq_len(nrow(host_xy)),
-                function(edge_index) {
-                    edge_end <- host_xy[host_next[[edge_index]], ]
-                    edge <- edge_end - host_xy[edge_index, ]
-                    abs(geom__cross_2d(
-                        host_xy[edge_index, ],
-                        edge_end,
-                        value[index, 4:5]
-                    )) /
-                        sqrt(sum(edge^2)) <=
-                        tolerance
-                },
-                logical(1L)
-            ))
-        },
-        logical(1L)
-    )
+    hx <- host_xy[, 1L]
+    hy <- host_xy[, 2L]
+    hdx <- hx[host_next] - hx
+    hdy <- hy[host_next] - hy
+    hlen <- sqrt(hdx * hdx + hdy * hdy)
+    vx <- value[, 4L]
+    vy <- value[, 5L]
+    boundary <- logical(nrow(value))
+    for (edge_index in seq_len(nrow(host_xy))) {
+        dist <- abs(
+            hdx[[edge_index]] *
+                (vy - hy[[edge_index]]) -
+                hdy[[edge_index]] * (vx - hx[[edge_index]])
+        ) /
+            hlen[[edge_index]]
+        boundary <- boundary | (dist <= tolerance)
+    }
     if (any(boundary)) {
         for (index in which(boundary)) {
             direction <- host_centroid - value[index, 1:3]
@@ -582,10 +838,8 @@ geom__clip_polygon <- function(
         POINT_Z = value[, 3L],
         POINT_NO = seq_len(nrow(value)) - 1L
     )
-    if (
-        !geom__polygon_frame(out, profile$normal_magnitude)$valid ||
-            geom__polygon_area(out) <= profile$area
-    ) {
+    out_frame <- geom__polygon_frame(out, profile$normal_magnitude)
+    if (!out_frame$valid || out_frame$area <= profile$area) {
         return(NULL)
     }
     out

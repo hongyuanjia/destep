@@ -135,3 +135,92 @@ test_that("an independent open room does not pull source-closed rooms into repai
     expect_true(length(visited) > 0L)
     expect_true(all(visited == "Actual gap"))
 })
+
+test_that("closure cleanup cache and exact-then-tolerance dedup preserve parity", {
+    surface <- surface_test__cleanup_room()
+    profile <- eplus_geom__profile()
+    source_profile <- profile
+    source_profile$closure_vertex_distance <- profile$plane_distance
+
+    # Shared cleanup cache across source and engine tolerances produces the
+    # exact same diagnostics as independent uncached passes.
+    cache <- new.env(hash = TRUE, parent = emptyenv())
+    src_cached <- surface__energyplus_unclosed_rooms(
+        surface,
+        source_profile,
+        details = TRUE,
+        cleanup_cache = cache
+    )
+    eng_cached <- surface__energyplus_unclosed_rooms(
+        surface,
+        profile,
+        details = TRUE,
+        cleanup_cache = cache
+    )
+    expect_gt(length(ls(cache)), 0L)
+    expect_equal(
+        src_cached,
+        surface__energyplus_unclosed_rooms(
+            surface,
+            source_profile,
+            details = TRUE
+        )
+    )
+    expect_equal(
+        eng_cached,
+        surface__energyplus_unclosed_rooms(surface, profile, details = TRUE)
+    )
+
+    # Tolerance clustering still merges vertices within 1 cm after exact dedup:
+    # build a 6-face closed unit cube and perturb one corner by 5 mm on one face.
+    cube_face <- function(id, x, y, z) {
+        data.table::data.table(
+            OUTPUT_ID = id,
+            ROOM = "Box",
+            TYPE = "Wall",
+            POINT_X = x,
+            POINT_Y = y,
+            POINT_Z = z
+        )
+    }
+    box <- data.table::rbindlist(list(
+        cube_face("f1", c(0, 1, 1, 0), c(0, 0, 1, 1), c(0, 0, 0, 0)),
+        cube_face("f2", c(0, 1, 1, 0), c(0, 0, 1, 1), c(1, 1, 1, 1)),
+        cube_face("f3", c(0, 1, 1, 0), c(0, 0, 0, 0), c(0, 0, 1, 1)),
+        cube_face("f4", c(0, 1, 1, 0), c(1, 1, 1, 1), c(0, 0, 1, 1)),
+        cube_face("f5", c(0, 0, 0, 0), c(0, 1, 1, 0), c(0, 0, 1, 1)),
+        cube_face("f6", c(1, 1, 1, 1), c(0, 1, 1, 0), c(0, 0, 1, 1))
+    ))
+    data.table::set(box, i = 9L, j = "POINT_X", value = 0.005)
+    expect_length(surface__energyplus_unclosed_rooms(box, profile), 0L)
+    expect_equal(
+        surface__energyplus_unclosed_rooms(box, source_profile),
+        "Box"
+    )
+})
+
+test_that("surface__simplify_coordinates matches surface__simplify_polygon", {
+    poly <- data.table::data.table(
+        POINT_NO = 0:5,
+        POINT_X = c(0, 1, 2, 2, 2.002, 0),
+        POINT_Y = c(0, 0, 0, 2, 2, 2),
+        POINT_Z = 0.0
+    )
+    coords <- geom__coordinates(poly)
+    keep <- surface__simplify_coordinates(coords)
+    simplified <- surface__simplify_polygon(poly)
+    expect_equal(coords[keep, , drop = FALSE], geom__coordinates(simplified))
+
+    # Zero-area sliver returns integer() and empty table respectively.
+    sliver <- data.table::data.table(
+        POINT_NO = 0:2,
+        POINT_X = c(0, 1, 2),
+        POINT_Y = 0.0,
+        POINT_Z = 0.0
+    )
+    expect_identical(
+        surface__simplify_coordinates(geom__coordinates(sliver)),
+        integer()
+    )
+    expect_equal(nrow(surface__simplify_polygon(sliver)), 0L)
+})

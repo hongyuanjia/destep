@@ -868,3 +868,63 @@ test_that("converts default-resolved glazed doors to valid GlassDoor glazing-onl
         c("Balcony Glazed Door", "Clear Glass 3mm")
     )
 })
+
+test_that("subsurface__split_by_surface fast path preserves parity with general clipping", {
+    host <- data.table::data.table(
+        ID = 10L,
+        PART = 1L,
+        NAME = "Wall A",
+        POINT_NO = 0:3,
+        POINT_X = c(0, 6, 6, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 4, 4)
+    )
+    # Two interior rectangles with opposite input winding plus one boundary-
+    # touching rectangle and one non-rectangular trapezoid on the same host.
+    make_win <- function(oid, id, name, x, z) {
+        data.table::data.table(
+            OUTPUT_ID = oid,
+            ID = id,
+            SURFACE_ID = 10L,
+            ORIGINAL_NAME = name,
+            NAME = name,
+            SIDE = 1L,
+            INTERZONE = FALSE,
+            BOUNDARY_OBJECT = NA_character_,
+            POINT_NO = seq_along(x) - 1L,
+            POINT_X = x,
+            POINT_Y = 0.0,
+            POINT_Z = z
+        )
+    }
+    wins <- data.table::rbindlist(list(
+        make_win("1-1", 1L, "Rect CCW", c(0.5, 2.0, 2.0, 0.5), c(1, 1, 3, 3)),
+        make_win("2-1", 2L, "Rect CW", c(2.5, 2.5, 4.0, 4.0), c(1, 3, 3, 1)),
+        make_win(
+            "3-1",
+            3L,
+            "Boundary",
+            c(0.0, 1.0, 1.0, 0.0),
+            c(0.5, 0.5, 1.5, 1.5)
+        ),
+        make_win("4-1", 4L, "Trap", c(4.5, 5.5, 5.2, 4.5), c(1, 1, 3, 3))
+    ))
+    profile <- eplus_geom__profile()
+    res <- subsurface__split_by_surface(wins, host, profile)
+
+    # Interior rectangles keep 4 canonicalized vertices identical to geom__clip_polygon.
+    for (oid in c("1-1", "2-1")) {
+        got <- res[OUTPUT_ID == oid, .(POINT_X, POINT_Y, POINT_Z, POINT_NO)]
+        exp <- geom__canonicalize_polygon(
+            geom__clip_polygon(wins[OUTPUT_ID == oid], host, profile),
+            profile$normal_magnitude
+        )[, .(POINT_X, POINT_Y, POINT_Z, POINT_NO)]
+        expect_equal(got, exp, tolerance = 1e-12)
+    }
+    # Boundary-touching window falls through to clipping and gets inset.
+    b_got <- res[OUTPUT_ID == "3-1"]
+    expect_equal(nrow(b_got), 4L)
+    expect_true(all(b_got$POINT_X > 0.0))
+    # Non-rectangular trapezoid falls through and triangulates into 2 pieces.
+    expect_equal(data.table::uniqueN(res[OUTPUT_ID == "4-1"]$PIECE), 2L)
+})

@@ -211,8 +211,20 @@ surface__repair_local_edges <- function(surface, window, profile) {
     # rooms to suppress this diagnostic would change valid source discretization.
     source_profile <- profile
     source_profile$closure_vertex_distance <- profile$plane_distance
-    value <- surface__repair_source_edges(surface, window, source_profile)
-    engine_open <- surface__energyplus_unclosed_rooms(value, profile)
+    # Polygon simplification depends on coordinate/angle/normal tolerances, not
+    # closure_vertex_distance, so both passes safely share one cleanup cache.
+    cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
+    value <- surface__repair_source_edges(
+        surface,
+        window,
+        source_profile,
+        cleanup_cache = cleanup_cache
+    )
+    engine_open <- surface__energyplus_unclosed_rooms(
+        value,
+        profile,
+        cleanup_cache = cleanup_cache
+    )
     if (length(engine_open)) {
         warn(
             sprintf(
@@ -236,11 +248,18 @@ surface__repair_local_edges <- function(surface, window, profile) {
 # Repair only actual cleanup-induced source-shell defects. Running every trial
 # at source tolerance prevents an unrelated engine-tolerance warning from
 # pulling a closed room into the repair when another room genuinely fails.
-surface__repair_source_edges <- function(surface, window, profile) {
+surface__repair_source_edges <- function(
+    surface,
+    window,
+    profile,
+    cleanup_cache = NULL
+) {
     value <- data.table::copy(surface)
     # Cache only identical XYZ polygons within this call; trial cuts cannot
     # reuse a different polygon, and the cache never escapes to the caller.
-    cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
+    if (is.null(cleanup_cache)) {
+        cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
+    }
     settled <- character()
     history <- list()
     for (iteration in seq_len(64L)) {
@@ -391,7 +410,11 @@ surface__repair_source_edges <- function(surface, window, profile) {
         }
         if (!accepted) break
     }
-    remaining <- surface__energyplus_unclosed_rooms(value, profile)
+    remaining <- surface__energyplus_unclosed_rooms(
+        value,
+        profile,
+        cleanup_cache = cleanup_cache
+    )
     if (length(remaining)) {
         stop(
             sprintf(

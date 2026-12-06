@@ -108,20 +108,20 @@ surface__roof_rising_walls <- function(
                     abs(end[, 3L] - level) <= tolerance
             )
             for (edge in at_level) {
-                a <- xyz[edge, 1:2]
-                b <- end[edge, 1:2]
-                offset_a <- sweep(roof_xy, 2L, a, "-")
-                offset_b <- sweep(roof_xy, 2L, b, "-")
+                a1 <- xyz[edge, 1L]
+                a2 <- xyz[edge, 2L]
+                b1 <- end[edge, 1L]
+                b2 <- end[edge, 2L]
+                off_a1 <- roof_xy[, 1L] - a1
+                off_a2 <- roof_xy[, 2L] - a2
+                off_b1 <- roof_xy[, 1L] - b1
+                off_b2 <- roof_xy[, 2L] - b2
                 distance_a <- abs(
-                    direction[, 1L] *
-                        offset_a[, 2L] -
-                        direction[, 2L] * offset_a[, 1L]
+                    direction[, 1L] * off_a2 - direction[, 2L] * off_a1
                 ) /
                     edge_length
                 distance_b <- abs(
-                    direction[, 1L] *
-                        offset_b[, 2L] -
-                        direction[, 2L] * offset_b[, 1L]
+                    direction[, 1L] * off_b2 - direction[, 2L] * off_b1
                 ) /
                     edge_length
                 collinear <- which(
@@ -134,8 +134,14 @@ surface__roof_rising_walls <- function(
                 }
                 # Project onto the roof edge in metres. Only positive overlap
                 # counts; sharing an endpoint cannot force a whole roof to split.
-                along_a <- -rowSums(offset_a * direction) / edge_length
-                along_b <- -rowSums(offset_b * direction) / edge_length
+                along_a <- -(off_a1 *
+                    direction[, 1L] +
+                    off_a2 * direction[, 2L]) /
+                    edge_length
+                along_b <- -(off_b1 *
+                    direction[, 1L] +
+                    off_b2 * direction[, 2L]) /
+                    edge_length
                 overlap <- pmin(edge_length, pmax(along_a, along_b)) -
                     pmax(0, pmin(along_a, along_b))
                 if (any(overlap[collinear] > tolerance)) {
@@ -250,25 +256,46 @@ surface__validate_outline <- function(value, profile, plane) {
             }
         }
     }
-    invisible(NULL)
+    invisible(frame)
 }
 
 # Retain source identities and exact output ownership for reviewing each local
 # split. This is an audit of exported objects, not another input or shadow model.
 surface__geometry_audit <- function(surface) {
-    surface[,
-        .(
-            source_surface = .SD[["ID"]][[1L]],
-            source_plane = .SD[["PLANE"]][[1L]],
-            target_name = .SD[["NAME"]][[1L]],
-            room = .SD[["ROOM"]][[1L]],
-            type = .SD[["TYPE"]][[1L]],
-            construction = .SD[["CONSTRUCTION"]][[1L]],
-            boundary = .SD[["BOUNDARY"]][[1L]],
-            peer = .SD[["BOUNDARY_OBJECT"]][[1L]],
-            area = geom__polygon_area(.SD),
-            vertices = nrow(.SD)
-        ),
-        by = "OUTPUT_ID"
-    ]
+    if (nrow(surface) == 0L) {
+        return(data.table::data.table(
+            OUTPUT_ID = surface$OUTPUT_ID[0L],
+            source_surface = surface$ID[0L],
+            source_plane = surface$PLANE[0L],
+            target_name = surface$NAME[0L],
+            room = surface$ROOM[0L],
+            type = surface$TYPE[0L],
+            construction = surface$CONSTRUCTION[0L],
+            boundary = surface$BOUNDARY[0L],
+            peer = surface$BOUNDARY_OBJECT[0L],
+            area = numeric(),
+            vertices = integer()
+        ))
+    }
+    g <- collapse::GRP(surface$OUTPUT_ID, sort = FALSE)
+    starts <- g$group.starts
+    newell <- geom__newell_by_group(
+        surface$POINT_X,
+        surface$POINT_Y,
+        surface$POINT_Z,
+        g
+    )
+    data.table::data.table(
+        OUTPUT_ID = g$groups[[1L]],
+        source_surface = surface$ID[starts],
+        source_plane = surface$PLANE[starts],
+        target_name = surface$NAME[starts],
+        room = surface$ROOM[starts],
+        type = surface$TYPE[starts],
+        construction = surface$CONSTRUCTION[starts],
+        boundary = surface$BOUNDARY[starts],
+        peer = surface$BOUNDARY_OBJECT[starts],
+        area = newell$area,
+        vertices = g$group.sizes
+    )
 }

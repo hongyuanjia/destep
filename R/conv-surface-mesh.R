@@ -54,15 +54,13 @@ surface__energyplus_unclosed_rooms <- function(
                     return(cached)
                 }
             }
-            face <- data.table::data.table(
-                POINT_X = px,
-                POINT_Y = py,
-                POINT_Z = pz
-            )
-            cleaned <- geom__coordinates(surface__simplify_polygon(
-                face,
-                profile
-            ))
+            coords <- cbind(px, py, pz)
+            keep <- surface__simplify_coordinates(coords, profile)
+            cleaned <- if (length(keep) > 0L) {
+                coords[keep, , drop = FALSE]
+            } else {
+                matrix(numeric(), nrow = 0L, ncol = 3L)
+            }
             if (!is.null(cleanup_cache)) {
                 cleanup_cache[[key]] <- cleaned
             }
@@ -80,19 +78,32 @@ surface__energyplus_unclosed_rooms <- function(
         }
 
         # EnergyPlus keeps the first coordinate in traversal order as the
-        # representative of every coordinate-wise 1 cm vertex cluster.
+        # representative of every coordinate-wise 1 cm vertex cluster. Deduplicate
+        # exact coordinates in C via collapse::GRP first so tolerance clustering
+        # runs only over distinct coordinates while preserving first-appearance order.
         max_vertices <- sum(face_nrows)
-        ux <- numeric(max_vertices)
-        uy <- numeric(max_vertices)
-        uz <- numeric(max_vertices)
+        all_coords <- do.call(rbind, faces)
+        all_x <- all_coords[, 1L]
+        all_y <- all_coords[, 2L]
+        all_z <- all_coords[, 3L]
+        g_exact <- collapse::GRP(
+            list(all_x, all_y, all_z),
+            sort = FALSE
+        )
+        n_exact <- g_exact$N.groups
+        ex_x <- g_exact$groups[[1L]]
+        ex_y <- g_exact$groups[[2L]]
+        ex_z <- g_exact$groups[[3L]]
+
+        ux <- numeric(n_exact)
+        uy <- numeric(n_exact)
+        uz <- numeric(n_exact)
+        exact_to_cluster <- integer(n_exact)
         n_unique <- 0L
-        vertex_cache <- new.env(hash = TRUE, parent = emptyenv())
-        vertex_index <- function(px, py, pz) {
-            key <- paste(px, py, pz, sep = "/")
-            cached <- vertex_cache[[key]]
-            if (!is.null(cached)) {
-                return(cached)
-            }
+        for (k in seq_len(n_exact)) {
+            px <- ex_x[[k]]
+            py <- ex_y[[k]]
+            pz <- ex_z[[k]]
             if (n_unique > 0L) {
                 idx <- seq_len(n_unique)
                 close <- which(
@@ -101,46 +112,31 @@ surface__energyplus_unclosed_rooms <- function(
                         abs(uz[idx] - pz) < vertex_tolerance
                 )
                 if (length(close) > 0L) {
-                    vertex_cache[[key]] <- close[[1L]]
-                    return(close[[1L]])
+                    exact_to_cluster[[k]] <- close[[1L]]
+                    next
                 }
             }
-            n_unique <<- n_unique + 1L
-            ux[[n_unique]] <<- px
-            uy[[n_unique]] <<- py
-            uz[[n_unique]] <<- pz
-            vertex_cache[[key]] <- n_unique
-            n_unique
+            n_unique <- n_unique + 1L
+            ux[[n_unique]] <- px
+            uy[[n_unique]] <- py
+            uz[[n_unique]] <- pz
+            exact_to_cluster[[k]] <- n_unique
         }
-        face_indices <- lapply(faces, function(face) {
-            nr <- nrow(face)
-            out <- integer(nr)
-            for (r in seq_len(nr)) {
-                out[[r]] <- vertex_index(face[r, 1L], face[r, 2L], face[r, 3L])
-            }
-            out
-        })
-        edge_keys_all <- function(indices) {
-            starts <- unlist(indices, use.names = FALSE)
-            if (!length(starts)) {
-                return(character())
-            }
-            ends <- unlist(
-                lapply(indices, function(index) {
-                    if (!length(index)) {
-                        return(integer())
-                    }
-                    c(index[-1L], index[[1L]])
-                }),
-                use.names = FALSE
-            )
-            geom__edge_key(starts, ends)
-        }
+        all_vidx <- exact_to_cluster[g_exact$group.id]
 
-        first_edges <- edge_keys_all(face_indices)
-        first_sizes <- if (length(first_edges)) {
+        # Pack undirected vertex index pairs into exact double keys (valid up to
+        # ~9e7 vertices per room) to avoid per-edge string formatting and splitting.
+        stride <- as.double(n_unique) + 1.0
+        face_ends <- cumsum(face_nrows)
+        face_starts <- face_ends - face_nrows + 1L
+        nxt_1 <- seq_len(max_vertices) + 1L
+        nxt_1[face_ends] <- face_starts
+        first_lo <- pmin(all_vidx, all_vidx[nxt_1])
+        first_hi <- pmax(all_vidx, all_vidx[nxt_1])
+        first_edge_id <- first_lo + first_hi * stride
+        first_sizes <- if (length(first_edge_id)) {
             collapse::GRP(
-                first_edges,
+                first_edge_id,
                 sort = FALSE,
                 return.groups = FALSE
             )$group.sizes
@@ -157,56 +153,66 @@ surface__energyplus_unclosed_rooms <- function(
             ))
         }
 
-        unique_vertices <- cbind(
-            ux[seq_len(n_unique)],
-            uy[seq_len(n_unique)],
-            uz[seq_len(n_unique)]
-        )
+        ux_vec <- ux[seq_len(n_unique)]
+        uy_vec <- uy[seq_len(n_unique)]
+        uz_vec <- uz[seq_len(n_unique)]
+        unique_vertices <- cbind(ux_vec, uy_vec, uz_vec)
         # Only a failed first pass receives every near-collinear room vertex.
         # This mirrors EnergyPlus's computationally intensive fallback and
         # avoids creating new high-count edges in an already closed shell.
         expanded_indices <- lapply(seq_along(faces), function(face_i) {
             face <- faces[[face_i]]
-            f_idx <- face_indices[[face_i]]
+            f_idx <- all_vidx[seq.int(
+                face_starts[[face_i]],
+                face_ends[[face_i]]
+            )]
             nr <- nrow(face)
             chunks <- vector("list", nr)
             following <- seq_len(nr) %% nr + 1L
             for (index in seq_len(nr)) {
-                start <- face[index, ]
-                end <- face[following[[index]], ]
-                direction <- end - start
-                edge_length <- sqrt(sum(direction^2))
+                sx <- face[index, 1L]
+                sy <- face[index, 2L]
+                sz <- face[index, 3L]
+                nxt_i <- following[[index]]
+                ex <- face[nxt_i, 1L]
+                ey <- face[nxt_i, 2L]
+                ez <- face[nxt_i, 3L]
+                dir_x <- ex - sx
+                dir_y <- ey - sy
+                dir_z <- ez - sz
+                len_sq <- dir_x * dir_x + dir_y * dir_y + dir_z * dir_z
+                edge_length <- sqrt(len_sq)
                 if (edge_length <= profile$zero_distance) {
                     next
                 }
 
-                start_distance <- abs(sweep(
-                    unique_vertices,
-                    2L,
-                    start,
-                    "-"
-                ))
-                end_distance <- abs(sweep(
-                    unique_vertices,
-                    2L,
-                    end,
-                    "-"
-                ))
-                not_endpoint <- rowSums(start_distance >= vertex_tolerance) >
-                    0L &
-                    rowSums(end_distance >= vertex_tolerance) > 0L
-                relative <- sweep(unique_vertices, 2L, start, "-")
-                unit <- direction / edge_length
-                perpendicular <- relative -
-                    outer(
-                        as.vector(relative %*% unit),
-                        unit
-                    )
-                line_distance <- sqrt(rowSums(perpendicular^2))
+                dx_s <- ux_vec - sx
+                dy_s <- uy_vec - sy
+                dz_s <- uz_vec - sz
+                dx_e <- ux_vec - ex
+                dy_e <- uy_vec - ey
+                dz_e <- uz_vec - ez
+                not_endpoint <- (abs(dx_s) >= vertex_tolerance |
+                    abs(dy_s) >= vertex_tolerance |
+                    abs(dz_s) >= vertex_tolerance) &
+                    (abs(dx_e) >= vertex_tolerance |
+                        abs(dy_e) >= vertex_tolerance |
+                        abs(dz_e) >= vertex_tolerance)
+
+                unit_x <- dir_x / edge_length
+                unit_y <- dir_y / edge_length
+                unit_z <- dir_z / edge_length
+                proj <- dx_s * unit_x + dy_s * unit_y + dz_s * unit_z
+                perp_x <- dx_s - proj * unit_x
+                perp_y <- dy_s - proj * unit_y
+                perp_z <- dz_s - proj * unit_z
+                line_distance <- sqrt(
+                    perp_x * perp_x + perp_y * perp_y + perp_z * perp_z
+                )
                 between_error <- abs(
                     edge_length -
-                        sqrt(rowSums(relative^2)) -
-                        sqrt(rowSums(end_distance^2))
+                        sqrt(dx_s * dx_s + dy_s * dy_s + dz_s * dz_s) -
+                        sqrt(dx_e * dx_e + dy_e * dy_e + dz_e * dz_e)
                 )
                 candidate <- which(
                     not_endpoint &
@@ -214,10 +220,11 @@ surface__energyplus_unclosed_rooms <- function(
                         between_error < vertex_tolerance
                 )
                 if (length(candidate) > 0L) {
-                    position <- as.vector(
-                        relative[candidate, , drop = FALSE] %*% direction
-                    ) /
-                        sum(direction^2)
+                    position <- (dx_s[candidate] *
+                        dir_x +
+                        dy_s[candidate] * dir_y +
+                        dz_s[candidate] * dir_z) /
+                        len_sq
                     candidate <- candidate[order(position)]
                 }
                 chunks[[index]] <- c(f_idx[[index]], candidate)
@@ -229,22 +236,32 @@ surface__energyplus_unclosed_rooms <- function(
                 expanded
             }
         })
-        second_edges <- edge_keys_all(expanded_indices)
-        second_grp <- if (length(second_edges)) {
-            collapse::GRP(second_edges, sort = FALSE)
-        }
-        bad_edges <- if (!is.null(second_grp)) {
-            second_grp$groups[[1L]][collapse::whichv(
+        exp_lens <- lengths(expanded_indices)
+        total_exp <- sum(exp_lens)
+        if (total_exp > 0L) {
+            exp_flat <- unlist(expanded_indices, use.names = FALSE)
+            nz_exp <- exp_lens[exp_lens > 0L]
+            exp_ends <- cumsum(nz_exp)
+            exp_starts <- exp_ends - nz_exp + 1L
+            nxt_2 <- seq_len(total_exp) + 1L
+            nxt_2[exp_ends] <- exp_starts
+            second_lo <- pmin(exp_flat, exp_flat[nxt_2])
+            second_hi <- pmax(exp_flat, exp_flat[nxt_2])
+            second_edge_id <- second_lo + second_hi * stride
+            second_grp <- collapse::GRP(second_edge_id, sort = FALSE)
+            bad_grp_idx <- collapse::whichv(
                 second_grp$group.sizes,
                 2L,
                 invert = TRUE
-            )]
+            )
         } else {
-            character()
+            second_edge_id <- numeric()
+            second_grp <- NULL
+            bad_grp_idx <- integer()
         }
         # T-junctions accepted by the engine's second pass require no repair.
         # First-pass edge differences are candidates only for a truly open room.
-        if (!length(bad_edges)) {
+        if (!length(bad_grp_idx)) {
             return(list(
                 output_ids = character(),
                 points = matrix(numeric(), 0L, 3L),
@@ -253,52 +270,48 @@ surface__energyplus_unclosed_rooms <- function(
                 first_defects = 0
             ))
         }
-        first_grp <- if (length(first_edges)) {
-            collapse::GRP(first_edges, sort = FALSE)
+        bad_edge_ids <- second_grp$groups[[1L]][bad_grp_idx]
+        bad_starts <- second_grp$group.starts[bad_grp_idx]
+        bad_lo <- second_lo[bad_starts]
+        bad_hi <- second_hi[bad_starts]
+
+        first_grp <- if (length(first_edge_id)) {
+            collapse::GRP(first_edge_id, sort = FALSE)
         }
-        first_bad <- if (!is.null(first_grp)) {
+        first_bad_ids <- if (!is.null(first_grp)) {
             first_grp$groups[[1L]][collapse::whichv(
                 first_grp$group.sizes,
                 2L,
                 invert = TRUE
             )]
         } else {
-            character()
+            numeric()
         }
-        first_bad_faces <- vapply(
-            face_indices,
-            function(index) {
-                if (!length(index)) {
-                    return(FALSE)
-                }
-                following <- c(index[-1L], index[[1L]])
-                any(geom__edge_key(index, following) %in% first_bad)
-            },
-            logical(1L)
-        )
-        bad_faces <- vapply(
-            expanded_indices,
-            function(index) {
-                if (!length(index)) {
-                    return(FALSE)
-                }
-                following <- c(index[-1L], index[[1L]])
-                any(geom__edge_key(index, following) %in% bad_edges)
-            },
-            logical(1L)
-        )
-        vertices <- unique(as.integer(unlist(strsplit(
-            bad_edges,
-            "/",
-            fixed = TRUE
-        ))))
+        first_bad_faces <- logical(length(faces))
+        if (length(first_bad_ids) > 0L) {
+            is_first_bad_edge <- !is.na(collapse::fmatch(
+                first_edge_id,
+                first_bad_ids
+            ))
+            if (any(is_first_bad_edge)) {
+                face_of_edge_1 <- rep.int(seq_along(faces), face_nrows)
+                first_bad_faces[face_of_edge_1[is_first_bad_edge]] <- TRUE
+            }
+        }
+        bad_faces <- logical(length(expanded_indices))
+        is_bad_edge <- !is.na(collapse::fmatch(second_edge_id, bad_edge_ids))
+        if (any(is_bad_edge)) {
+            face_of_edge_2 <- rep.int(seq_along(expanded_indices), exp_lens)
+            bad_faces[face_of_edge_2[is_bad_edge]] <- TRUE
+        }
+        vertices <- unique(as.vector(rbind(bad_lo, bad_hi)))
         list(
             output_ids = output_ids[bad_faces | first_bad_faces],
             bad_output_ids = output_ids[bad_faces],
             points = unique_vertices[vertices, , drop = FALSE],
-            defects = length(bad_edges),
-            first_defects = length(first_bad),
-            score = 1000 * length(bad_edges) + length(first_bad)
+            defects = length(bad_edge_ids),
+            first_defects = length(first_bad_ids),
+            score = 1000 * length(bad_edge_ids) + length(first_bad_ids)
         )
     }
 
@@ -570,19 +583,27 @@ surface__split_edges <- function(
         # For edge start A, direction d, and candidate P, the scalar projection
         # t = ((P - A) dot d) / (d dot d) locates P along the infinite edge line.
         # A point is strictly inside the segment when 0 < t < 1.
-        relative <- sweep(candidates, 2L, start, "-")
-        position <- as.vector(relative %*% difference / length_squared)
+        rel_x <- candidates[, 1L] - start[[1L]]
+        rel_y <- candidates[, 2L] - start[[2L]]
+        rel_z <- candidates[, 3L] - start[[3L]]
+        position <- (rel_x *
+            difference[[1L]] +
+            rel_y * difference[[2L]] +
+            rel_z * difference[[3L]]) /
+            length_squared
         # The residual (P - A) - t*d is the component perpendicular to the
         # edge. Its norm must be within tolerance for P to be collinear.
-        projected <- relative -
-            position * rep(difference, each = nrow(relative))
+        proj_x <- rel_x - position * difference[[1L]]
+        proj_y <- rel_y - position * difference[[2L]]
+        proj_z <- rel_z - position * difference[[3L]]
         edge_length <- sqrt(length_squared)
         # EnergyPlus treats vertices less than 0.01 m apart as coincident. Do
         # not insert a junction that EnergyPlus would immediately collapse back
         # into either endpoint.
         on_segment <- position * edge_length >= distance_tolerance &
             (1.0 - position) * edge_length >= distance_tolerance &
-            sqrt(rowSums(projected^2)) <= tolerance
+            sqrt(proj_x * proj_x + proj_y * proj_y + proj_z * proj_z) <=
+                tolerance
         interior <- which(on_segment)
 
         value <- data.table::data.table(
@@ -689,16 +710,19 @@ surface__triangulate_polygon <- function(
         if (nrow(avoid_xy) == 0L) {
             return(Inf)
         }
-        direction <- end - start
-        length_squared <- sum(direction^2)
-        relative <- sweep(avoid_xy, 2L, start, "-")
-        position <- as.vector(relative %*% direction / length_squared)
-        projected <- relative - position * rep(direction, each = nrow(relative))
-        interior <- position > tolerance & position < 1.0 - tolerance
-        if (!any(interior)) {
+        dir_x <- end[[1L]] - start[[1L]]
+        dir_y <- end[[2L]] - start[[2L]]
+        length_squared <- dir_x * dir_x + dir_y * dir_y
+        rel_x <- avoid_xy[, 1L] - start[[1L]]
+        rel_y <- avoid_xy[, 2L] - start[[2L]]
+        position <- (rel_x * dir_x + rel_y * dir_y) / length_squared
+        interior <- which(position > tolerance & position < 1.0 - tolerance)
+        if (!length(interior)) {
             return(Inf)
         }
-        min(sqrt(rowSums(projected[interior, , drop = FALSE]^2)))
+        proj_x <- rel_x[interior] - position[interior] * dir_x
+        proj_y <- rel_y[interior] - position[interior] * dir_y
+        min(sqrt(proj_x * proj_x + proj_y * proj_y))
     }
 
     # A convex host can be partitioned through one interior Steiner point. Try
@@ -742,7 +766,9 @@ surface__triangulate_polygon <- function(
         candidate_center <- candidate_center[inside, , drop = FALSE]
         if (nrow(candidate_center) > 0L) {
             clearance <- apply(candidate_center, 1L, function(center) {
-                radial_length <- sqrt(rowSums(sweep(xy, 2L, center, "-")^2))
+                dx <- xy[, 1L] - center[[1L]]
+                dy <- xy[, 2L] - center[[2L]]
+                radial_length <- sqrt(dx * dx + dy * dy)
                 if (any(radial_length < distance_tolerance)) {
                     return(-Inf)
                 }
@@ -940,57 +966,80 @@ surface__triangulate_polygon <- function(
     }))
 }
 
+# Matrix-native vertex cleanup returning surviving row indices (or integer() if
+# the polygon collapses). Avoids per-face data.table construction in hot closure
+# and normalization loops while keeping identical tolerances and ordering.
+surface__simplify_coordinates <- function(
+    coords,
+    profile = eplus_geom__profile(),
+    protected = NULL
+) {
+    distance_tolerance <- profile$coordinate_distance
+    keep_idx <- seq_len(nrow(coords))
+    cur <- coords
+
+    repeat {
+        # EnergyPlus collapses sub-centimetre edges even when their endpoint is
+        # a topology junction. Remove one endpoint per short edge before part
+        # creation, or omit slivers that collapse below three vertices.
+        keep <- geom__collapse_short_edges(cur, distance_tolerance)
+        if (length(keep) == 0L) {
+            return(integer())
+        }
+        if (length(keep) < nrow(cur)) {
+            cur <- cur[keep, , drop = FALSE]
+            keep_idx <- keep_idx[keep]
+        }
+        n_vertex <- nrow(cur)
+        if (n_vertex <= 3L) {
+            break
+        }
+
+        redundant <- surface__redundant_vertices(cur, profile)
+        if (!is.null(protected)) {
+            redundant <- redundant & !protected[keep_idx]
+        }
+
+        if (!any(redundant) || n_vertex - sum(redundant) < 3L) {
+            break
+        }
+        keep_r <- collapse::whichv(redundant, FALSE)
+        cur <- cur[keep_r, , drop = FALSE]
+        keep_idx <- keep_idx[keep_r]
+    }
+
+    if (nrow(cur) >= 3L) {
+        # Vertex cleanup can collapse a very narrow source polygon into one line even
+        # when its remaining edges are long. Omit the zero-area face before any
+        # normal or convexity calculation tries to interpret it.
+        if (sqrt(sum(geom__newell_vector(cur)^2)) <= profile$normal_magnitude) {
+            return(integer())
+        }
+    }
+
+    keep_idx
+}
+
 # Remove redundant vertices from one ordered DeST surface polygon while
 # retaining turns and at least the three vertices needed for a valid face.
 surface__simplify_polygon <- function(
     surface,
     profile = eplus_geom__profile()
 ) {
-    distance_tolerance <- profile$coordinate_distance
-    surface <- data.table::copy(surface)
-
-    repeat {
-        # EnergyPlus collapses sub-centimetre edges even when their endpoint is
-        # a topology junction. Remove one endpoint per short edge before part
-        # creation, or omit slivers that collapse below three vertices.
-        keep <- geom__collapse_short_edges(
-            geom__coordinates(surface),
-            distance_tolerance
-        )
-        if (length(keep) == 0L) {
-            return(surface[0L])
-        }
-        if (length(keep) < nrow(surface)) {
-            surface <- surface[keep]
-        }
-        n_vertex <- nrow(surface)
-        if (n_vertex <= 3L) {
-            break
-        }
-
-        redundant <- surface__redundant_vertices(surface, profile)
-        if ("PROTECTED" %in% names(surface)) {
-            redundant <- redundant & !surface$PROTECTED
-        }
-
-        if (!any(redundant) || n_vertex - sum(redundant) < 3L) {
-            break
-        }
-        surface <- surface[!redundant]
+    coords <- geom__coordinates(surface)
+    protected <- if ("PROTECTED" %in% names(surface)) {
+        surface$PROTECTED
+    } else {
+        NULL
     }
-
-    if (nrow(surface) >= 3L) {
-        # Vertex cleanup can collapse a very narrow source polygon into one line even
-        # when its remaining edges are long. Omit the zero-area face before any
-        # normal or convexity calculation tries to interpret it.
-        if (
-            sqrt(sum(geom__newell_vector(surface)^2)) <=
-                profile$normal_magnitude
-        ) {
-            return(surface[0L])
-        }
+    keep <- surface__simplify_coordinates(coords, profile, protected)
+    if (length(keep) == 0L) {
+        return(surface[0L])
     }
-
-    data.table::set(surface, NULL, "POINT_NO", seq_len(nrow(surface)) - 1L)
-    surface
+    out <- collapse::ss(surface, keep)
+    if (!"POINT_NO" %in% names(out)) {
+        data.table::setalloccol(out)
+    }
+    data.table::set(out, NULL, "POINT_NO", seq_len(nrow(out)) - 1L)
+    out
 }
