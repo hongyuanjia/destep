@@ -84,12 +84,11 @@ zone__convert <- function(dest, ep) {
     )
 
     out <- conv__combine_outputs(
-        list(zone = zone, zonelist = zonelist, zonegroup = zonegroup),
-        table = room
+        list(zone = zone, zonelist = zonelist, zonegroup = zonegroup)
     )
 
-    # always attach the table to the output in case it is useful later
-    attr(out, "table") <- room
-
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = room)
+    )
 }

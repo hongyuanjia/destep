@@ -1,3 +1,94 @@
+# Read the unambiguous constant sensible-recovery subset. Current DeST labels
+# describe seasonal maximum coefficients, not separate sensible/latent values.
+# Equal seasonal values avoid inventing a season-selection algorithm.
+hvac__heat_recovery_source <- function(dest, handler) {
+    code <- handler$HEAT_RECOVER[[1L]]
+    checkmate::assert_choice(
+        as.character(code),
+        as.character(c(
+            DEST_AHU_HEAT_RECOVER$none,
+            1L,
+            DEST_AHU_HEAT_RECOVER$sensible
+        ))
+    )
+    result <- list(type = "None", status = "absent")
+    if (code == DEST_AHU_HEAT_RECOVER$none) {
+        return(result)
+    }
+    coefficients <- unlist(
+        handler[c(
+            "MIN_T_EX_COEF",
+            "MAX_T_EX_COEF",
+            "MIN_D_EX_COEF",
+            "MAX_D_EX_COEF"
+        )],
+        use.names = FALSE
+    )
+    checkmate::assert_numeric(
+        coefficients,
+        len = 4L,
+        finite = TRUE,
+        any.missing = FALSE,
+        lower = 0,
+        upper = 1
+    )
+    if (
+        code != DEST_AHU_HEAT_RECOVER$sensible ||
+            coefficients[[1L]] != 0 ||
+            coefficients[[3L]] != 0 ||
+            coefficients[[2L]] != coefficients[[4L]]
+    ) {
+        abort(
+            sprintf(
+                paste(
+                    "AHU %s has unsupported heat recovery (HEAT_RECOVER=%s).",
+                    "Only sensible recovery with equal seasonal maxima and zero",
+                    "minima is mapped; total-heat coefficients cannot be used as latent effectiveness."
+                ),
+                handler$AHU_ID[[1L]],
+                code
+            ),
+            class = "destep_unsupported_hvac_heat_recovery"
+        )
+    }
+    properties <- hvac__read_ahu_properties(dest, handler$AHU_ID[[1L]])
+    resistance <- properties[properties$name == "AHU_HEAT_RECOVER_RESISTANCE"]
+    checkmate::assert_integerish(
+        handler$AHURES,
+        len = 1L,
+        lower = 0,
+        any.missing = FALSE
+    )
+    # A specified resistance must not vanish into the existing generic fan
+    # defaults. Duct-network ownership and pressure/power mapping need their
+    # own implementation; do not claim support for those source inputs here.
+    if (
+        hvac__has_duct_network(handler$AHURES[[1L]]) ||
+            nrow(resistance) > 0L &&
+                (anyNA(resistance$data_double) ||
+                    anyNA(resistance$data_long) ||
+                    any(resistance$data_double != 0) ||
+                    any(resistance$data_long != 0))
+    ) {
+        abort(
+            "Heat recovery with a source duct network or nonzero pressure loss is not yet mapped.",
+            class = "destep_unsupported_hvac_heat_recovery"
+        )
+    }
+    list(
+        type = "Sensible",
+        status = "constant_sensible",
+        sensible_effectiveness = coefficients[[2L]],
+        latent_effectiveness = 0,
+        effectiveness_origin = "equal DeST seasonal maxima; no flow-dependence data",
+        target_assumptions = paste(
+            "Plate exchanger; same effectiveness at 75 and 100 percent flow;",
+            "native economizer lockout; no added outlet temperature limit, frost protection or auxiliary power;",
+            "heat-recovery pressure loss is not separately mapped; existing target fan defaults are used"
+        )
+    )
+}
+
 # Validate paired bounds at matching source hours, decoding each referenced
 # schedule only once even when several rooms share it. Return extrema for
 # capability checks; extrema alone cannot detect crossing hourly bounds.
@@ -307,36 +398,29 @@ hvac__air_treatment_comments <- function(treatment) {
     )
 }
 
-# Return an empty typed EMS provenance table matching the schema shared with
-# moisture and state-control modules.
-hvac__empty_ems_provenance <- function() {
-    data.table::data.table(
-        program = character(),
-        purpose = character(),
-        requirement = character(),
-        zone_name = character(),
-        object_name = character()
-    )
-}
-
-# Convert a source supply RH lower bound at the final supply node into the
-# existing humidifier's W setpoint. Fan heat changes RH but leaves W unchanged.
-# Cache native room demand before overriding its node to avoid feedback drift.
-# Returns a typed EMS provenance data.table describing any emitted programs.
-hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
+# Build pure EMS object specifications and provenance for converting a source
+# supply-RH lower bound at the final supply node into the humidifier's humidity
+# ratio setpoint. Fan heat changes RH but leaves humidity ratio unchanged; cache
+# native room demand before overriding its node to avoid feedback drift.
+hvac__supply_rh_ems_spec <- function(
+    treatment,
+    system_name,
+    schedule_name,
+    humidifier_outlet_node,
+    supply_fan_outlet_node
+) {
     if (treatment$supply_humidity_control != "ems_minimum_rh") {
-        return(invisible(hvac__empty_ems_provenance()))
+        return(list(
+            specs = list(),
+            ems_provenance = ems__empty_provenance()
+        ))
     }
-    system <- hvac__system_name(treatment$system_id)
+    checkmate::assert_string(system_name, min.chars = 1L)
+    checkmate::assert_string(schedule_name, min.chars = 1L)
+    checkmate::assert_string(humidifier_outlet_node, min.chars = 1L)
+    checkmate::assert_string(supply_fan_outlet_node, min.chars = 1L)
+
     prefix <- paste0(EP_EMS_PREFIXES$supply_rh, treatment$system_id)
-    humidifier <- model$object(hvac__component_name(system, "Humidifier"))
-    fan <- model$object(hvac__component_name(system, "Supply Fan"))
-    inlet <- conv__object_value(fan, "air_inlet_node_name")
-    outlet <- conv__object_value(fan, "air_outlet_node_name")
-    checkmate::assert_true(identical(
-        inlet,
-        conv__object_value(humidifier, "air_outlet_node_name")
-    ))
     # This is a change of moist-air coordinates, not a source solver or a
     # capacity override. Refresh during HVAC iteration as steam changes T.
     convert_lines <- c(
@@ -360,169 +444,65 @@ hvac__refine_supply_humidity <- function(model, treatment, schedule_name) {
         "ENDIF"
     )
     program_names <- c(paste0(prefix, "_Cache"), paste0(prefix, "_Convert"))
-    ems__add_to_model(
-        model,
-        list(
-            `EnergyManagementSystem:Sensor` = list(
-                name = paste0(prefix, "_T"),
-                output_variable_or_output_meter_index_key_name = outlet,
-                output_variable_or_output_meter_name = "System Node Temperature"
-            ),
-            `EnergyManagementSystem:Sensor` = list(
-                name = paste0(prefix, "_P"),
-                output_variable_or_output_meter_index_key_name = "Environment",
-                output_variable_or_output_meter_name = "Site Outdoor Air Barometric Pressure"
-            ),
-            `EnergyManagementSystem:Sensor` = list(
-                name = paste0(prefix, "_RH"),
-                output_variable_or_output_meter_index_key_name = schedule_name,
-                output_variable_or_output_meter_name = "Schedule Value"
-            ),
-            `EnergyManagementSystem:Sensor` = list(
-                name = paste0(prefix, "_RoomMinimum"),
-                output_variable_or_output_meter_index_key_name = inlet,
-                output_variable_or_output_meter_name = "System Node Setpoint Minimum Humidity Ratio"
-            ),
-            `EnergyManagementSystem:GlobalVariable` = list(
-                variables = paste0(prefix, "_RoomTarget")
-            ),
-            `EnergyManagementSystem:Actuator` = list(
-                name = paste0(prefix, "_Minimum"),
-                actuated_component_unique_name = inlet,
-                actuated_component_type = "System Node Setpoint",
-                actuated_component_control_type = "Humidity Ratio Minimum Setpoint"
-            ),
-            `EnergyManagementSystem:Program` = list(
-                name = program_names[[1L]],
-                lines = sprintf(
-                    "SET %s_RoomTarget = %s_RoomMinimum",
-                    prefix,
-                    prefix
-                )
-            ),
-            `EnergyManagementSystem:Program` = list(
-                name = program_names[[2L]],
-                lines = convert_lines
-            ),
-            `EnergyManagementSystem:ProgramCallingManager` = list(
-                name = paste0(prefix, "_AfterManagers"),
-                energyplus_model_calling_point = "AfterPredictorAfterHVACManagers",
-                programs = program_names
-            ),
-            `EnergyManagementSystem:ProgramCallingManager` = list(
-                name = paste0(prefix, "_Iterations"),
-                energyplus_model_calling_point = "InsideHVACSystemIterationLoop",
-                programs = program_names[[2L]]
+    specs <- list(
+        `EnergyManagementSystem:Sensor` = list(
+            name = paste0(prefix, "_T"),
+            output_variable_or_output_meter_index_key_name = supply_fan_outlet_node,
+            output_variable_or_output_meter_name = "System Node Temperature"
+        ),
+        `EnergyManagementSystem:Sensor` = list(
+            name = paste0(prefix, "_P"),
+            output_variable_or_output_meter_index_key_name = "Environment",
+            output_variable_or_output_meter_name = "Site Outdoor Air Barometric Pressure"
+        ),
+        `EnergyManagementSystem:Sensor` = list(
+            name = paste0(prefix, "_RH"),
+            output_variable_or_output_meter_index_key_name = schedule_name,
+            output_variable_or_output_meter_name = "Schedule Value"
+        ),
+        `EnergyManagementSystem:Sensor` = list(
+            name = paste0(prefix, "_RoomMinimum"),
+            output_variable_or_output_meter_index_key_name = humidifier_outlet_node,
+            output_variable_or_output_meter_name = "System Node Setpoint Minimum Humidity Ratio"
+        ),
+        `EnergyManagementSystem:GlobalVariable` = list(
+            variables = paste0(prefix, "_RoomTarget")
+        ),
+        `EnergyManagementSystem:Actuator` = list(
+            name = paste0(prefix, "_Minimum"),
+            actuated_component_unique_name = humidifier_outlet_node,
+            actuated_component_type = "System Node Setpoint",
+            actuated_component_control_type = "Humidity Ratio Minimum Setpoint"
+        ),
+        `EnergyManagementSystem:Program` = list(
+            name = program_names[[1L]],
+            lines = sprintf(
+                "SET %s_RoomTarget = %s_RoomMinimum",
+                prefix,
+                prefix
             )
         ),
-        .default = FALSE
+        `EnergyManagementSystem:Program` = list(
+            name = program_names[[2L]],
+            lines = convert_lines
+        ),
+        `EnergyManagementSystem:ProgramCallingManager` = list(
+            name = paste0(prefix, "_AfterManagers"),
+            energyplus_model_calling_point = "AfterPredictorAfterHVACManagers",
+            programs = program_names
+        ),
+        `EnergyManagementSystem:ProgramCallingManager` = list(
+            name = paste0(prefix, "_Iterations"),
+            energyplus_model_calling_point = "InsideHVACSystemIterationLoop",
+            programs = program_names[[2L]]
+        )
     )
-    invisible(data.table::data.table(
+    provenance <- data.table::data.table(
         program = program_names,
         purpose = rep("supply_humidity", length(program_names)),
         requirement = rep("source_input", length(program_names)),
         zone_name = rep(NA_character_, length(program_names)),
-        object_name = rep(system, length(program_names))
-    ))
-}
-
-# Map the room's paired RH schedules once for both native moisture controls.
-# Cooling remains on the existing source-mapped coil and water availability.
-hvac__refine_room_humidity <- function(model, treatment, schedules, zone_name) {
-    cooling <- treatment$dehumidification == "native_cooling_coil"
-    if (treatment$target_type == "None" && !cooling) {
-        return(invisible(model))
-    }
-    system_name <- hvac__system_name(treatment$system_id)
-    # Schedule names retain the source-control row order: all lower bounds,
-    # then all upper bounds. Do not let the air-loop zone ordering remap them.
-    count <- length(zone_name)
-    checkmate::assert_character(zone_name, any.missing = FALSE, unique = TRUE)
-    checkmate::assert_character(schedules, len = 2L * count)
-    rh_fields <- conv__idd_field_names(
-        model,
-        "ZoneControl:Humidistat",
-        c(3L, 4L)
+        object_name = rep(system_name, length(program_names))
     )
-    humidistats <- lapply(seq_len(count), function(i) {
-        stats::setNames(
-            list(
-                if (count == 1L) {
-                    hvac__component_name(system_name, "Humidistat")
-                } else {
-                    hvac__component_name(
-                        system_name,
-                        paste(zone_name[[i]], "Humidistat")
-                    )
-                },
-                zone_name[[i]],
-                schedules[[i]],
-                schedules[[count + i]]
-            ),
-            c("name", "zone_name", rh_fields)
-        )
-    })
-    do.call(
-        model$add,
-        c(
-            stats::setNames(humidistats, rep("ZoneControl:Humidistat", count)),
-            list(.default = FALSE)
-        )
-    )
-    if (!cooling) {
-        return(invisible(model))
-    }
-    lookup <- hvac__zone_equipment_lookup(model, zone_name)
-    coil <- model$object(hvac__component_name(system_name, "Cooling Coil"))
-    controller <- model$object(hvac__component_name(
-        system_name,
-        "Cooling Coil Controller"
-    ))
-    outlet <- conv__object_value(coil, "air_outlet_node_name")
-    # Verify the typed sensor and water actuator before changing control mode;
-    # matching names alone cannot establish that this is the selected coil.
-    checkmate::assert_true(identical(
-        conv__object_value(controller, "sensor_node_name"),
-        outlet
-    ))
-    checkmate::assert_true(identical(
-        conv__object_value(controller, "actuator_node_name"),
-        conv__object_value(coil, "water_inlet_node_name")
-    ))
-    manager <- list(
-        name = hvac__component_name(
-            system_name,
-            "Dehumidification Setpoint Manager"
-        ),
-        setpoint_node_or_nodelist_name = outlet
-    )
-    if (count == 1L) {
-        class <- "SetpointManager:SingleZone:Humidity:Maximum"
-        manager$control_zone_air_node_name <- lookup$zone_air_node_name[[1L]]
-    } else {
-        # The native air-loop manager evaluates every served humidistat and
-        # selects the most restrictive room demand for this shared coil.
-        class <- "SetpointManager:MultiZone:Humidity:Maximum"
-        manager$hvac_air_loop_name <- system_name
-        manager$minimum_setpoint_humidity_ratio <- treatment$target_humidity_ratio_bounds[[
-            "minimum"
-        ]]
-        manager$maximum_setpoint_humidity_ratio <- treatment$target_humidity_ratio_bounds[[
-            "maximum"
-        ]]
-    }
-    do.call(
-        model$add,
-        c(stats::setNames(list(manager), class), list(.default = FALSE))
-    )
-    controller$set(control_variable = "TemperatureAndHumidityRatio")
-    controller$comment(
-        c(
-            "Room RH maximum: native EnergyPlus humidity override on the existing cooling coil.",
-            "Source temperature targets remain, but may be superseded by humidity control.",
-            "Unmet targets are possible; DeST AHU optimization is not reproduced."
-        ),
-        append = TRUE
-    )
-    invisible(model)
+    list(specs = specs, ems_provenance = provenance)
 }

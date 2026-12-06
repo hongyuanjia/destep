@@ -134,27 +134,29 @@ test_that("converts validated DeST overhang and side-fin geometry", {
         shading__test_window()
     )
 
-    expect_named(converted, c("object", "value"))
+    expect_true(conv__is_result(converted))
+    expect_named(converted$objects, c("object", "value"))
     expect_equal(
-        converted$object$class_name,
+        converted$objects$object$class_name,
         rep(
             c("Shading:Zone:Detailed", "ShadingProperty:Reflectance"),
             each = 3L
         )
     )
     expect_setequal(
-        attr(converted, "table")$KIND,
+        converted$facts$table$KIND,
         c("overhang", "low_fin", "high_fin")
     )
     expect_setequal(
-        converted$value[
+        converted$objects$value[
             field_name == "Base Surface Name",
             value_chr
         ],
         "East Wall"
     )
-    overhang <- converted$value[
-        rleid == converted$object$rleid[[1L]] & grepl("coordinate", field_name),
+    overhang <- converted$objects$value[
+        rleid == converted$objects$object$rleid[[1L]] &
+            grepl("coordinate", field_name),
         value_num
     ]
     expect_equal(
@@ -184,14 +186,14 @@ test_that("supports EnergyPlus 9.0.1 shading fields", {
     )
 
     expect_equal(
-        converted$object$class_name,
+        converted$objects$object$class_name,
         rep(
             c("Shading:Zone:Detailed", "ShadingProperty:Reflectance"),
             each = 3L
         )
     )
     expect_setequal(
-        attr(converted, "table")$KIND,
+        converted$facts$table$KIND,
         c("overhang", "low_fin", "high_fin")
     )
 })
@@ -225,10 +227,10 @@ test_that("opaque shading preserves reflectance for every generated piece", {
         eplusr::empty_idf("23.1"),
         shading__test_window()
     )
-    fields <- converted$value
+    fields <- converted$objects$value
     expect_setequal(
         fields[field_name == "Shading Surface Name", value_chr],
-        attr(converted, "table")$SHADING_NAME
+        converted$facts$table$SHADING_NAME
     )
     expect_equal(
         fields[
@@ -245,7 +247,7 @@ test_that("opaque shading preserves reflectance for every generated piece", {
         ],
         rep(0, 3L)
     )
-    expect_equal(attr(converted, "table")$SOLAR_REFLECTANCE, rep(0.5, 3L))
+    expect_equal(converted$facts$table$SOLAR_REFLECTANCE, rep(0.5, 3L))
     # The source does not identify visible reflectance; leave that field at
     # the target default instead of copying the solar value into it.
     visible <- fields[
@@ -282,7 +284,10 @@ test_that("shading rejects stale parameters until stored polygons agree", {
         eplusr::empty_idf(23.1),
         shading__test_window()
     )
-    expect_equal(sum(result$object$class_name == "Shading:Zone:Detailed"), 3L)
+    expect_equal(
+        sum(result$objects$object$class_name == "Shading:Zone:Detailed"),
+        3L
+    )
 })
 
 test_that("shading rejects missing, duplicate and nonfinite stored geometry", {
@@ -532,17 +537,17 @@ test_that("converts standalone opaque shading polygons to Shading:Building:Detai
 
     converted <- shading__convert(dest, eplusr::empty_idf(23.1), window = NULL)
     expect_equal(
-        converted$object$class_name,
+        converted$objects$object$class_name,
         c("Shading:Building:Detailed", "ShadingProperty:Reflectance")
     )
-    prov <- attr(converted, "table")
+    prov <- converted$facts$table
     expect_equal(prov$KIND, "standalone")
     expect_equal(prov$SURFACE_ID, 501L)
     expect_equal(prov$SHADING_ID, 500L)
     expect_equal(prov$SHADING_NAME, "Neighbor West Facade")
     expect_equal(prov$SOLAR_REFLECTANCE, 0.35)
 
-    coords <- converted$value[
+    coords <- converted$objects$value[
         class_name == "Shading:Building:Detailed" &
             grepl("coordinate", field_name),
         value_num
@@ -557,7 +562,7 @@ test_that("converts standalone opaque shading polygons to Shading:Building:Detai
         )
     )
     expect_equal(
-        converted$value[
+        converted$objects$value[
             field_name ==
                 "Diffuse Solar Reflectance of Unglazed Part of Shading Surface",
             value_num
@@ -582,12 +587,15 @@ test_that("converts standalone opaque shading polygons to Shading:Building:Detai
     on.exit(DBI::dbDisconnect(bare), add = TRUE)
 
     bare_conv <- shading__convert(bare, eplusr::empty_idf(23.1), window = NULL)
-    expect_equal(bare_conv$object$class_name, "Shading:Building:Detailed")
     expect_equal(
-        bare_conv$value[field_name == "Number of Vertices", value_num],
+        bare_conv$objects$object$class_name,
+        "Shading:Building:Detailed"
+    )
+    expect_equal(
+        bare_conv$objects$value[field_name == "Number of Vertices", value_num],
         5
     )
-    expect_true(is.na(attr(bare_conv, "table")$SOLAR_REFLECTANCE))
+    expect_true(is.na(bare_conv$facts$table$SOLAR_REFLECTANCE))
 
     # Standalone Shading:Building:Detailed also works on EnergyPlus 9.0.1.
     if ("9.0.1" %in% eplusr::avail_eplus()) {
@@ -597,7 +605,7 @@ test_that("converts standalone opaque shading polygons to Shading:Building:Detai
             window = NULL
         ))
         expect_equal(
-            conv_901$object$class_name,
+            conv_901$objects$object$class_name,
             c("Shading:Building:Detailed", "ShadingProperty:Reflectance")
         )
     }
@@ -703,18 +711,20 @@ test_that("combines window-attached and standalone shading without double-counti
         shading__test_window()
     )
     expect_equal(
-        sum(converted$object$class_name == "Shading:Zone:Detailed"),
+        sum(converted$objects$object$class_name == "Shading:Zone:Detailed"),
         3L
     )
     expect_equal(
-        sum(converted$object$class_name == "Shading:Building:Detailed"),
+        sum(converted$objects$object$class_name == "Shading:Building:Detailed"),
         1L
     )
     expect_equal(
-        sum(converted$object$class_name == "ShadingProperty:Reflectance"),
+        sum(
+            converted$objects$object$class_name == "ShadingProperty:Reflectance"
+        ),
         4L
     )
-    prov <- attr(converted, "table")
+    prov <- converted$facts$table
     expect_equal(sum(prov$KIND == "standalone"), 1L)
     expect_equal(prov$SOLAR_REFLECTANCE[prov$KIND == "standalone"], 0.4)
 })
@@ -843,5 +853,97 @@ test_that("standalone shading avoids collisions with BuildingSurface names in Al
         ep,
         existing_names = c("Room 1 Wall", "Room 1 Window")
     )
-    expect_identical(attr(out, "table")$SHADING_NAME, "Room 1 Wall (2)")
+    expect_identical(out$facts$table$SHADING_NAME, "Room 1 Wall (2)")
+})
+
+test_that("pre-indexed stored shading geometry handles multiple windows and edge cases", {
+    dest <- shading__test_database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    profile <- eplus_geom__profile("23.1")
+    window1 <- shading__test_window()
+    parameter1 <- shading__source_table(dest)
+    built1 <- shading__window_objects(window1, parameter1, profile)
+    raw_geom <- shading__stored_geometry(dest)
+
+    # Append a second window (ID = 2) shifted by +10 m in Y to confirm GRP/gsplit
+    # isolates each window's stored geometry without cross-window interference.
+    raw_geom2 <- raw_geom
+    raw_geom2$WINDOW_ID <- 2L
+    raw_geom2$SURFACE_ID <- raw_geom2$SURFACE_ID + 1000L
+    raw_geom2$POINT_Y <- raw_geom2$POINT_Y + 10.0
+    combined_geom <- rbind(raw_geom, raw_geom2)
+
+    indexed <- shading__index_stored_geometry(combined_geom)
+    expect_identical(length(indexed$row_groups), 2L)
+    expect_null(shading__check_stored_geometry(
+        window1,
+        parameter1,
+        built1$objects,
+        indexed,
+        profile
+    ))
+
+    window2 <- data.table::copy(window1)
+    data.table::set(window2, NULL, "ID", 2L)
+    data.table::set(window2, NULL, "NAME", "East Window 2")
+    data.table::set(window2, NULL, "POINT_Y", window2$POINT_Y + 10.0)
+    parameter2 <- data.table::copy(parameter1)
+    data.table::set(parameter2, NULL, "WINDOW_ID", 2)
+    data.table::set(parameter2, NULL, "WINDOW_NAME", "East Window 2")
+    built2 <- shading__window_objects(window2, parameter2, profile)
+    expect_null(shading__check_stored_geometry(
+        window2,
+        parameter2,
+        built2$objects,
+        indexed,
+        profile
+    ))
+
+    # Raw data.frame fallback remains supported for direct helper calls.
+    expect_null(shading__check_stored_geometry(
+        window2,
+        parameter2,
+        built2$objects,
+        combined_geom,
+        profile
+    ))
+
+    # Empty table, absent window ID, and NA WINDOW_ID all fail with the same error.
+    empty_index <- shading__index_stored_geometry(raw_geom[0L, , drop = FALSE])
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter1,
+            built1$objects,
+            empty_index,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
+    parameter_missing <- data.table::copy(parameter1)
+    data.table::set(parameter_missing, NULL, "WINDOW_ID", 999)
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter_missing,
+            built1$objects,
+            indexed,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
+    na_geom <- raw_geom
+    na_geom$WINDOW_ID[[1L]] <- NA_integer_
+    na_index <- shading__index_stored_geometry(na_geom)
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter1,
+            built1$objects,
+            na_index,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
 })

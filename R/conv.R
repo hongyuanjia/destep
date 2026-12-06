@@ -172,9 +172,14 @@ to_idf <- function(
         )
     }
 
-    # Resolve the requested output version upfront so invalid versions fail
-    # before copying the database.
-    target_version <- eplusr::empty_idf(ver)$version()
+    # Create the single target IDF upfront so invalid versions fail before
+    # copying the database, and reuse it directly after feature-gate checks.
+    ep <- if (verbose) {
+        eplusr::with_verbose(eplusr::empty_idf(ver))
+    } else {
+        eplusr::empty_idf(ver)
+    }
+    target_version <- ep$version()
 
     # Copy the DeST database into an in-memory SQLite connection because
     # binding restoration and name normalization mutate the working copy.
@@ -207,17 +212,15 @@ to_idf <- function(
         target_version,
         options
     )
-    if (verbose) {
-        ep <- eplusr::with_verbose(eplusr::empty_idf(generation_version))
-    } else {
-        ep <- eplusr::empty_idf(generation_version)
-    }
 
-    # Add GlobalGeometryRules and Timestep together in one eplusr mutation.
+    # Build GlobalGeometryRules, Timestep, and RunPeriod as pure object tables
+    # committed alongside all other sections through conv__commit_outputs().
     # Use a five-minute solver step so IdealLoads humidity control converges
     # within the converted hourly DeST control bounds. This is explicit for
     # reproducibility instead of relying on EnergyPlus's four-step default.
-    ep$add(
+    simulation_control <- conv__add(
+        tmpdb,
+        ep,
         "GlobalGeometryRules" := list(
             starting_vertex_position = "UpperLeftCorner",
             vertex_entry_direction = "Counterclockwise",
@@ -232,7 +235,7 @@ to_idf <- function(
         )
     )
     # Use calendar dates so both schedule formats retain source hour positions.
-    schedule__run_period(ep, options$run_period)
+    run_period <- schedule__run_period(ep, options$run_period)
 
     # update Version comments when VERSION_CONTROL is present
     ver <- conv__version_comment(tmpdb, ep)
@@ -244,29 +247,32 @@ to_idf <- function(
     # split, because each clipped piece references exactly one host part.
     geometry_profile <- eplus_geom__profile(target_version)
     surface <- surface__convert(tmpdb, ep, geometry_profile, surface_convection)
+    surface_table <- if (!is.null(surface)) surface$facts$table
     window <- window__convert(
         tmpdb,
         ep,
-        attr(surface, "table"),
+        surface_table,
         geometry_profile,
         surface_convection = surface_convection
     )
+    window_table <- if (!is.null(window)) window$facts$table
     door <- door__convert(
         tmpdb,
         ep,
-        attr(surface, "table"),
+        surface_table,
         geometry_profile,
         surface_convection = surface_convection
     )
+    door_table <- if (!is.null(door)) door$facts$table
     shading <- shading__convert(
         tmpdb,
         ep,
-        attr(window, "table"),
+        window_table,
         geometry_profile,
         existing_names = unique(c(
-            if (!is.null(surface)) attr(surface, "table")$NAME,
-            if (!is.null(window)) attr(window, "table")$NAME,
-            if (!is.null(door)) attr(door, "table")$NAME
+            if (!is.null(surface_table)) surface_table$NAME,
+            if (!is.null(window_table)) window_table$NAME,
+            if (!is.null(door_table)) door_table$NAME
         ))
     )
 
@@ -275,7 +281,7 @@ to_idf <- function(
     # without mutating the committed IDF, while preserving IDF object order.
     ventilation <- ventilation__convert(tmpdb, ep, options = options)
     vent_records <- if (!is.null(ventilation)) {
-        attr(ventilation, "ventilation_records")
+        ventilation$facts$ventilation_records
     }
     keep_site_location <- identical(
         options$ventilation_control,
@@ -284,15 +290,16 @@ to_idf <- function(
         !is.null(vent_records) &&
         any(vent_records$role == "range_supplement")
 
-    # TODO: is it possible to have multiple locations in tmpdb?
     conv <- list(
-        location = location__convert(
+        simulation_control = simulation_control,
+        run_period = run_period,
+        location = site__convert_location(
             tmpdb,
             ep,
             keep_site_location = keep_site_location
         ),
-        ground_reflectance = ground_reflectance__convert(tmpdb, ep),
-        ground_temperature = ground_temperature__convert(tmpdb, ep),
+        ground_reflectance = site__convert_ground_reflectance(tmpdb, ep),
+        ground_temperature = site__convert_ground_temperature(tmpdb, ep),
         building = building__convert(tmpdb, ep),
         zone = zone__convert(tmpdb, ep),
         furniture = furniture__convert(tmpdb, ep),
@@ -304,8 +311,8 @@ to_idf <- function(
             tmpdb,
             ep,
             surface_properties = surface_property__extract_specs(
-                attr(surface, "table"),
-                attr(door, "table")
+                surface_table,
+                door_table
             )
         ),
         schedule = schedule__convert(
@@ -342,38 +349,41 @@ to_idf <- function(
             options = options
         )
     }
-    combined <- conv__combine_outputs(conv, attach_table = FALSE)
-    conv__commit_outputs(ep, combined)
 
-    # Standalone EMS is assembled only after all normal objects exist, consuming
-    # structured conversion facts directly without post-commit IDF scraping.
+    # Assemble standalone state-control EMS objects from structured conversion
+    # facts and commit all sections together in one unified batch.
     state_facts <- list(
-        zones = attr(conv$zone, "table"),
+        zones = if (!is.null(conv$zone)) conv$zone$facts$table,
         people = if (!is.null(conv$internal_gains)) {
-            attr(conv$internal_gains, "people_records")
+            conv$internal_gains$facts$people_records
         },
         ventilation = vent_records,
         range_controls = if (!is.null(ventilation)) {
-            attr(ventilation, "range_controls")
+            ventilation$facts$range_controls
         },
         thermostats = if (!is.null(conv$thermostat)) {
-            attr(conv$thermostat, "thermostat_records")
+            conv$thermostat$facts$thermostat_records
         },
         ideal_loads = if (!is.null(conv$ideal_loads)) {
-            attr(conv$ideal_loads, "ideal_loads_records")
+            conv$ideal_loads$facts$ideal_loads_records
         },
-        location = attr(conv$location, "location"),
+        location = if (!is.null(conv$location)) conv$location$facts$location,
         hvac = list(
             requested = requested_hvac,
             resolved = hvac,
             source = hvac_inventory
         )
     )
-    state_control_audit <- state_controls__apply(ep, options, state_facts)
+    state_controls <- state_controls__apply(ep, options, state_facts)
+    state_control_audit <- state_controls$audit
+    conv$state_controls <- state_controls
+
+    combined <- conv__combine_outputs(conv)
+    conv__commit_outputs(ep, combined)
 
     # Ordinary target windows preserve selected effective inputs, while their
     # diffuse integration, absorption placement and glass dynamics differ.
-    window_diagnostics <- attr(conv$const, "windows")
+    window_diagnostics <- if (!is.null(conv$const)) conv$const$audit$windows
     window__warn_approximate(window_diagnostics)
 
     hvac_result <- NULL
@@ -390,12 +400,12 @@ to_idf <- function(
 
     # Keep the selected saved/fallback ventilation state visible.
     if (!is.null(conv$ventilation)) {
-        attr(ep, "ventilation") <- attr(conv$ventilation, "table")
+        attr(ep, "ventilation") <- conv$ventilation$facts$table
     }
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {
-            attr(conv$internal_gains, "ems_provenance")
+            conv$internal_gains$audit$ems_provenance
         },
         state_control_audit$ems_provenance,
         if (!is.null(hvac_result)) {
@@ -404,8 +414,7 @@ to_idf <- function(
     )
     audit <- conv__mode_audit(
         conversion,
-        ems_provenance = ems_provenance,
-        hvac_result = hvac_result
+        ems_provenance = ems_provenance
     )
     audit$versions <- list(
         generation = as.character(generation_version),
@@ -415,14 +424,10 @@ to_idf <- function(
     audit$options <- options
     audit$state_controls <- state_control_audit
     audit$window_bindings <- window_bindings
-    audit$surface_boundaries <- data.table::copy(attr(
-        conv$surface,
-        "boundary_diagnostics"
-    ))
-    audit$surface_geometry <- surface__geometry_audit(attr(
-        conv$surface,
-        "table"
-    ))
+    audit$surface_boundaries <- if (!is.null(conv$surface)) {
+        data.table::copy(conv$surface$audit$boundary_diagnostics)
+    }
+    audit$surface_geometry <- surface__geometry_audit(surface_table)
     audit$hvac <- list(
         requested = requested_hvac,
         resolved = hvac,
@@ -439,17 +444,18 @@ to_idf <- function(
     } else {
         data.table::copy(window_diagnostics)
     }
-    audit$opening_schedules <- attr(conv$const, "opening_schedules")
+    audit$opening_schedules <- if (!is.null(conv$const)) {
+        conv$const$audit$opening_schedules
+    }
     audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
-        attr(conv$ventilation, "mixing_records")
+        conv$ventilation$audit$mixing_records
     }
     audit$schedules <- list(
         format = options$schedule_format,
-        files = attr(conv$schedule, "files"),
-        temperature_conflicts = data.table::copy(attr(
-            conv$schedule,
-            "temperature_conflicts"
-        )),
+        files = if (!is.null(conv$schedule)) conv$schedule$audit$files,
+        temperature_conflicts = if (!is.null(conv$schedule)) {
+            data.table::copy(conv$schedule$audit$temperature_conflicts)
+        },
         run_period = options$run_period,
         calendar = "365 days; no daylight saving; date-based values"
     )
@@ -479,4 +485,23 @@ to_idf <- function(
         append = NULL
     )
     ep
+}
+
+# Select the EnergyPlus IDD version used to build objects. Validates all
+# minimum-version feature gates (source moisture, N2 window angles, and
+# standalone options) against the normalized requested target version so all
+# HVAC modes emit directly with zero eplusr::transition() hops.
+conv__generation_version <- function(
+    dest,
+    target,
+    options = destep_opts()
+) {
+    conv__validate_target_version(
+        target = target,
+        options = options,
+        has_moisture = internal_gains__has_moisture(dest),
+        check_window_angles = function(ver) {
+            window__angle_generation_version(dest, ver)
+        }
+    )
 }

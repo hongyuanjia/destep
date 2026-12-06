@@ -12,14 +12,111 @@ test_that("selects fan parameters for each multizone operating mode", {
     expect_true(all(coefficients %in% hvac__required_options("multizone_vav")))
 })
 
-# Main coil technology comes from the water-source model; no plant selection
-# or fuel parameter belongs to the resolved graph requirements.
+# Main coil technology comes from the water-source model; no plant selection,
+# fuel parameter, or hardcoded template coil label belongs to validated options.
 test_that("main water coil does not require user-selected plant technology", {
     required <- hvac__required_options("single_zone_cav")
-    expect_true("heating_coil_type" %in% required)
-    expect_false(any(
-        c("boiler_type", "chiller_nominal_cop", "tower_type") %in% required
+    expect_true(all(
+        c(
+            "cooling_coil_design_setpoint_c",
+            "heating_coil_design_setpoint_c",
+            "heating_coil_rated_air_water_convection_ratio"
+        ) %in%
+            required
     ))
+    expect_false(any(
+        c(
+            "heating_coil_type",
+            "cooling_coil_type",
+            "preheat_coil_type",
+            "reheat_coil_type",
+            "boiler_type",
+            "chiller_nominal_cop",
+            "tower_type"
+        ) %in%
+            required
+    ))
+    expect_false(any(
+        c("cooling_coil_type", "preheat_coil_type", "reheat_coil_type") %in%
+            hvac__required_options("multizone_vav")
+    ))
+})
+
+# Regression test: single_zone_cav must pass through the same unified option
+# validation contract as multizone_cav and multizone_vav so invalid user
+# overrides cannot slip through silently.
+test_that("hvac__resolve_system_options validates user overrides uniformly across all 3 HVAC paths", {
+    con_single <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    con_cav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    con_vav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_single), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
+
+    cases <- list(
+        list(
+            path = "single_zone_cav",
+            dest = con_single,
+            source = hvac__single_zone_cav_source(con_single, 1L)
+        ),
+        list(
+            path = "multizone_cav",
+            dest = con_cav,
+            source = hvac__multizone_airside_source(con_cav, 1L)
+        ),
+        list(
+            path = "multizone_vav",
+            dest = con_vav,
+            source = hvac__multizone_airside_source(con_vav, 1L)
+        )
+    )
+    invalid_overrides <- list(
+        list(supply_fan_total_efficiency = 2),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_delta_pressure_pa = -100),
+        list(return_fan_motor_efficiency = 1.5),
+        list(zone_exhaust_fan_pressure_rise_pa = -10)
+    )
+
+    for (entry in cases) {
+        resolved <- hvac__resolve_system_options(entry$source, entry$path)
+        expect_true(is.list(resolved$options))
+        expect_equal(nrow(resolved$source$system), 1L)
+        for (bad in invalid_overrides) {
+            expect_error(
+                hvac__resolve_system_options(entry$source, entry$path, bad),
+                info = paste(entry$path, names(bad)[[1L]])
+            )
+            expect_error(
+                hvac__system_sources(entry$dest, bad),
+                info = paste("system_sources", entry$path, names(bad)[[1L]])
+            )
+        }
+    }
+
+    # Supply bounds passed on single_zone_cav populate design setpoints and are validated.
+    bounded <- hvac__resolve_system_options(
+        cases[[1L]]$source,
+        "single_zone_cav",
+        supply_bounds = c(14, 32)
+    )
+    expect_equal(bounded$options$cooling_coil_design_setpoint_c, 14)
+    expect_equal(bounded$options$heating_coil_design_setpoint_c, 32)
 })
 
 test_that("reconciles only small VAV minimum-flow closure gaps", {
@@ -251,18 +348,16 @@ test_that("room terminal capacity is independent of central AHU reheat", {
     expect_identical(source$system$source_reheat_type[[1L]], 0L)
     expect_true(all(source$zones$terminal_has_reheat))
     expect_equal(source$zones$terminal_capacity_w, c(10000, 10000))
-    options <- hvac__boundary_system_options(source, "multizone_vav")
-    expect_false("zone_outdoor_air_flow_m3_s" %in% names(options))
-    validated <- hvac__validate_terminal_options(options, source)
+    resolved <- hvac__resolve_system_options(source, "multizone_vav")
+    expect_false("zone_outdoor_air_flow_m3_s" %in% names(resolved$options))
+    validated <- resolved$source
     expect_equal(
         sum(validated$zones$outdoor_air_flow_m3_s),
         source$system$outdoor_air_flow_m3_s[[1L]]
     )
     expect_false("outdoor_air_flow_m3_s" %in% names(source$zones))
-    conflicting <- options
-    conflicting$reheat_coil_type <- "Electric"
     expect_error(
-        hvac__validate_terminal_options(conflicting, source),
+        hvac__boundary_options(model, list(reheat_coil_type = "Electric")),
         class = "destep_conflicting_hvac_equipment_option"
     )
     unsupported <- list(
@@ -272,7 +367,7 @@ test_that("room terminal capacity is independent of central AHU reheat", {
     for (type in 1:2) {
         data.table::set(unsupported$system, 1L, "source_reheat_type", type)
         expect_error(
-            hvac__validate_terminal_options(options, unsupported),
+            hvac__resolve_system_options(unsupported, "multizone_vav"),
             class = "destep_unsupported_hvac_reheat_type"
         )
     }
@@ -422,19 +517,24 @@ test_that("return fan power overrides do not alter the supply fan", {
     )
 })
 
-# Unified canonical descriptor accessors and zone-name refresh must handle both
-# single-zone CAV (1-row zones) and multizone CAV/VAV (n-row zones) uniformly.
-test_that("descriptor accessors and zone-name refresh handle canonical single-zone and multizone plans", {
+# Unified canonical descriptor accessors and legacy <= 9.0.1 ASCII name
+# normalization must handle both single-zone CAV and multizone CAV/VAV uniformly
+# while keeping modern targets (> 9.0.1) free of object-rename overhead.
+test_that("descriptor accessors and legacy name normalization handle single-zone and multizone plans", {
     single <- list(
         system_id = 1L,
         path = "single_zone_cav",
         system = data.table::data.table(
             ac_system_id = 1L,
-            ahu_id = 10L
+            ahu_id = 10L,
+            availability_schedule = "\u7a7a\u8c03\u65f6\u95f4\u8868"
         ),
         zones = data.table::data.table(
             room_id = 101L,
-            zone_name = "Room_1"
+            zone_name = "\u529e\u516c\u5ba41",
+            availability_schedule = "\u7a7a\u8c03\u65f6\u95f4\u8868",
+            heating_schedule = "Heat SP",
+            cooling_schedule = "Cool SP"
         )
     )
     multi <- list(
@@ -442,48 +542,109 @@ test_that("descriptor accessors and zone-name refresh handle canonical single-zo
         path = "multizone_vav",
         system = data.table::data.table(
             ac_system_id = 2L,
-            ahu_id = 20L
+            ahu_id = 20L,
+            availability_schedule = "AC Avail",
+            supply_temperature_schedule = "\u9001\u98ce\u6e29\u5ea6"
         ),
         zones = data.table::data.table(
             room_id = c(201L, 202L),
-            zone_name = c("Room_A", "Room_B")
+            zone_name = c("Room_A", "\u4f1a\u8bae\u5ba4B"),
+            availability_schedule = c("AC Avail", "AC Avail"),
+            heating_schedule = c("Heat SP", "Heat SP"),
+            cooling_schedule = c("Cool SP", "Cool SP")
         )
     )
 
     expect_identical(hvac__descriptor_system(single), single$system)
     expect_identical(hvac__descriptor_zones(single), single$zones)
-    expect_identical(hvac__descriptor_zone_names(single), "Room_1")
+    expect_identical(hvac__descriptor_zone_names(single), "\u529e\u516c\u5ba41")
 
     expect_identical(hvac__descriptor_system(multi), multi$system)
     expect_identical(hvac__descriptor_zones(multi), multi$zones)
-    expect_identical(hvac__descriptor_zone_names(multi), c("Room_A", "Room_B"))
-
-    ep <- eplusr::empty_idf("9.1")
-    ep$add(
-        Zone = list(name = "Room_1"),
-        Zone = list(name = "Room_A"),
-        Zone = list(name = "Room_B")
-    )
-    single_ids <- hvac__zone_object_ids(ep, hvac__descriptor_zone_names(single))
-    multi_ids <- hvac__zone_object_ids(ep, hvac__descriptor_zone_names(multi))
-
-    ep$object(single_ids[[1L]])$set(name = "Zone_1_ASCII")
-    ep$object(multi_ids[[1L]])$set(name = "Zone_A_ASCII")
-    ep$object(multi_ids[[2L]])$set(name = "Zone_B_ASCII")
-
-    single <- hvac__refresh_system_zone_names(ep, single, single_ids)
-    multi <- hvac__refresh_system_zone_names(ep, multi, multi_ids)
-
-    expect_identical(hvac__descriptor_zone_names(single), "Zone_1_ASCII")
-    expect_identical(single$zones$zone_name, "Zone_1_ASCII")
     expect_identical(
         hvac__descriptor_zone_names(multi),
-        c("Zone_A_ASCII", "Zone_B_ASCII")
+        c("Room_A", "\u4f1a\u8bae\u5ba4B")
+    )
+
+    # On > 9.0.1 targets, legacy ASCII normalization is skipped completely.
+    ep_modern <- eplusr::empty_idf("23.1.0")
+    water_modern <- data.table::data.table(
+        role = "cooling",
+        schedule_name = "\u51b7\u6c34"
+    )
+    modern_out <- hvac__normalize_legacy_names(
+        model = ep_modern,
+        sources = list(single, multi),
+        water = data.table::copy(water_modern),
+        humidity_names = list(character(), character()),
+        supply_rh_names = list(NULL, NULL)
+    )
+    expect_length(modern_out$name_map$zone, 0L)
+    expect_length(modern_out$name_map$schedule, 0L)
+    expect_identical(
+        hvac__descriptor_zone_names(modern_out$sources[[1L]]),
+        "\u529e\u516c\u5ba41"
+    )
+    expect_identical(modern_out$water$schedule_name, "\u51b7\u6c34")
+
+    # On <= 9.0.1 targets with non-ASCII names, dictionary remapping updates
+    # zones, system/zone/water/humidity schedules in one vectorized pass.
+    ep_legacy <- eplusr::empty_idf("9.0.1")
+    ep_legacy$add(
+        Zone = list(name = "\u529e\u516c\u5ba41"),
+        Zone = list(name = "Room_A"),
+        Zone = list(name = "\u4f1a\u8bae\u5ba4B"),
+        `Schedule:Constant` = list(
+            name = "\u7a7a\u8c03\u65f6\u95f4\u8868",
+            hourly_value = 1
+        ),
+        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1),
+        `Schedule:Constant` = list(
+            name = "\u9001\u98ce\u6e29\u5ea6",
+            hourly_value = 14
+        ),
+        `Schedule:Constant` = list(name = "\u51b7\u6c34", hourly_value = 7),
+        `Schedule:Constant` = list(
+            name = "\u6e7f\u5ea6\u4e0b\u9650",
+            hourly_value = 40
+        )
+    )
+    legacy_out <- hvac__normalize_legacy_names(
+        model = ep_legacy,
+        sources = list(single, multi),
+        water = data.table::copy(water_modern),
+        humidity_names = list(
+            c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP"),
+            character()
+        ),
+        supply_rh_names = list("\u6e7f\u5ea6\u4e0b\u9650", NULL)
+    )
+    expect_length(legacy_out$name_map$zone, 2L)
+    expect_length(legacy_out$name_map$schedule, 4L)
+    expect_match(
+        hvac__descriptor_zone_names(legacy_out$sources[[1L]]),
+        "^DeST Object [0-9]+$"
     )
     expect_identical(
-        multi$zones$zone_name,
-        c("Zone_A_ASCII", "Zone_B_ASCII")
+        hvac__descriptor_zone_names(legacy_out$sources[[2L]])[[1L]],
+        "Room_A"
     )
+    expect_match(
+        hvac__descriptor_zone_names(legacy_out$sources[[2L]])[[2L]],
+        "^DeST Object [0-9]+$"
+    )
+    expect_match(
+        legacy_out$sources[[1L]]$system$availability_schedule,
+        "^DeST Object [0-9]+$"
+    )
+    expect_match(
+        legacy_out$sources[[2L]]$system$supply_temperature_schedule,
+        "^DeST Object [0-9]+$"
+    )
+    expect_match(legacy_out$water$schedule_name, "^DeST Object [0-9]+$")
+    expect_match(legacy_out$humidity_names[[1L]][[1L]], "^DeST Object [0-9]+$")
+    expect_identical(legacy_out$humidity_names[[1L]][[2L]], "Cool SP")
+    expect_match(legacy_out$supply_rh_names[[1L]], "^DeST Object [0-9]+$")
 
     expect_error(
         hvac__validate_air_treatment_path(

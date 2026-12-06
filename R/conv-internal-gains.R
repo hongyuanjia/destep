@@ -89,8 +89,9 @@ INTERNAL_GAINS_FAMILIES <- list(
 # Convert all ROOM_TYPE_DATA internal gains (People, Lights, ElectricEquipment),
 # lighting heat-ratio corrections, prescribed moisture companions, and the
 # single shared constant-1 minimum schedule when any family defines a positive
-# minimum gain. Also attaches structured `people_records` and `ems_provenance`
-# tables so downstream state controls and audits avoid scraping the IDF.
+# minimum gain. Returns an explicit conv__result() bundling expanded objects,
+# structured `table` and `people_records` facts, and `ems_provenance` audit so
+# downstream state controls and audits avoid scraping the IDF.
 internal_gains__convert <- function(dest, ep, options = destep_opts()) {
     options <- conv__resolve_options(options)
     temperature_feedback <- identical(
@@ -116,7 +117,7 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
 
     has_min <- any(vapply(
         families,
-        function(item) isTRUE(attr(item, "has_minimum")),
+        function(item) isTRUE(item$facts$has_minimum),
         logical(1L)
     ))
     conv <- if (has_min) {
@@ -136,28 +137,32 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
     internal_gains__warn_surface_distribution(dest)
 
     # All three object families are projections of the same room-type record.
-    data.table::set(attr(out, "table"), NULL, "SOURCE_TABLE", "ROOM_TYPE_DATA")
+    source_table <- data.table::rbindlist(
+        lapply(families, function(item) item$facts$table),
+        fill = TRUE
+    )
+    data.table::set(source_table, NULL, "SOURCE_TABLE", "ROOM_TYPE_DATA")
 
-    # Attach structured records for downstream state-control and EMS provenance
-    # consumers while keeping emitted EnergyPlus objects unchanged.
-    attr(out, "people_records") <- if (!is.null(people)) {
-        attr(people, "people_records")
+    people_records <- if (!is.null(people)) {
+        people$facts$people_records
     } else {
         internal_gains__empty_people_records()
     }
-    prov_list <- Filter(
-        function(x) !is.null(x) && nrow(x) > 0L,
-        list(
-            if (!is.null(people)) attr(people, "ems_provenance"),
-            if (!is.null(equipment)) attr(equipment, "ems_provenance")
+    ems_provenance <- ems__combine_provenance(
+        if (!is.null(people)) people$audit$ems_provenance,
+        if (!is.null(equipment)) equipment$audit$ems_provenance
+    )
+
+    conv__result(
+        objects = out,
+        facts = list(
+            table = source_table,
+            people_records = people_records
+        ),
+        audit = list(
+            ems_provenance = ems_provenance
         )
     )
-    attr(out, "ems_provenance") <- if (length(prov_list) > 0L) {
-        data.table::rbindlist(prov_list)
-    } else {
-        internal_gains__empty_ems_provenance()
-    }
-    out
 }
 
 # Detect whether any room-referenced ROOM_TYPE_DATA record defines a nonzero
@@ -304,7 +309,9 @@ internal_gains__warn_surface_distribution <- function(dest) {
 # Convert ROOM_TYPE_DATA occupant fields into People, constant activity
 # schedules, and unmetered moisture companions. Outdoor air is owned separately
 # by outdoor_air__convert() so People stays focused on internal sensible and
-# latent heat gains.
+# latent heat gains. When temperature_feedback is enabled, bind per-(zone, level)
+# feedback activity schedule names upfront so state controls never patch People
+# after commit.
 internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
     spec <- INTERNAL_GAINS_FAMILIES$people
     # O_DAMP_PER_PERSON is g/h/person in the serialized native inputs, despite
@@ -317,77 +324,98 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
         return(NULL)
     }
 
-    data.table::set(
-        people,
-        NULL,
-        "ACTIVITY_SCHEDULE_NAME",
-        sprintf("People Sensible Heat %.17g W", people$ACTIVITY_LEVEL)
-    )
-
-    # Preserve first-appearance order explicitly regardless of collapse sort.
-    activity <- collapse::funique(
-        collapse::get_vars(
-            people,
-            c("ACTIVITY_SCHEDULE_NAME", "ACTIVITY_LEVEL")
-        ),
-        sort = FALSE
-    )
-
-    # In DeST, actual occupant count is min_val + sch_val * (max_val - min_val).
-    # Represent a positive minimum with a constant minimum object plus a
-    # scheduled (max - min) object referencing the shared always-on schedule.
     always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
+    expanded <- internal_gains__expand_rows(people, spec, always_on)
+    # Group by calculation method so each homogeneous batch emits in a single
+    # vectorized conv__add() pass without NA-padded numeric columns.
+    total_idx <- collapse::whichv(expanded$is_total, TRUE)
+    area_idx <- collapse::whichv(expanded$is_total, FALSE)
+    emit_order <- c(total_idx, area_idx)
+    src_idx <- expanded$src_idx[emit_order]
+    slot_names <- expanded$name[emit_order]
+    slot_sched <- expanded$schedule[emit_order]
+    slot_rooms <- people$ROOM_NAME[src_idx]
+    slot_methods <- people$METHOD[src_idx]
+    slot_radiant <- people$FRACTION_RADIANT[src_idx]
+    slot_sensible <- people$SENSIBLE_HEAT_FRACTION[src_idx]
+    slot_activity <- people$ACTIVITY_LEVEL[src_idx]
+    slot_design <- expanded$design_val[emit_order]
+
+    if (isTRUE(temperature_feedback)) {
+        fb_key <- paste(
+            slot_rooms,
+            format(slot_activity, digits = 17),
+            sep = "\r"
+        )
+        fb_group <- collapse::fmatch(fb_key, collapse::funique(fb_key))
+        slot_activity_sched <- paste0(
+            EP_EMS_PREFIXES$people_feedback,
+            fb_group,
+            "_Activity"
+        )
+        # Map room-level table to its assigned feedback schedule name.
+        first_room_slot <- collapse::fmatch(seq_len(nrow(people)), src_idx)
+        data.table::set(
+            people,
+            NULL,
+            "ACTIVITY_SCHEDULE_NAME",
+            slot_activity_sched[first_room_slot]
+        )
+    } else {
+        data.table::set(
+            people,
+            NULL,
+            "ACTIVITY_SCHEDULE_NAME",
+            sprintf("People Sensible Heat %.17g W", people$ACTIVITY_LEVEL)
+        )
+        slot_activity_sched <- people$ACTIVITY_SCHEDULE_NAME[src_idx]
+    }
+
     zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
     field_names <- internal_gains__people_field_names(ep)
-    value_factory <- function(gain, row, name, schedule) {
-        value <- list(
-            name = name,
-            number_of_people_schedule_name = schedule,
-            number_of_people_calculation_method = gain$METHOD[[row]],
-            fraction_radiant = gain$FRACTION_RADIANT[[row]],
-            sensible_heat_fraction = gain$SENSIBLE_HEAT_FRACTION[[row]],
-            activity_level_schedule_name = gain$ACTIVITY_SCHEDULE_NAME[[row]]
+    build_people_batch <- function(pos, use_total) {
+        fields <- list(
+            name = slot_names[pos],
+            number_of_people_schedule_name = slot_sched[pos],
+            number_of_people_calculation_method = slot_methods[pos],
+            fraction_radiant = slot_radiant[pos],
+            sensible_heat_fraction = slot_sensible[pos],
+            activity_level_schedule_name = slot_activity_sched[pos]
         )
-        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
-        for (field in field_names) {
-            value[[field]] <- NULL
+        fields[[zone_field_name]] <- slot_rooms[pos]
+        fields[[field_names[["number"]]]] <- if (use_total) {
+            slot_design[pos]
+        } else {
+            NULL
         }
-        value
+        fields[[field_names[["per_area"]]]] <- if (use_total) {
+            NULL
+        } else {
+            slot_design[pos]
+        }
+        fields[[field_names[["area_per_person"]]]] <- NULL
+        conv__add(dest, ep, "People" := fields)
     }
-    built <- internal_gains__build_family_values(
-        people,
-        c(spec$min_total_col, spec$min_area_col),
-        function(gain, i) {
-            internal_gains__family_row_values(
-                gain,
-                i,
-                spec,
-                field_names[["number"]],
-                field_names[["per_area"]],
-                always_on,
-                value_factory
+
+    n_total <- length(total_idx)
+    n_area <- length(area_idx)
+    people_parts <- list(
+        if (n_total > 0L) build_people_batch(seq_len(n_total), TRUE),
+        if (n_area > 0L) {
+            build_people_batch(
+                seq.int(n_total + 1L, length.out = n_area),
+                FALSE
             )
         }
     )
+    people_out <- if (n_total > 0L && n_area > 0L) {
+        conv__combine_outputs(people_parts)
+    } else if (n_total > 0L) {
+        people_parts[[1L]]
+    } else {
+        people_parts[[2L]]
+    }
 
-    # EnergyPlus People activity levels use schedules, whereas DeST stores a
-    # fixed sensible heat per person. Create one constant schedule per distinct
-    # nominal activity level.
-    parts <- list(
-        activity = conv__add(
-            dest,
-            ep,
-            # TODO: handle the case when a generated activity-level schedule
-            #       name already exists in the converted model.
-            "Schedule:Constant" := list(
-                name = activity$ACTIVITY_SCHEDULE_NAME,
-                schedule_type_limits_name = NULL,
-                hourly_value = activity$ACTIVITY_LEVEL
-            )
-        )
-    )
-
-    parts$people <- conv__add_objects(dest, ep, "People", built$objects)
     # Emit the final sensible-representation comment directly so downstream
     # state controls never scrape or rewrite People comments after commit.
     people_comment <- if (isTRUE(temperature_feedback)) {
@@ -406,23 +434,72 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
         )
     }
     data.table::set(
-        parts$people$object,
+        people_out$object,
         NULL,
         "comment",
-        rep(list(people_comment), nrow(parts$people$object))
+        rep(list(people_comment), nrow(people_out$object))
     )
+
+    # EnergyPlus People activity levels use schedules, whereas DeST stores a
+    # fixed sensible heat per person. Create one constant schedule per distinct
+    # nominal activity level when temperature feedback is not active; when
+    # temperature feedback is enabled, state_controls__people() emits the
+    # actuated per-(zone, level) Schedule:Constant objects directly.
+    parts <- list()
+    if (!isTRUE(temperature_feedback)) {
+        # Preserve first-appearance order explicitly regardless of collapse sort.
+        activity <- collapse::funique(
+            collapse::get_vars(
+                people,
+                c("ACTIVITY_SCHEDULE_NAME", "ACTIVITY_LEVEL")
+            ),
+            sort = FALSE
+        )
+        parts$activity <- conv__add(
+            dest,
+            ep,
+            # TODO: handle the case when a generated activity-level schedule
+            #       name already exists in the converted model.
+            "Schedule:Constant" := list(
+                name = activity$ACTIVITY_SCHEDULE_NAME,
+                schedule_type_limits_name = NULL,
+                hourly_value = activity$ACTIVITY_LEVEL
+            )
+        )
+    }
+    parts$people <- people_out
     parts$moisture <- internal_gains__people_moisture(dest, ep, people)
 
-    out <- conv__combine_outputs(parts, table = people)
-    attr(out, "has_minimum") <- built$has_min
-    attr(out, "people_records") <- internal_gains__people_records(
-        people,
-        built$by_room,
-        built$objects,
-        temperature_feedback
+    out <- conv__combine_outputs(parts)
+    people_records <- if (length(slot_names) == 0L) {
+        internal_gains__empty_people_records()
+    } else {
+        data.table::data.table(
+            zone_name = as.character(slot_rooms),
+            people_name = as.character(slot_names),
+            activity_schedule_name = as.character(slot_activity_sched),
+            activity_level = as.numeric(slot_activity),
+            sensible_heat_fraction = as.numeric(slot_sensible),
+            temperature_feedback = rep.int(
+                isTRUE(temperature_feedback),
+                length(slot_names)
+            )
+        )
+    }
+
+    conv__result(
+        objects = out,
+        facts = list(
+            table = people,
+            has_minimum = expanded$has_min,
+            people_records = people_records
+        ),
+        audit = list(
+            ems_provenance = if (!is.null(parts$moisture)) {
+                parts$moisture$audit$ems_provenance
+            }
+        )
     )
-    attr(out, "ems_provenance") <- attr(parts$moisture, "ems_provenance")
-    out
 }
 
 # Convert ROOM_TYPE_DATA lighting fields into Lights objects plus signed
@@ -437,15 +514,20 @@ internal_gains__convert_lights <- function(dest, ep) {
     watts_per_area_field <- conv__idd_field_name(ep, spec$idf_class, 6L)
     always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
-    value_factory <- function(gain, row, name, schedule) {
-        value <- list(
-            name = name,
-            schedule_name = schedule,
-            design_level_calculation_method = gain$METHOD[[row]],
-            lighting_level = NULL,
+    expanded <- internal_gains__expand_rows(lights, spec, always_on)
+
+    total_idx <- collapse::whichv(expanded$is_total, TRUE)
+    area_idx <- collapse::whichv(expanded$is_total, FALSE)
+    build_lights_batch <- function(pos, use_total) {
+        src <- expanded$src_idx[pos]
+        fields <- list(
+            name = expanded$name[pos],
+            schedule_name = expanded$schedule[pos],
+            design_level_calculation_method = lights$METHOD[src],
+            lighting_level = if (use_total) expanded$design_val[pos] else NULL,
             watts_per_person = NULL,
             return_air_fraction = 0,
-            fraction_radiant = gain$FRACTION_RADIANT[[row]],
+            fraction_radiant = lights$FRACTION_RADIANT[src],
             # DeST DIST_MODE already allocates the thermal lighting gain between
             # zone air and surfaces. A separate visible fraction would divert
             # heat into EnergyPlus' optical path and can lose it on
@@ -456,66 +538,45 @@ internal_gains__convert_lights <- function(dest, ep) {
             fraction_replaceable = 0,
             end_use_subcategory = "General"
         )
-        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
-        value
+        fields[[zone_field_name]] <- lights$ROOM_NAME[src]
+        fields[[watts_per_area_field]] <- if (use_total) {
+            NULL
+        } else {
+            expanded$design_val[pos]
+        }
+        conv__add(dest, ep, "Lights" := fields)
     }
 
-    # Retain each room's minimum/variable pair for its heat-ratio correction;
-    # rebuilding those objects would repeat both validation and allocation.
-    built <- internal_gains__build_family_values(
-        lights,
-        c(spec$min_total_col, spec$min_area_col),
-        function(gain, i) {
-            internal_gains__family_row_values(
-                gain,
-                i,
-                spec,
-                "lighting_level",
-                watts_per_area_field,
-                always_on,
-                value_factory
-            )
-        }
+    lights_parts <- list(
+        if (length(total_idx) > 0L) build_lights_batch(total_idx, TRUE),
+        if (length(area_idx) > 0L) build_lights_batch(area_idx, FALSE)
     )
+    lights_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
+        conv__combine_outputs(lights_parts)
+    } else if (length(total_idx) > 0L) {
+        lights_parts[[1L]]
+    } else {
+        lights_parts[[2L]]
+    }
 
     parts <- list(
-        lights = conv__add_objects(dest, ep, "Lights", built$objects)
-    )
-
-    # Native lighting heat equals scheduled electrical power times HEAT_RATE.
-    # Keep Lights electricity unchanged and apply the thermal difference with
-    # an unmetered source following the exact same minimum/variable schedules.
-    # Leave the unity-ratio path free of the OtherEquipment IDD lookup while
-    # still validating every ratio inside internal_gains__lights_ratio_values().
-    correction_zone_field <- if (
-        any(lights$HEAT_TO_ELECTRIC_RATIO != 1, na.rm = TRUE)
-    ) {
-        conv__idd_field_name(ep, "OtherEquipment", 3L)
-    }
-    heat_ratio_objects <- unlist(
-        lapply(seq_len(nrow(lights)), function(i) {
-            internal_gains__lights_ratio_values(
-                lights,
-                i,
-                built$by_room[[i]],
-                watts_per_area_field,
-                correction_zone_field
-            )
-        }),
-        recursive = FALSE
-    )
-    if (length(heat_ratio_objects)) {
-        parts$heat_ratio <- conv__add_objects(
+        lights = lights_out,
+        heat_ratio = internal_gains__lights_ratio_objects(
             dest,
             ep,
-            "OtherEquipment",
-            heat_ratio_objects
+            lights,
+            expanded
         )
-    }
+    )
 
-    out <- conv__combine_outputs(parts, table = lights)
-    attr(out, "has_minimum") <- built$has_min
-    out
+    out <- conv__combine_outputs(parts)
+    conv__result(
+        objects = out,
+        facts = list(
+            table = lights,
+            has_minimum = expanded$has_min
+        )
+    )
 }
 
 # Convert ROOM_TYPE_DATA equipment fields into sensible ElectricEquipment
@@ -539,45 +600,46 @@ internal_gains__convert_equipment <- function(dest, ep) {
     watts_per_area_field <- conv__idd_field_name(ep, spec$idf_class, 6L)
     always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
-    value_factory <- function(gain, row, name, schedule) {
-        value <- list(
-            name = name,
-            schedule_name = schedule,
-            design_level_calculation_method = gain$METHOD[[row]],
-            design_level = NULL,
+    expanded <- internal_gains__expand_rows(equipment, spec, always_on)
+
+    total_idx <- collapse::whichv(expanded$is_total, TRUE)
+    area_idx <- collapse::whichv(expanded$is_total, FALSE)
+    build_equipment_batch <- function(pos, use_total) {
+        src <- expanded$src_idx[pos]
+        fields <- list(
+            name = expanded$name[pos],
+            schedule_name = expanded$schedule[pos],
+            design_level_calculation_method = equipment$METHOD[src],
+            design_level = if (use_total) expanded$design_val[pos] else NULL,
             watts_per_person = NULL,
             fraction_latent = 0,
-            fraction_radiant = gain$FRACTION_RADIANT[[row]],
+            fraction_radiant = equipment$FRACTION_RADIANT[src],
             fraction_lost = 0,
             end_use_subcategory = "General"
         )
-        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
-        value
+        fields[[zone_field_name]] <- equipment$ROOM_NAME[src]
+        fields[[watts_per_area_field]] <- if (use_total) {
+            NULL
+        } else {
+            expanded$design_val[pos]
+        }
+        conv__add(dest, ep, "ElectricEquipment" := fields)
     }
 
-    built <- internal_gains__build_family_values(
-        equipment,
-        c(spec$min_total_col, spec$min_area_col),
-        function(gain, i) {
-            internal_gains__family_row_values(
-                gain,
-                i,
-                spec,
-                "design_level",
-                watts_per_area_field,
-                always_on,
-                value_factory
-            )
-        }
+    equip_parts <- list(
+        if (length(total_idx) > 0L) build_equipment_batch(total_idx, TRUE),
+        if (length(area_idx) > 0L) build_equipment_batch(area_idx, FALSE)
     )
+    equip_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
+        conv__combine_outputs(equip_parts)
+    } else if (length(total_idx) > 0L) {
+        equip_parts[[1L]]
+    } else {
+        equip_parts[[2L]]
+    }
 
     parts <- list(
-        equipment = conv__add_objects(
-            dest,
-            ep,
-            "ElectricEquipment",
-            built$objects
-        ),
+        equipment = equip_out,
         # Native source = MIN_HUM + (MAX_HUM - MIN_HUM) * E_SCHEDULE; multiply
         # by room floor area only for E_PER_AREA = 1. Sensible watts stay
         # independent.
@@ -590,10 +652,19 @@ internal_gains__convert_equipment <- function(dest, ep) {
         )
     )
 
-    out <- conv__combine_outputs(parts, table = equipment)
-    attr(out, "has_minimum") <- built$has_min
-    attr(out, "ems_provenance") <- attr(parts$moisture, "ems_provenance")
-    out
+    out <- conv__combine_outputs(parts)
+    conv__result(
+        objects = out,
+        facts = list(
+            table = equipment,
+            has_minimum = expanded$has_min
+        ),
+        audit = list(
+            ems_provenance = if (!is.null(parts$moisture)) {
+                parts$moisture$audit$ems_provenance
+            }
+        )
+    )
 }
 
 # Resolve the version-specific People design-level fields from the target IDD.
@@ -643,35 +714,7 @@ internal_gains__people_moisture <- function(dest, ep, people) {
     )
 }
 
-# Build the structured per-object People metadata table exposed as
-# attr(out, "people_records") for downstream state controls. Row order matches
-# the emitted People IDF objects 1-to-1, including minimum companion objects.
-internal_gains__people_records <- function(
-    people,
-    by_room,
-    objects,
-    temperature_feedback
-) {
-    n_total <- length(objects)
-    if (n_total == 0L) {
-        return(internal_gains__empty_people_records())
-    }
-    row_idx <- rep.int(seq_len(nrow(people)), lengths(by_room))
-    data.table::data.table(
-        zone_name = as.character(people$ROOM_NAME[row_idx]),
-        people_name = vapply(objects, .subset2, character(1L), "name"),
-        activity_schedule_name = as.character(
-            people$ACTIVITY_SCHEDULE_NAME[row_idx]
-        ),
-        activity_level = as.numeric(people$ACTIVITY_LEVEL[row_idx]),
-        sensible_heat_fraction = as.numeric(
-            people$SENSIBLE_HEAT_FRACTION[row_idx]
-        ),
-        temperature_feedback = rep.int(isTRUE(temperature_feedback), n_total)
-    )
-}
-
-# Typed empty schema for attr(out, "people_records") when no People are emitted.
+# Typed empty schema for people_records facts when no People are emitted.
 internal_gains__empty_people_records <- function() {
     data.table::data.table(
         zone_name = character(),
@@ -683,80 +726,68 @@ internal_gains__empty_people_records <- function() {
     )
 }
 
-# Typed empty schema for attr(out, "ems_provenance") when no moisture EMS is
-# emitted by People or ElectricEquipment.
-internal_gains__empty_ems_provenance <- function() {
-    data.table::data.table(
-        program = character(),
-        purpose = character(),
-        requirement = character(),
-        zone_name = character(),
-        object_name = character()
-    )
-}
-
 # Correct only room sensible heat; OtherEquipment supports signed design
 # levels, so a constant heat ratio needs no EMS or additional timestep delay.
-internal_gains__lights_ratio_values <- function(
-    lights,
-    i,
-    source,
-    watts_per_area_field,
-    zone_field
-) {
-    ratio <- lights$HEAT_TO_ELECTRIC_RATIO[[i]]
-    if (!is.finite(ratio) || ratio < 0) {
+# Native lighting heat equals scheduled electrical power times HEAT_RATE; keep
+# Lights electricity unchanged and emit all non-unity corrections in a single
+# vectorized conv__add("OtherEquipment" := ...) pass.
+internal_gains__lights_ratio_objects <- function(dest, ep, lights, expanded) {
+    ratios <- lights$HEAT_TO_ELECTRIC_RATIO
+    bad_ratio <- which(!is.finite(ratios) | ratios < 0)
+    if (length(bad_ratio) > 0L) {
         stop(
             sprintf(
                 "Lighting heat-to-electricity ratio for '%s' must be finite and non-negative.",
-                lights$NAME[[i]]
+                lights$NAME[[bad_ratio[[1L]]]]
             ),
             call. = FALSE
         )
     }
-    if (ratio == 1) {
-        return(list())
+
+    slot_ratios <- ratios[expanded$src_idx]
+    corr_pos <- which(slot_ratios != 1)
+    if (length(corr_pos) == 0L) {
+        return(NULL)
     }
-    if (!length(source)) {
-        return(list())
-    }
-    # Both minimum and variable objects share the source basis and room area.
-    per_area <- lights$METHOD[[i]] == "Watts/Area"
-    area <- if (per_area) lights$ROOM_AREA[[i]] else 1
-    if (!is.finite(area) || area <= 0) {
+
+    src <- expanded$src_idx[corr_pos]
+    per_area <- !expanded$is_total[corr_pos]
+    areas <- data.table::fifelse(per_area, lights$ROOM_AREA[src], 1)
+    bad_area <- which(!is.finite(areas) | areas <= 0)
+    if (length(bad_area) > 0L) {
         stop(
             sprintf(
                 "Lighting heat correction for '%s' requires a positive finite room area.",
-                lights$NAME[[i]]
+                lights$NAME[[src[[bad_area[[1L]]]]]]
             ),
             call. = FALSE
         )
     }
-    lapply(source, function(light) {
-        value <- list(
-            name = paste(light$name, "Heat Ratio Correction"),
-            fuel_type = "None",
-            schedule_name = light$schedule_name,
-            design_level_calculation_method = "EquipmentLevel",
-            fraction_latent = 0,
-            fraction_radiant = light$fraction_radiant,
-            fraction_lost = 0,
-            end_use_subcategory = "DeST Lighting Heat Ratio"
-        )
-        value[[zone_field]] <- lights$ROOM_NAME[[i]]
-        # Sum of the Lights source and this correction is ratio * P, with
-        # convective/radiant shares retained and zero change to electric power.
-        # EnergyPlus accepts negative total design power, but rejects a
-        # negative per-area input despite the IDD's general signed-input note.
-        # ROOM.AREA is also copied without rounding to the EnergyPlus Zone.
-        watts <- if (per_area) {
-            light[[watts_per_area_field]] * area
-        } else {
-            light$lighting_level
-        }
-        value$design_level <- (ratio - 1) * watts
-        value
-    })
+
+    # Sum of the Lights source and this correction is ratio * P, with
+    # convective/radiant shares retained and zero change to electric power.
+    # EnergyPlus accepts negative total design power, but rejects a negative
+    # per-area input despite the IDD's general signed-input note. ROOM.AREA is
+    # also copied without rounding to the EnergyPlus Zone.
+    watts <- data.table::fifelse(
+        per_area,
+        expanded$design_val[corr_pos] * areas,
+        expanded$design_val[corr_pos]
+    )
+    zone_field <- conv__idd_field_name(ep, "OtherEquipment", 3L)
+    fields <- list(
+        name = paste(expanded$name[corr_pos], "Heat Ratio Correction"),
+        fuel_type = "None",
+        schedule_name = expanded$schedule[corr_pos],
+        design_level_calculation_method = "EquipmentLevel",
+        design_level = (slot_ratios[corr_pos] - 1) * watts,
+        fraction_latent = 0,
+        fraction_radiant = lights$FRACTION_RADIANT[src],
+        fraction_lost = 0,
+        end_use_subcategory = "DeST Lighting Heat Ratio"
+    )
+    fields[[zone_field]] <- lights$ROOM_NAME[src]
+    conv__add(dest, ep, "OtherEquipment" := fields)
 }
 
 # Query, validate references, filter active rows, and coerce numeric columns for
@@ -861,51 +892,92 @@ internal_gains__query_family <- function(dest, spec) {
     gain
 }
 
-# Build per-room minimum/variable value bundles and track whether any row in the
-# family requires the shared constant-1 always-on schedule.
-internal_gains__build_family_values <- function(gain, min_cols, row_factory) {
-    has_min <- any(
-        internal_gains__has_positive_minimum(gain[[min_cols[[1L]]]]) |
-            internal_gains__has_positive_minimum(gain[[min_cols[[2L]]]])
+# Vectorized validation and expansion of DeST internal-gain rows into scheduled
+# (max - min) and optional always-on minimum slots, preserving exact room order.
+internal_gains__expand_rows <- function(gain, spec, always_on) {
+    is_total <- gain$METHOD == spec$total_method
+    max_val <- data.table::fifelse(
+        is_total,
+        gain[[spec$total_col]],
+        gain[[spec$area_col]]
     )
-    by_room <- lapply(seq_len(nrow(gain)), function(i) {
-        row_factory(gain, i)
-    })
-    list(
-        has_min = has_min,
-        by_room = by_room,
-        objects = unlist(by_room, recursive = FALSE)
+    min_val <- data.table::fifelse(
+        is_total,
+        gain[[spec$min_total_col]],
+        gain[[spec$min_area_col]]
     )
-}
+    # Preserve the established zero convention for absent optional minima while
+    # keeping IEEE NaN rejected by the finite check below.
+    min_val[is.na(min_val) & !is.nan(min_val)] <- 0
 
-# Select total vs per-area source bounds and EnergyPlus target field for one
-# family row, then split into scheduled variable and constant minimum objects.
-internal_gains__family_row_values <- function(
-    gain,
-    i,
-    spec,
-    total_field,
-    area_field,
-    always_on,
-    value_factory
-) {
-    if (gain$METHOD[[i]] == spec$total_method) {
-        max_value <- gain[[spec$total_col]][[i]]
-        min_value <- gain[[spec$min_total_col]][[i]]
-        field <- total_field
-    } else {
-        max_value <- gain[[spec$area_col]][[i]]
-        min_value <- gain[[spec$min_area_col]][[i]]
-        field <- area_field
+    bad <- which(
+        !is.finite(max_val) |
+            !is.finite(min_val) |
+            min_val < 0 |
+            max_val < 0 |
+            min_val > max_val
+    )
+    if (length(bad) > 0L) {
+        i <- bad[[1L]]
+        name <- gain$NAME[[i]]
+        if (!is.finite(max_val[[i]]) || !is.finite(min_val[[i]])) {
+            stop(
+                sprintf(
+                    "Internal gain '%s' has a non-finite minimum or maximum value.",
+                    name
+                ),
+                call. = FALSE
+            )
+        }
+        # A negative minimum cannot be represented by dropping its constant
+        # component: that would increase every resulting hourly gain.
+        if (min_val[[i]] < 0 || max_val[[i]] < 0) {
+            stop(
+                sprintf(
+                    "Internal gain '%s' requires nonnegative minimum and maximum values.",
+                    name
+                ),
+                call. = FALSE
+            )
+        }
+        stop(
+            sprintf(
+                "Internal gain '%s' minimum (%s) exceeds maximum (%s).",
+                name,
+                min_val[[i]],
+                max_val[[i]]
+            ),
+            call. = FALSE
+        )
     }
-    internal_gains__split_minimum(
-        gain,
-        i,
-        max_value,
-        min_value,
-        field,
-        always_on,
-        value_factory
+
+    var_val <- max_val - min_val
+    emit_var <- var_val > 0 | min_val <= 0
+    emit_min <- min_val > 0
+    n_per_row <- as.integer(emit_var) + as.integer(emit_min)
+    src_idx <- rep.int(seq_len(nrow(gain)), n_per_row)
+    is_second <- sequence(n_per_row) == 2L
+    is_min_slot <- emit_min[src_idx] & (!emit_var[src_idx] | is_second)
+
+    list(
+        has_min = any(emit_min),
+        src_idx = src_idx,
+        is_total = is_total[src_idx],
+        name = data.table::fifelse(
+            is_min_slot,
+            paste(gain$NAME[src_idx], "Minimum"),
+            gain$NAME[src_idx]
+        ),
+        schedule = data.table::fifelse(
+            is_min_slot,
+            always_on,
+            gain$SCHEDULE_NAME[src_idx]
+        ),
+        design_val = data.table::fifelse(
+            is_min_slot,
+            min_val[src_idx],
+            var_val[src_idx]
+        )
     )
 }
 
@@ -1010,90 +1082,10 @@ internal_gains__assert_references <- function(gain, label) {
     )
 }
 
-# Split one DeST internal gain into a scheduled maximum-minus-minimum object and
-# an optional always-on minimum object, with shared source-value validation.
-internal_gains__split_minimum <- function(
-    gain,
-    i,
-    max_value,
-    min_value,
-    field,
-    always_on,
-    value_factory
-) {
-    min_value <- internal_gains__zero_if_na(min_value)
-    name <- gain$NAME[[i]]
-    if (!is.finite(max_value) || !is.finite(min_value)) {
-        stop(
-            sprintf(
-                "Internal gain '%s' has a non-finite minimum or maximum value.",
-                name
-            ),
-            call. = FALSE
-        )
-    }
-    # A negative minimum cannot be represented by dropping its constant
-    # component: that would increase every resulting hourly gain.
-    if (min_value < 0 || max_value < 0) {
-        stop(
-            sprintf(
-                "Internal gain '%s' requires nonnegative minimum and maximum values.",
-                name
-            ),
-            call. = FALSE
-        )
-    }
-    if (min_value > max_value) {
-        stop(
-            sprintf(
-                "Internal gain '%s' minimum (%s) exceeds maximum (%s).",
-                name,
-                min_value,
-                max_value
-            ),
-            call. = FALSE
-        )
-    }
-
-    variable_value <- max_value - min_value
-    out <- list()
-    if (variable_value > 0 || min_value <= 0) {
-        value <- value_factory(
-            gain,
-            i,
-            name,
-            gain$SCHEDULE_NAME[[i]]
-        )
-        value[[field]] <- variable_value
-        out <- c(out, list(value))
-    }
-    if (min_value > 0) {
-        value <- value_factory(
-            gain,
-            i,
-            paste(name, "Minimum"),
-            always_on
-        )
-        value[[field]] <- min_value
-        out <- c(out, list(value))
-    }
-    out
-}
-
 # Resolve the version-specific zone-reference label shared by internal-gain
 # objects from field 2 of the selected target IDD class.
 internal_gains__zone_field_name <- function(ep, class) {
     conv__idd_field_name(ep, class, 2L)
-}
-
-# Identify assigned positive minima that require an always-on companion.
-internal_gains__has_positive_minimum <- function(x) {
-    !is.na(x) & x > 0
-}
-
-# Preserve the established zero convention for absent optional minima.
-internal_gains__zero_if_na <- function(x) {
-    if (is.na(x)) 0 else x
 }
 
 # Create the constant-1 schedule shared by minimum gain components.

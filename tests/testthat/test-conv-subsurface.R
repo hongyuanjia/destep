@@ -139,30 +139,30 @@ test_that("can convert 'WINDOW'", {
     automatic <- window__convert(dest, ep, surface_convection = "energyplus")
     expect_false(
         "SurfaceProperty:ConvectionCoefficients" %in%
-            automatic$object$class_name
+            automatic$objects$object$class_name
     )
-    expect_equal(attr(automatic, "table"), attr(window, "table"))
+    expect_equal(automatic$facts$table, window$facts$table)
     expect_equal(
-        automatic$value,
-        window$value[class_name == "FenestrationSurface:Detailed"]
+        automatic$objects$value,
+        window$objects$value[class_name == "FenestrationSurface:Detailed"]
     )
-    expect_named(window, c("object", "value"))
+    expect_named(window$objects, c("object", "value"))
     expect_setequal(
-        unique(window$object$class_name),
+        unique(window$objects$object$class_name),
         c(
             "FenestrationSurface:Detailed",
             "SurfaceProperty:ConvectionCoefficients"
         )
     )
-    expect_s3_class(attr(window, "table"), "data.table")
-    expect_equal(unique(attr(window, "table")$SURFACE_NAME), "Room Wall")
+    expect_s3_class(window$facts$table, "data.table")
+    expect_equal(unique(window$facts$table$SURFACE_NAME), "Room Wall")
     expect_equal(
-        unique(attr(window, "table")$CONSTRUCTION),
+        unique(window$facts$table$CONSTRUCTION),
         "High Performance Window Simple Glazing Construction"
     )
-    expect_equal(attr(window, "table")$POINT_X, c(2, 2, 1, 1))
-    expect_equal(attr(window, "table")$POINT_Z, c(3, 1, 1, 3))
-    convection <- window$value[
+    expect_equal(window$facts$table$POINT_X, c(2, 2, 1, 1))
+    expect_equal(window$facts$table$POINT_Z, c(3, 1, 1, 3))
+    convection <- window$objects$value[
         class_name == "SurfaceProperty:ConvectionCoefficients"
     ]
     expect_equal(
@@ -178,7 +178,7 @@ test_that("can convert 'WINDOW'", {
     # while leaving the fenestration geometry and host assignment unchanged.
     typed <- window__convert(dest, ep)
     expect_equal(
-        unique(attr(typed, "table")$CONSTRUCTION),
+        unique(typed$facts$table$CONSTRUCTION),
         "High Performance Window Simple Glazing Construction"
     )
 
@@ -194,7 +194,7 @@ test_that("can convert 'WINDOW'", {
         "UPDATE SURFACE SET NAME = 'Room B Wall' WHERE SURFACE_ID = 20"
     )
     pair <- window__convert(dest, ep)
-    pair_table <- attr(pair, "table")
+    pair_table <- pair$facts$table
     pair_object <- unique(pair_table[, .(
         OUTPUT_PART_ID,
         NAME,
@@ -205,7 +205,7 @@ test_that("can convert 'WINDOW'", {
     )])
 
     expect_equal(
-        pair$object[, .N, by = "class_name"][
+        pair$objects$object[, .N, by = "class_name"][
             class_name == "FenestrationSurface:Detailed",
             N
         ],
@@ -228,7 +228,7 @@ test_that("can convert 'WINDOW'", {
         unique(pair_object[SIDE == 2L]$CONSTRUCTION),
         "High Performance Window Simple Glazing Construction"
     )
-    pair_convection <- pair$value[
+    pair_convection <- pair$objects$value[
         class_name == "SurfaceProperty:ConvectionCoefficients"
     ]
     expect_setequal(
@@ -388,15 +388,15 @@ test_that("can convert windows from a real DeST model", {
     RSQLite::sqliteCopyDatabase(src, dest)
     conv__update_names(dest)
 
-    surface <- attr(surface__convert(dest, ep), "table")
+    surface <- surface__convert(dest, ep)$facts$table
     expect_warning(
         window <- window__convert(dest, ep, surface),
         class = "destep_unsupported_solar_distribution"
     )
-    tab <- attr(window, "table")
+    tab <- window$facts$table
 
     expect_setequal(
-        unique(window$object$class_name),
+        unique(window$objects$object$class_name),
         c(
             "FenestrationSurface:Detailed",
             "SurfaceProperty:ConvectionCoefficients"
@@ -567,24 +567,24 @@ test_that("converts exterior and interzone DeST doors", {
     automatic <- door__convert(dest, ep, surface_convection = "energyplus")
     expect_false(
         "SurfaceProperty:ConvectionCoefficients" %in%
-            automatic$object$class_name
+            automatic$objects$object$class_name
     )
-    expect_equal(attr(automatic, "table"), attr(converted, "table"))
+    expect_equal(automatic$facts$table, converted$facts$table)
     expect_equal(
-        automatic$value,
-        converted$value[class_name == "FenestrationSurface:Detailed"]
+        automatic$objects$value,
+        converted$objects$value[class_name == "FenestrationSurface:Detailed"]
     )
-    table <- attr(converted, "table")
+    table <- converted$facts$table
 
     expect_setequal(
-        unique(converted$object$class_name),
+        unique(converted$objects$object$class_name),
         c(
             "FenestrationSurface:Detailed",
             "SurfaceProperty:ConvectionCoefficients"
         )
     )
     expect_equal(
-        converted$value[field_name == "Surface Type", value_chr],
+        converted$objects$value[field_name == "Surface Type", value_chr],
         "Door"
     )
     expect_equal(unique(table$SURFACE_NAME), "Room Wall")
@@ -595,7 +595,7 @@ test_that("converts exterior and interzone DeST doors", {
         table[, geom__polygon_area(.SD), by = OUTPUT_PART_ID]$V1,
         2.0
     )
-    convection <- converted$value[
+    convection <- converted$objects$value[
         class_name == "SurfaceProperty:ConvectionCoefficients"
     ]
     expect_equal(
@@ -616,7 +616,7 @@ test_that("converts exterior and interzone DeST doors", {
         dest,
         "UPDATE SURFACE SET ABSORB_COEF = 0.6 WHERE SURFACE_ID = 20"
     )
-    properties <- attr(door__convert(dest, ep), "table")
+    properties <- door__convert(dest, ep)$facts$table
     expect_equal(unique(properties$INSIDE_SOLAR_ABSORPTANCE), 0.7)
     expect_equal(unique(properties$OUTSIDE_SOLAR_ABSORPTANCE), 0.7)
     DBI::dbExecute(
@@ -629,7 +629,7 @@ test_that("converts exterior and interzone DeST doors", {
         "UPDATE SURFACE SET ABSORB_COEF = 0.6, BLACKNESS = 0.85
          WHERE SURFACE_ID = 21"
     )
-    properties <- attr(door__convert(dest, ep), "table")
+    properties <- door__convert(dest, ep)$facts$table
     expect_equal(unique(properties$INSIDE_SOLAR_ABSORPTANCE), 0.6)
     expect_equal(unique(properties$OUTSIDE_SOLAR_ABSORPTANCE), 0.1)
     expect_match(
@@ -665,7 +665,7 @@ test_that("converts exterior and interzone DeST doors", {
         "UPDATE SURFACE SET NAME = 'Room B Wall' WHERE SURFACE_ID = 20"
     )
     pair <- door__convert(dest, ep)
-    pair_table <- unique(attr(pair, "table")[, .(
+    pair_table <- unique(pair$facts$table[, .(
         NAME,
         BOUNDARY_OBJECT,
         SURFACE_NAME,
@@ -674,7 +674,7 @@ test_that("converts exterior and interzone DeST doors", {
     )])
 
     expect_equal(
-        pair$object[, .N, by = "class_name"][
+        pair$objects$object[, .N, by = "class_name"][
             class_name == "FenestrationSurface:Detailed",
             N
         ],
@@ -841,11 +841,11 @@ test_that("converts default-resolved glazed doors to valid GlassDoor glazing-onl
     # Glazed door emits GlassDoor with glazing-only Construction (no opaque mix).
     door_out <- door__convert(dest, ep)
     expect_identical(
-        door_out$value[field_name == "Surface Type", value_chr],
+        door_out$objects$value[field_name == "Surface Type", value_chr],
         "GlassDoor"
     )
     expect_identical(
-        unique(attr(door_out, "table")$CONSTRUCTION),
+        unique(door_out$facts$table$CONSTRUCTION),
         "Balcony Glazed Door"
     )
 
@@ -867,4 +867,64 @@ test_that("converts default-resolved glazed doors to valid GlassDoor glazing-onl
         door_obj$construction[name == "Balcony Glazed Door", value][[1L]],
         c("Balcony Glazed Door", "Clear Glass 3mm")
     )
+})
+
+test_that("subsurface__split_by_surface fast path preserves parity with general clipping", {
+    host <- data.table::data.table(
+        ID = 10L,
+        PART = 1L,
+        NAME = "Wall A",
+        POINT_NO = 0:3,
+        POINT_X = c(0, 6, 6, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 4, 4)
+    )
+    # Two interior rectangles with opposite input winding plus one boundary-
+    # touching rectangle and one non-rectangular trapezoid on the same host.
+    make_win <- function(oid, id, name, x, z) {
+        data.table::data.table(
+            OUTPUT_ID = oid,
+            ID = id,
+            SURFACE_ID = 10L,
+            ORIGINAL_NAME = name,
+            NAME = name,
+            SIDE = 1L,
+            INTERZONE = FALSE,
+            BOUNDARY_OBJECT = NA_character_,
+            POINT_NO = seq_along(x) - 1L,
+            POINT_X = x,
+            POINT_Y = 0.0,
+            POINT_Z = z
+        )
+    }
+    wins <- data.table::rbindlist(list(
+        make_win("1-1", 1L, "Rect CCW", c(0.5, 2.0, 2.0, 0.5), c(1, 1, 3, 3)),
+        make_win("2-1", 2L, "Rect CW", c(2.5, 2.5, 4.0, 4.0), c(1, 3, 3, 1)),
+        make_win(
+            "3-1",
+            3L,
+            "Boundary",
+            c(0.0, 1.0, 1.0, 0.0),
+            c(0.5, 0.5, 1.5, 1.5)
+        ),
+        make_win("4-1", 4L, "Trap", c(4.5, 5.5, 5.2, 4.5), c(1, 1, 3, 3))
+    ))
+    profile <- eplus_geom__profile()
+    res <- subsurface__split_by_surface(wins, host, profile)
+
+    # Interior rectangles keep 4 canonicalized vertices identical to geom__clip_polygon.
+    for (oid in c("1-1", "2-1")) {
+        got <- res[OUTPUT_ID == oid, .(POINT_X, POINT_Y, POINT_Z, POINT_NO)]
+        exp <- geom__canonicalize_polygon(
+            geom__clip_polygon(wins[OUTPUT_ID == oid], host, profile),
+            profile$normal_magnitude
+        )[, .(POINT_X, POINT_Y, POINT_Z, POINT_NO)]
+        expect_equal(got, exp, tolerance = 1e-12)
+    }
+    # Boundary-touching window falls through to clipping and gets inset.
+    b_got <- res[OUTPUT_ID == "3-1"]
+    expect_equal(nrow(b_got), 4L)
+    expect_true(all(b_got$POINT_X > 0.0))
+    # Non-rectangular trapezoid falls through and triangulates into 2 pieces.
+    expect_equal(data.table::uniqueN(res[OUTPUT_ID == "4-1"]$PIECE), 2L)
 })

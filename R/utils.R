@@ -45,11 +45,14 @@ fmt_integer_sample <- function(x, n = 10L) {
 # Reject duplicate EnergyPlus object names before object assembly obscures the
 # originating DeST records.
 assert_unique_name <- function(names, type) {
-    if (anyDuplicated(names)) {
+    if (collapse::any_duplicated(names)) {
         stop(sprintf(
             "Duplicated %s names found: [%s]. This should already be handled when updating the names.",
             type,
-            paste(unique(names[duplicated(names)]), collapse = ", ")
+            paste(
+                collapse::funique(names[collapse::fduplicated(names)]),
+                collapse = ", "
+            )
         ))
     }
 }

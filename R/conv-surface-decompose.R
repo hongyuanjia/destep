@@ -1,0 +1,1160 @@
+# Polygon cleanup and convex-decomposition deep module for DeST middle planes.
+# Depends only on low-level polygon primitives in R/geom-polygon.R and DeST
+# constants; never calls back into R/conv-surface.R or R/conv-surface-closure.R.
+
+# Mark redundant vertices inside one ordered polygon; this function does not
+# decide whether two complete polygons are duplicates. A vertex is redundant
+# when it coincides with either neighbor, or when the incoming and outgoing
+# edges continue in the same straight direction. Keeping this calculation
+# separate ensures topology splitting and simplification use the same tolerance.
+surface__redundant_vertices <- function(
+    surface,
+    profile = eplus_geom__profile()
+) {
+    tolerance <- profile$angle
+    distance_tolerance <- profile$coordinate_distance
+    n_vertex <- nrow(surface)
+    previous <- c(n_vertex, seq_len(n_vertex - 1L))
+    following <- c(seq.int(2L, n_vertex), 1L)
+    coordinates <- geom__coordinates(surface)
+    incoming <- coordinates - coordinates[previous, , drop = FALSE]
+    outgoing <- coordinates[following, , drop = FALSE] - coordinates
+
+    incoming_length <- sqrt(rowSums(incoming^2))
+    outgoing_length <- sqrt(rowSums(outgoing^2))
+    cross_product <- cbind(
+        incoming[, 2L] * outgoing[, 3L] - incoming[, 3L] * outgoing[, 2L],
+        incoming[, 3L] * outgoing[, 1L] - incoming[, 1L] * outgoing[, 3L],
+        incoming[, 1L] * outgoing[, 2L] - incoming[, 2L] * outgoing[, 1L]
+    )
+    # A near-zero adjacent edge means the current vertex duplicates its previous
+    # or next coordinate. EnergyPlus uses a 1e-6 radian turn threshold, so the
+    # normalized cross product applies the same angular collinearity test here;
+    # the positive dot product deliberately retains a backtracking edge.
+    incoming_length < distance_tolerance |
+        outgoing_length < distance_tolerance |
+        (sqrt(rowSums(cross_product^2)) <=
+            sin(tolerance) * incoming_length * outgoing_length &
+            rowSums(incoming * outgoing) > 0)
+}
+
+# Matrix-native vertex cleanup returning surviving row indices (or integer() if
+# the polygon collapses). Avoids per-face data.table construction in hot closure
+# and normalization loops while keeping identical tolerances and ordering.
+surface__simplify_coordinates <- function(
+    coords,
+    profile = eplus_geom__profile(),
+    protected = NULL
+) {
+    distance_tolerance <- profile$coordinate_distance
+    keep_idx <- seq_len(nrow(coords))
+    cur <- coords
+
+    repeat {
+        # EnergyPlus collapses sub-centimetre edges even when their endpoint is
+        # a topology junction. Remove one endpoint per short edge before part
+        # creation, or omit slivers that collapse below three vertices.
+        keep <- geom__collapse_short_edges(cur, distance_tolerance)
+        if (length(keep) == 0L) {
+            return(integer())
+        }
+        if (length(keep) < nrow(cur)) {
+            cur <- cur[keep, , drop = FALSE]
+            keep_idx <- keep_idx[keep]
+        }
+        n_vertex <- nrow(cur)
+        if (n_vertex <= 3L) {
+            break
+        }
+
+        redundant <- surface__redundant_vertices(cur, profile)
+        if (!is.null(protected)) {
+            redundant <- redundant & !protected[keep_idx]
+        }
+
+        if (!any(redundant) || n_vertex - sum(redundant) < 3L) {
+            break
+        }
+        keep_r <- collapse::whichv(redundant, FALSE)
+        cur <- cur[keep_r, , drop = FALSE]
+        keep_idx <- keep_idx[keep_r]
+    }
+
+    if (nrow(cur) >= 3L) {
+        # Vertex cleanup can collapse a very narrow source polygon into one line
+        # even when its remaining edges are long. Omit the zero-area face before
+        # any normal or convexity calculation tries to interpret it.
+        if (sqrt(sum(geom__newell_vector(cur)^2)) <= profile$normal_magnitude) {
+            return(integer())
+        }
+    }
+
+    keep_idx
+}
+
+# Remove redundant vertices from one ordered DeST surface polygon while
+# retaining turns and at least the three vertices needed for a valid face.
+surface__simplify_polygon <- function(
+    surface,
+    profile = eplus_geom__profile()
+) {
+    coords <- geom__coordinates(surface)
+    protected <- if ("PROTECTED" %in% names(surface)) {
+        surface$PROTECTED
+    } else {
+        NULL
+    }
+    keep <- surface__simplify_coordinates(coords, profile, protected)
+    if (length(keep) == 0L) {
+        return(surface[0L])
+    }
+    out <- collapse::ss(surface, keep)
+    if (!"POINT_NO" %in% names(out)) {
+        data.table::setalloccol(out)
+    }
+    data.table::set(out, NULL, "POINT_NO", seq_len(nrow(out)) - 1L)
+    out
+}
+
+# Pre-group exterior wall polygons by middle plane with per-plane maximum Z so
+# roof rising-wall checks skip lower walls in O(1) without rescanning the table.
+surface__wall_plane_index <- function(walls) {
+    if (!nrow(walls)) {
+        return(list(
+            planes = walls$PLANE[FALSE],
+            zmax = numeric(),
+            rows = list(),
+            xyz = matrix(numeric(), nrow = 0L, ncol = 3L)
+        ))
+    }
+    g_wall <- collapse::GRP(walls$PLANE, sort = FALSE)
+    list(
+        planes = g_wall$groups[[1L]],
+        zmax = collapse::fmax(
+            walls$POINT_Z,
+            g_wall,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        ),
+        rows = collapse::gsplit(seq_len(nrow(walls)), g_wall),
+        xyz = geom__coordinates(walls)
+    )
+}
+
+# Identify only exterior walls rising from a positive-length source roof edge.
+# This is boundary incidence, not a shadow test: distant heights, point contacts
+# and near-coincident coordinates do not establish a local clipping constraint.
+# Return source planes so the reason for retaining a roof partition is auditable.
+surface__roof_rising_walls <- function(
+    roof,
+    walls,
+    profile,
+    wall_index = NULL
+) {
+    empty <- walls$PLANE[FALSE]
+    if (!nrow(roof) || !nrow(walls)) {
+        return(empty)
+    }
+    tolerance <- profile$plane_distance
+    level <- roof$POINT_Z[[1L]]
+    if (is.null(wall_index)) {
+        wall_index <- surface__wall_plane_index(walls)
+    }
+    # Skip every wall whose top does not rise above the roof level before
+    # inspecting individual boundary segments.
+    candidate_idx <- which(wall_index$zmax > level + tolerance)
+    if (!length(candidate_idx)) {
+        return(empty)
+    }
+    roof_xy <- geom__coordinates(roof)[, 1:2, drop = FALSE]
+    roof_end <- roof_xy[c(seq_len(nrow(roof_xy))[-1L], 1L), , drop = FALSE]
+    direction <- roof_end - roof_xy
+    edge_length <- sqrt(rowSums(direction^2))
+    # Each source polygon is small. Scan its actual boundary segments rather
+    # than constructing a global arrangement or cutting every incident face.
+    incident <- vapply(
+        candidate_idx,
+        function(idx) {
+            xyz <- wall_index$xyz[wall_index$rows[[idx]], , drop = FALSE]
+            end <- xyz[c(seq_len(nrow(xyz))[-1L], 1L), , drop = FALSE]
+            at_level <- which(
+                abs(xyz[, 3L] - level) <= tolerance &
+                    abs(end[, 3L] - level) <= tolerance
+            )
+            for (edge in at_level) {
+                a1 <- xyz[edge, 1L]
+                a2 <- xyz[edge, 2L]
+                b1 <- end[edge, 1L]
+                b2 <- end[edge, 2L]
+                off_a1 <- roof_xy[, 1L] - a1
+                off_a2 <- roof_xy[, 2L] - a2
+                off_b1 <- roof_xy[, 1L] - b1
+                off_b2 <- roof_xy[, 2L] - b2
+                distance_a <- abs(
+                    direction[, 1L] * off_a2 - direction[, 2L] * off_a1
+                ) /
+                    edge_length
+                distance_b <- abs(
+                    direction[, 1L] * off_b2 - direction[, 2L] * off_b1
+                ) /
+                    edge_length
+                collinear <- which(
+                    edge_length > tolerance &
+                        distance_a <= tolerance &
+                        distance_b <= tolerance
+                )
+                if (!length(collinear)) {
+                    next
+                }
+                # Project onto the roof edge in metres. Only positive overlap
+                # counts; sharing an endpoint cannot force a whole roof to split.
+                along_a <- -(off_a1 *
+                    direction[, 1L] +
+                    off_a2 * direction[, 2L]) /
+                    edge_length
+                along_b <- -(off_b1 *
+                    direction[, 1L] +
+                    off_b2 * direction[, 2L]) /
+                    edge_length
+                overlap <- pmin(edge_length, pmax(along_a, along_b)) -
+                    pmax(0, pmin(along_a, along_b))
+                if (any(overlap[collinear] > tolerance)) {
+                    return(TRUE)
+                }
+            }
+            FALSE
+        },
+        logical(1L)
+    )
+    wall_index$planes[candidate_idx[incident]]
+}
+
+# Select explicit convex clipping consumers without predicting shadow paths.
+# Opening hosts and exposed casting faces retain their clipping constraints.
+# Horizontal roofs use local rising-wall incidence, never a building maximum
+# height or the mere existence of active shading elsewhere in the model.
+surface__convex_planes <- function(surface, window, profile) {
+    forced <- unique(window$PLANE)
+    if (!all(c("TYPE", "BOUNDARY") %in% names(surface))) {
+        return(forced)
+    }
+    real <- if ("TYPE_SURFACE" %in% names(surface)) {
+        surface[!surface$TYPE_SURFACE %in% DEST_SURFACE_TYPE$exterior_exposed]
+    } else {
+        surface
+    }
+    exterior <- collapse::ss(real, collapse::whichv(real$BOUNDARY, "Outdoors"))
+    if (!nrow(exterior)) {
+        return(forced)
+    }
+    walls <- collapse::ss(exterior, collapse::whichv(exterior$TYPE, "Wall"))
+    g_ext <- collapse::GRP(exterior$PLANE, sort = FALSE)
+    candidates <- g_ext$groups[[1L]]
+    ext_rows <- collapse::gsplit(seq_len(nrow(exterior)), g_ext)
+    ext_type <- exterior$TYPE
+    ext_z <- exterior$POINT_Z
+    wall_index <- NULL
+    required <- vapply(
+        seq_along(candidates),
+        function(i) {
+            idx <- ext_rows[[i]]
+            z_vals <- ext_z[idx]
+            upward <- collapse::allv(ext_type[idx], "Roof") &&
+                (max(z_vals) - min(z_vals)) <= profile$planarity_distance
+            if (!upward) {
+                return(TRUE)
+            }
+            if (is.null(wall_index)) {
+                wall_index <<- surface__wall_plane_index(walls)
+            }
+            face <- collapse::ss(exterior, idx)
+            length(surface__roof_rising_walls(
+                face,
+                walls,
+                profile,
+                wall_index = wall_index
+            )) >
+                0L
+        },
+        logical(1L)
+    )
+    unique(c(forced, candidates[required]))
+}
+
+# Partition a simple polygon by safe diagonals before considering triangulation.
+# Resolve concave vertices after removing harmless straight points. NULL
+# requests the established fallback for openings, crowded or unsupported input.
+surface__partition_by_diagonals <- function(
+    surface,
+    avoid_points = data.table::data.table(),
+    profile = eplus_geom__profile(),
+    strategy = "shortest"
+) {
+    count <- nrow(surface)
+    if (count < 3L || count > 128L || nrow(avoid_points) > 0L) {
+        return(NULL)
+    }
+    coordinates <- geom__coordinates(surface)
+    if (
+        anyNA(coordinates) ||
+            any(!is.finite(coordinates)) ||
+            # Check row-wise coordinate duplicates without data.frame coercion.
+            collapse::any_duplicated(collapse::mctl(coordinates))
+    ) {
+        return(NULL)
+    }
+    # Ordinary convex decomposition must not turn a harmless straight point into
+    # a required diagonal. Remove only redundant boundary vertices here.
+    if (any(surface__redundant_vertices(surface, profile))) {
+        surface <- data.table::copy(surface)
+        data.table::set(surface, j = "PROTECTED", value = FALSE)
+        surface <- surface__simplify_polygon(surface, profile)
+        count <- nrow(surface)
+        if (count < 3L) {
+            return(NULL)
+        }
+    }
+    coordinates <- geom__coordinates(surface)
+    if (anyNA(coordinates) || any(!is.finite(coordinates))) {
+        return(NULL)
+    }
+    frame <- geom__polygon_frame(surface, profile$normal_magnitude)
+    if (!frame$valid || frame$planarity_error > profile$planarity_distance) {
+        return(NULL)
+    }
+    xy <- frame$xy
+    if (anyNA(xy) || any(!is.finite(xy))) {
+        return(NULL)
+    }
+    order <- seq_len(count)
+    if (frame$signed_area < 0.0) {
+        order <- rev(order)
+    }
+    angular <- sin(profile$angle)
+    distance <- profile$coordinate_distance
+    # Batch planar cross products classify turns and candidate endpoint angles.
+    cross <- function(a, b) a[, 1L] * b[, 2L] - a[, 2L] * b[, 1L]
+    # Polygon splitting is stateful; bounded stacks avoid growing row tables.
+    pending <- vector("list", count)
+    pending[[1L]] <- order
+    queue <- 1L
+    finished <- vector("list", count)
+    total <- 0L
+    while (queue > 0L) {
+        vertices <- pending[[queue]]
+        queue <- queue - 1L
+        points <- xy[vertices, , drop = FALSE]
+        n <- nrow(points)
+        previous <- c(n, seq_len(n - 1L))
+        following <- c(seq.int(2L, n), 1L)
+        incoming <- points - points[previous, , drop = FALSE]
+        outgoing <- points[following, , drop = FALSE] - points
+        in_length <- sqrt(rowSums(incoming^2))
+        out_length <- sqrt(rowSums(outgoing^2))
+        if (any(in_length < distance)) {
+            return(NULL)
+        }
+        turn <- cross(incoming, outgoing)
+        threshold <- angular * in_length * out_length
+        bad <- turn <= threshold
+        # A reflex corner costs two unresolved turns, a straight junction one;
+        # every accepted cut must reduce this nonnegative integer potential.
+        weight <- as.integer(bad) + as.integer(turn < -threshold)
+        if (!any(bad)) {
+            total <- total + 1L
+            finished[[total]] <- vertices
+            next
+        }
+        # Only diagonals incident to unresolved vertices can reduce the number
+        # of required parts. Score all such pairs together before visibility.
+        pair <- which(upper.tri(matrix(FALSE, n, n)), arr.ind = TRUE)
+        a <- pair[, 1L]
+        b <- pair[, 2L]
+        keep <- b != a + 1L & !(a == 1L & b == n) & (bad[a] | bad[b])
+        pair <- pair[keep, , drop = FALSE]
+        if (!nrow(pair)) {
+            return(NULL)
+        }
+        a <- pair[, 1L]
+        b <- pair[, 2L]
+        direction <- points[b, , drop = FALSE] - points[a, , drop = FALSE]
+        length <- sqrt(rowSums(direction^2))
+        # An axis-aligned cut may replace a reflex corner by a straight one.
+        # Permit that intermediate state only when total unresolved weight
+        # decreases; final polygons still require every corner to be strict.
+        first <- list(
+            incoming[a, , drop = FALSE],
+            -direction,
+            incoming[b, , drop = FALSE],
+            direction
+        )
+        second <- list(
+            direction,
+            outgoing[a, , drop = FALSE],
+            -direction,
+            outgoing[b, , drop = FALSE]
+        )
+        keep <- length >= distance
+        benefit <- weight[a] + weight[b]
+        for (endpoint in seq_len(4L)) {
+            lhs <- first[[endpoint]]
+            rhs <- second[[endpoint]]
+            value <- cross(lhs, rhs)
+            limit <- angular * sqrt(rowSums(lhs^2) * rowSums(rhs^2))
+            straight <- abs(value) <= limit
+            keep <- keep &
+                value >= -limit &
+                (!straight | rowSums(lhs * rhs) > 0)
+            benefit <- benefit - as.integer(straight)
+        }
+        keep <- keep & benefit > 0L
+        pair <- pair[keep, , drop = FALSE]
+        length <- length[keep]
+        benefit <- benefit[keep]
+        if (!nrow(pair)) {
+            return(NULL)
+        }
+        a <- pair[, 1L]
+        b <- pair[, 2L]
+        unresolved <- c(0L, cumsum(bad))
+        inside <- unresolved[b] - unresolved[a + 1L]
+        outside <- sum(bad) - inside - bad[a] - bad[b]
+        secondary <- switch(
+            strategy,
+            shortest = length,
+            longest = -length,
+            balanced = pmax(inside, outside),
+            stop("Unknown diagonal ranking strategy.")
+        )
+        ranked <- order(
+            -benefit,
+            secondary,
+            length,
+            a,
+            b
+        )
+        selected <- NULL
+        # Visibility tests are vectorized over edges; stop at the first safe
+        # ranked cut rather than constructing all candidate polygon copies.
+        for (candidate in ranked) {
+            i <- a[[candidate]]
+            j <- b[[candidate]]
+            delta <- points[j, ] - points[i, ]
+            relative <- sweep(points, 2L, points[i, ], "-")
+            along <- as.vector(relative %*% delta / sum(delta^2))
+            perpendicular <- abs(
+                relative[, 1L] * delta[[2L]] - relative[, 2L] * delta[[1L]]
+            ) /
+                length[[candidate]]
+            other <- setdiff(seq_len(n), c(i, j))
+            if (
+                any(
+                    along[other] > 0 &
+                        along[other] < 1 &
+                        perpendicular[other] < distance
+                )
+            ) {
+                next
+            }
+            # A proper intersection with any nonincident boundary edge makes
+            # this chord exterior or crossing, even when endpoint angles fit.
+            edges <- which(!seq_len(n) %in% c(i, j) & !following %in% c(i, j))
+            segment <- outgoing[edges, , drop = FALSE]
+            offset <- relative[edges, , drop = FALSE]
+            denominator <- delta[[1L]] *
+                segment[, 2L] -
+                delta[[2L]] * segment[, 1L]
+            active <- abs(denominator) > profile$intersection
+            t <- cross(
+                offset[active, , drop = FALSE],
+                segment[active, , drop = FALSE]
+            ) /
+                denominator[active]
+            u <- (offset[active, 1L] *
+                delta[[2L]] -
+                offset[active, 2L] * delta[[1L]]) /
+                denominator[active]
+            if (any(t >= 0 & t <= 1 & u >= 0 & u <= 1)) {
+                next
+            }
+            selected <- c(i, j)
+            break
+        }
+        if (is.null(selected)) {
+            return(NULL)
+        }
+        i <- selected[[1L]]
+        j <- selected[[2L]]
+        pending[[queue + 1L]] <- vertices[i:j]
+        pending[[queue + 2L]] <- vertices[c(j:n, seq_len(i))]
+        queue <- queue + 2L
+    }
+    data.table::rbindlist(lapply(seq_len(total), function(part) {
+        value <- data.table::copy(surface[finished[[part]]])
+        data.table::set(value, j = "PART", value = part)
+        data.table::set(
+            value,
+            j = "POINT_NO",
+            value = seq_len(nrow(value)) - 1L
+        )
+        value
+    }))
+}
+
+# Triangulate a simple planar polygon with ear clipping while retaining every
+# protected boundary junction. Concave polygons and selected local junction
+# repairs use this helper; ordinary convex source faces remain intact.
+# Ordinary ear clipping is cubic; the window-clearance search may explore more
+# states, so it is capped by the versioned geometry profile before falling back
+# to deterministic ordinary clipping. Peer faces reuse identical part numbering.
+surface__triangulate_polygon <- function(
+    surface,
+    avoid_points = data.table::data.table(),
+    profile = eplus_geom__profile()
+) {
+    tolerance <- profile$intersection
+    distance_tolerance <- profile$coordinate_distance
+    surface <- data.table::copy(surface)
+    frame <- geom__polygon_frame(surface, profile$normal_magnitude)
+    if (!frame$valid) {
+        geom__unit_normal(surface, profile$normal_magnitude)
+    }
+    normal <- frame$normal
+    projection <- frame$projection
+    xy <- frame$xy
+    if (frame$signed_area < 0.0) {
+        # Normalize to counterclockwise order so positive cross products are
+        # convex turns throughout the ear-clipping loop.
+        surface <- surface[nrow(surface):1L]
+        xy <- xy[nrow(xy):1L, , drop = FALSE]
+    }
+
+    inside_triangle <- function(point, a, b, c) {
+        geom__cross_2d(a, b, point) >= -tolerance &&
+            geom__cross_2d(b, c, point) >= -tolerance &&
+            geom__cross_2d(c, a, point) >= -tolerance
+    }
+
+    # Score a candidate ear by its new diagonal's clearance from every window
+    # corner on this host plane. Choosing the largest clearance prevents the
+    # later window clipping step from creating sub-centimetre triangular slivers
+    # that EnergyPlus necessarily collapses as degenerate surfaces.
+    avoid_xy <- matrix(numeric(), nrow = 0L, ncol = 2L)
+    if (nrow(avoid_points) > 0L) {
+        avoid_xy <- geom__coordinates(avoid_points)[, projection, drop = FALSE]
+    }
+    diagonal_clearance <- function(start, end) {
+        if (nrow(avoid_xy) == 0L) {
+            return(Inf)
+        }
+        dir_x <- end[[1L]] - start[[1L]]
+        dir_y <- end[[2L]] - start[[2L]]
+        length_squared <- dir_x * dir_x + dir_y * dir_y
+        rel_x <- avoid_xy[, 1L] - start[[1L]]
+        rel_y <- avoid_xy[, 2L] - start[[2L]]
+        position <- (rel_x * dir_x + rel_y * dir_y) / length_squared
+        interior <- which(position > tolerance & position < 1.0 - tolerance)
+        if (!length(interior)) {
+            return(Inf)
+        }
+        proj_x <- rel_x[interior] - position[interior] * dir_x
+        proj_y <- rel_y[interior] - position[interior] * dir_y
+        min(sqrt(proj_x * proj_x + proj_y * proj_y))
+    }
+
+    # A convex host can be partitioned through one interior Steiner point. Try
+    # deterministic interior candidates and retain a fan only when every radial
+    # edge either clears all window corners by 1 cm or passes through a corner
+    # exactly. This removes unavoidable near-corner diagonals in ordinary
+    # boundary-only triangulations without changing the aggregate host area.
+    if (
+        nrow(avoid_xy) > 0L &&
+            geom__polygon_is_convex(surface, profile$angle)
+    ) {
+        span <- apply(xy, 2L, range)
+        grid <- expand.grid(
+            X = seq(span[1L, 1L], span[2L, 1L], length.out = 11L),
+            Y = seq(span[1L, 2L], span[2L, 2L], length.out = 11L)
+        )
+        # Window corners are valid Steiner centers. Starting all host radials
+        # at an exact corner avoids a near-corner cut when no ordinary grid or
+        # centroid candidate can maintain EnergyPlus's 1 cm vertex clearance.
+        candidate_center <- unique(rbind(
+            colMeans(xy),
+            colMeans(avoid_xy),
+            avoid_xy,
+            as.matrix(grid)
+        ))
+        host_next <- seq_len(nrow(xy)) %% nrow(xy) + 1L
+        inside <- apply(candidate_center, 1L, function(point) {
+            all(vapply(
+                seq_len(nrow(xy)),
+                function(index) {
+                    geom__cross_2d(
+                        xy[index, ],
+                        xy[host_next[[index]], ],
+                        point
+                    ) >
+                        tolerance
+                },
+                logical(1L)
+            ))
+        })
+        candidate_center <- candidate_center[inside, , drop = FALSE]
+        if (nrow(candidate_center) > 0L) {
+            clearance <- apply(candidate_center, 1L, function(center) {
+                dx <- xy[, 1L] - center[[1L]]
+                dy <- xy[, 2L] - center[[2L]]
+                radial_length <- sqrt(dx * dx + dy * dy)
+                if (any(radial_length < distance_tolerance)) {
+                    return(-Inf)
+                }
+                radial <- vapply(
+                    seq_len(nrow(xy)),
+                    function(index) {
+                        diagonal_clearance(center, xy[index, ])
+                    },
+                    numeric(1L)
+                )
+                radial[radial <= tolerance] <- Inf
+                min(radial)
+            })
+            clear <- which(clearance >= distance_tolerance)
+            if (length(clear) > 0L) {
+                center_xy <- candidate_center[
+                    clear[[which.max(clearance[clear])]],
+                ]
+                center_xyz <- numeric(3L)
+                center_xyz[projection] <- center_xy
+                omitted <- setdiff(1:3, projection)
+                origin <- c(
+                    surface$POINT_X[[1L]],
+                    surface$POINT_Y[[1L]],
+                    surface$POINT_Z[[1L]]
+                )
+                center_xyz[omitted] <- origin[omitted] -
+                    sum(
+                        normal[projection] *
+                            (center_xyz[projection] - origin[projection])
+                    ) /
+                        normal[omitted]
+                return(data.table::rbindlist(lapply(
+                    seq_len(nrow(surface)),
+                    function(part) {
+                        following <- part %% nrow(surface) + 1L
+                        value <- data.table::copy(surface[c(
+                            part,
+                            part,
+                            following
+                        )])
+                        data.table::set(value, 1L, "POINT_X", center_xyz[[1L]])
+                        data.table::set(value, 1L, "POINT_Y", center_xyz[[2L]])
+                        data.table::set(value, 1L, "POINT_Z", center_xyz[[3L]])
+                        data.table::set(value, NULL, "PART", part)
+                        data.table::set(value, NULL, "POINT_NO", 0:2)
+                        value
+                    }
+                )))
+            }
+        }
+    }
+
+    # Enumerate valid ears separately so a bounded backtracking search can avoid
+    # a locally attractive diagonal that forces a later cut next to a window
+    # corner. Failed polygon states are memoized by their remaining vertices.
+    valid_ears <- function(remaining) {
+        candidate <- list()
+        for (position in seq_along(remaining)) {
+            previous <- remaining[(position - 2L) %% length(remaining) + 1L]
+            current <- remaining[[position]]
+            following <- remaining[position %% length(remaining) + 1L]
+            # A non-positive turn is concave or collinear and cannot be an ear.
+            if (
+                geom__cross_2d(
+                    xy[previous, ],
+                    xy[current, ],
+                    xy[following, ]
+                ) <=
+                    tolerance
+            ) {
+                next
+            }
+            candidate_xy <- xy[c(previous, current, following), , drop = FALSE]
+            triangle_next <- c(2L, 3L, 1L)
+            if (
+                any(
+                    sqrt(rowSums(
+                        (candidate_xy -
+                            candidate_xy[triangle_next, , drop = FALSE])^2
+                    )) <
+                        distance_tolerance
+                )
+            ) {
+                next
+            }
+            other <- setdiff(remaining, c(previous, current, following))
+            contains <- vapply(
+                other,
+                function(index) {
+                    inside_triangle(
+                        xy[index, ],
+                        xy[previous, ],
+                        xy[current, ],
+                        xy[following, ]
+                    )
+                },
+                logical(1L)
+            )
+            # The diagonal from previous to following stays inside a simple
+            # polygon only when no remaining vertex lies in the ear triangle.
+            if (any(contains)) {
+                next
+            }
+
+            candidate[[length(candidate) + 1L]] <- list(
+                position = position,
+                vertex = c(previous, current, following),
+                clearance = diagonal_clearance(xy[previous, ], xy[following, ])
+            )
+        }
+        candidate
+    }
+    failed_state <- new.env(hash = TRUE, parent = emptyenv())
+    searched_states <- 0L
+    find_clear_triangulation <- function(remaining) {
+        if (length(remaining) == 3L) {
+            return(list(remaining))
+        }
+        state <- paste(remaining, collapse = ",")
+        if (isTRUE(failed_state[[state]])) {
+            return(NULL)
+        }
+        searched_states <<- searched_states + 1L
+        if (searched_states > profile$triangulation_max_states) {
+            return(NULL)
+        }
+
+        candidate <- valid_ears(remaining)
+        if (length(candidate) > 0L) {
+            clearance <- vapply(candidate, `[[`, numeric(1L), "clearance")
+            # A diagonal may either stay at least 1 cm from a window corner or
+            # pass through it exactly. The exact case partitions the opening
+            # without creating a finite-area sliver; the later boundary inset
+            # handles EnergyPlus's zero-distance containment convention.
+            safe <- which(
+                clearance >= distance_tolerance | clearance <= tolerance
+            )
+            if (length(safe) > 0L) {
+                safe <- safe[order(clearance[safe], decreasing = TRUE)]
+                for (index in safe) {
+                    selected <- candidate[[index]]
+                    rest <- find_clear_triangulation(
+                        remaining[-selected$position]
+                    )
+                    if (!is.null(rest)) {
+                        return(c(list(selected$vertex), rest))
+                    }
+                }
+            }
+        }
+        failed_state[[state]] <- TRUE
+        NULL
+    }
+
+    remaining <- seq_len(nrow(surface))
+    triangle <- find_clear_triangulation(remaining)
+    if (is.null(triangle)) {
+        # A pathological layout or the explicit state cap can make a fully clear
+        # search unavailable. Deterministic ordinary clipping avoids unbounded
+        # conversion time; downstream area checks still report geometry loss.
+        triangle <- list()
+        while (length(remaining) > 3L) {
+            candidate <- valid_ears(remaining)
+            if (length(candidate) == 0L) {
+                stop("Could not triangulate a DeST surface polygon.")
+            }
+            clearance <- vapply(candidate, `[[`, numeric(1L), "clearance")
+            selected <- candidate[[which.max(clearance)]]
+            triangle[[length(triangle) + 1L]] <- selected$vertex
+            remaining <- remaining[-selected$position]
+        }
+        triangle[[length(triangle) + 1L]] <- remaining
+    }
+
+    final_xy <- xy[triangle[[length(triangle)]], , drop = FALSE]
+    if (
+        any(
+            sqrt(rowSums(
+                (final_xy - final_xy[c(2L, 3L, 1L), , drop = FALSE])^2
+            )) <
+                distance_tolerance
+        )
+    ) {
+        stop(
+            "Could not triangulate a DeST surface without a sub-centimetre edge."
+        )
+    }
+
+    data.table::rbindlist(lapply(seq_along(triangle), function(part) {
+        value <- data.table::copy(surface[triangle[[part]]])
+        data.table::set(value, NULL, "PART", part)
+        data.table::set(value, NULL, "POINT_NO", 0:2)
+        value
+    }))
+}
+
+# Preserve convex regions with safe diagonals; triangulation remains the bounded
+# fallback for openings and polygons the direct strategy cannot fully resolve.
+surface__partition_polygon <- function(
+    surface,
+    avoid_points = data.table::data.table(),
+    profile = eplus_geom__profile()
+) {
+    direct <- surface__partition_by_diagonals(surface, avoid_points, profile)
+    if (!is.null(direct)) {
+        return(direct)
+    }
+    surface__triangulate_polygon(surface, avoid_points, profile)
+}
+
+# Merge adjacent triangulation parts with a deterministic greedy policy whenever
+# deleting their common diagonal leaves one planar convex polygon. Retained
+# collinear junctions prevent a merge from reopening a zone edge.
+surface__merge_convex_parts <- function(
+    surface,
+    profile = eplus_geom__profile(),
+    angle_tolerance = profile$angle,
+    distance_tolerance = profile$coordinate_distance,
+    planarity_tolerance = profile$planarity_distance
+) {
+    part_ids <- collapse::funique(surface$PART)
+    if (length(part_ids) <= 1L) {
+        return(surface)
+    }
+    surface <- data.table::copy(surface)
+
+    # Stable coordinate indices remove input-row order from adjacency and tie
+    # breaking. The representative row supplies non-coordinate metadata only.
+    key <- geom__coord_key(surface$POINT_X, surface$POINT_Y, surface$POINT_Z)
+    unique_key <- sort(collapse::funique(key))
+    vertex <- collapse::fmatch(key, unique_key)
+    representative <- collapse::fmatch(unique_key, key)
+    coordinates <- geom__coordinates(collapse::ss(surface, representative))
+    polygon <- collapse::gsplit(
+        vertex,
+        collapse::GRP(surface$PART, sort = FALSE)
+    )
+
+    # Canonical cycle starts make output part numbering reproducible without
+    # reversing individual parts, because shared edges need opposite directions.
+    canonical_cycle <- function(value) {
+        first <- which.min(value)
+        value[c(seq.int(first, length(value)), seq_len(first - 1L))]
+    }
+    polygon <- lapply(polygon, canonical_cycle)
+    polygon_key <- function(value) paste(sort(value), collapse = ",")
+    polygon <- polygon[order(vapply(polygon, polygon_key, character(1L)))]
+
+    merge_boundary <- function(first, second) {
+        first_next <- c(first[-1L], first[[1L]])
+        second_next <- c(second[-1L], second[[1L]])
+        start <- c(first, second)
+        end <- c(first_next, second_next)
+        edge <- geom__edge_key(start, end)
+        g_edge <- collapse::GRP(edge, sort = FALSE)
+        repeated_idx <- collapse::whichv(g_edge$group.sizes, 2L)
+        if (length(repeated_idx) != 1L) {
+            return(NULL)
+        }
+        keep <- edge != g_edge$groups[[1L]][[repeated_idx]]
+        start <- start[keep]
+        end <- end[keep]
+
+        n_edges <- length(start)
+        boundary <- integer(n_edges)
+        used <- logical(n_edges)
+        count <- 0L
+        current <- start[[1L]]
+        origin <- current
+        repeat {
+            outgoing <- which(start == current & !used)
+            if (length(outgoing) != 1L) {
+                return(NULL)
+            }
+            selected <- outgoing[[1L]]
+            count <- count + 1L
+            if (count > n_edges) {
+                return(NULL)
+            }
+            boundary[[count]] <- current
+            used[[selected]] <- TRUE
+            current <- end[[selected]]
+            if (current == origin) {
+                break
+            }
+        }
+        if (count != n_edges || count < 3L) {
+            return(NULL)
+        }
+        canonical_cycle(boundary)
+    }
+    merge_metrics <- function(boundary) {
+        xyz <- coordinates[boundary, , drop = FALSE]
+        frame <- geom__polygon_frame(xyz, profile$normal_magnitude)
+        if (!frame$valid || frame$planarity_error > planarity_tolerance) {
+            return(NULL)
+        }
+
+        following <- c(2:nrow(xyz), 1L)
+        edge_length <- sqrt(rowSums((xyz[following, , drop = FALSE] - xyz)^2))
+        if (any(edge_length < distance_tolerance)) {
+            return(NULL)
+        }
+
+        # Collinear boundary points do not require a real exported diagonal.
+        if (!geom__polygon_is_convex(xyz, angle_tolerance, frame = frame)) {
+            return(NULL)
+        }
+        list(area = frame$area, key = paste(boundary, collapse = ","))
+    }
+
+    repeat {
+        if (length(polygon) < 2L) {
+            break
+        }
+        starts <- unlist(polygon, use.names = FALSE)
+        ends <- unlist(
+            lapply(polygon, function(value) c(value[-1L], value[[1L]])),
+            use.names = FALSE
+        )
+        owners <- rep.int(seq_along(polygon), lengths(polygon))
+        g_occ <- collapse::GRP(geom__edge_key(starts, ends), sort = FALSE)
+        pair_groups <- collapse::whichv(g_occ$group.sizes, 2L)
+        if (!length(pair_groups)) {
+            break
+        }
+        occ_owners <- collapse::gsplit(owners, g_occ)
+        occ_edges <- g_occ$groups[[1L]]
+
+        n_pairs <- length(pair_groups)
+        candidate_first <- integer(n_pairs)
+        candidate_second <- integer(n_pairs)
+        candidate_boundary <- vector("list", n_pairs)
+        candidate_removed <- integer(n_pairs)
+        candidate_shared_length <- numeric(n_pairs)
+        candidate_area <- numeric(n_pairs)
+        candidate_key <- character(n_pairs)
+        n_cand <- 0L
+        for (grp_idx in pair_groups) {
+            owner <- occ_owners[[grp_idx]]
+            if (owner[[1L]] == owner[[2L]]) {
+                next
+            }
+            first <- min(owner[[1L]], owner[[2L]])
+            second <- max(owner[[1L]], owner[[2L]])
+            boundary <- merge_boundary(polygon[[first]], polygon[[second]])
+            if (is.null(boundary)) {
+                next
+            }
+            metric <- merge_metrics(boundary)
+            if (is.null(metric)) {
+                next
+            }
+            endpoint <- as.integer(strsplit(
+                occ_edges[[grp_idx]],
+                "/",
+                fixed = TRUE
+            )[[1L]])
+            shared_length <- sqrt(sum(
+                (coordinates[endpoint[[1L]], ] -
+                    coordinates[endpoint[[2L]], ])^2
+            ))
+            n_cand <- n_cand + 1L
+            candidate_first[[n_cand]] <- first
+            candidate_second[[n_cand]] <- second
+            candidate_boundary[[n_cand]] <- boundary
+            candidate_removed[[n_cand]] <- length(polygon[[first]]) +
+                length(polygon[[second]]) -
+                length(boundary)
+            candidate_shared_length[[n_cand]] <- shared_length
+            candidate_area[[n_cand]] <- metric$area
+            candidate_key[[n_cand]] <- metric$key
+        }
+        if (n_cand == 0L) {
+            break
+        }
+
+        cand_idx <- seq_len(n_cand)
+        selected <- order(
+            -candidate_removed[cand_idx],
+            -candidate_shared_length[cand_idx],
+            -candidate_area[cand_idx],
+            candidate_key[cand_idx]
+        )[[1L]]
+        polygon[[candidate_first[[selected]]]] <- candidate_boundary[[selected]]
+        polygon[[candidate_second[[selected]]]] <- NULL
+        polygon <- polygon[order(vapply(polygon, polygon_key, character(1L)))]
+    }
+
+    data.table::rbindlist(lapply(seq_along(polygon), function(part) {
+        value <- data.table::copy(surface[representative[polygon[[part]]]])
+        data.table::set(value, NULL, "PART", part)
+        data.table::set(value, NULL, "POINT_NO", seq_len(nrow(value)) - 1L)
+        value
+    }))
+}
+
+# Decompose only explicit convex clipping consumer planes that are concave,
+# merge redundant triangulation diagonals back into maximal convex regions, and
+# attach deterministic PART / PART_COUNT columns to the plane point table.
+surface__decompose_planes <- function(
+    point,
+    surface,
+    window = data.table::data.table(),
+    profile = eplus_geom__profile()
+) {
+    coordinate_columns <- geom__coordinate_columns()
+    point <- data.table::copy(point)
+    convex_planes <- surface__convex_planes(surface, window, profile)
+
+    # Non-candidate planes never require convexity tests or decomposition; mark
+    # PART = 1L in place and test convexity only on explicit convex_planes.
+    data.table::setalloccol(point)
+    data.table::set(
+        point,
+        NULL,
+        "PART",
+        if (nrow(point) > 0L) 1L else integer()
+    )
+    if (nrow(point) > 0L && length(convex_planes) > 0L) {
+        cand_rows <- collapse::whichNA(
+            collapse::fmatch(point$PLANE, convex_planes),
+            invert = TRUE
+        )
+        if (length(cand_rows) > 0L) {
+            g_cand <- collapse::GRP(point$PLANE[cand_rows], sort = FALSE)
+            cand_planes <- g_cand$groups[[1L]]
+            cand_groups <- collapse::gsplit(cand_rows, g_cand)
+            pt_x <- as.double(point$POINT_X)
+            pt_y <- as.double(point$POINT_Y)
+            pt_z <- as.double(point$POINT_Z)
+            empty_window <- window[0L]
+            window_by_plane <- NULL
+            n_cand <- length(cand_planes)
+            split_list <- vector("list", n_cand)
+            split_planes <- vector(typeof(cand_planes), n_cand)
+            n_split <- 0L
+            for (i in seq_len(n_cand)) {
+                idx <- cand_groups[[i]]
+                coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
+                if (!geom__polygon_is_convex(coords, profile$angle)) {
+                    # Only consumers requiring convex clipping enter this branch.
+                    # Prefer direct convex regions for shadow geometry. A
+                    # protected point alone does not require this split: the
+                    # later closure check decides which convex faces need repair.
+                    if (is.null(window_by_plane) && nrow(window) > 0L) {
+                        g_win <- collapse::GRP(window$PLANE, sort = FALSE)
+                        window_by_plane <- list(
+                            planes = g_win$groups[[1L]],
+                            rows = collapse::gsplit(
+                                seq_len(nrow(window)),
+                                g_win
+                            )
+                        )
+                    }
+                    plane_id <- cand_planes[[i]]
+                    avoid_points <- if (is.null(window_by_plane)) {
+                        empty_window
+                    } else {
+                        win_idx <- collapse::fmatch(
+                            plane_id,
+                            window_by_plane$planes
+                        )
+                        if (is.na(win_idx)) {
+                            empty_window
+                        } else {
+                            collapse::ss(
+                                window,
+                                window_by_plane$rows[[win_idx]]
+                            )
+                        }
+                    }
+                    part_dt <- surface__partition_polygon(
+                        collapse::ss(
+                            point,
+                            idx,
+                            c("PLANE", coordinate_columns)
+                        ),
+                        avoid_points,
+                        profile
+                    )
+                    n_split <- n_split + 1L
+                    split_list[[n_split]] <- collapse::ss(
+                        part_dt,
+                        j = c("PLANE", coordinate_columns, "PART")
+                    )
+                    split_planes[[n_split]] <- plane_id
+                }
+            }
+            if (n_split > 0L) {
+                split_list <- split_list[seq_len(n_split)]
+                split_planes <- split_planes[seq_len(n_split)]
+                keep_rows <- collapse::whichNA(
+                    collapse::fmatch(point$PLANE, split_planes)
+                )
+                point <- data.table::rbindlist(
+                    c(list(collapse::ss(point, keep_rows)), split_list),
+                    use.names = TRUE
+                )
+            }
+        }
+    }
+
+    # Delete only triangulation diagonals whose removal leaves a planar convex
+    # face; both room-side copies inherit the same deterministic partition.
+    # Skip single-part planes without entering per-plane merge overhead.
+    if (nrow(point) > 0L && !collapse::allv(point$PART, 1L)) {
+        g_plane <- collapse::GRP(point$PLANE, sort = FALSE)
+        part_counts <- collapse::fndistinct(
+            point$PART,
+            g_plane,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+        multi_idx <- which(part_counts > 1L)
+        if (length(multi_idx) > 0L) {
+            multi_planes <- g_plane$groups[[1L]][multi_idx]
+            is_multi <- !is.na(collapse::fmatch(point$PLANE, multi_planes))
+            single_part <- collapse::ss(
+                point,
+                collapse::whichv(is_multi, FALSE)
+            )
+            multi_part <- collapse::ss(point, collapse::whichv(is_multi, TRUE))
+            multi_part <- multi_part[,
+                surface__merge_convex_parts(.SD, profile),
+                by = "PLANE"
+            ]
+            point <- data.table::rbindlist(
+                list(single_part, multi_part),
+                use.names = TRUE
+            )
+        }
+    }
+
+    data.table::set(
+        point,
+        NULL,
+        "PART_COUNT",
+        if (nrow(point) > 0L) {
+            collapse::fndistinct(
+                point$PART,
+                point$PLANE,
+                TRA = "fill",
+                na.rm = FALSE
+            )
+        } else {
+            integer()
+        }
+    )
+    point
+}

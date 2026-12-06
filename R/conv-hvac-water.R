@@ -58,7 +58,7 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
         )
     ))
     if (
-        anyDuplicated(schedules$SCHEDULE_ID) ||
+        collapse::any_duplicated(schedules$SCHEDULE_ID) ||
             length(setdiff(unique_ids, schedules$SCHEDULE_ID)) > 0L
     ) {
         abort(
@@ -208,14 +208,19 @@ hvac__two_pipe_phase <- function(dest, system_id, water) {
     list(cooling = as.integer(cold), heating = as.integer(hot))
 }
 
-# Native coil and plant availability must agree: a cooling controller cannot
-# operate a water coil carrying hot water. Shared loops also require identical
-# phase schedules across their AHUs. Apply this after template refinement so
-# generated schedules and component references cannot be overwritten.
-hvac__apply_water_phase <- function(model, sources) {
+# Pre-compute shared two-pipe availability schedules and managers as pure
+# conv__load()/conv__add() object tables before assembling air loops and plant
+# loops, so coils and PlantLoops bind their final availability references at
+# birth without post-hoc model$object()$set() patching.
+hvac__two_pipe_availability <- function(model, sources) {
     phases <- lapply(sources, `[[`, "water_phase")
     if (all(vapply(phases, is.null, logical(1L)))) {
-        return(invisible(model))
+        return(list(
+            active = FALSE,
+            coil_schedule = list(cooling = NULL, heating = NULL),
+            loop_manager_list = list(cooling = NULL, heating = NULL),
+            objects = NULL
+        ))
     }
     if (!all(vapply(phases, identical, logical(1L), phases[[1L]]))) {
         abort(
@@ -223,50 +228,73 @@ hvac__apply_water_phase <- function(model, sources) {
             class = "destep_unsupported_hvac_water_loop_mapping"
         )
     }
-    # Two fixed roles and a small number of systems are component I/O, not
-    # elementwise schedule processing; hourly classification was vectorized.
-    for (role in c("cooling", "heating")) {
-        label <- if (role == "cooling") "Cooling" else "Heating"
-        name <- paste("DeST Two Pipe", label, "Availability")
-        values <- schedule__compact_values(phases[[1L]][[role]], name, "")
-        # Load extensible fields in one batch. Per-field IDD queries grow with
-        # every hourly change and dominate conversion for irregular schedules.
-        model$load(data.table::data.table(
-            id = 1L,
-            class = "Schedule:Compact",
-            index = seq_along(values),
-            value = values
-        ))
-        manager <- paste(name, "Manager")
-        model$add(
-            `AvailabilityManager:Scheduled` = list(
-                name = manager,
-                schedule_name = name
-            ),
-            `AvailabilityManagerAssignmentList` = list(
-                name = paste(manager, "List"),
-                availability_manager_1_object_type = "AvailabilityManager:Scheduled",
-                availability_manager_1_name = manager
-            )
+
+    sched_names <- c(
+        "DeST Two Pipe Cooling Availability",
+        "DeST Two Pipe Heating Availability"
+    )
+    mgr_names <- paste(sched_names, "Manager")
+    list_names <- paste(mgr_names, "List")
+
+    # Expand both Schedule:Compact objects in one conv__load() batch instead of
+    # per-field IDD queries that scale poorly with frequent hourly transitions.
+    fields <- list(
+        schedule__compact_values(
+            phases[[1L]]$cooling,
+            sched_names[[1L]],
+            ""
+        ),
+        schedule__compact_values(
+            phases[[1L]]$heating,
+            sched_names[[2L]],
+            ""
         )
-        loop <- hvac__plant_loop_name(role, expanded = TRUE)
-        model$object(loop)$set(
-            availability_manager_list_name = paste(manager, "List")
+    )
+    records <- data.table::data.table(
+        id = rep(seq_along(fields), lengths(fields)),
+        class = "Schedule:Compact",
+        name = rep(sched_names, lengths(fields)),
+        index = sequence(lengths(fields)),
+        value = unlist(fields, use.names = FALSE)
+    )
+    sched_out <- conv__load(NULL, model, records)
+    phase_comment <- paste(
+        "Derived from source two-pipe water and supply-air temperature bounds;",
+        "native equivalent-stage availability, not inferred seasonal control."
+    )
+    data.table::set(
+        sched_out$object,
+        NULL,
+        "comment",
+        rep(list(phase_comment), nrow(sched_out$object))
+    )
+
+    mgr_out <- conv__add(
+        NULL,
+        model,
+        "AvailabilityManager:Scheduled" := list(
+            name = mgr_names,
+            schedule_name = sched_names
+        ),
+        "AvailabilityManagerAssignmentList" := list(
+            name = list_names,
+            availability_manager_1_object_type = "AvailabilityManager:Scheduled",
+            availability_manager_1_name = mgr_names
         )
-        for (source in sources) {
-            coil <- hvac__component_name(
-                hvac__system_name(source$system_id),
-                paste(label, "Coil")
-            )
-            model$object(coil)$set(availability_schedule_name = name)
-        }
-        model$object(name)$comment(
-            paste(
-                "Derived from source two-pipe water and supply-air temperature bounds;",
-                "native equivalent-stage availability, not inferred seasonal control."
-            ),
-            append = TRUE
+    )
+
+    list(
+        active = TRUE,
+        coil_schedule = list(
+            cooling = sched_names[[1L]],
+            heating = sched_names[[2L]]
+        ),
+        loop_manager_list = list(
+            cooling = list_names[[1L]],
+            heating = list_names[[2L]]
+        ),
+        objects = conv__combine_outputs(
+            list(sched_out, mgr_out)
         )
-    }
-    invisible(model)
+    )
 }

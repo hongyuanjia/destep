@@ -605,3 +605,73 @@ test_that("to_epw() converts the real DeST climate series", {
     )
     expect_equal(audit$solar_interval_samples, 60L)
 })
+
+test_that("Chebyshev solar altitude and three-bin auto intervals match direct formulas within machine precision", {
+    hour <- seq.int(0L, 8759L)
+    lat <- 29.58333
+    lon <- 106.4667
+    tz <- 8
+
+    # Direct reference NOAA calculation with explicit cos/sin(2g, 3g) calls.
+    day <- hour %/% 24L + 1L
+    local_hour <- hour %% 24L
+    gamma <- 2 * pi / 365 * (day - 1 + (local_hour - 12) / 24)
+    eot <- 229.18 *
+        (0.000075 +
+            0.001868 * cos(gamma) -
+            0.032077 * sin(gamma) -
+            0.014615 * cos(2 * gamma) -
+            0.040849 * sin(2 * gamma))
+    decl <- 0.006918 -
+        0.399912 * cos(gamma) +
+        0.070257 * sin(gamma) -
+        0.006758 * cos(2 * gamma) +
+        0.000907 * sin(2 * gamma) -
+        0.002697 * cos(3 * gamma) +
+        0.00148 * sin(3 * gamma)
+    tst <- (local_hour * 60 + eot + 4 * lon - 60 * tz) %% 1440
+    ha <- (tst / 4 - 180) * pi / 180
+    lat_rad <- lat * pi / 180
+    direct_sine <- sin(lat_rad) * sin(decl) + cos(lat_rad) * cos(decl) * cos(ha)
+
+    cheb_sine <- epw__solar_sine_altitude(hour, lat, lon, tz)
+    expect_lt(max(abs(cheb_sine - direct_sine)), 1e-14)
+
+    # Three-bin shared [0, +0.5] auto path must match independent 60-sample runs.
+    auto_ints <- epw__solar_auto_intervals(hour, lat, lon, tz)
+    ref_centered <- epw__solar_interval_sine(hour, lat, lon, tz)
+    ref_hour_start <- epw__solar_interval_sine(hour + 0.5, lat, lon, tz)
+
+    expect_identical(auto_ints$centered$daylight, ref_centered$daylight)
+    expect_identical(
+        auto_ints$centered$sunlit_fraction,
+        ref_centered$sunlit_fraction
+    )
+    expect_lt(
+        max(abs(
+            auto_ints$centered$mean_sunlit_sine - ref_centered$mean_sunlit_sine
+        )),
+        1e-14
+    )
+    expect_identical(auto_ints$hour_start$daylight, ref_hour_start$daylight)
+    expect_identical(
+        auto_ints$hour_start$sunlit_fraction,
+        ref_hour_start$sunlit_fraction
+    )
+    expect_lt(
+        max(abs(
+            auto_ints$hour_start$mean_sunlit_sine -
+                ref_hour_start$mean_sunlit_sine
+        )),
+        1e-14
+    )
+
+    # Empty input and invalid sample counts are handled cleanly.
+    empty <- epw__solar_auto_intervals(numeric(), lat, lon, tz)
+    expect_identical(empty$centered$daylight, logical())
+    expect_identical(empty$hour_start$mean_sunlit_sine, numeric())
+    expect_error(
+        epw__solar_auto_intervals(hour[1:2], lat, lon, tz, samples = 3L),
+        "positive even integer"
+    )
+})

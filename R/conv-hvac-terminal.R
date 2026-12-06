@@ -11,16 +11,16 @@ hvac__room_terminal_source <- function(dest, room_ids) {
         "The DeST model",
         TRUE
     )
-    rooms <- DBI::dbReadTable(dest, "ROOM")
+    rooms <- hvac__read_table(dest, "ROOM")
     hvac__assert_unique_key(rooms$ID, "ROOM.ID")
-    rows <- match(room_ids, rooms$ID)
+    rows <- collapse::fmatch(room_ids, rooms$ID)
     if (anyNA(rows)) {
         abort(
             "Unresolved ROOM terminal references.",
             class = "destep_unresolved_hvac_terminal"
         )
     }
-    rooms <- rooms[rows, , drop = FALSE]
+    rooms <- collapse::ss(rooms, rows)
     capacity <- as.numeric(rooms$SET_TERMINAL_MAX)
     if (anyNA(capacity) || any(!is.finite(capacity)) || any(capacity < 0)) {
         abort(
@@ -52,12 +52,12 @@ hvac__room_terminal_source <- function(dest, room_ids) {
                 c("ROOM_GROUP_ID", "EXT_PROPERTY")
             )
     ) {
-        groups <- DBI::dbReadTable(dest, "ROOM_GROUP")
+        groups <- hvac__read_table(dest, "ROOM_GROUP")
         hvac__assert_unique_key(
             groups$ROOM_GROUP_ID,
             "ROOM_GROUP.ROOM_GROUP_ID"
         )
-        group_roots <- groups$EXT_PROPERTY[match(
+        group_roots <- groups$EXT_PROPERTY[collapse::fmatch(
             rooms$OF_ROOM_GROUP,
             groups$ROOM_GROUP_ID
         )]

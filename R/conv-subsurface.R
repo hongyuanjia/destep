@@ -8,22 +8,51 @@ subsurface__split_by_surface <- function(
 ) {
     # Keep a per-source-side invariant before clipping. Checking only whether
     # one piece survives allows a valid window to lose a thin strip silently.
-    expected <- subsurface[,
-        .(
-            ORIGINAL_NAME = .SD[["ORIGINAL_NAME"]][[1L]],
-            SOURCE_ID = if ("ID" %in% names(.SD)) {
-                .SD[["ID"]][[1L]]
+    if (nrow(subsurface) > 0L) {
+        g_exp <- collapse::GRP(subsurface$OUTPUT_ID, sort = FALSE)
+        exp_starts <- g_exp$group.starts
+        exp_newell <- geom__newell_by_group(
+            subsurface$POINT_X,
+            subsurface$POINT_Y,
+            subsurface$POINT_Z,
+            g_exp
+        )
+        expected <- data.table::data.table(
+            OUTPUT_ID = g_exp$groups[[1L]],
+            ORIGINAL_NAME = subsurface$ORIGINAL_NAME[exp_starts],
+            SOURCE_ID = if ("ID" %in% names(subsurface)) {
+                subsurface$ID[exp_starts]
             } else {
-                .BY$OUTPUT_ID
+                g_exp$groups[[1L]]
             },
-            SOURCE_AREA = geom__polygon_area(.SD)
-        ),
-        by = "OUTPUT_ID"
-    ]
-    if (is.null(surface)) {
-        data.table::set(subsurface, NULL, "PART", 1L)
+            SOURCE_AREA = exp_newell$area
+        )
     } else {
+        g_exp <- NULL
+        expected <- data.table::data.table(
+            OUTPUT_ID = subsurface$OUTPUT_ID[0L],
+            ORIGINAL_NAME = subsurface$ORIGINAL_NAME[0L],
+            SOURCE_ID = if ("ID" %in% names(subsurface)) {
+                subsurface$ID[0L]
+            } else {
+                subsurface$OUTPUT_ID[0L]
+            },
+            SOURCE_AREA = numeric()
+        )
+    }
+    if (is.null(surface)) {
+        data.table::setalloccol(subsurface)
+        data.table::set(
+            subsurface,
+            NULL,
+            "PART",
+            if (nrow(subsurface) > 0L) 1L else integer()
+        )
+    } else if (nrow(subsurface) > 0L) {
         coordinate_columns <- geom__coordinate_columns()
+        tolerance <- profile$intersection
+        distance_tolerance <- profile$coordinate_distance
+        angle_sin <- sin(profile$angle)
         # Pre-index host rows by surface ID once to avoid O(N_open * N_surf)
         # table scans inside the per-subsurface grouping loop.
         g_surf <- if (nrow(surface) > 0L) {
@@ -39,110 +68,356 @@ subsurface__split_by_surface <- function(
         } else {
             list()
         }
-        subsurface <- subsurface[,
-            {
-                source <- data.table::copy(.SD)
-                host_idx <- collapse::fmatch(source$SURFACE_ID[[1L]], surf_ids)
-                if (is.na(host_idx)) {
-                    stop(sprintf(
-                        "Could not find the EnergyPlus host for DeST subsurface '%s'.",
-                        source$ORIGINAL_NAME[[1L]]
-                    ))
+        surf_x <- as.double(surface$POINT_X)
+        surf_y <- as.double(surface$POINT_Y)
+        surf_z <- as.double(surface$POINT_Z)
+        surf_part <- surface$PART
+        surf_name <- surface$NAME
+        sub_x <- as.double(subsurface$POINT_X)
+        sub_y <- as.double(subsurface$POINT_Y)
+        sub_z <- as.double(subsurface$POINT_Z)
+
+        # Cache per-host part partitions and polygon frames across openings on
+        # the same host wall so multi-window walls compute host geometry once.
+        host_cache <- vector("list", length(surf_ids))
+        get_host_info <- function(host_idx) {
+            cached <- host_cache[[host_idx]]
+            if (!is.null(cached)) {
+                return(cached)
+            }
+            host_row_ids <- surf_rows[[host_idx]]
+            g_part <- collapse::GRP(surf_part[host_row_ids], sort = FALSE)
+            part_ids <- g_part$groups[[1L]]
+            part_row_groups <- collapse::gsplit(host_row_ids, g_part)
+            part_names <- surf_name[vapply(
+                part_row_groups,
+                `[[`,
+                integer(1L),
+                1L
+            )]
+            info <- list(
+                part_ids = part_ids,
+                part_row_groups = part_row_groups,
+                part_names = part_names,
+                part_geom = vector("list", length(part_ids))
+            )
+            host_cache[[host_idx]] <<- info
+            info
+        }
+        get_part_geom <- function(host_idx, h_info, p_idx) {
+            cached <- h_info$part_geom[[p_idx]]
+            if (!is.null(cached)) {
+                return(cached)
+            }
+            p_rows <- h_info$part_row_groups[[p_idx]]
+            p_xyz <- cbind(surf_x[p_rows], surf_y[p_rows], surf_z[p_rows])
+            frame <- geom__polygon_frame(p_xyz, profile$normal_magnitude)
+            valid_convex <- frame$valid &&
+                frame$planarity_error <= profile$planarity_distance &&
+                geom__polygon_is_convex(p_xyz, profile$angle, frame = frame)
+            if (valid_convex) {
+                host_xy <- frame$xy
+                if (frame$signed_area < 0.0) {
+                    host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
                 }
-                host_row_ids <- surf_rows[[host_idx]]
-                g_part <- collapse::GRP(
-                    surface$PART[host_row_ids],
-                    sort = FALSE
+                hx <- host_xy[, 1L]
+                hy <- host_xy[, 2L]
+                h_next <- c(seq.int(2L, length(hx)), 1L)
+                hdx <- hx[h_next] - hx
+                hdy <- hy[h_next] - hy
+                hlen <- sqrt(hdx * hdx + hdy * hdy)
+                pg <- list(
+                    frame = frame,
+                    valid_convex = TRUE,
+                    normal = frame$normal,
+                    projection = frame$projection,
+                    origin_dot_normal = sum(
+                        frame$coordinates[1L, ] * frame$normal
+                    ),
+                    hx = hx,
+                    hy = hy,
+                    hdx = hdx,
+                    hdy = hdy,
+                    hlen = hlen
                 )
-                part_ids <- g_part$groups[[1L]]
-                part_row_groups <- collapse::gsplit(host_row_ids, g_part)
-                part <- lapply(seq_along(part_ids), function(p_idx) {
-                    part_id <- part_ids[[p_idx]]
-                    host_part <- collapse::ss(surface, part_row_groups[[p_idx]])
-                    clipped <- geom__clip_polygon(
-                        source,
-                        host_part,
-                        profile
+            } else {
+                pg <- list(frame = frame, valid_convex = FALSE)
+            }
+            host_cache[[host_idx]]$part_geom[[p_idx]] <<- pg
+            pg
+        }
+
+        sub_row_groups <- collapse::gsplit(seq_len(nrow(subsurface)), g_exp)
+        n_sub <- length(sub_row_groups)
+        fast_rows <- vector("list", n_sub)
+        fast_part <- integer(n_sub)
+        fast_surf_name <- character(n_sub)
+        fast_hit <- logical(n_sub)
+        slow_results <- vector("list", n_sub)
+
+        for (i in seq_len(n_sub)) {
+            s_rows <- sub_row_groups[[i]]
+            first_row <- s_rows[[1L]]
+            host_idx <- collapse::fmatch(
+                subsurface$SURFACE_ID[[first_row]],
+                surf_ids
+            )
+            if (is.na(host_idx)) {
+                stop(sprintf(
+                    "Could not find the EnergyPlus host for DeST subsurface '%s'.",
+                    subsurface$ORIGINAL_NAME[[first_row]]
+                ))
+            }
+            h_info <- get_host_info(host_idx)
+            part_ids <- h_info$part_ids
+
+            # Fast path: single convex planar host part and strictly interior
+            # coplanar 4-vertex rectangular opening. Sutherland-Hodgman clipping,
+            # boundary insetting, and short-edge collapse are provable no-ops.
+            if (length(part_ids) == 1L && length(s_rows) == 4L) {
+                pg <- get_part_geom(host_idx, h_info, 1L)
+                if (pg$valid_convex) {
+                    xyz <- cbind(sub_x[s_rows], sub_y[s_rows], sub_z[s_rows])
+                    plane_error <- abs(
+                        as.vector(xyz %*% pg$normal) - pg$origin_dot_normal
                     )
-                    if (is.null(clipped)) {
-                        return(NULL)
-                    }
-                    # Canonical winding and start coordinates make reciprocal subsurface
-                    # sides choose the same diagonal and subpart numbering.
-                    clipped <- geom__canonicalize_polygon(
-                        clipped,
-                        profile$normal_magnitude
-                    )
-                    # Preserve rectangles as one EnergyPlus subsurface. Other
-                    # polygons are triangulated because EnergyPlus may replace a
-                    # four-sided non-rectangle with an equivalent rectangle.
-                    clipped_part <- if (
-                        nrow(clipped) <= 3L ||
-                            geom__polygon_is_rectangle(
-                                clipped,
-                                angle_tolerance = profile$angle,
-                                distance_tolerance = profile$coordinate_distance,
-                                planarity_tolerance = profile$planarity_distance
-                            )
-                    ) {
-                        list(clipped)
-                    } else {
-                        if (!geom__polygon_is_convex(clipped, profile$angle)) {
-                            stop(paste(
-                                "DeST windows with concave polygons are not",
-                                "supported by EnergyPlus subsurface conversion."
-                            ))
-                        }
-                        # The clipped subject and host are convex, so a canonical
-                        # first-vertex fan stays inside the polygon and is identical
-                        # for reciprocal room-side copies.
-                        lapply(
-                            seq.int(2L, nrow(clipped) - 1L),
-                            function(index) {
-                                value <- data.table::copy(
-                                    clipped[c(1L, index, index + 1L)]
-                                )
-                                data.table::set(value, NULL, "POINT_NO", 0:2)
-                                value
-                            }
+                    if (any(plane_error > profile$planarity_distance)) {
+                        stop(
+                            "A DeST subsurface polygon is not coplanar with its converted host."
                         )
                     }
-                    metadata <- source[
-                        1L,
-                        setdiff(names(source), coordinate_columns),
-                        with = FALSE
-                    ]
-                    data.table::rbindlist(lapply(
-                        seq_along(clipped_part),
-                        function(index) {
-                            value <- clipped_part[[index]]
-                            part_metadata <- data.table::copy(metadata)
-                            data.table::set(
-                                part_metadata,
-                                NULL,
-                                "PART",
-                                part_id
-                            )
-                            data.table::set(
-                                part_metadata,
-                                NULL,
-                                "SUBPART",
-                                index
-                            )
-                            data.table::set(
-                                part_metadata,
-                                NULL,
-                                "SURFACE_NAME",
-                                host_part$NAME[[1L]]
-                            )
-                            cbind(part_metadata[rep(1L, nrow(value))], value)
+                    win_xy <- xyz[, pg$projection, drop = FALSE]
+                    wx <- win_xy[, 1L]
+                    wy <- win_xy[, 2L]
+                    strictly_inside <- TRUE
+                    for (e_idx in seq_along(pg$hx)) {
+                        cross <- pg$hdx[[e_idx]] *
+                            (wy - pg$hy[[e_idx]]) -
+                            pg$hdy[[e_idx]] * (wx - pg$hx[[e_idx]])
+                        if (
+                            any(cross <= tolerance) ||
+                                any(cross <= tolerance * pg$hlen[[e_idx]])
+                        ) {
+                            strictly_inside <- FALSE
+                            break
                         }
-                    ))
-                })
-                data.table::rbindlist(part, fill = TRUE)
-            },
-            by = "OUTPUT_ID"
-        ]
+                    }
+                    if (strictly_inside) {
+                        nxt4 <- c(2L, 3L, 4L, 1L)
+                        d3_x <- xyz[nxt4, 1L] - xyz[, 1L]
+                        d3_y <- xyz[nxt4, 2L] - xyz[, 2L]
+                        d3_z <- xyz[nxt4, 3L] - xyz[, 3L]
+                        edge3_len <- sqrt(
+                            d3_x * d3_x + d3_y * d3_y + d3_z * d3_z
+                        )
+                        if (all(edge3_len >= distance_tolerance)) {
+                            src_frame <- geom__polygon_frame(
+                                xyz,
+                                profile$normal_magnitude
+                            )
+                            if (
+                                src_frame$valid &&
+                                    src_frame$area > profile$area &&
+                                    src_frame$planarity_error <=
+                                        profile$planarity_distance
+                            ) {
+                                sxy <- src_frame$xy
+                                ex <- sxy[nxt4, 1L] - sxy[, 1L]
+                                ey <- sxy[nxt4, 2L] - sxy[, 2L]
+                                elen <- sqrt(ex * ex + ey * ey)
+                                if (all(elen >= distance_tolerance)) {
+                                    ex_n <- ex[nxt4]
+                                    ey_n <- ey[nxt4]
+                                    elen_n <- elen[nxt4]
+                                    if (
+                                        all(
+                                            abs(ex * ex_n + ey * ey_n) <=
+                                                angle_sin * elen * elen_n
+                                        )
+                                    ) {
+                                        ord_v <- if (
+                                            src_frame$signed_area < 0.0
+                                        ) {
+                                            4:1
+                                        } else {
+                                            1:4
+                                        }
+                                        keys <- geom__coord_key(
+                                            xyz[ord_v, 1L],
+                                            xyz[ord_v, 2L],
+                                            xyz[ord_v, 3L]
+                                        )
+                                        first_v <- order(keys)[[1L]]
+                                        rot <- ord_v[c(
+                                            seq.int(first_v, 4L),
+                                            seq_len(first_v - 1L)
+                                        )]
+                                        fast_rows[[i]] <- s_rows[rot]
+                                        fast_part[[i]] <- part_ids[[1L]]
+                                        fast_surf_name[[
+                                            i
+                                        ]] <- h_info$part_names[[
+                                            1L
+                                        ]]
+                                        fast_hit[[i]] <- TRUE
+                                        next
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            source <- collapse::ss(subsurface, s_rows)
+            part_row_groups <- h_info$part_row_groups
+            part <- lapply(seq_along(part_ids), function(p_idx) {
+                part_id <- part_ids[[p_idx]]
+                host_part <- collapse::ss(surface, part_row_groups[[p_idx]])
+                pg <- get_part_geom(host_idx, h_info, p_idx)
+                clipped <- geom__clip_polygon(
+                    source,
+                    host_part,
+                    profile,
+                    host_frame = pg$frame
+                )
+                if (is.null(clipped)) {
+                    return(NULL)
+                }
+                # Canonical winding and start coordinates make reciprocal subsurface
+                # sides choose the same diagonal and subpart numbering.
+                clipped <- geom__canonicalize_polygon(
+                    clipped,
+                    profile$normal_magnitude
+                )
+                # Preserve rectangles as one EnergyPlus subsurface. Other
+                # polygons are triangulated because EnergyPlus may replace a
+                # four-sided non-rectangle with an equivalent rectangle.
+                clipped_part <- if (
+                    nrow(clipped) <= 3L ||
+                        geom__polygon_is_rectangle(
+                            clipped,
+                            angle_tolerance = profile$angle,
+                            distance_tolerance = profile$coordinate_distance,
+                            planarity_tolerance = profile$planarity_distance
+                        )
+                ) {
+                    list(clipped)
+                } else {
+                    if (!geom__polygon_is_convex(clipped, profile$angle)) {
+                        stop(paste(
+                            "DeST windows with concave polygons are not",
+                            "supported by EnergyPlus subsurface conversion."
+                        ))
+                    }
+                    # The clipped subject and host are convex, so a canonical
+                    # first-vertex fan stays inside the polygon and is identical
+                    # for reciprocal room-side copies.
+                    lapply(
+                        seq.int(2L, nrow(clipped) - 1L),
+                        function(index) {
+                            value <- data.table::copy(
+                                clipped[c(1L, index, index + 1L)]
+                            )
+                            data.table::set(value, NULL, "POINT_NO", 0:2)
+                            value
+                        }
+                    )
+                }
+                metadata <- source[
+                    1L,
+                    setdiff(names(source), coordinate_columns),
+                    with = FALSE
+                ]
+                data.table::rbindlist(lapply(
+                    seq_along(clipped_part),
+                    function(index) {
+                        value <- clipped_part[[index]]
+                        part_metadata <- data.table::copy(metadata)
+                        data.table::setalloccol(part_metadata)
+                        data.table::set(
+                            part_metadata,
+                            NULL,
+                            "PART",
+                            part_id
+                        )
+                        data.table::set(
+                            part_metadata,
+                            NULL,
+                            "SUBPART",
+                            index
+                        )
+                        data.table::set(
+                            part_metadata,
+                            NULL,
+                            "SURFACE_NAME",
+                            host_part$NAME[[1L]]
+                        )
+                        cbind(part_metadata[rep(1L, nrow(value))], value)
+                    }
+                ))
+            })
+            slow_results[[i]] <- data.table::rbindlist(part, fill = TRUE)
+        }
+
+        combined <- list()
+        fast_idx <- which(fast_hit)
+        if (length(fast_idx) > 0L) {
+            fast_dt <- collapse::ss(
+                subsurface,
+                unlist(fast_rows[fast_idx], use.names = FALSE)
+            )
+            data.table::setalloccol(fast_dt)
+            data.table::set(
+                fast_dt,
+                NULL,
+                "PART",
+                rep(fast_part[fast_idx], each = 4L)
+            )
+            data.table::set(fast_dt, NULL, "SUBPART", 1L)
+            data.table::set(
+                fast_dt,
+                NULL,
+                "SURFACE_NAME",
+                rep(fast_surf_name[fast_idx], each = 4L)
+            )
+            data.table::set(
+                fast_dt,
+                NULL,
+                "POINT_NO",
+                rep.int(0:3, length(fast_idx))
+            )
+            data.table::setcolorder(
+                fast_dt,
+                c(
+                    "OUTPUT_ID",
+                    setdiff(
+                        names(fast_dt),
+                        c("OUTPUT_ID", coordinate_columns)
+                    ),
+                    "POINT_X",
+                    "POINT_Y",
+                    "POINT_Z",
+                    "POINT_NO"
+                )
+            )
+            combined[[length(combined) + 1L]] <- fast_dt
+        }
+        slow_idx <- which(!fast_hit)
+        if (length(slow_idx) > 0L) {
+            slow_non_null <- Filter(
+                function(x) !is.null(x) && nrow(x) > 0L,
+                slow_results[slow_idx]
+            )
+            if (length(slow_non_null) > 0L) {
+                combined <- c(combined, slow_non_null)
+            }
+        }
+        subsurface <- if (length(combined) > 0L) {
+            data.table::rbindlist(combined, use.names = TRUE, fill = TRUE)
+        } else {
+            subsurface[0L]
+        }
     }
 
     # A subsurface completely outside its converted host indicates inconsistent
@@ -157,26 +432,41 @@ subsurface__split_by_surface <- function(
     }
 
     if (!"SUBPART" %in% names(subsurface)) {
-        data.table::set(subsurface, j = "SUBPART", value = 1L)
+        data.table::setalloccol(subsurface)
+        data.table::set(
+            subsurface,
+            j = "SUBPART",
+            value = if (nrow(subsurface) > 0L) 1L else integer()
+        )
     }
     # Hosts are nonoverlapping source-preserving partitions. Consequently the
     # sum of clipped piece areas must equal the original opening; an outside
     # source portion or discarded sub-centimetre strip is an error, not a repair.
-    pieces <- subsurface[,
-        .(area = geom__polygon_area(.SD)),
-        by = c("OUTPUT_ID", "PART", "SUBPART")
-    ]
-    g_pieces <- collapse::GRP(pieces$OUTPUT_ID, sort = FALSE)
-    total_area <- collapse::fsum(
-        pieces$area,
-        g = g_pieces,
-        na.rm = FALSE,
-        use.g.names = FALSE
-    )
-    output_area <- total_area[collapse::fmatch(
-        expected$OUTPUT_ID,
-        g_pieces$groups[[1L]]
-    )]
+    if (nrow(subsurface) > 0L) {
+        g_piece <- collapse::GRP(
+            list(subsurface$OUTPUT_ID, subsurface$PART, subsurface$SUBPART),
+            sort = FALSE
+        )
+        piece_area <- geom__newell_by_group(
+            subsurface$POINT_X,
+            subsurface$POINT_Y,
+            subsurface$POINT_Z,
+            g_piece
+        )$area
+        g_pieces <- collapse::GRP(g_piece$groups[[1L]], sort = FALSE)
+        total_area <- collapse::fsum(
+            piece_area,
+            g = g_pieces,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+        output_area <- total_area[collapse::fmatch(
+            expected$OUTPUT_ID,
+            g_pieces$groups[[1L]]
+        )]
+    } else {
+        output_area <- numeric()
+    }
     lost <- abs(expected$SOURCE_AREA - output_area) >
         pmax(profile$area, expected$SOURCE_AREA * 1e-8)
     if (any(lost)) {
@@ -635,27 +925,23 @@ subsurface__convert <- function(
     # Apply the parent-surface direction metadata before and after clipping so
     # every emitted piece faces away from its owning EnergyPlus zone.
     south_direction <- building__south_direction(dest)
-    subsurface <- subsurface[,
-        geom__orient_surface_polygon(
-            .SD,
-            south_direction,
-            geometry_profile
-        ),
-        by = "OUTPUT_ID"
-    ]
+    subsurface <- geom__orient_polygons_by_group(
+        subsurface,
+        "OUTPUT_ID",
+        south_direction,
+        geometry_profile
+    )
     subsurface <- subsurface__split_by_surface(
         subsurface,
         surface,
         geometry_profile
     )
-    subsurface <- subsurface[,
-        geom__orient_surface_polygon(
-            .SD,
-            south_direction,
-            geometry_profile
-        ),
-        by = "OUTPUT_PART_ID"
-    ]
+    subsurface <- geom__orient_polygons_by_group(
+        subsurface,
+        "OUTPUT_PART_ID",
+        south_direction,
+        geometry_profile
+    )
     assert_unique_name(
         subsurface$NAME[subsurface$POINT_NO == 0L],
         tolower(surface_type)
@@ -677,11 +963,12 @@ subsurface__convert <- function(
         }
     }
     out <- conv__combine_outputs(
-        list(opening = opening, convection = convection),
-        table = subsurface
+        list(opening = opening, convection = convection)
     )
-    attr(out, "table") <- subsurface
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = subsurface)
+    )
 }
 
 # Warn when DeST window-level transmitted-solar fractions cannot be projected

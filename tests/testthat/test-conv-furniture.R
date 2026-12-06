@@ -22,17 +22,18 @@ test_that("furniture uses the effective room type and full two-face slab", {
     )
     ep <- eplusr::empty_idf(23.1)
     result <- furniture__convert(dest, ep)
+    expect_true(conv__is_result(result))
     expect_match(
-        paste(attr(result, "assumptions"), collapse = " "),
+        paste(result$audit$assumptions, collapse = " "),
         "0.2.230705",
         fixed = TRUE
     )
     expect_match(
-        paste(unlist(result$object$comment), collapse = " "),
+        paste(unlist(result$objects$object$comment), collapse = " "),
         "equivalent factors",
         fixed = TRUE
     )
-    room <- attr(result, "table")
+    room <- result$facts$table
     expect_equal(room$ID, 2:4)
     expect_equal(room$COEFFICIENT, c(17, 17, 7))
     # These independently frozen capacities are reproduced by the native
@@ -41,7 +42,7 @@ test_that("furniture uses the effective room type and full two-face slab", {
         room$ONE_FACE_AREA * 0.05 * 377 * 1930,
         c(3466333.44, 3462436.3636363633, 1493072.7272727275)
     )
-    values <- result$value
+    values <- result$objects$value
     expect_equal(
         values$value_num[
             values$class_name == "InternalMass" &

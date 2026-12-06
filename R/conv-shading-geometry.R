@@ -41,6 +41,27 @@ shading__stored_geometry <- function(dest) {
     )
 }
 
+# Pre-split stored window and shading geometry rows by WINDOW_ID once so
+# per-window verification looks up its slice in O(1) instead of scanning the
+# full table for every shaded window.
+shading__index_stored_geometry <- function(stored_geometry) {
+    if (nrow(stored_geometry) == 0L) {
+        return(list(
+            data = stored_geometry,
+            window_ids = numeric(),
+            row_groups = list(),
+            has_na_window_id = FALSE
+        ))
+    }
+    g <- collapse::GRP(stored_geometry$WINDOW_ID, sort = FALSE)
+    list(
+        data = stored_geometry,
+        window_ids = stored_geometry$WINDOW_ID[g$group.starts],
+        row_groups = collapse::gsplit(seq_len(nrow(stored_geometry)), g),
+        has_na_window_id = anyNA(stored_geometry$WINDOW_ID)
+    )
+}
+
 # Extract an N x 3 numeric vertex matrix from a Shading:Zone:Detailed value
 # list by explicit EnergyPlus vertex field names instead of positional slicing.
 shading__object_vertices <- function(object) {
@@ -77,7 +98,6 @@ shading__check_stored_geometry <- function(
     source,
     profile
 ) {
-    source <- source[source$WINDOW_ID == parameter$WINDOW_ID, , drop = FALSE]
     # All missing or inconsistent source polygons stop conversion with the
     # affected window name and the same required source-rebuild action.
     fail <- function() {
@@ -93,21 +113,50 @@ shading__check_stored_geometry <- function(
             call. = FALSE
         )
     }
+    if (is.data.frame(source)) {
+        if (anyNA(source$WINDOW_ID)) {
+            fail()
+        }
+        source <- collapse::ss(
+            source,
+            collapse::whichv(source$WINDOW_ID, parameter$WINDOW_ID)
+        )
+    } else {
+        if (isTRUE(source$has_na_window_id)) {
+            fail()
+        }
+        slot <- collapse::fmatch(parameter$WINDOW_ID, source$window_ids)
+        if (is.na(slot)) {
+            fail()
+        }
+        source <- collapse::ss(source$data, source$row_groups[[slot]])
+    }
     if (nrow(source) == 0L || anyNA(source)) {
         fail()
     }
     coordinate_names <- c("POINT_X", "POINT_Y", "POINT_Z")
-    if (!all(is.finite(as.matrix(source[coordinate_names])))) {
-        fail()
-    }
-    source_window <- source[source$KIND == "window", , drop = FALSE]
     if (
-        length(unique(source_window$SURFACE_ID)) != 1L ||
-            anyDuplicated(source_window$POINT_NO)
+        !all(is.finite(collapse::qM(collapse::get_vars(
+            source,
+            coordinate_names
+        ))))
     ) {
         fail()
     }
-    original <- as.matrix(source_window[coordinate_names])
+    source_window <- collapse::ss(
+        source,
+        collapse::whichv(source$KIND, "window")
+    )
+    if (
+        collapse::fnunique(source_window$SURFACE_ID) != 1L ||
+            collapse::any_duplicated(source_window$POINT_NO)
+    ) {
+        fail()
+    }
+    original <- collapse::qM(collapse::get_vars(
+        source_window,
+        coordinate_names
+    ))
     converted <- geom__coordinates(window)
     if (nrow(original) != nrow(converted) || nrow(original) != 4L) {
         fail()
@@ -135,8 +184,8 @@ shading__check_stored_geometry <- function(
     if (!same_vertices(sweep(original, 2L, shift, "+"), converted)) {
         fail()
     }
-    shades <- source[source$KIND == "shade", , drop = FALSE]
-    ids <- unique(shades$SURFACE_ID)
+    shades <- collapse::ss(source, collapse::whichv(source$KIND, "shade"))
+    ids <- collapse::funique(shades$SURFACE_ID)
     if (length(ids) != length(objects) || length(ids) == 0L) {
         fail()
     }
@@ -145,11 +194,16 @@ shading__check_stored_geometry <- function(
     # The supported family contains at most three panels per window. Keeping
     # each polygon intact avoids introducing any subdivision or new surfaces.
     for (id in ids) {
-        rows <- shades[shades$SURFACE_ID == id, , drop = FALSE]
-        if (anyDuplicated(rows$POINT_NO) || nrow(rows) != 4L) {
+        rows <- collapse::ss(shades, collapse::whichv(shades$SURFACE_ID, id))
+        if (collapse::any_duplicated(rows$POINT_NO) || nrow(rows) != 4L) {
             fail()
         }
-        points <- sweep(as.matrix(rows[coordinate_names]), 2L, shift, "+")
+        points <- sweep(
+            collapse::qM(collapse::get_vars(rows, coordinate_names)),
+            2L,
+            shift,
+            "+"
+        )
         frame <- geom__polygon_frame(points, profile$normal_magnitude)
         if (!frame$valid) {
             fail()

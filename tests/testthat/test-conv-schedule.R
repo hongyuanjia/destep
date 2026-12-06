@@ -90,7 +90,7 @@ test_that("File retains full precision and never overwrites an earlier conversio
     ep <- eplusr::empty_idf(23.1)
     directory <- withr::local_tempdir()
     out <- schedule__convert(dest, ep, "file", directory)
-    path <- attr(out, "files")
+    path <- out$audit$files
     data <- read.csv(path, header = FALSE)
     expect_lte(max(abs(data[[1L]] - values[[1L]])), 2 * .Machine$double.eps)
     expect_identical(data[[2L]], values[[2L]])
@@ -104,20 +104,26 @@ test_that("File retains full precision and never overwrites an earlier conversio
     )
     expect_equal(nrow(data), 8760L)
     expect_equal(
-        out$value$value_num[out$value$field_name == "Column Number"],
+        out$objects$value$value_num[
+            out$objects$value$field_name == "Column Number"
+        ],
         c(1, 2)
     )
     expect_true(all(
-        out$value$value_chr[out$value$field_name == "File Name"] == path
+        out$objects$value$value_chr[
+            out$objects$value$field_name == "File Name"
+        ] ==
+            path
     ))
     expect_equal(
-        out$value$value_chr[
-            out$value$field_name == "Adjust Schedule for Daylight Savings"
+        out$objects$value$value_chr[
+            out$objects$value$field_name ==
+                "Adjust Schedule for Daylight Savings"
         ],
         c("No", "No")
     )
     again <- schedule__convert(dest, ep, "file", directory)
-    expect_false(identical(attr(again, "files"), path))
+    expect_false(identical(again$audit$files, path))
     expect_true(file.exists(path))
 })
 
@@ -155,7 +161,9 @@ test_that("schedule options validate format, files and inclusive source days", {
     }
     opts <- destep_opts(run_period = c(59, 61))
     ep <- eplusr::empty_idf(23.1)
-    schedule__run_period(ep, opts$run_period)
+    rp <- schedule__run_period(ep, opts$run_period)
+    expect_false("RunPeriod" %in% ep$class_name())
+    conv__commit_outputs(ep, rp)
     tab <- ep$to_table(class = "RunPeriod")
     expect_equal(
         as.numeric(tab$value[
@@ -183,13 +191,15 @@ test_that("File and run periods respect the older target schema", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
     out <- schedule__convert(dest, ep, "file", withr::local_tempdir())
     expect_false(
-        "Adjust Schedule for Daylight Savings" %in% out$value$field_name
+        "Adjust Schedule for Daylight Savings" %in% out$objects$value$field_name
     )
     expect_equal(
-        out$value$value_num[out$value$field_name == "Minutes per Item"],
+        out$objects$value$value_num[
+            out$objects$value$field_name == "Minutes per Item"
+        ],
         60
     )
-    schedule__run_period(ep, c(365L, 365L))
+    conv__commit_outputs(ep, schedule__run_period(ep, c(365L, 365L)))
     period <- ep$to_table(class = "RunPeriod")
     expect_equal(period$value[period$field == "Begin Day of Month"], "31")
     expect_equal(
@@ -232,8 +242,8 @@ test_that("schedule conversion ignores missing and zero references", {
 
     schedule <- schedule__convert(dest, ep)
 
-    expect_type(schedule, "list")
-    expect_equal(attr(schedule, "table")$SCHEDULE_ID, 10L)
+    expect_true(conv__is_result(schedule))
+    expect_equal(schedule$facts$table$SCHEDULE_ID, 10L)
 })
 
 test_that("relative-humidity schedules convert DeST fractions to percent", {
@@ -257,7 +267,7 @@ test_that("relative-humidity schedules convert DeST fractions to percent", {
     destep_test_humidity_usage(dest, 10L, 20L)
 
     schedule <- schedule__convert(dest, ep)
-    table <- attr(schedule, "table")
+    table <- schedule$facts$table
 
     expect_equal(unique(table[SCHEDULE_ID == 10L]$DATA[[1L]]), 35)
     expect_equal(unique(table[SCHEDULE_ID == 20L]$DATA[[1L]]), 60)
@@ -281,7 +291,7 @@ test_that("relative-humidity schedule conversion duplicates shared units", {
     destep_test_humidity_usage(dest, 10L, 10L, 10L)
 
     schedule <- schedule__convert(dest, ep)
-    table <- attr(schedule, "table")
+    table <- schedule$facts$table
 
     expect_equal(nrow(table), 2L)
     expect_equal(
@@ -438,7 +448,7 @@ test_that("fractional RH inputs use percent-compatible target limits", {
         for (format in c("compact", "file")) {
             ep <- eplusr::empty_idf("23.1")
             result <- schedule__convert(dest, ep, format, directory)
-            schedules <- attr(result, "table")
+            schedules <- result$facts$table
             name <- schedule_store__rh_reference_names(
                 dest,
                 1L,
@@ -446,7 +456,7 @@ test_that("fractional RH inputs use percent-compatible target limits", {
             )
             row <- which(schedules$NAME == name)
             expect_identical(schedules$DATA[[row]], rep(40, 8760L))
-            values <- result$value
+            values <- result$objects$value
             id <- values$rleid[
                 values$field_index == 1L & values$value_chr == name
             ]
@@ -484,7 +494,7 @@ test_that("only effective room humidity references affect schedules", {
     DBI::dbExecute(dest, "INSERT INTO ROOM_TYPE_DATA VALUES (2, 99, 888, 889)")
     ep <- eplusr::empty_idf("23.1")
     result <- schedule__convert(dest, ep)
-    expect_identical(attr(result, "table")$DATA[[1L]], rep(40, 8760L))
+    expect_identical(result$facts$table$DATA[[1L]], rep(40, 8760L))
     # The same unused references become errors when an active room selects them.
     DBI::dbExecute(dest, "UPDATE ROOM SET TYPE=2")
     expect_error(
@@ -569,5 +579,5 @@ test_that("schedule_store__nonhumidity_reference_ids ignores unconverted DeST ta
 
     expect_identical(schedule_store__nonhumidity_reference_ids(dest), 1L)
     out <- schedule__convert(dest, eplusr::empty_idf(23.1))
-    expect_identical(attr(out, "table")$SCHEDULE_ID, 1L)
+    expect_identical(out$facts$table$SCHEDULE_ID, 1L)
 })
