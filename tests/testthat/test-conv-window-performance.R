@@ -458,3 +458,62 @@ test_that("window__convert_constructions owns glazing objects, comments and warn
     expect_equal(nrow(empty_res$construction), 0L)
     expect_equal(nrow(empty_res$diagnostics), 0L)
 })
+
+test_that("window__type_performance maps multiple N2 types via fmatch and window__diagnostics reuses preloaded blackness", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = 1:4,
+            TYPE = c(10L, 20L, 10L, 30L),
+            WINDOW_CONSTRUCTION = 1L,
+            K = c(1, 1, 1.5, 1),
+            SIDE1 = c(1L, 2L, 3L, 4L),
+            SIDE2 = c(5L, 6L, 7L, 8L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = c(10L, 20L, 30L),
+            NAME = c("N2 Clear", "N2 LowE", "N3 Triple"),
+            K = c(2.0, 1.6, 1.2),
+            SC = c(0.85, 0.45, 0.50),
+            LIGHT_TRANS_RATIO = c(0.75, 0.60, 0.65),
+            LIGHT_REFLECT_RATIO = c(0.12, 0.18, 0.15),
+            LAYER_NUM = c(2L, 2L, 3L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 1:8,
+            BLACKNESS = c(0.84, 0.84, 0.0, 0.84, 0.84, 0.20, 0.84, 0.84)
+        )
+    )
+
+    perf <- window__type_performance(db)
+    opt10 <- window__n2_optics(0.85)
+    opt20 <- window__n2_optics(0.45)
+    expect_identical(perf$DETAILED_EQUIVALENT, c(TRUE, TRUE, FALSE, FALSE))
+    expect_equal(
+        perf$NORMAL_VISIBLE_TAU[1:3],
+        c(opt10[["tau"]], opt20[["tau"]], opt10[["tau"]])
+    )
+    expect_true(is.na(perf$NORMAL_VISIBLE_TAU[[4L]]))
+    expect_equal(
+        perf$NORMAL_SOLAR_TAU[1:2],
+        c(opt10[["tau"]], opt20[["tau"]])
+    )
+    expect_true(all(is.na(perf$NORMAL_SOLAR_TAU[3:4])))
+
+    # Dropping SURFACE proves window__diagnostics reuses preloaded face emissivities.
+    DBI::dbExecute(db, "DROP TABLE SURFACE")
+    diag <- window__diagnostics(db, perf)
+    expect_equal(diag$SIDE1_BLACKNESS, c(0.84, 0.84, 0.0, 0.84))
+    expect_equal(diag$SIDE2_BLACKNESS, c(0.84, 0.20, 0.84, 0.84))
+})

@@ -211,12 +211,36 @@ window__type_performance <- function(dest) {
         dest,
         "window_type_performance",
         function() {
-            window <- DBI::dbGetQuery(
-                dest,
-                "SELECT ID AS WINDOW_ID, TYPE AS TYPE_ID,
-                        WINDOW_CONSTRUCTION AS DETAILED_CONSTRUCTION_ID
-                 FROM WINDOW"
+            window_fields <- db_list_fields(dest, "WINDOW")
+            has_row_k <- "K" %in% window_fields
+            has_face_blackness <- all(c("SIDE1", "SIDE2") %in% window_fields) &&
+                db_has_schema(
+                    dest,
+                    list(SURFACE = c("SURFACE_ID", "BLACKNESS"))
+                )
+            # Load optional row-K and face-emissivity columns in one WINDOW
+            # query so effective performance and diagnostics never re-query
+            # WINDOW or SURFACE during the same conversion.
+            window_sql <- paste0(
+                "SELECT W.ID AS WINDOW_ID, W.TYPE AS TYPE_ID, ",
+                "W.WINDOW_CONSTRUCTION AS DETAILED_CONSTRUCTION_ID",
+                if (has_row_k) ", W.K AS ROW_K" else "",
+                if (has_face_blackness) {
+                    ", S1.BLACKNESS AS SIDE1_BLACKNESS, S2.BLACKNESS AS SIDE2_BLACKNESS"
+                } else {
+                    ""
+                },
+                " FROM WINDOW W",
+                if (has_face_blackness) {
+                    paste0(
+                        " LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID",
+                        " LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
+                    )
+                } else {
+                    ""
+                }
             )
+            window <- DBI::dbGetQuery(dest, window_sql)
             data.table::setDT(window)
             if (nrow(window) == 0L) {
                 # Preserve a stable schema so models without windows can pass through
@@ -237,7 +261,15 @@ window__type_performance <- function(dest) {
                 for (col in names(empty_cols)) {
                     data.table::set(window, NULL, col, empty_cols[[col]])
                 }
-                return(window__effective_performance(dest, window))
+                return(window__effective_performance(
+                    dest,
+                    window,
+                    preloaded = list(
+                        row_k = has_row_k,
+                        face_blackness = has_face_blackness,
+                        type_extra = FALSE
+                    )
+                ))
             }
 
             # A zero construction reference means DeST expects the matching default.
@@ -300,18 +332,28 @@ window__type_performance <- function(dest) {
                 list(WINDOW_TYPE_DATA = required)
             )
             if (has_type_data) {
-                visible <- if (
-                    db_has_fields(dest, "WINDOW_TYPE_DATA", "LIGHT_TRANS_RATIO")
-                ) {
-                    "LIGHT_TRANS_RATIO"
-                } else {
-                    "NULL AS LIGHT_TRANS_RATIO"
-                }
+                type_fields <- db_list_fields(dest, "WINDOW_TYPE_DATA")
+                optional_cols <- c(
+                    "LIGHT_TRANS_RATIO",
+                    "LAYER_NUM",
+                    "LIGHT_REFLECT_RATIO"
+                )
+                optional_sql <- vapply(
+                    optional_cols,
+                    function(col) {
+                        if (col %in% type_fields) {
+                            col
+                        } else {
+                            paste0("NULL AS ", col)
+                        }
+                    },
+                    character(1L)
+                )
                 type <- DBI::dbGetQuery(
                     dest,
                     paste0(
                         "SELECT ID AS TYPE_ID, NAME AS TYPE_NAME, K, SC, ",
-                        visible,
+                        paste(optional_sql, collapse = ", "),
                         " FROM WINDOW_TYPE_DATA"
                     )
                 )
@@ -349,6 +391,18 @@ window__type_performance <- function(dest) {
                 data.table::set(
                     window,
                     NULL,
+                    "LAYER_NUM",
+                    as.double(type$LAYER_NUM[type_match])
+                )
+                data.table::set(
+                    window,
+                    NULL,
+                    "LIGHT_REFLECT_RATIO",
+                    as.double(type$LIGHT_REFLECT_RATIO[type_match])
+                )
+                data.table::set(
+                    window,
+                    NULL,
                     "TYPE_RECORD_FOUND",
                     !is.na(type_match)
                 )
@@ -357,6 +411,8 @@ window__type_performance <- function(dest) {
                 data.table::set(window, NULL, "K", NA_real_)
                 data.table::set(window, NULL, "SC", NA_real_)
                 data.table::set(window, NULL, "LIGHT_TRANS_RATIO", NA_real_)
+                data.table::set(window, NULL, "LAYER_NUM", NA_real_)
+                data.table::set(window, NULL, "LIGHT_REFLECT_RATIO", NA_real_)
                 data.table::set(window, NULL, "TYPE_RECORD_FOUND", FALSE)
             }
 
@@ -470,7 +526,15 @@ window__type_performance <- function(dest) {
                     call. = FALSE
                 )
             }
-            window__effective_performance(dest, window)
+            window__effective_performance(
+                dest,
+                window,
+                preloaded = list(
+                    row_k = has_row_k,
+                    face_blackness = has_face_blackness,
+                    type_extra = has_type_data
+                )
+            )
         }
     ))
 }
@@ -478,22 +542,59 @@ window__type_performance <- function(dest) {
 # Resolve per-window inputs before both construction and geometry conversion.
 # Missing optional schema remains an explicit aggregate approximation; invalid
 # saved K values are never silently replaced by a default.
-window__effective_performance <- function(dest, value) {
+window__effective_performance <- function(dest, value, preloaded = NULL) {
     value <- data.table::copy(value)
     count <- nrow(value)
-    fields <- list(
-        ROW_K = rep(1, count),
-        LAYER_NUM = rep(NA_real_, count),
-        LIGHT_REFLECT_RATIO = rep(NA_real_, count),
-        SIDE1_BLACKNESS = rep(NA_real_, count),
-        SIDE2_BLACKNESS = rep(NA_real_, count),
-        SOURCE_ROW_K_PRESENT = rep(FALSE, count)
-    )
-    for (name in names(fields)) {
-        data.table::set(value, NULL, name, fields[[name]])
+    has_preloaded_row_k <- isTRUE(preloaded$row_k)
+    has_preloaded_type <- isTRUE(preloaded$type_extra)
+    has_preloaded_face <- isTRUE(preloaded$face_blackness)
+
+    if (has_preloaded_row_k) {
+        data.table::set(value, NULL, "ROW_K", as.double(value$ROW_K))
+        data.table::set(value, NULL, "SOURCE_ROW_K_PRESENT", rep(TRUE, count))
+    } else {
+        data.table::set(value, NULL, "ROW_K", rep(1, count))
+        data.table::set(value, NULL, "SOURCE_ROW_K_PRESENT", rep(FALSE, count))
     }
+    if (!has_preloaded_type) {
+        data.table::set(value, NULL, "LAYER_NUM", rep(NA_real_, count))
+        data.table::set(
+            value,
+            NULL,
+            "LIGHT_REFLECT_RATIO",
+            rep(NA_real_, count)
+        )
+    }
+    if (has_preloaded_face) {
+        data.table::set(
+            value,
+            NULL,
+            "SIDE1_BLACKNESS",
+            as.double(value$SIDE1_BLACKNESS)
+        )
+        data.table::set(
+            value,
+            NULL,
+            "SIDE2_BLACKNESS",
+            as.double(value$SIDE2_BLACKNESS)
+        )
+    } else {
+        data.table::set(value, NULL, "SIDE1_BLACKNESS", rep(NA_real_, count))
+        data.table::set(value, NULL, "SIDE2_BLACKNESS", rep(NA_real_, count))
+    }
+
     if (count) {
-        if (db_has_fields(dest, "WINDOW", "K")) {
+        if (has_preloaded_row_k) {
+            if (collapse::any_duplicated(value$WINDOW_ID)) {
+                abort(
+                    if (has_preloaded_face) {
+                        "Ambiguous window face emissivity references."
+                    } else {
+                        "Ambiguous WINDOW.ID while resolving window K."
+                    }
+                )
+            }
+        } else if (is.null(preloaded) && db_has_fields(dest, "WINDOW", "K")) {
             rows <- DBI::dbGetQuery(dest, "SELECT ID, K FROM WINDOW")
             index <- collapse::fmatch(value$WINDOW_ID, rows$ID)
             if (collapse::any_duplicated(rows$ID) || anyNA(index)) {
@@ -512,37 +613,42 @@ window__effective_performance <- function(dest, value) {
                 class = "destep_invalid_window_factor"
             )
         }
-        available <- intersect(
-            c("LAYER_NUM", "LIGHT_REFLECT_RATIO"),
-            db_list_fields(dest, "WINDOW_TYPE_DATA")
-        )
-        if (length(available)) {
-            rows <- DBI::dbGetQuery(
-                dest,
-                paste0(
-                    "SELECT ID, ",
-                    paste(available, collapse = ", "),
-                    " FROM WINDOW_TYPE_DATA"
-                )
+        if (!has_preloaded_type && is.null(preloaded)) {
+            available <- intersect(
+                c("LAYER_NUM", "LIGHT_REFLECT_RATIO"),
+                db_list_fields(dest, "WINDOW_TYPE_DATA")
             )
-            index <- collapse::fmatch(value$TYPE_ID, rows$ID)
-            for (name in available) {
-                data.table::set(
-                    value,
-                    NULL,
-                    name,
-                    as.double(rows[[name]][index])
+            if (length(available)) {
+                rows <- DBI::dbGetQuery(
+                    dest,
+                    paste0(
+                        "SELECT ID, ",
+                        paste(available, collapse = ", "),
+                        " FROM WINDOW_TYPE_DATA"
+                    )
                 )
+                index <- collapse::fmatch(value$TYPE_ID, rows$ID)
+                for (name in available) {
+                    data.table::set(
+                        value,
+                        NULL,
+                        name,
+                        as.double(rows[[name]][index])
+                    )
+                }
             }
         }
+        check_face_emissivity <- has_preloaded_face
         if (
-            db_has_schema(
-                dest,
-                list(
-                    SURFACE = c("SURFACE_ID", "BLACKNESS"),
-                    WINDOW = c("SIDE1", "SIDE2")
+            !has_preloaded_face &&
+                is.null(preloaded) &&
+                db_has_schema(
+                    dest,
+                    list(
+                        SURFACE = c("SURFACE_ID", "BLACKNESS"),
+                        WINDOW = c("SIDE1", "SIDE2")
+                    )
                 )
-            )
         ) {
             rows <- DBI::dbGetQuery(
                 dest,
@@ -562,6 +668,12 @@ window__effective_performance <- function(dest, value) {
                     name,
                     as.double(rows[[name]][index])
                 )
+            }
+            check_face_emissivity <- TRUE
+        }
+        if (check_face_emissivity) {
+            if (collapse::any_duplicated(value$WINDOW_ID)) {
+                abort("Ambiguous window face emissivity references.")
             }
             n2 <- is.finite(value$LAYER_NUM) &
                 value$LAYER_NUM == 2 &
@@ -646,24 +758,56 @@ window__effective_performance <- function(dest, value) {
     )) {
         data.table::set(value, NULL, name, rep(NA_real_, count))
     }
-    for (type_id in collapse::funique(value$TYPE_ID[native_n2])) {
-        rows <- which(native_n2 & value$TYPE_ID == type_id)
-        optics <- window__n2_optics(value$SC[rows[1L]])
+    # Map each unique N2 type once via collapse::fmatch() instead of scanning
+    # all window rows inside a per-type loop.
+    n2_rows <- collapse::whichv(native_n2, TRUE)
+    if (length(n2_rows) > 0L) {
+        n2_type_ids <- value$TYPE_ID[n2_rows]
+        unique_types <- collapse::funique(n2_type_ids)
+        first_idx <- collapse::fmatch(unique_types, n2_type_ids)
+        type_pos <- collapse::fmatch(n2_type_ids, unique_types)
+        optics_mat <- vapply(
+            value$SC[n2_rows[first_idx]],
+            window__n2_optics,
+            numeric(6L)
+        )
         # The GUI daylighting path shares the SC optical stack. Also use its
         # normal VT if thermal constraints retain SimpleGlazing for this N2
         # type, so a dormant saved VT cannot gain new target meaning.
-        data.table::set(value, rows, "NORMAL_VISIBLE_TAU", optics[["tau"]])
-        data.table::set(value, rows, "NORMAL_VISIBLE_RHO", optics[["rho"]])
-        data.table::set(value, rows, "LIGHT_TRANS_RATIO", optics[["tau"]])
-        rows <- rows[detailed[rows]]
-        columns <- c(
-            "NORMAL_SOLAR_TAU",
-            "NORMAL_SOLAR_RHO",
-            "NATIVE_DIFFUSE_TAU",
-            "NATIVE_DIFFUSE_ALPHA"
-        )
-        for (i in seq_along(columns)) {
-            data.table::set(value, rows, columns[i], optics[i])
+        tau_vec <- optics_mat[1L, type_pos]
+        rho_vec <- optics_mat[2L, type_pos]
+        data.table::set(value, n2_rows, "NORMAL_VISIBLE_TAU", tau_vec)
+        data.table::set(value, n2_rows, "NORMAL_VISIBLE_RHO", rho_vec)
+        data.table::set(value, n2_rows, "LIGHT_TRANS_RATIO", tau_vec)
+
+        det_mask <- detailed[n2_rows]
+        if (any(det_mask)) {
+            det_rows <- n2_rows[det_mask]
+            det_pos <- type_pos[det_mask]
+            data.table::set(
+                value,
+                det_rows,
+                "NORMAL_SOLAR_TAU",
+                optics_mat[1L, det_pos]
+            )
+            data.table::set(
+                value,
+                det_rows,
+                "NORMAL_SOLAR_RHO",
+                optics_mat[2L, det_pos]
+            )
+            data.table::set(
+                value,
+                det_rows,
+                "NATIVE_DIFFUSE_TAU",
+                optics_mat[3L, det_pos]
+            )
+            data.table::set(
+                value,
+                det_rows,
+                "NATIVE_DIFFUSE_ALPHA",
+                optics_mat[4L, det_pos]
+            )
         }
     }
     if (any(detailed)) {
@@ -1030,21 +1174,34 @@ window__diagnostics <- function(dest, window_type) {
     if (nrow(window_type) == 0L) {
         return(data.table::data.table())
     }
-    face <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        "SELECT W.ID AS WINDOW_ID,
-                S1.BLACKNESS AS SIDE1_BLACKNESS,
-                S2.BLACKNESS AS SIDE2_BLACKNESS
-         FROM WINDOW W
-         LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID
-         LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
-    ))
-    index <- collapse::fmatch(window_type$WINDOW_ID, face$WINDOW_ID)
-    if (anyNA(index) || collapse::any_duplicated(face$WINDOW_ID)) {
-        stop(
-            "Could not resolve one source face pair per WINDOW.ID.",
-            call. = FALSE
-        )
+    if (all(c("SIDE1_BLACKNESS", "SIDE2_BLACKNESS") %in% names(window_type))) {
+        if (collapse::any_duplicated(window_type$WINDOW_ID)) {
+            stop(
+                "Could not resolve one source face pair per WINDOW.ID.",
+                call. = FALSE
+            )
+        }
+        side1_blackness <- as.double(window_type$SIDE1_BLACKNESS)
+        side2_blackness <- as.double(window_type$SIDE2_BLACKNESS)
+    } else {
+        face <- data.table::setDT(DBI::dbGetQuery(
+            dest,
+            "SELECT W.ID AS WINDOW_ID,
+                    S1.BLACKNESS AS SIDE1_BLACKNESS,
+                    S2.BLACKNESS AS SIDE2_BLACKNESS
+             FROM WINDOW W
+             LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID
+             LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
+        ))
+        index <- collapse::fmatch(window_type$WINDOW_ID, face$WINDOW_ID)
+        if (anyNA(index) || collapse::any_duplicated(face$WINDOW_ID)) {
+            stop(
+                "Could not resolve one source face pair per WINDOW.ID.",
+                call. = FALSE
+            )
+        }
+        side1_blackness <- as.double(face$SIDE1_BLACKNESS[index])
+        side2_blackness <- as.double(face$SIDE2_BLACKNESS[index])
     }
     output <- data.table::data.table(
         WINDOW_ID = window_type$WINDOW_ID,
@@ -1054,8 +1211,8 @@ window__diagnostics <- function(dest, window_type) {
         K = window_type$K,
         SC = window_type$SC,
         NOMINAL_SHGC = window_type$SHGC,
-        SIDE1_BLACKNESS = as.double(face$SIDE1_BLACKNESS[index]),
-        SIDE2_BLACKNESS = as.double(face$SIDE2_BLACKNESS[index]),
+        SIDE1_BLACKNESS = side1_blackness,
+        SIDE2_BLACKNESS = side2_blackness,
         REPRESENTATION = window_type$REPRESENTATION,
         UNREPRESENTED = data.table::fifelse(
             window_type$DETAILED_EQUIVALENT,

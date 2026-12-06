@@ -32,76 +32,85 @@ outdoor_air__convert <- function(dest, ep) {
 # serialized Calload graph derives zone fresh air from the same room-type value,
 # rather than from the per-room OCCUPANT_GAINS drawing marker.
 outdoor_air__occupant_table <- function(dest) {
-    cols <- c(
-        "ROOM_ID",
-        "ROOM_NAME",
-        "ROOM_TYPE_ID",
-        "ROOM_TYPE_DATA_ID",
-        "MIN_REQUIRE_FRESH_AIR",
-        "OUTDOOR_AIR_FLOW_PER_PERSON",
-        "ENERGYPLUS_OUTDOOR_AIR_NAME"
-    )
-    empty <- data.table::data.table(
-        ROOM_ID = integer(),
-        ROOM_NAME = character(),
-        ROOM_TYPE_ID = integer(),
-        ROOM_TYPE_DATA_ID = integer(),
-        MIN_REQUIRE_FRESH_AIR = numeric(),
-        OUTDOOR_AIR_FLOW_PER_PERSON = numeric(),
-        ENERGYPLUS_OUTDOOR_AIR_NAME = character()
-    )
-    data.table::setcolorder(empty, cols)
-
-    if (!db_has_rows(dest, "ROOM") || !db_has_rows(dest, "ROOM_TYPE_DATA")) {
-        return(empty)
-    }
-
-    outdoor_air <- DBI::dbGetQuery(
+    data.table::copy(conv__cache_get(
         dest,
-        "
-        SELECT
-            R.ID AS ROOM_ID,
-            R.NAME AS ROOM_NAME,
-            R.TYPE AS ROOM_TYPE_ID,
-            T.ID AS ROOM_TYPE_DATA_ID,
-            T.O_MIN_REQUIRE_FRESH_AIR AS MIN_REQUIRE_FRESH_AIR
-        FROM ROOM R
-        LEFT JOIN ROOM_TYPE_DATA T
-        ON R.TYPE = T.ID
-        ORDER BY R.ID
-        "
-    )
-    data.table::setDT(outdoor_air)
-    if (nrow(outdoor_air) == 0L) {
-        return(empty)
-    }
+        "outdoor_air_occupant_table",
+        function() {
+            cols <- c(
+                "ROOM_ID",
+                "ROOM_NAME",
+                "ROOM_TYPE_ID",
+                "ROOM_TYPE_DATA_ID",
+                "MIN_REQUIRE_FRESH_AIR",
+                "OUTDOOR_AIR_FLOW_PER_PERSON",
+                "ENERGYPLUS_OUTDOOR_AIR_NAME"
+            )
+            empty <- data.table::data.table(
+                ROOM_ID = integer(),
+                ROOM_NAME = character(),
+                ROOM_TYPE_ID = integer(),
+                ROOM_TYPE_DATA_ID = integer(),
+                MIN_REQUIRE_FRESH_AIR = numeric(),
+                OUTDOOR_AIR_FLOW_PER_PERSON = numeric(),
+                ENERGYPLUS_OUTDOOR_AIR_NAME = character()
+            )
+            data.table::setcolorder(empty, cols)
 
-    outdoor_air__assert_room_types(outdoor_air)
-    outdoor_air <- outdoor_air[
-        !is.na(outdoor_air$MIN_REQUIRE_FRESH_AIR) &
-            outdoor_air$MIN_REQUIRE_FRESH_AIR > 0
-    ]
-    if (nrow(outdoor_air) == 0L) {
-        return(empty)
-    }
-    dt_force_numeric(outdoor_air, "MIN_REQUIRE_FRESH_AIR")
+            if (
+                !db_has_rows(dest, "ROOM") ||
+                    !db_has_rows(dest, "ROOM_TYPE_DATA")
+            ) {
+                return(empty)
+            }
 
-    # Convert from DeST's m3/h-person to EnergyPlus' m3/s-person.
-    data.table::set(
-        outdoor_air,
-        NULL,
-        "OUTDOOR_AIR_FLOW_PER_PERSON",
-        outdoor_air$MIN_REQUIRE_FRESH_AIR / 3600
-    )
-    data.table::set(
-        outdoor_air,
-        NULL,
-        "ENERGYPLUS_OUTDOOR_AIR_NAME",
-        make_unique_name(paste(outdoor_air$ROOM_NAME, "Outdoor Air"))
-    )
-    data.table::setcolorder(outdoor_air, cols)
+            outdoor_air <- DBI::dbGetQuery(
+                dest,
+                "
+                SELECT
+                    R.ID AS ROOM_ID,
+                    R.NAME AS ROOM_NAME,
+                    R.TYPE AS ROOM_TYPE_ID,
+                    T.ID AS ROOM_TYPE_DATA_ID,
+                    T.O_MIN_REQUIRE_FRESH_AIR AS MIN_REQUIRE_FRESH_AIR
+                FROM ROOM R
+                LEFT JOIN ROOM_TYPE_DATA T
+                ON R.TYPE = T.ID
+                ORDER BY R.ID
+                "
+            )
+            data.table::setDT(outdoor_air)
+            if (nrow(outdoor_air) == 0L) {
+                return(empty)
+            }
 
-    outdoor_air
+            outdoor_air__assert_room_types(outdoor_air)
+            outdoor_air <- outdoor_air[
+                !is.na(outdoor_air$MIN_REQUIRE_FRESH_AIR) &
+                    outdoor_air$MIN_REQUIRE_FRESH_AIR > 0
+            ]
+            if (nrow(outdoor_air) == 0L) {
+                return(empty)
+            }
+            dt_force_numeric(outdoor_air, "MIN_REQUIRE_FRESH_AIR")
+
+            # Convert from DeST's m3/h-person to EnergyPlus' m3/s-person.
+            data.table::set(
+                outdoor_air,
+                NULL,
+                "OUTDOOR_AIR_FLOW_PER_PERSON",
+                outdoor_air$MIN_REQUIRE_FRESH_AIR / 3600
+            )
+            data.table::set(
+                outdoor_air,
+                NULL,
+                "ENERGYPLUS_OUTDOOR_AIR_NAME",
+                make_unique_name(paste(outdoor_air$ROOM_NAME, "Outdoor Air"))
+            )
+            data.table::setcolorder(outdoor_air, cols)
+
+            outdoor_air
+        }
+    ))
 }
 
 # Every room must resolve its ROOM.TYPE reference before fresh air can be

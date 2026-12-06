@@ -79,3 +79,19 @@ test_that("building__convert rejects multiple buildings and conv__version_commen
     expect_identical(attr(single, "table")$NAME, "South Wing")
     expect_null(conv__version_comment(dest, ep))
 })
+
+test_that("building__south_direction caches per active conversion", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(dest, "ENVIRONMENT", data.frame(SOUTH_DIRECTION = 180))
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+    expect_equal(building__south_direction(dest), 180)
+
+    DBI::dbExecute(dest, "UPDATE ENVIRONMENT SET SOUTH_DIRECTION = 90")
+    expect_equal(building__south_direction(dest), 180)
+
+    conv__cache_clear(dest)
+    expect_equal(building__south_direction(dest), 90)
+})

@@ -4,6 +4,33 @@
 # sit cleanly below conv-control.R, conv-schedule.R, conv-room-relation.R, and
 # conv-hvac*.R without introducing circular dependencies.
 
+# Cache the lightweight SCHEDULE_YEAR metadata index (SCHEDULE_ID, NAME, and
+# TYPE when present) once per active conversion so schedule name lookups and
+# metadata checks avoid repeating SQLite scans of SCHEDULE_YEAR.
+schedule_store__index <- function(dest) {
+    checkmate::assert_class(dest, "DBIConnection")
+    data.table::copy(conv__cache_get(dest, "schedule_store_index", function() {
+        if (
+            !"SCHEDULE_YEAR" %in% db_list_tables(dest) ||
+                !db_has_fields(dest, "SCHEDULE_YEAR", c("SCHEDULE_ID", "NAME"))
+        ) {
+            return(data.table::data.table(
+                SCHEDULE_ID = integer(),
+                NAME = character(),
+                TYPE = integer()
+            ))
+        }
+        sql <- if (db_has_fields(dest, "SCHEDULE_YEAR", "TYPE")) {
+            "SELECT SCHEDULE_ID, NAME, TYPE FROM SCHEDULE_YEAR ORDER BY SCHEDULE_ID"
+        } else {
+            "SELECT SCHEDULE_ID, NAME, NULL AS TYPE FROM SCHEDULE_YEAR ORDER BY SCHEDULE_ID"
+        }
+        out <- data.table::setDT(DBI::dbGetQuery(dest, sql))
+        data.table::set(out, NULL, "TYPE", as.integer(out$TYPE))
+        out
+    }))
+}
+
 # Decode one DeST SCHEDULE_YEAR binary BLOB of 8,760 little-endian IEEE doubles.
 # Reject truncated or extra bytes rather than silently reading only a prefix.
 schedule_store__decode <- function(blob, id = NULL) {
@@ -247,16 +274,12 @@ schedule_store__rh_name_map <- function(dest) {
                 return(data.table::data.table())
             }
 
-            source <- data.table::setDT(DBI::dbGetQuery(
-                dest,
-                sprintf(
-                    paste(
-                        "SELECT SCHEDULE_ID, NAME FROM SCHEDULE_YEAR",
-                        "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
-                    ),
-                    paste(shared_ids, collapse = ", ")
-                )
-            ))
+            index <- schedule_store__index(dest)
+            source <- collapse::ss(
+                index,
+                collapse::whichv(index$SCHEDULE_ID %in% shared_ids, TRUE),
+                c("SCHEDULE_ID", "NAME")
+            )
             unresolved <- setdiff(shared_ids, source$SCHEDULE_ID)
             if (length(unresolved) > 0L) {
                 stop(
@@ -268,10 +291,7 @@ schedule_store__rh_name_map <- function(dest) {
                 )
             }
 
-            existing_names <- DBI::dbGetQuery(
-                dest,
-                "SELECT NAME FROM SCHEDULE_YEAR ORDER BY SCHEDULE_ID"
-            )$NAME
+            existing_names <- index$NAME
             candidates <- paste(source$NAME, "[Relative Humidity Percent]")
             data.table::set(
                 source,

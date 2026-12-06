@@ -1,7 +1,14 @@
-# Read source-backed fields for one single-zone type-0 air system onto the
-# canonical list(system = <1-row dt>, zones = <1-row dt>) plan shape shared
-# with multizone systems.
-hvac__single_zone_cav_source <- function(dest, system_id) {
+# Load and validate the shared AC_SYS, AHU, ROOM, fresh-air, and terminal
+# records common to single-zone CAV and multizone CAV/VAV airside sources.
+hvac__read_airside_base <- function(
+    dest,
+    system_id,
+    extra_fields = list(),
+    allowed_types = DEST_AC_SYS_TYPE$supported,
+    schema_context = "Physical HVAC conversion",
+    type_context = "Physical HVAC conversion",
+    single_room = FALSE
+) {
     checkmate::assert_number(
         system_id,
         finite = TRUE,
@@ -15,15 +22,17 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
             "WATER_TYPE",
             "FRESH_AIR_TYPE",
             "MIN_FRESH_AIR_VOLUME",
-            "MAX_FRESH_AIR_VOLUME"
+            "MAX_FRESH_AIR_VOLUME",
+            extra_fields$AC_SYS
         ),
-        AHU = c("AHU_ID", "OF_AC_SYS", "HEATER"),
+        AHU = c("AHU_ID", "OF_AC_SYS", "HEATER", extra_fields$AHU),
         ROOM = c(
             "ID",
             "VOLUME",
             "SET_AIR_FLOWNUM_MAX",
             "SET_TERMINAL_MAX",
-            "OF_ROOM_GROUP"
+            "OF_ROOM_GROUP",
+            extra_fields$ROOM
         )
     )
     for (table in names(required)) {
@@ -33,7 +42,8 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         ) {
             stop(
                 sprintf(
-                    "Physical HVAC conversion requires DeST table %s with fields: %s.",
+                    "%s requires DeST table %s with fields: %s.",
+                    schema_context,
                     table,
                     paste(required[[table]], collapse = ", ")
                 ),
@@ -44,21 +54,21 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
 
     controls <- hvac__conditioned_controls(dest)
     controls <- controls[controls$OF_AC_SYS == system_id]
-    checkmate::assert_data_table(
-        controls,
-        nrows = 1L,
-        .var.name = paste("one conditioned room for AC_SYS", system_id)
-    )
+    if (single_room) {
+        checkmate::assert_data_table(
+            controls,
+            nrows = 1L,
+            .var.name = paste("one conditioned room for AC_SYS", system_id)
+        )
+    } else {
+        checkmate::assert_data_table(
+            controls,
+            min.rows = 1L,
+            .var.name = paste("conditioned rooms for AC_SYS", system_id)
+        )
+    }
 
-    rooms <- data.table::setDT(DBI::dbReadTable(dest, "ROOM"))
-    rooms <- rooms[rooms$ID == controls$ROOM_ID[[1L]]]
-    checkmate::assert_data_table(
-        rooms,
-        nrows = 1L,
-        .var.name = "one physical-HVAC ROOM"
-    )
-
-    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
+    systems <- hvac__read_table(dest, "AC_SYS")
     systems <- systems[systems$AC_SYS_ID == system_id]
     checkmate::assert_data_table(
         systems,
@@ -67,16 +77,16 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
     )
     hvac__assert_ac_sys_type(
         systems$AC_SYS_TYPE[[1L]],
-        allowed = DEST_AC_SYS_TYPE$cav,
+        allowed = allowed_types,
         system_id = system_id,
-        context = "Single-zone physical HVAC conversion"
+        context = type_context
     )
     hvac__assert_fresh_air_type(
         systems$FRESH_AIR_TYPE[[1L]],
         system_id = system_id
     )
 
-    air_handlers <- data.table::setDT(DBI::dbReadTable(dest, "AHU"))
+    air_handlers <- hvac__read_table(dest, "AHU")
     air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
     checkmate::assert_data_table(
         air_handlers,
@@ -84,20 +94,22 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         .var.name = paste("one physical-HVAC AHU for AC_SYS", system_id)
     )
 
-    supply_flow <- hvac__flow_m3_h_to_m3_s(
-        rooms$SET_AIR_FLOWNUM_MAX[[1L]] * rooms$VOLUME[[1L]]
+    rooms <- hvac__read_table(dest, "ROOM")
+    room_index <- collapse::fmatch(controls$ROOM_ID, rooms$ID)
+    checkmate::assert_integerish(
+        room_index,
+        len = nrow(controls),
+        lower = 1L,
+        any.missing = FALSE,
+        .var.name = "conditioned ROOM references"
     )
+    selected_rooms <- collapse::ss(rooms, room_index)
+
     outdoor_minimum <- hvac__flow_m3_h_to_m3_s(
         systems$MIN_FRESH_AIR_VOLUME[[1L]]
     )
     outdoor_maximum <- hvac__flow_m3_h_to_m3_s(
         systems$MAX_FRESH_AIR_VOLUME[[1L]]
-    )
-    checkmate::assert_number(
-        supply_flow,
-        lower = .Machine$double.eps,
-        finite = TRUE,
-        .var.name = "ROOM maximum supply-air flow"
     )
     checkmate::assert_number(
         outdoor_minimum,
@@ -107,23 +119,72 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
     )
     checkmate::assert_number(
         outdoor_maximum,
-        lower = .Machine$double.eps,
+        lower = outdoor_minimum,
         finite = TRUE,
         .var.name = "AC_SYS maximum outdoor-air flow"
     )
-    checkmate::assert_true(
-        outdoor_maximum >= outdoor_minimum,
-        .var.name = "outdoor-air capacity not lower than fixed flow"
+
+    terminals <- hvac__room_terminal_source(dest, controls$ROOM_ID)
+    zones <- data.table::data.table(
+        room_id = controls$ROOM_ID,
+        zone_name = controls$ROOM_NAME,
+        availability_schedule = controls$AC_SCHEDULE_NAME,
+        heating_schedule = controls$HEATING_SCHEDULE_NAME,
+        cooling_schedule = controls$COOLING_SCHEDULE_NAME,
+        volume_m3 = selected_rooms$VOLUME
+    )
+    for (field in setdiff(names(terminals), "room_id")) {
+        data.table::set(zones, NULL, field, terminals[[field]])
+    }
+
+    list(
+        controls = controls,
+        system = systems,
+        ahu = air_handlers,
+        rooms = selected_rooms,
+        terminals = terminals,
+        zones = zones,
+        outdoor_minimum = outdoor_minimum,
+        outdoor_maximum = outdoor_maximum
+    )
+}
+
+# Read source-backed fields for one single-zone type-0 air system onto the
+# canonical list(system = <1-row dt>, zones = <1-row dt>) plan shape shared
+# with multizone systems.
+hvac__single_zone_cav_source <- function(dest, system_id) {
+    base <- hvac__read_airside_base(
+        dest,
+        system_id,
+        allowed_types = DEST_AC_SYS_TYPE$cav,
+        schema_context = "Physical HVAC conversion",
+        type_context = "Single-zone physical HVAC conversion",
+        single_room = TRUE
+    )
+    systems <- base$system
+    air_handlers <- base$ahu
+    rooms <- base$rooms
+    zones <- base$zones
+    outdoor_minimum <- base$outdoor_minimum
+    outdoor_maximum <- base$outdoor_maximum
+
+    supply_flow <- hvac__flow_m3_h_to_m3_s(
+        rooms$SET_AIR_FLOWNUM_MAX[[1L]] * rooms$VOLUME[[1L]]
+    )
+    checkmate::assert_number(
+        supply_flow,
+        lower = .Machine$double.eps,
+        finite = TRUE,
+        .var.name = "ROOM maximum supply-air flow"
     )
     checkmate::assert_true(
         supply_flow >= outdoor_minimum,
         .var.name = "supply flow not lower than outdoor-air flow"
     )
 
-    terminal <- hvac__room_terminal_source(dest, controls$ROOM_ID)
     if (
-        terminal$terminal_has_reheat[[1L]] &&
-            terminal$terminal_type[[1L]] != DEST_ROOM_REHEATER_TYPE$electric
+        zones$terminal_has_reheat[[1L]] &&
+            zones$terminal_type[[1L]] != DEST_ROOM_REHEATER_TYPE$electric
     ) {
         abort(
             "Single-zone CAV hot-water terminal reheat requires a verified terminal water-loop mapping.",
@@ -131,22 +192,16 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
         )
     }
 
-    zones <- data.table::data.table(
-        room_id = controls$ROOM_ID[[1L]],
-        zone_name = controls$ROOM_NAME[[1L]],
-        availability_schedule = controls$AC_SCHEDULE_NAME[[1L]],
-        heating_schedule = controls$HEATING_SCHEDULE_NAME[[1L]],
-        cooling_schedule = controls$COOLING_SCHEDULE_NAME[[1L]],
-        volume_m3 = rooms$VOLUME[[1L]],
-        supply_flow_m3_s = supply_flow,
-        minimum_supply_flow_m3_s = supply_flow,
-        maximum_supply_flow_m3_s = supply_flow,
-        outdoor_air_flow_m3_s = outdoor_minimum,
-        outdoor_air_allocation_origin = "source_single_zone_system_total"
+    data.table::set(zones, NULL, "supply_flow_m3_s", supply_flow)
+    data.table::set(zones, NULL, "minimum_supply_flow_m3_s", supply_flow)
+    data.table::set(zones, NULL, "maximum_supply_flow_m3_s", supply_flow)
+    data.table::set(zones, NULL, "outdoor_air_flow_m3_s", outdoor_minimum)
+    data.table::set(
+        zones,
+        NULL,
+        "outdoor_air_allocation_origin",
+        "source_single_zone_system_total"
     )
-    for (field in setdiff(names(terminal), "room_id")) {
-        data.table::set(zones, NULL, field, terminal[[field]])
-    }
 
     list(
         system = data.table::data.table(
@@ -160,7 +215,7 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
             ),
             ahu_id = air_handlers$AHU_ID[[1L]],
             source_heater_id = air_handlers$HEATER[[1L]],
-            availability_schedule = controls$AC_SCHEDULE_NAME[[1L]],
+            availability_schedule = zones$availability_schedule[[1L]],
             supply_flow_m3_s = supply_flow,
             minimum_supply_flow_m3_s = supply_flow,
             maximum_supply_flow_m3_s = supply_flow,
@@ -251,112 +306,46 @@ hvac__reconcile_minimum_supply_flows <- function(
 # Read one supported multizone airside ownership and flow graph. Central AHU
 # reheat and each ROOM terminal definition are independent source inputs.
 hvac__multizone_airside_source <- function(dest, system_id) {
-    checkmate::assert_number(
+    base <- hvac__read_airside_base(
+        dest,
         system_id,
-        finite = TRUE,
-        .var.name = "DeST AC_SYS_ID"
-    )
-    required <- list(
-        AC_SYS = c(
-            "AC_SYS_ID",
-            "NAME",
-            "AC_SYS_TYPE",
-            "WATER_TYPE",
-            "FRESH_AIR_TYPE",
-            "MIN_FRESH_AIR_VOLUME",
-            "MAX_FRESH_AIR_VOLUME",
-            "SUPPLY_T_MIN",
-            "SUPPLY_T_MAX"
+        extra_fields = list(
+            AC_SYS = c("SUPPLY_T_MIN", "SUPPLY_T_MAX"),
+            AHU = "REHEAT_TYPE",
+            ROOM = c("SET_AIR_FLOWNUM_MIN", "MIN_FRESH_FLOW_NUM")
         ),
-        AHU = c("AHU_ID", "OF_AC_SYS", "HEATER", "REHEAT_TYPE"),
-        ROOM = c(
-            "ID",
-            "VOLUME",
-            "SET_AIR_FLOWNUM_MIN",
-            "SET_AIR_FLOWNUM_MAX",
-            "SET_TERMINAL_MAX",
-            "MIN_FRESH_FLOW_NUM",
-            "OF_ROOM_GROUP"
-        )
+        allowed_types = DEST_AC_SYS_TYPE$supported,
+        schema_context = "Multizone physical HVAC conversion",
+        type_context = "The current multizone physical HVAC path",
+        single_room = FALSE
     )
-    for (table in names(required)) {
-        if (
-            !db_has_rows(dest, table) ||
-                !db_has_fields(dest, table, required[[table]])
-        ) {
-            stop(
-                sprintf(
-                    "Multizone physical HVAC conversion requires DeST table %s with fields: %s.",
-                    table,
-                    paste(required[[table]], collapse = ", ")
-                ),
-                call. = FALSE
-            )
-        }
-    }
-
-    controls <- hvac__conditioned_controls(dest)
-    controls <- controls[controls$OF_AC_SYS == system_id]
-    checkmate::assert_data_table(
-        controls,
-        min.rows = 1L,
-        .var.name = paste("conditioned rooms for AC_SYS", system_id)
-    )
-
-    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
-    systems <- systems[systems$AC_SYS_ID == system_id]
-    checkmate::assert_data_table(
-        systems,
-        nrows = 1L,
-        .var.name = "one multizone physical-HVAC AC_SYS"
-    )
-    hvac__assert_ac_sys_type(
-        systems$AC_SYS_TYPE[[1L]],
-        allowed = DEST_AC_SYS_TYPE$supported,
-        system_id = system_id,
-        context = "The current multizone physical HVAC path"
-    )
-    hvac__assert_fresh_air_type(
-        systems$FRESH_AIR_TYPE[[1L]],
-        system_id = system_id
-    )
+    systems <- base$system
+    air_handlers <- base$ahu
+    rooms <- base$rooms
+    zones <- base$zones
+    outdoor_minimum <- base$outdoor_minimum
+    outdoor_maximum <- base$outdoor_maximum
 
     supply_temperature <- hvac__supply_temperature_source(dest, systems)
 
-    air_handlers <- data.table::setDT(DBI::dbReadTable(dest, "AHU"))
-    air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
-    checkmate::assert_data_table(
-        air_handlers,
-        nrows = 1L,
-        .var.name = "one multizone physical-HVAC AHU"
+    data.table::set(
+        zones,
+        NULL,
+        "minimum_air_changes_per_hour",
+        rooms$SET_AIR_FLOWNUM_MIN
     )
-
-    rooms <- data.table::setDT(DBI::dbReadTable(dest, "ROOM"))
-    room_index <- collapse::fmatch(controls$ROOM_ID, rooms$ID)
-    checkmate::assert_integerish(
-        room_index,
-        len = nrow(controls),
-        lower = 1L,
-        any.missing = FALSE,
-        .var.name = "conditioned ROOM references"
+    data.table::set(
+        zones,
+        NULL,
+        "maximum_air_changes_per_hour",
+        rooms$SET_AIR_FLOWNUM_MAX
     )
-    zones <- data.table::data.table(
-        room_id = controls$ROOM_ID,
-        zone_name = controls$ROOM_NAME,
-        availability_schedule = controls$AC_SCHEDULE_NAME,
-        heating_schedule = controls$HEATING_SCHEDULE_NAME,
-        cooling_schedule = controls$COOLING_SCHEDULE_NAME,
-        volume_m3 = rooms$VOLUME[room_index],
-        minimum_air_changes_per_hour = rooms$SET_AIR_FLOWNUM_MIN[room_index],
-        maximum_air_changes_per_hour = rooms$SET_AIR_FLOWNUM_MAX[room_index],
-        source_minimum_outdoor_air_flow_m3_s = hvac__flow_m3_h_to_m3_s(
-            rooms$MIN_FRESH_FLOW_NUM[room_index]
-        )
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_outdoor_air_flow_m3_s",
+        hvac__flow_m3_h_to_m3_s(rooms$MIN_FRESH_FLOW_NUM)
     )
-    terminals <- hvac__room_terminal_source(dest, zones$room_id)
-    for (field in setdiff(names(terminals), "room_id")) {
-        data.table::set(zones, NULL, field, terminals[[field]])
-    }
     data.table::setorderv(zones, "room_id")
     data.table::set(
         zones,
@@ -421,25 +410,7 @@ hvac__multizone_airside_source <- function(dest, system_id) {
         .var.name = "one shared multizone availability schedule"
     )
 
-    outdoor_minimum <- hvac__flow_m3_h_to_m3_s(
-        systems$MIN_FRESH_AIR_VOLUME[[1L]]
-    )
-    outdoor_maximum <- hvac__flow_m3_h_to_m3_s(
-        systems$MAX_FRESH_AIR_VOLUME[[1L]]
-    )
     supply_maximum <- sum(zones$maximum_supply_flow_m3_s)
-    checkmate::assert_number(
-        outdoor_minimum,
-        lower = .Machine$double.eps,
-        finite = TRUE,
-        .var.name = "AC_SYS minimum outdoor-air flow"
-    )
-    checkmate::assert_number(
-        outdoor_maximum,
-        lower = outdoor_minimum,
-        finite = TRUE,
-        .var.name = "AC_SYS maximum outdoor-air flow"
-    )
     if (systems$AC_SYS_TYPE[[1L]] == DEST_AC_SYS_TYPE$vav) {
         data.table::set(
             zones,
@@ -544,7 +515,7 @@ hvac__system_sources <- function(dest, options = NULL) {
         options <- hvac__boundary_options(dest, options)
     }
     controls <- hvac__conditioned_controls(dest)
-    systems <- data.table::setDT(DBI::dbReadTable(dest, "AC_SYS"))
+    systems <- hvac__read_table(dest, "AC_SYS")
     system_ids <- sort(unique(controls$OF_AC_SYS))
     hvac__assert_supported_fan_networks(dest, system_ids)
     sources <- lapply(system_ids, function(system_id) {
@@ -564,17 +535,17 @@ hvac__system_sources <- function(dest, options = NULL) {
 
         # A one-room type-0 system uses the dedicated constant-volume graph,
         # normalized onto the same list(system, zones) shape as multizone paths.
+        # All three paths resolve and validate options uniformly.
         if (system_type == DEST_AC_SYS_TYPE$cav && room_count == 1L) {
             path <- "single_zone_cav"
             source <- hvac__single_zone_cav_source(dest, system_id)
-            effective <- hvac__boundary_system_options(
+            bounds <- hvac__single_supply_bounds(dest, system_id)
+            resolved <- hvac__resolve_system_options(
                 source,
                 path,
-                options$overrides
+                options$overrides,
+                supply_bounds = bounds
             )
-            bounds <- hvac__single_supply_bounds(dest, system_id)
-            effective$cooling_coil_design_setpoint_c <- bounds[[1L]]
-            effective$heating_coil_design_setpoint_c <- bounds[[2L]]
         } else {
             path <- if (system_type == DEST_AC_SYS_TYPE$cav) {
                 "multizone_cav"
@@ -582,17 +553,14 @@ hvac__system_sources <- function(dest, options = NULL) {
                 "multizone_vav"
             }
             source <- hvac__multizone_airside_source(dest, system_id)
-            effective <- hvac__boundary_system_options(
+            resolved <- hvac__resolve_system_options(
                 source,
                 path,
                 options$overrides
             )
-            source <- hvac__validate_terminal_options(effective, source)
         }
-        hvac__assert_heater_source(
-            source$system$source_heater_id[[1L]],
-            system_id
-        )
+        source <- resolved$source
+        effective <- resolved$options
         water <- hvac__water_boundary_source(
             dest,
             source$system$ahu_id[[1L]]

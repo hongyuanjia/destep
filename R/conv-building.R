@@ -1,27 +1,29 @@
 # Return the drawing-space south direction used to interpret DeST surface
 # azimuths. Legacy databases without ENVIRONMENT use DeST's standard direction.
 building__south_direction <- function(dest) {
-    if (
-        !"ENVIRONMENT" %in% db_list_tables(dest) ||
-            !db_has_fields(dest, "ENVIRONMENT", "SOUTH_DIRECTION")
-    ) {
-        return(270.0)
-    }
+    conv__cache_get(dest, "building_south_direction", function() {
+        if (
+            !"ENVIRONMENT" %in% db_list_tables(dest) ||
+                !db_has_fields(dest, "ENVIRONMENT", "SOUTH_DIRECTION")
+        ) {
+            return(270.0)
+        }
 
-    direction <- DBI::dbGetQuery(
-        dest,
-        "SELECT DISTINCT SOUTH_DIRECTION FROM ENVIRONMENT WHERE SOUTH_DIRECTION IS NOT NULL"
-    )$SOUTH_DIRECTION
-    if (length(direction) == 0L) {
-        return(270.0)
-    }
-    if (length(direction) > 1L) {
-        # One EnergyPlus Building object cannot represent several drawing axes.
-        stop(
-            "Multiple DeST south directions cannot be represented in one EnergyPlus model."
-        )
-    }
-    as.double(direction[[1L]]) %% 360.0
+        direction <- DBI::dbGetQuery(
+            dest,
+            "SELECT DISTINCT SOUTH_DIRECTION FROM ENVIRONMENT WHERE SOUTH_DIRECTION IS NOT NULL"
+        )$SOUTH_DIRECTION
+        if (length(direction) == 0L) {
+            return(270.0)
+        }
+        if (length(direction) > 1L) {
+            # One EnergyPlus Building object cannot represent several drawing axes.
+            stop(
+                "Multiple DeST south directions cannot be represented in one EnergyPlus model."
+            )
+        }
+        as.double(direction[[1L]]) %% 360.0
+    })
 }
 
 # Translate the DeST south-vector angle to EnergyPlus's clockwise rotation from
@@ -61,7 +63,7 @@ building__convert <- function(dest, ep, which = NULL) {
                     paste(unique(bld$NAME), collapse = ", ")
                 ))
             }
-            bld <- collapse::ss(bld, match(unique(which), bld$NAME))
+            bld <- collapse::ss(bld, collapse::fmatch(unique(which), bld$NAME))
         } else {
             stop("'which' should be an integer or character vector.")
         }

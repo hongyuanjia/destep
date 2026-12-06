@@ -12,14 +12,111 @@ test_that("selects fan parameters for each multizone operating mode", {
     expect_true(all(coefficients %in% hvac__required_options("multizone_vav")))
 })
 
-# Main coil technology comes from the water-source model; no plant selection
-# or fuel parameter belongs to the resolved graph requirements.
+# Main coil technology comes from the water-source model; no plant selection,
+# fuel parameter, or hardcoded template coil label belongs to validated options.
 test_that("main water coil does not require user-selected plant technology", {
     required <- hvac__required_options("single_zone_cav")
-    expect_true("heating_coil_type" %in% required)
-    expect_false(any(
-        c("boiler_type", "chiller_nominal_cop", "tower_type") %in% required
+    expect_true(all(
+        c(
+            "cooling_coil_design_setpoint_c",
+            "heating_coil_design_setpoint_c",
+            "heating_coil_rated_air_water_convection_ratio"
+        ) %in%
+            required
     ))
+    expect_false(any(
+        c(
+            "heating_coil_type",
+            "cooling_coil_type",
+            "preheat_coil_type",
+            "reheat_coil_type",
+            "boiler_type",
+            "chiller_nominal_cop",
+            "tower_type"
+        ) %in%
+            required
+    ))
+    expect_false(any(
+        c("cooling_coil_type", "preheat_coil_type", "reheat_coil_type") %in%
+            hvac__required_options("multizone_vav")
+    ))
+})
+
+# Regression test: single_zone_cav must pass through the same unified option
+# validation contract as multizone_cav and multizone_vav so invalid user
+# overrides cannot slip through silently.
+test_that("hvac__resolve_system_options validates user overrides uniformly across all 3 HVAC paths", {
+    con_single <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    con_cav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    con_vav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_single), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
+
+    cases <- list(
+        list(
+            path = "single_zone_cav",
+            dest = con_single,
+            source = hvac__single_zone_cav_source(con_single, 1L)
+        ),
+        list(
+            path = "multizone_cav",
+            dest = con_cav,
+            source = hvac__multizone_airside_source(con_cav, 1L)
+        ),
+        list(
+            path = "multizone_vav",
+            dest = con_vav,
+            source = hvac__multizone_airside_source(con_vav, 1L)
+        )
+    )
+    invalid_overrides <- list(
+        list(supply_fan_total_efficiency = 2),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_delta_pressure_pa = -100),
+        list(return_fan_motor_efficiency = 1.5),
+        list(zone_exhaust_fan_pressure_rise_pa = -10)
+    )
+
+    for (entry in cases) {
+        resolved <- hvac__resolve_system_options(entry$source, entry$path)
+        expect_true(is.list(resolved$options))
+        expect_equal(nrow(resolved$source$system), 1L)
+        for (bad in invalid_overrides) {
+            expect_error(
+                hvac__resolve_system_options(entry$source, entry$path, bad),
+                info = paste(entry$path, names(bad)[[1L]])
+            )
+            expect_error(
+                hvac__system_sources(entry$dest, bad),
+                info = paste("system_sources", entry$path, names(bad)[[1L]])
+            )
+        }
+    }
+
+    # Supply bounds passed on single_zone_cav populate design setpoints and are validated.
+    bounded <- hvac__resolve_system_options(
+        cases[[1L]]$source,
+        "single_zone_cav",
+        supply_bounds = c(14, 32)
+    )
+    expect_equal(bounded$options$cooling_coil_design_setpoint_c, 14)
+    expect_equal(bounded$options$heating_coil_design_setpoint_c, 32)
 })
 
 test_that("reconciles only small VAV minimum-flow closure gaps", {
@@ -251,18 +348,16 @@ test_that("room terminal capacity is independent of central AHU reheat", {
     expect_identical(source$system$source_reheat_type[[1L]], 0L)
     expect_true(all(source$zones$terminal_has_reheat))
     expect_equal(source$zones$terminal_capacity_w, c(10000, 10000))
-    options <- hvac__boundary_system_options(source, "multizone_vav")
-    expect_false("zone_outdoor_air_flow_m3_s" %in% names(options))
-    validated <- hvac__validate_terminal_options(options, source)
+    resolved <- hvac__resolve_system_options(source, "multizone_vav")
+    expect_false("zone_outdoor_air_flow_m3_s" %in% names(resolved$options))
+    validated <- resolved$source
     expect_equal(
         sum(validated$zones$outdoor_air_flow_m3_s),
         source$system$outdoor_air_flow_m3_s[[1L]]
     )
     expect_false("outdoor_air_flow_m3_s" %in% names(source$zones))
-    conflicting <- options
-    conflicting$reheat_coil_type <- "Electric"
     expect_error(
-        hvac__validate_terminal_options(conflicting, source),
+        hvac__boundary_options(model, list(reheat_coil_type = "Electric")),
         class = "destep_conflicting_hvac_equipment_option"
     )
     unsupported <- list(
@@ -272,7 +367,7 @@ test_that("room terminal capacity is independent of central AHU reheat", {
     for (type in 1:2) {
         data.table::set(unsupported$system, 1L, "source_reheat_type", type)
         expect_error(
-            hvac__validate_terminal_options(options, unsupported),
+            hvac__resolve_system_options(unsupported, "multizone_vav"),
             class = "destep_unsupported_hvac_reheat_type"
         )
     }
