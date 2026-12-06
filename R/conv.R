@@ -284,15 +284,14 @@ to_idf <- function(
         !is.null(vent_records) &&
         any(vent_records$role == "range_supplement")
 
-    # TODO: is it possible to have multiple locations in tmpdb?
     conv <- list(
-        location = location__convert(
+        location = site__convert_location(
             tmpdb,
             ep,
             keep_site_location = keep_site_location
         ),
-        ground_reflectance = ground_reflectance__convert(tmpdb, ep),
-        ground_temperature = ground_temperature__convert(tmpdb, ep),
+        ground_reflectance = site__convert_ground_reflectance(tmpdb, ep),
+        ground_temperature = site__convert_ground_temperature(tmpdb, ep),
         building = building__convert(tmpdb, ep),
         zone = zone__convert(tmpdb, ep),
         furniture = furniture__convert(tmpdb, ep),
@@ -479,4 +478,23 @@ to_idf <- function(
         append = NULL
     )
     ep
+}
+
+# Select the EnergyPlus IDD version used to build objects. Validates all
+# minimum-version feature gates (source moisture, N2 window angles, and
+# standalone options) against the normalized requested target version so all
+# HVAC modes emit directly with zero eplusr::transition() hops.
+conv__generation_version <- function(
+    dest,
+    target,
+    options = destep_opts()
+) {
+    conv__validate_target_version(
+        target = target,
+        options = options,
+        has_moisture = internal_gains__has_moisture(dest),
+        check_window_angles = function(ver) {
+            window__angle_generation_version(dest, ver)
+        }
+    )
 }

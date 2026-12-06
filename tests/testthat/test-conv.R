@@ -229,7 +229,7 @@ test_that("to_idf() works", {
     )
 
     # can convert 'Site:Location'
-    expect_type(loc <- location__convert(dest, ep), "list")
+    expect_type(loc <- site__convert_location(dest, ep), "list")
     expect_named(loc, c("object", "value"))
     expect_s3_class(attr(loc, "table"), "data.table")
     expect_equal(loc$value$value_chr[[1L]], "DefaultEnvironment")
