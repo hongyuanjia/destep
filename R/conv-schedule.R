@@ -52,7 +52,7 @@ schedule__convert <- function(
         # This broad scan includes disabled controls and unused room types.
         # Owning converters validate active references; an inactive unresolved
         # reference must not prevent conversion of the schedules actually used.
-        if (anyDuplicated(schedule$SCHEDULE_ID)) {
+        if (collapse::any_duplicated(schedule$SCHEDULE_ID)) {
             stop("Duplicate SCHEDULE_YEAR IDs.", call. = FALSE)
         }
         if (nrow(schedule) > 0L) {
@@ -161,7 +161,7 @@ schedule__validate <- function(schedule) {
     if (
         anyNA(schedule$NAME) ||
             any(!nzchar(schedule$NAME)) ||
-            anyDuplicated(tolower(schedule$NAME))
+            collapse::any_duplicated(tolower(schedule$NAME))
     ) {
         stop("Schedule names must be nonempty and unique.", call. = FALSE)
     }
@@ -239,7 +239,7 @@ schedule__write_csv <- function(schedule, directory) {
     path <- tempfile("destep-schedules-", tmpdir = directory, fileext = ".csv")
     columns <- lapply(schedule$DATA, sprintf, fmt = "%.17g")
     data.table::fwrite(
-        data.table::as.data.table(columns),
+        data.table::setDT(columns),
         path,
         col.names = FALSE,
         quote = FALSE,

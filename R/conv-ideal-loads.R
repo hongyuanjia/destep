@@ -21,7 +21,7 @@ ideal_loads__convert <- function(dest, ep) {
         NULL,
         "ENERGYPLUS_OUTDOOR_AIR_NAME",
         outdoor_air$ENERGYPLUS_OUTDOOR_AIR_NAME[
-            match(ideal$ROOM_ID, outdoor_air$ROOM_ID)
+            collapse::fmatch(ideal$ROOM_ID, outdoor_air$ROOM_ID)
         ]
     )
     control__assert_schedules(ideal)

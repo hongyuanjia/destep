@@ -59,13 +59,13 @@ solar__source_audit <- function(dest) {
                 ,
                 drop = FALSE
             ]
-            if (anyDuplicated(modes$DIST_MODE_ID)) {
+            if (collapse::any_duplicated(modes$DIST_MODE_ID)) {
                 abort(
                     "Ambiguous DIST_MODE_ID in window solar input.",
                     class = "destep_invalid_solar_distribution"
                 )
             }
-            index <- match(bindings$MODE_ID, modes$DIST_MODE_ID)
+            index <- collapse::fmatch(bindings$MODE_ID, modes$DIST_MODE_ID)
             for (name in fields) {
                 data.table::set(
                     bindings,

@@ -800,7 +800,9 @@ shading__convert <- function(
             )
         }
 
-        stored_geometry <- shading__stored_geometry(dest)
+        stored_geometry <- shading__index_stored_geometry(
+            shading__stored_geometry(dest)
+        )
         built <- mapped[,
             {
                 parameter <- collapse::ss(

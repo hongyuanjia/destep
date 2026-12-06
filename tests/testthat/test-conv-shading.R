@@ -845,3 +845,95 @@ test_that("standalone shading avoids collisions with BuildingSurface names in Al
     )
     expect_identical(attr(out, "table")$SHADING_NAME, "Room 1 Wall (2)")
 })
+
+test_that("pre-indexed stored shading geometry handles multiple windows and edge cases", {
+    dest <- shading__test_database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    profile <- eplus_geom__profile("23.1")
+    window1 <- shading__test_window()
+    parameter1 <- shading__source_table(dest)
+    built1 <- shading__window_objects(window1, parameter1, profile)
+    raw_geom <- shading__stored_geometry(dest)
+
+    # Append a second window (ID = 2) shifted by +10 m in Y to confirm GRP/gsplit
+    # isolates each window's stored geometry without cross-window interference.
+    raw_geom2 <- raw_geom
+    raw_geom2$WINDOW_ID <- 2L
+    raw_geom2$SURFACE_ID <- raw_geom2$SURFACE_ID + 1000L
+    raw_geom2$POINT_Y <- raw_geom2$POINT_Y + 10.0
+    combined_geom <- rbind(raw_geom, raw_geom2)
+
+    indexed <- shading__index_stored_geometry(combined_geom)
+    expect_identical(length(indexed$row_groups), 2L)
+    expect_null(shading__check_stored_geometry(
+        window1,
+        parameter1,
+        built1$objects,
+        indexed,
+        profile
+    ))
+
+    window2 <- data.table::copy(window1)
+    data.table::set(window2, NULL, "ID", 2L)
+    data.table::set(window2, NULL, "NAME", "East Window 2")
+    data.table::set(window2, NULL, "POINT_Y", window2$POINT_Y + 10.0)
+    parameter2 <- data.table::copy(parameter1)
+    data.table::set(parameter2, NULL, "WINDOW_ID", 2)
+    data.table::set(parameter2, NULL, "WINDOW_NAME", "East Window 2")
+    built2 <- shading__window_objects(window2, parameter2, profile)
+    expect_null(shading__check_stored_geometry(
+        window2,
+        parameter2,
+        built2$objects,
+        indexed,
+        profile
+    ))
+
+    # Raw data.frame fallback remains supported for direct helper calls.
+    expect_null(shading__check_stored_geometry(
+        window2,
+        parameter2,
+        built2$objects,
+        combined_geom,
+        profile
+    ))
+
+    # Empty table, absent window ID, and NA WINDOW_ID all fail with the same error.
+    empty_index <- shading__index_stored_geometry(raw_geom[0L, , drop = FALSE])
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter1,
+            built1$objects,
+            empty_index,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
+    parameter_missing <- data.table::copy(parameter1)
+    data.table::set(parameter_missing, NULL, "WINDOW_ID", 999)
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter_missing,
+            built1$objects,
+            indexed,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
+    na_geom <- raw_geom
+    na_geom$WINDOW_ID[[1L]] <- NA_integer_
+    na_index <- shading__index_stored_geometry(na_geom)
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter1,
+            built1$objects,
+            na_index,
+            profile
+        ),
+        "Stored DeST shading geometry does not match"
+    )
+})

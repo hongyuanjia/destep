@@ -155,7 +155,7 @@ const__append_dest_ground_soil <- function(layer) {
     layer <- if (data.table::is.data.table(layer)) {
         data.table::copy(layer)
     } else {
-        data.table::as.data.table(layer)
+        collapse::qDT(layer, keep.attr = TRUE)
     }
     ground <- collapse::ss(
         layer,
@@ -280,6 +280,7 @@ const__format_thickness_names <- function(names, lengths) {
 const__prepare_layers <- function(dest) {
     const__assert_ground_scope(dest)
     const <- const__opaque_layers(dest)
+    data.table::setDT(const)
     const <- const__append_dest_ground_soil(const)
 
     # DOOR -> SYS_DOOR -> SYS_MATERIAL / SYS_APP_MATERIAL
