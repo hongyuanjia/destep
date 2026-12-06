@@ -439,23 +439,27 @@ hvac__refine_room_humidity <- function(model, treatment, schedules, zone_name) {
     count <- length(zone_name)
     checkmate::assert_character(zone_name, any.missing = FALSE, unique = TRUE)
     checkmate::assert_character(schedules, len = 2L * count)
+    rh_fields <- conv__idd_field_names(
+        model,
+        "ZoneControl:Humidistat",
+        c(3L, 4L)
+    )
     humidistats <- lapply(seq_len(count), function(i) {
-        list(
-            name = if (count == 1L) {
-                hvac__component_name(system_name, "Humidistat")
-            } else {
-                hvac__component_name(
-                    system_name,
-                    paste(zone_name[[i]], "Humidistat")
-                )
-            },
-            zone_name = zone_name[[i]],
-            humidifying_relative_humidity_setpoint_schedule_name = schedules[[
-                i
-            ]],
-            dehumidifying_relative_humidity_setpoint_schedule_name = schedules[[
-                count + i
-            ]]
+        stats::setNames(
+            list(
+                if (count == 1L) {
+                    hvac__component_name(system_name, "Humidistat")
+                } else {
+                    hvac__component_name(
+                        system_name,
+                        paste(zone_name[[i]], "Humidistat")
+                    )
+                },
+                zone_name[[i]],
+                schedules[[i]],
+                schedules[[count + i]]
+            ),
+            c("name", "zone_name", rh_fields)
         )
     })
     do.call(
@@ -517,89 +521,6 @@ hvac__refine_room_humidity <- function(model, treatment, schedules, zone_name) {
             "Room RH maximum: native EnergyPlus humidity override on the existing cooling coil.",
             "Source temperature targets remain, but may be superseded by humidity control.",
             "Unmet targets are possible; DeST AHU optimization is not reproduced."
-        ),
-        append = TRUE
-    )
-    invisible(model)
-}
-
-# Insert a native electric steam humidifier before the final supply fan. Keep
-# the loop outlet node stable so existing temperature controls and zone links
-# remain valid. The supported draw-through path reports humidifier conditions
-# before the fan temperature rise in DeST's RESULT_AC_SYS.
-hvac__refine_humidifier <- function(model, treatment, zone_name) {
-    if (treatment$target_type == "None") {
-        return(invisible(model))
-    }
-    system_name <- hvac__system_name(treatment$system_id)
-    name <- hvac__component_name(system_name, "Humidifier")
-    fan <- model$object(hvac__component_name(system_name, "Supply Fan"))
-    inlet <- conv__object_value(fan, "air_inlet_node_name")
-    outlet <- hvac__component_name(system_name, "Humidifier Outlet")
-    branch <- model$object(hvac__component_name(system_name, "Main Branch"))
-    # Assert ownership of the supply fan slot on the branch dynamically rather
-    # than hardcoding component_5/component_6 indices.
-    hvac__branch_find_slot(branch, fan$name())
-    lookup <- hvac__zone_equipment_lookup(model, zone_name)
-    availability <- conv__object_value(fan, "availability_schedule_name")
-    model$add(
-        `Humidifier:Steam:Electric` = list(
-            name = name,
-            availability_schedule_name = availability,
-            rated_capacity = "Autosize",
-            rated_power = "Autosize",
-            rated_fan_power = 0,
-            standby_power = 0,
-            air_inlet_node_name = inlet,
-            air_outlet_node_name = outlet
-        ),
-        .default = FALSE
-    )
-    # Native critical-zone selection preserves every room's source demand;
-    # numerical bounds are audited separately from equipment saturation/capacity.
-    manager <- list(
-        name = hvac__component_name(
-            system_name,
-            "Humidification Setpoint Manager"
-        )
-    )
-    if (length(zone_name) == 1L) {
-        class <- "SetpointManager:SingleZone:Humidity:Minimum"
-        manager$setpoint_node_or_nodelist_name <- outlet
-        manager$control_zone_air_node_name <- lookup$zone_air_node_name[[1L]]
-    } else {
-        class <- "SetpointManager:MultiZone:Humidity:Minimum"
-        manager$hvac_air_loop_name <- system_name
-        manager$minimum_setpoint_humidity_ratio <- treatment$target_humidity_ratio_bounds[[
-            "minimum"
-        ]]
-        manager$maximum_setpoint_humidity_ratio <- treatment$target_humidity_ratio_bounds[[
-            "maximum"
-        ]]
-        manager$setpoint_node_or_nodelist_name <- outlet
-    }
-    do.call(
-        model$add,
-        c(stats::setNames(list(manager), class), list(.default = FALSE))
-    )
-    # The humidity manager controls the humidifier outlet; downstream fan heat
-    # changes dry-bulb temperature but does not add or remove water vapour.
-    fan$set(air_inlet_node_name = outlet)
-    hvac__branch_insert_before(
-        branch = branch,
-        target_name = fan$name(),
-        object_type = "Humidifier:Steam:Electric",
-        name = name,
-        inlet_node = inlet,
-        outlet_node = outlet,
-        target_inlet_node = outlet
-    )
-    model$object(name)$comment(
-        c(
-            "DeST AHU.HUMIDIFIER=2 (electric).",
-            "Capacity/power: EnergyPlus autosizing; source has no equipment rating.",
-            "No separately specified blower or standby power: assumed zero.",
-            "Room RH schedules come from effective ROOM_TYPE_DATA."
         ),
         append = TRUE
     )

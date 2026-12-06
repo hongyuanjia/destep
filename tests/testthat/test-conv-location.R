@@ -54,7 +54,7 @@ test_that("emits keep_site_location_information and structured elevation facts",
             PROPERTY = 12000L
         )
     )
-    ep <- eplusr::empty_idf("26.1")
+    ep <- eplusr::empty_idf("26.2")
 
     retained <- location__convert(dest, ep, keep_site_location = TRUE)
     expect_equal(

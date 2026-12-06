@@ -201,8 +201,9 @@ surface__object_records <- function(surface, ep) {
         1L
 
     ids <- seq_len(n_obj)
-    # EnergyPlus 9.5 and earlier do not expose the Space Name field at index 5.
-    offset <- if (ep$version() > "9.5") 1L else 0L
+    # EnergyPlus 9.6 inserted optional Space Name at index 5, shifting fields
+    # 5+ (Outside Boundary Condition through Vertices) by +1.
+    offset <- if (ep$version() >= "9.6.0") 1L else 0L
     boundary <- surface$BOUNDARY[starts]
     is_outdoors <- boundary == "Outdoors"
     boundary_obj <- surface$BOUNDARY_OBJECT[starts]

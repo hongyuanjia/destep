@@ -1,12 +1,15 @@
-# ROOM_RELATION -> ZoneVentilation:DesignFlowRate for relations connected to OUTSIDE.
+# ROOM_RELATION -> ZoneVentilation:DesignFlowRate (when RELA_ROOM_ID references
+# OUTSIDE) and ZoneMixing (when RELA_ROOM_ID references another ROOM with
+# VENT_TYPE = 0).
 # VENT_SCHEDULE_ID is a foreign key to SCHEDULE_YEAR. The Access field comment
 # says that the referenced 8760-value schedule corresponds to air changes, so
-# those hourly schedule values are treated as hourly ACH values. For
-# VENT_TYPE=1, VENT_SET_MAX is a second SCHEDULE_YEAR foreign key containing the
-# maximum ACH. The documented rule is represented by a base minimum object and
-# a max-minus-min supplement gated by outdoor-temperature setpoint schedules.
-# Native controlled runs also require ROOM_GROUP.IS_AC_ROOM to be nonzero;
-# the AC availability schedule does not gate this ventilation increment.
+# those hourly schedule values are treated as hourly ACH values relative to the
+# receiving room (ROOM_ID). For outdoor VENT_TYPE=1, VENT_SET_MAX is a second
+# SCHEDULE_YEAR foreign key containing the maximum ACH. The documented rule is
+# represented by a base minimum object and a max-minus-min supplement gated by
+# outdoor-temperature setpoint schedules. Native controlled runs also require
+# ROOM_GROUP.IS_AC_ROOM to be nonzero; the AC availability schedule does not
+# gate this ventilation increment.
 ventilation__convert <- function(
     dest,
     ep,
@@ -66,6 +69,7 @@ ventilation__convert <- function(
                 R.NAME AS ROOM_NAME,
                 RR.RELA_ROOM_ID,
                 O.NAME AS OUTSIDE_NAME,
+                R2.NAME AS RELA_ROOM_NAME,
                 RR.VENT_SCHEDULE_ID,
                 S.NAME AS SCHEDULE_NAME,
                 RR.VENT_SET_MAX,
@@ -79,6 +83,8 @@ ventilation__convert <- function(
             ON RR.ROOM_ID = R.ID
             LEFT JOIN OUTSIDE O
             ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
+            LEFT JOIN ROOM R2
+            ON RR.RELA_ROOM_ID = R2.ID
             LEFT JOIN SCHEDULE_YEAR S
             ON RR.VENT_SCHEDULE_ID = S.SCHEDULE_ID
             LEFT JOIN SCHEDULE_YEAR SMAX
@@ -94,6 +100,24 @@ ventilation__convert <- function(
         NULL,
         "IS_OUTDOOR_RELATION",
         !is.na(relation$OUTSIDE_NAME)
+    )
+    data.table::set(
+        relation,
+        NULL,
+        "IS_INTERZONE_RELATION",
+        !relation$IS_OUTDOOR_RELATION & !is.na(relation$RELA_ROOM_NAME)
+    )
+    data.table::set(
+        relation,
+        NULL,
+        "RELATION_KIND",
+        data.table::fcase(
+            relation$IS_OUTDOOR_RELATION   ,
+            "outdoor"                      ,
+            relation$IS_INTERZONE_RELATION ,
+            "interzone"                    ,
+            default = NA_character_
+        )
     )
 
     # Resolve and validate every documented range-control dependency before
@@ -130,23 +154,94 @@ ventilation__convert <- function(
         data.table::set(relation, NULL, field, value)
     }
 
-    # Only OUTSIDE-linked records have an unambiguous ZoneVentilation mapping.
-    # Inter-room records need a separate ZoneMixing interpretation.
+    # OUTSIDE-linked rows map to ZoneVentilation:DesignFlowRate; ROOM-linked
+    # rows with VENT_TYPE = 0 map to ZoneMixing. Rows referencing missing rooms,
+    # schedules, or unknown boundary targets are skipped with a warning.
     skip_reason <- rep(NA_character_, nrow(relation))
     skip_reason[
-        !relation$IS_OUTDOOR_RELATION
-    ] <- "RELA_ROOM_ID does not reference OUTSIDE"
+        !relation$IS_OUTDOOR_RELATION & !relation$IS_INTERZONE_RELATION
+    ] <- "RELA_ROOM_ID does not reference OUTSIDE or ROOM"
     skip_reason[is.na(relation$ROOM_NAME)] <- "ROOM_ID does not reference ROOM"
     skip_reason[is.na(
         relation$SCHEDULE_NAME
     )] <- "VENT_SCHEDULE_ID does not reference SCHEDULE_YEAR"
     data.table::set(relation, NULL, "SKIP_REASON", skip_reason)
     data.table::set(relation, NULL, "CAN_CONVERT", is.na(skip_reason))
+
+    # Reject invalid or unsupported interzone mixing explicitly rather than
+    # silently dropping it. VENT_SET_MAX is documented only for room-to-outdoors
+    # ventilation; only fixed ACH schedules (VENT_TYPE = 0) are verified for
+    # interzone ZoneMixing.
+    interzone_convertible <- relation$CAN_CONVERT &
+        relation$IS_INTERZONE_RELATION
+    self_mix <- interzone_convertible &
+        relation$ROOM_ID == relation$RELA_ROOM_ID
+    if (any(self_mix)) {
+        abort(
+            sprintf(
+                "Interzone ROOM_RELATION ID(s) [%s] cannot mix a room with itself (ROOM_ID == RELA_ROOM_ID).",
+                fmt_integer_sample(relation$ID[self_mix])
+            ),
+            class = "destep_invalid_interzone_mixing"
+        )
+    }
+    unsupported_interzone_type <- interzone_convertible &
+        (is.na(relation$VENT_TYPE) | relation$VENT_TYPE != 0L)
+    if (any(unsupported_interzone_type)) {
+        rows <- which(unsupported_interzone_type)
+        diagnostic <- data.frame(
+            relation_id = relation$ID[rows],
+            room_id = relation$ROOM_ID[rows],
+            room_name = relation$ROOM_NAME[rows],
+            rela_room_id = relation$RELA_ROOM_ID[rows],
+            rela_room_name = relation$RELA_ROOM_NAME[rows],
+            vent_type = relation$VENT_TYPE[rows]
+        )
+        abort(
+            sprintf(
+                paste0(
+                    "Unsupported interzone ROOM_RELATION VENT_TYPE for ID(s) [%s] ",
+                    "(VENT_TYPE=%s). Only fixed-schedule air-change mixing ",
+                    "(VENT_TYPE = 0) is supported for interzone relations."
+                ),
+                fmt_integer_sample(diagnostic$relation_id),
+                paste(unique(diagnostic$vent_type), collapse = ", ")
+            ),
+            class = "destep_unsupported_interzone_vent_type",
+            relations = diagnostic
+        )
+    }
+    interzone_sched_ids <- unique(relation$VENT_SCHEDULE_ID[
+        interzone_convertible
+    ])
+    if (
+        length(interzone_sched_ids) > 0L &&
+            db_has_fields(dest, "SCHEDULE_YEAR", "DATA")
+    ) {
+        decoded_mix <- schedule_store__read_values(
+            dest,
+            interzone_sched_ids,
+            context = "Interzone mixing"
+        )
+        for (sid in interzone_sched_ids) {
+            vals <- decoded_mix[[as.character(sid)]]
+            neg <- collapse::whichv(vals < 0, TRUE)
+            if (length(neg) > 0L) {
+                abort(sprintf(
+                    "Interzone mixing schedule %s contains a negative ACH at DeST hour index %i.",
+                    sid,
+                    neg[[1L]] - 1L
+                ))
+            }
+        }
+    }
+
     data.table::set(
         relation,
         NULL,
         "RANGE_CONTROL_CONVERTED",
-        relation$VENT_TYPE != DEST_VENT_TYPE_VARIABLE |
+        relation$IS_INTERZONE_RELATION |
+            relation$VENT_TYPE != DEST_VENT_TYPE_VARIABLE |
             !selection$enabled |
             !is.na(relation$INCREMENT_AIR_CHANGES_PER_HOUR)
     )
@@ -166,8 +261,22 @@ ventilation__convert <- function(
     data.table::set(
         relation,
         NULL,
+        "ENERGYPLUS_CLASS",
+        data.table::fcase(
+            relation$CAN_CONVERT & relation$IS_OUTDOOR_RELATION   ,
+            "ZoneVentilation:DesignFlowRate"                      ,
+            relation$CAN_CONVERT & relation$IS_INTERZONE_RELATION ,
+            "ZoneMixing"                                          ,
+            default = NA_character_
+        )
+    )
+    data.table::set(
+        relation,
+        NULL,
         "RANGE_CONTROL_METHOD",
         data.table::fcase(
+            relation$IS_INTERZONE_RELATION                                            ,
+            "interzone_fixed_schedule"                                                ,
             relation$VENT_TYPE != DEST_VENT_TYPE_VARIABLE                             ,
             "fixed_schedule"                                                          ,
             relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE & !selection$enabled        ,
@@ -182,6 +291,8 @@ ventilation__convert <- function(
         NULL,
         "RANGE_CONTROL_FIDELITY",
         data.table::fcase(
+            relation$IS_INTERZONE_RELATION                                            ,
+            "source_schedule"                                                         ,
             relation$VENT_TYPE != DEST_VENT_TYPE_VARIABLE                             ,
             "source_schedule"                                                         ,
             relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE & !selection$enabled        ,
@@ -213,7 +324,7 @@ ventilation__convert <- function(
         relation,
         NULL,
         "RANGE_ENERGYPLUS_NAME",
-        schedule_store__reserve_names(
+        reserve_unique_names(
             supplement_candidates,
             existing = relation$ENERGYPLUS_NAME
         )
@@ -221,11 +332,12 @@ ventilation__convert <- function(
 
     if (any(!relation$CAN_CONVERT)) {
         warn(sprintf(
-            "Skipped %i ROOM_RELATION row(s) that do not describe supported outdoor ventilation.",
+            "Skipped %i ROOM_RELATION row(s) that do not describe supported outdoor ventilation or interzone mixing.",
             sum(!relation$CAN_CONVERT)
         ))
     }
     unresolved_range <- relation$CAN_CONVERT &
+        relation$IS_OUTDOOR_RELATION &
         relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE &
         !relation$RANGE_CONTROL_CONVERTED
     if (any(unresolved_range)) {
@@ -239,6 +351,7 @@ ventilation__convert <- function(
     }
     range_converted <- selection$enabled &
         relation$CAN_CONVERT &
+        relation$IS_OUTDOOR_RELATION &
         relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE &
         !is.na(relation$IS_AC_ROOM) &
         relation$IS_AC_ROOM != 0L &
@@ -263,36 +376,55 @@ ventilation__convert <- function(
         ))
     }
 
-    ventilation <- relation[relation$CAN_CONVERT]
-    if (nrow(ventilation) == 0L) {
+    ventilation <- relation[
+        relation$CAN_CONVERT & relation$IS_OUTDOOR_RELATION
+    ]
+    mixing <- relation[
+        relation$CAN_CONVERT & relation$IS_INTERZONE_RELATION
+    ]
+    if (nrow(ventilation) == 0L && nrow(mixing) == 0L) {
         return(NULL)
     }
-    zone_field_name <- ventilation__zone_field_name(ep)
-    density_value <- if (emit_density_basis) density_field else NULL
 
-    base_values <- lapply(seq_len(nrow(ventilation)), function(i) {
-        ventilation__value(
-            ventilation,
-            i,
-            zone_field_name,
-            density_basis = density_value
-        )
-    })
-    supplement <- ventilation[
-        selection$enabled &
-            ventilation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE &
-            !is.na(ventilation$IS_AC_ROOM) &
-            ventilation$IS_AC_ROOM != 0L &
-            ventilation$INCREMENT_AIR_CHANGES_PER_HOUR > 0
-    ]
-    supplement_values <- lapply(seq_len(nrow(supplement)), function(i) {
-        ventilation__range_value(
-            supplement,
-            i,
-            zone_field_name,
-            density_basis = density_value
-        )
-    })
+    base_values <- list()
+    supplement_values <- list()
+    supplement <- ventilation[0L]
+    if (nrow(ventilation) > 0L) {
+        zone_field_name <- ventilation__zone_field_name(ep)
+        density_value <- if (emit_density_basis) density_field else NULL
+        base_values <- lapply(seq_len(nrow(ventilation)), function(i) {
+            ventilation__value(
+                ventilation,
+                i,
+                zone_field_name,
+                density_basis = density_value
+            )
+        })
+        supplement <- ventilation[
+            selection$enabled &
+                ventilation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE &
+                !is.na(ventilation$IS_AC_ROOM) &
+                ventilation$IS_AC_ROOM != 0L &
+                ventilation$INCREMENT_AIR_CHANGES_PER_HOUR > 0
+        ]
+        supplement_values <- lapply(seq_len(nrow(supplement)), function(i) {
+            ventilation__range_value(
+                supplement,
+                i,
+                zone_field_name,
+                density_basis = density_value
+            )
+        })
+    }
+
+    mixing_values <- list()
+    if (nrow(mixing) > 0L) {
+        mixing_fields <- ventilation__mixing_field_names(ep)
+        mixing_values <- lapply(seq_len(nrow(mixing)), function(i) {
+            ventilation__mixing_value(mixing, i, mixing_fields)
+        })
+    }
+
     out <- conv__combine_outputs(
         list(
             base = conv__add_objects(
@@ -306,6 +438,12 @@ ventilation__convert <- function(
                 ep,
                 "ZoneVentilation:DesignFlowRate",
                 supplement_values
+            ),
+            mixing = conv__add_objects(
+                dest,
+                ep,
+                "ZoneMixing",
+                mixing_values
             )
         ),
         table = relation
@@ -392,6 +530,14 @@ ventilation__convert <- function(
             vent_type = integer()
         )
     }
+    attr(out, "mixing_records") <- data.table::data.table(
+        zone_name = mixing$ROOM_NAME,
+        source_zone_name = mixing$RELA_ROOM_NAME,
+        object_name = mixing$ENERGYPLUS_NAME,
+        relation_id = as.integer(mixing$ID),
+        schedule_name = mixing$SCHEDULE_NAME,
+        air_changes_per_hour = as.numeric(mixing$AIR_CHANGES_PER_HOUR)
+    )
 
     out
 }
@@ -620,7 +766,7 @@ ventilation__range_controls <- function(dest) {
                 pairs,
                 NULL,
                 "INCREMENT_SCHEDULE_NAME",
-                schedule_store__reserve_names(
+                reserve_unique_names(
                     candidates,
                     existing = existing_names
                 )
@@ -786,14 +932,35 @@ ventilation__range_schedule_rows <- function(dest) {
     out
 }
 
+# Resolve version-specific ZoneMixing receiving and source zone field names at
+# their stable IDD positions (2 and 9 across EnergyPlus 9.0 through 26.2).
+ventilation__mixing_field_names <- function(ep) {
+    fields <- conv__idd_field_names(ep, "ZoneMixing", c(2L, 9L))
+    list(zone = fields[[1L]], source_zone = fields[[2L]])
+}
+
 # Build stable EnergyPlus object names for ROOM_RELATION records whose DeST NAME
 # is usually empty or a literal dot in observed models.
 ventilation__names <- function(relation) {
     raw_name <- relation$NAME
     use_room_name <- is.na(raw_name) | raw_name == "." | !nzchar(raw_name)
-    raw_name[use_room_name] <- paste(
-        relation$ROOM_NAME[use_room_name],
+    is_interzone <- if ("IS_INTERZONE_RELATION" %in% names(relation)) {
+        !is.na(relation$IS_INTERZONE_RELATION) &
+            relation$IS_INTERZONE_RELATION
+    } else {
+        rep(FALSE, nrow(relation))
+    }
+    outdoor_unnamed <- use_room_name & !is_interzone
+    interzone_unnamed <- use_room_name & is_interzone
+    raw_name[outdoor_unnamed] <- paste(
+        relation$ROOM_NAME[outdoor_unnamed],
         "Outdoor Ventilation"
+    )
+    raw_name[interzone_unnamed] <- paste(
+        relation$ROOM_NAME[interzone_unnamed],
+        "from",
+        relation$RELA_ROOM_NAME[interzone_unnamed],
+        "Interzone Mixing"
     )
     raw_name[is.na(raw_name)] <- paste(
         "ROOM_RELATION",
@@ -801,6 +968,21 @@ ventilation__names <- function(relation) {
     )
 
     make_unique_name(raw_name)
+}
+
+# Create the EnergyPlus ZoneMixing object value list for one interzone
+# ROOM_RELATION row (VENT_TYPE = 0). Leaving Delta Temperature at its EnergyPlus
+# default (0) applies unconditional scheduled air exchange.
+ventilation__mixing_value <- function(mixing, i, field_names) {
+    value <- list(
+        name = mixing$ENERGYPLUS_NAME[[i]],
+        schedule_name = mixing$SCHEDULE_NAME[[i]],
+        design_flow_rate_calculation_method = "AirChanges/Hour",
+        air_changes_per_hour = mixing$AIR_CHANGES_PER_HOUR[[i]]
+    )
+    value[[field_names$zone]] <- mixing$ROOM_NAME[[i]]
+    value[[field_names$source_zone]] <- mixing$RELA_ROOM_NAME[[i]]
+    value
 }
 
 # Create the EnergyPlus ventilation object value list for one external

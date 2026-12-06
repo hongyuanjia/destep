@@ -1,0 +1,442 @@
+# Extract populated Branch component object types and names in slot order.
+hvac_test__branch_components <- function(branch) {
+    tbl <- branch$to_table()
+    comp <- tbl[tbl$index >= 3L, ]
+    n_slots <- max(comp$index - 2L) %/% 4L
+    slots <- seq_len(n_slots)
+    base <- 3L + 4L * (slots - 1L)
+    types <- comp$value[match(base, comp$index)]
+    names <- comp$value[match(base + 1L, comp$index)]
+    keep <- !is.na(types) & nzchar(types)
+    list(object_type = types[keep], name = names[keep])
+}
+
+test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.1.0 to 26.2.0 without ExpandObjects", {
+    versions <- c("9.1.0", "9.2.0", "23.1.0", "26.2.0")
+
+    # Single-zone CAV without reheat: version-aware terminal class and EquipmentList fractions.
+    con_plain <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 2L,
+        terminal_max = 0
+    )
+    on.exit(DBI::dbDisconnect(con_plain), add = TRUE)
+
+    for (ver in versions) {
+        base <- hvac_test__base_idf(con_plain, ver)
+        out <- hvac__convert(con_plain, base)
+        ep <- out$model
+        expect_true(ep$is_valid("final"), info = paste("SZ-CAV plain", ver))
+        expect_false(any(grepl(
+            "^(HVACTemplate:|District|Chiller:|Boiler:|CoolingTower:)",
+            ep$class_name()
+        )))
+        if (numeric_version(ver) < numeric_version("9.3.0")) {
+            expect_equal(
+                ep$object_num(class = "AirTerminal:SingleDuct:Uncontrolled"),
+                1L
+            )
+            expect_equal(
+                ep$object_num(class = "ZoneHVAC:AirDistributionUnit"),
+                0L
+            )
+        } else {
+            expect_equal(
+                ep$object_num(
+                    class = "AirTerminal:SingleDuct:ConstantVolume:NoReheat"
+                ),
+                1L
+            )
+            expect_equal(
+                ep$object_num(class = "ZoneHVAC:AirDistributionUnit"),
+                1L
+            )
+        }
+        eq <- ep$to_table(class = "ZoneHVAC:EquipmentList", wide = TRUE)
+        if (ver == "9.1.0") {
+            expect_equal(
+                as.numeric(eq[[
+                    "Zone Equipment 1 Sequential Cooling Fraction"
+                ]]),
+                1
+            )
+        } else {
+            expect_true(
+                "Zone Equipment 1 Sequential Cooling Fraction Schedule Name" %in%
+                    names(eq)
+            )
+        }
+        sizing_dst <- ep$to_table(class = "SizingPeriod:WeatherFileDays")
+        expect_identical(
+            sizing_dst$value[
+                sizing_dst$field == "Use Weather File Daylight Saving Period"
+            ],
+            "No"
+        )
+        pumps <- ep$to_table(class = "Pump:VariableSpeed", wide = TRUE)
+        expect_equal(nrow(pumps), 2L)
+        expect_equal(as.numeric(pumps[["Design Pump Head"]]), c(0, 0))
+    }
+
+    # Full-feature single-zone CAV: reheat, sensible heat recovery, humidifier,
+    # dehumidification, supply-RH EMS, and 2-pipe water boundary across all versions.
+    con_full <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con_full), add = TRUE)
+
+    for (ver in versions) {
+        base <- hvac_test__base_idf(con_full, ver)
+        expect_warning(
+            out <- hvac__convert(con_full, base),
+            class = "destep_assumed_hvac_terminal_type"
+        )
+        ep <- out$model
+        expect_true(ep$is_valid("final"), info = paste("SZ-CAV full", ver))
+        expect_equal(ep$object_num(class = "ZoneControl:Humidistat"), 1L)
+        expect_equal(
+            ep$object_num(class = "HeatExchanger:AirToAir:SensibleAndLatent"),
+            1L
+        )
+        expect_equal(ep$object_num(class = "Humidifier:Steam:Electric"), 1L)
+        expect_equal(
+            ep$object_num(class = "PlantComponent:TemperatureSource"),
+            2L
+        )
+        expect_equal(nrow(out$result$ems_provenance), 2L)
+        if (ver == "26.2.0") {
+            hm <- ep$to_table(class = "ZoneControl:Humidistat", wide = TRUE)
+            expect_identical(
+                hm[["Humidifying Setpoint Schedule Name"]],
+                "Room RH Min"
+            )
+            expect_identical(
+                hm[["Dehumidifying Setpoint Schedule Name"]],
+                "Room RH Max"
+            )
+        }
+    }
+
+    # Multizone CAV, multizone VAV, and multi-system models across versions.
+    con_mzcav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 6L,
+        water_type = 2L,
+        terminal_max = c(2000, 0),
+        humidifier = 2L,
+        room_rh_min = 0.35,
+        room_rh_max = 0.65
+    )
+    on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
+
+    con_mzvav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L,
+        terminal_max = c(3000, 4000)
+    )
+    on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
+
+    con_multi <- hvac_test__synthetic_multi_system_dest()
+    on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
+
+    for (ver in versions) {
+        base_cav <- hvac_test__base_idf(con_mzcav, ver)
+        out_cav <- suppressWarnings(hvac__convert(con_mzcav, base_cav))
+        expect_true(
+            out_cav$model$is_valid("final"),
+            info = paste("MZ-CAV", ver)
+        )
+        expect_equal(
+            out_cav$model$object_num(class = "Fan:ConstantVolume"),
+            2L
+        )
+        expect_equal(
+            out_cav$model$object_num(class = "Fan:VariableVolume"),
+            0L
+        )
+
+        base_vav <- hvac_test__base_idf(con_mzvav, ver)
+        out_vav <- suppressWarnings(hvac__convert(
+            con_mzvav,
+            base_vav,
+            options = list(return_fan_power_coefficient_1 = 0.25)
+        ))
+        expect_true(
+            out_vav$model$is_valid("final"),
+            info = paste("MZ-VAV", ver)
+        )
+        expect_equal(
+            out_vav$model$object_num(class = "Fan:VariableVolume"),
+            2L
+        )
+
+        base_multi <- hvac_test__base_idf(con_multi, ver)
+        out_multi <- suppressWarnings(hvac__convert(con_multi, base_multi))
+        ep_m <- out_multi$model
+        expect_true(
+            ep_m$is_valid("final"),
+            info = paste("Multi-system", ver)
+        )
+        expect_equal(ep_m$object_num(class = "AirLoopHVAC"), 2L)
+        expect_equal(ep_m$object_num(class = "PlantLoop"), 2L)
+        expect_equal(
+            ep_m$object_num(class = "PlantComponent:TemperatureSource"),
+            2L
+        )
+        # Each shared water loop connects both air systems' coils plus bypass.
+        chw_split <- ep_m$object(
+            "DeST Chilled Water Loop ChW Demand Splitter"
+        )$to_table()
+        expect_true(
+            "DeST AC_SYS 1 Cooling Coil ChW Branch" %in% chw_split$value
+        )
+        expect_true(
+            "DeST AC_SYS 2 Cooling Coil ChW Branch" %in% chw_split$value
+        )
+        hw_split <- ep_m$object(
+            "DeST Hot Water Loop HW Demand Splitter"
+        )$to_table()
+        expect_true(
+            "DeST AC_SYS 1 Heating Coil HW Branch" %in% hw_split$value
+        )
+        expect_true(
+            "DeST AC_SYS 2 Heating Coil HW Branch" %in% hw_split$value
+        )
+    }
+})
+
+test_that("native direct HVAC normalizes non-ASCII zone and schedule names cleanly on 9.0.1", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 2L,
+        terminal_max = 1200,
+        humidifier = 2L,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    DBI::dbExecute(
+        con,
+        "UPDATE ROOM SET NAME = '\u529e\u516c\u5ba41' WHERE ID = 1"
+    )
+    DBI::dbExecute(
+        con,
+        "UPDATE SCHEDULE_YEAR SET NAME = '\u7a7a\u8c03\u65f6\u95f4\u8868' WHERE SCHEDULE_ID = 1"
+    )
+
+    base <- hvac_test__base_idf(con, "9.0.1")
+    out <- suppressWarnings(hvac__convert(con, base))
+    ep <- out$model
+    expect_true(ep$is_valid("final"))
+    all_names <- unlist(ep$object_name(), use.names = FALSE)
+    expect_false(any(grepl("[^\\x01-\\x7f]", all_names, perl = TRUE)))
+})
+
+test_that("native direct HVAC preserves Main Branch topology, controller order, and plant wiring", {
+    # 1. Single-zone CAV: Heating Coil before Cooling Coil, Humidifier before
+    #    Supply Fan, HX recovering from zone exhaust, and 2-pipe water boundary.
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+    ep_sz <- suppressWarnings(hvac__convert(
+        con_sz,
+        hvac_test__base_idf(con_sz, "26.2.0")
+    ))$model
+    expect_true(ep_sz$is_valid("final"))
+    sz_branch <- hvac_test__branch_components(
+        ep_sz$object("DeST AC_SYS 1 Main Branch")
+    )
+    expect_identical(
+        sz_branch$object_type,
+        c(
+            "Fan:VariableVolume",
+            "AirLoopHVAC:OutdoorAirSystem",
+            "Coil:Heating:Water",
+            "Coil:Cooling:Water",
+            "Humidifier:Steam:Electric",
+            "Fan:ConstantVolume"
+        )
+    )
+    sz_ctrl <- unname(unlist(ep_sz$object("DeST AC_SYS 1 Controllers")$value()))
+    expect_identical(
+        sz_ctrl[c(3L, 5L)],
+        c(
+            "DeST AC_SYS 1 Heating Coil Controller",
+            "DeST AC_SYS 1 Cooling Coil Controller"
+        )
+    )
+    hx <- ep_sz$object("DeST AC_SYS 1 Heat Recovery")
+    exh <- ep_sz$object("Zone_1 Exhaust Fan")
+    expect_identical(
+        unname(unlist(hx$value("exhaust_air_inlet_node_name"))),
+        unname(unlist(exh$value("air_outlet_node_name")))
+    )
+    expect_equal(as.numeric(unlist(hx$value("nominal_electric_power"))), 0)
+    expect_identical(
+        unname(unlist(hx$value("supply_air_outlet_temperature_control"))),
+        "No"
+    )
+    pl_sz <- ep_sz$to_table(class = "PlantLoop", wide = TRUE)
+    expect_equal(as.numeric(pl_sz[["Minimum Loop Temperature"]]), c(0.1, 0.1))
+    expect_equal(as.numeric(pl_sz[["Maximum Loop Temperature"]]), c(99.9, 99.9))
+    expect_identical(
+        tolower(pl_sz[["Plant Loop Volume"]]),
+        c("autocalculate", "autocalculate")
+    )
+    pumps_sz <- ep_sz$to_table(class = "Pump:VariableSpeed", wide = TRUE)
+    expect_equal(as.numeric(pumps_sz[["Design Pump Head"]]), c(0, 0))
+    expect_equal(
+        as.numeric(pumps_sz[[
+            "Fraction of Motor Inefficiencies to Fluid Stream"
+        ]]),
+        c(0, 0)
+    )
+
+    # 2. Multizone CAV: Cooling Coil before Heating Coil, Humidifier before
+    #    Supply Fan, ConstantVolume central fans, and matching ControllerList.
+    con_mzcav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 6L,
+        water_type = 2L,
+        terminal_max = c(2000, 0),
+        humidifier = 2L,
+        room_rh_min = 0.35,
+        room_rh_max = 0.65
+    )
+    on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
+    ep_mzcav <- suppressWarnings(hvac__convert(
+        con_mzcav,
+        hvac_test__base_idf(con_mzcav, "26.2.0")
+    ))$model
+    expect_true(ep_mzcav$is_valid("final"))
+    mzcav_branch <- hvac_test__branch_components(
+        ep_mzcav$object("DeST AC_SYS 1 Main Branch")
+    )
+    expect_identical(
+        mzcav_branch$object_type,
+        c(
+            "Fan:ConstantVolume",
+            "AirLoopHVAC:OutdoorAirSystem",
+            "Coil:Cooling:Water",
+            "Coil:Heating:Water",
+            "Humidifier:Steam:Electric",
+            "Fan:ConstantVolume"
+        )
+    )
+    mzcav_ctrl <- unname(unlist(
+        ep_mzcav$object("DeST AC_SYS 1 Controllers")$value()
+    ))
+    expect_identical(
+        mzcav_ctrl[c(3L, 5L)],
+        c(
+            "DeST AC_SYS 1 Cooling Coil Controller",
+            "DeST AC_SYS 1 Heating Coil Controller"
+        )
+    )
+
+    # 3. Multizone VAV: Cooling Coil before Heating Coil, VariableVolume central
+    #    fans, return-fan curve override isolated from Supply Fan curve.
+    con_mzvav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L,
+        terminal_max = c(3000, 4000)
+    )
+    on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
+    ep_mzvav <- suppressWarnings(hvac__convert(
+        con_mzvav,
+        hvac_test__base_idf(con_mzvav, "26.2.0"),
+        options = list(return_fan_power_coefficient_1 = 0.25)
+    ))$model
+    expect_true(ep_mzvav$is_valid("final"))
+    mzvav_branch <- hvac_test__branch_components(
+        ep_mzvav$object("DeST AC_SYS 1 Main Branch")
+    )
+    expect_identical(
+        mzvav_branch$object_type,
+        c(
+            "Fan:VariableVolume",
+            "AirLoopHVAC:OutdoorAirSystem",
+            "Coil:Cooling:Water",
+            "Coil:Heating:Water",
+            "Fan:VariableVolume"
+        )
+    )
+    vav_fans <- ep_mzvav$to_table(class = "Fan:VariableVolume", wide = TRUE)
+    expect_equal(
+        as.numeric(vav_fans[["Fan Power Coefficient 1"]][
+            grepl("Return Fan$", vav_fans$Name)
+        ]),
+        0.25
+    )
+    expect_equal(
+        as.numeric(vav_fans[["Fan Power Coefficient 1"]][
+            grepl("Supply Fan$", vav_fans$Name)
+        ]),
+        0.35071223
+    )
+
+    # 4. Multi-system shared 4-pipe water loops preserve per-system coil ordering
+    #    and shared PlantComponent:TemperatureSource + Sizing:Plant parameters.
+    con_multi <- hvac_test__synthetic_multi_system_dest()
+    on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
+    ep_multi <- suppressWarnings(hvac__convert(
+        con_multi,
+        hvac_test__base_idf(con_multi, "26.2.0")
+    ))$model
+    expect_true(ep_multi$is_valid("final"))
+    expect_identical(
+        hvac_test__branch_components(
+            ep_multi$object("DeST AC_SYS 1 Main Branch")
+        )$object_type[3:4],
+        c("Coil:Heating:Water", "Coil:Cooling:Water")
+    )
+    expect_identical(
+        hvac_test__branch_components(
+            ep_multi$object("DeST AC_SYS 2 Main Branch")
+        )$object_type[3:4],
+        c("Coil:Cooling:Water", "Coil:Heating:Water")
+    )
+    ts_tbl <- ep_multi$to_table(
+        class = "PlantComponent:TemperatureSource",
+        wide = TRUE
+    )
+    expect_setequal(
+        ts_tbl[["Source Temperature Schedule Name"]],
+        c("Cold Water", "Hot Water")
+    )
+    sp_tbl <- ep_multi$to_table(class = "Sizing:Plant", wide = TRUE)
+    expect_equal(nrow(sp_tbl), 2L)
+})

@@ -670,3 +670,155 @@ test_that("const__format_thickness_names disambiguates sub-millimetre collisions
         c("Film 1.2mm", "Film 1.4mm", "Concrete 120mm")
     )
 })
+
+test_that("const__assert_ground_scope rejects ground-contact basement walls with structured metadata", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "MAIN_ENCLOSURE",
+        data.frame(
+            ID = c(42L, 43L),
+            KIND = c(1L, 4L),
+            CONSTRUCTION = c(10L, 20L),
+            SIDE1 = c(1L, 3L),
+            SIDE2 = c(2L, 4L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(SURFACE_ID = 1:4, TYPE = c(0L, 2L, 0L, 2L))
+    )
+
+    err <- tryCatch(const__assert_ground_scope(db), error = identity)
+    expect_s3_class(err, "destep_unsupported_ground_enclosure")
+    expect_match(conditionMessage(err), "42 \\(KIND=1\\)")
+    expect_equal(nrow(err$enclosures), 1L)
+    expect_equal(err$enclosures$ID, 42L)
+    expect_equal(err$enclosures$KIND, 1L)
+    expect_equal(err$enclosures$CONSTRUCTION, 10L)
+    expect_equal(err$enclosures$GROUND_SURFACE_ID, 2L)
+    expect_equal(err$enclosures$GROUND_SIDE, 2L)
+})
+
+test_that("const__opening_schedule_audit diagnoses non-zero WINDOW and DOOR opening schedules", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Fixed Win", "Operable Win"),
+            SCHEDULE = c(0L, 55L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "DOOR",
+        data.frame(
+            ID = c(10L, 11L),
+            NAME = c("Closed Door", "Scheduled Door"),
+            SCHEDULE = c(0L, 56L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(55L, 56L),
+            NAME = c("Window Opening", "Door Opening")
+        )
+    )
+
+    audit <- const__opening_schedule_audit(db)
+    expect_s3_class(audit, "data.table")
+    expect_equal(nrow(audit), 2L)
+    expect_equal(audit$OBJECT_TYPE, c("WINDOW", "DOOR"))
+    expect_equal(audit$OBJECT_ID, c(2L, 11L))
+    expect_equal(audit$OBJECT_NAME, c("Operable Win", "Scheduled Door"))
+    expect_equal(audit$SCHEDULE_ID, c(55L, 56L))
+    expect_equal(audit$SCHEDULE_NAME, c("Window Opening", "Door Opening"))
+
+    # Real fixture has SCHEDULE = 0 on all windows and 0 doors -> empty audit.
+    skip_on_cran()
+    fixture <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(fixture), add = TRUE)
+    expect_equal(nrow(const__opening_schedule_audit(fixture)), 0L)
+
+    # Assigning a non-zero WINDOW.SCHEDULE emits a structured warning in to_idf()
+    # while still producing a valid IDF.
+    wid <- DBI::dbGetQuery(fixture, "SELECT MIN(ID) AS ID FROM WINDOW")$ID[[1L]]
+    sid <- DBI::dbGetQuery(
+        fixture,
+        "SELECT MIN(SCHEDULE_ID) AS ID FROM SCHEDULE_YEAR"
+    )$ID[[1L]]
+    DBI::dbExecute(
+        fixture,
+        "UPDATE WINDOW SET SCHEDULE = ? WHERE ID = ?",
+        params = list(sid, wid)
+    )
+    caught <- NULL
+    idf <- withCallingHandlers(
+        to_idf(fixture, 23.1, options = destep_opts(hvac = "ideal_loads")),
+        warning = function(w) {
+            if (inherits(w, "destep_unconverted_opening_schedule")) {
+                caught <<- w
+            }
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(caught, "destep_unconverted_opening_schedule")
+    expect_equal(caught$schedules$OBJECT_TYPE, "WINDOW")
+    expect_equal(caught$schedules$OBJECT_ID, wid)
+    expect_equal(caught$schedules$SCHEDULE_ID, sid)
+    expect_true(idf$is_valid(level = "final"))
+})
+
+test_that("automatic soil is idempotent per construction and leaves physical soil intact", {
+    layers <- data.table::data.table(
+        ID = c(1L, 2L),
+        KIND = 4L,
+        NAME = c("First", "Second"),
+        LAYER_NO = 0L,
+        LENGTH = 1200,
+        MATERIAL_ID = c(-900000004L, 12L),
+        MATERIAL_NAME = c("DeST Automatic Soil", "Physical soil"),
+        MATERIAL_CONDUCTIVITY = 0.93,
+        MATERIAL_DENSITY = 1800,
+        MATERIAL_SPECIFIC_HEAT = 1010
+    )
+    before <- data.table::copy(layers)
+    expect_warning(
+        result <- const__append_dest_ground_soil(layers),
+        "explicit layer matching DeST automatic soil"
+    )
+    expect_identical(layers, before)
+    expect_equal(nrow(result), 3L)
+    expect_equal(
+        result$ID[result$MATERIAL_NAME == "DeST Automatic Soil"],
+        c(1L, 2L)
+    )
+    expect_true("Physical soil" %in% result$MATERIAL_NAME)
+    expect_identical(const__append_dest_ground_soil(result), result)
+    expect_equal(nrow(const__append_dest_ground_soil(layers[0])), 0L)
+})
+
+test_that("unverified underground wall stacks have an actionable diagnostic", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db))
+    DBI::dbWriteTable(
+        db,
+        "MAIN_ENCLOSURE",
+        data.frame(ID = 42L, KIND = 1L, SIDE1 = 1L, SIDE2 = 2L)
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(SURFACE_ID = 1:2, TYPE = c(0L, 2L))
+    )
+    expect_error(const__assert_ground_scope(db), "42 \\(KIND=1\\)")
+    DBI::dbExecute(db, "UPDATE MAIN_ENCLOSURE SET KIND=4")
+    expect_silent(const__assert_ground_scope(db))
+})
