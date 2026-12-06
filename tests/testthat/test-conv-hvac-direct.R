@@ -521,3 +521,144 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
     sp_tbl <- ep_multi$to_table(class = "Sizing:Plant", wide = TRUE)
     expect_equal(nrow(sp_tbl), 2L)
 })
+
+test_that("hvac_direct__target_profile unifies capability checks and IDD metadata in one pass", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    sources <- suppressWarnings(hvac__system_sources(con))
+
+    prof_901 <- hvac_direct__target_profile(eplusr::empty_idf("9.0.1"), sources)
+    expect_true(prof_901$use_uncontrolled)
+    expect_false(prof_901$eq_has_seq_fraction)
+    expect_true(prof_901$hx_has_75_fields)
+    expect_length(prof_901$humidistat_rh_fields, 2L)
+    expect_true(prof_901$features$has_single_cav)
+    expect_true(prof_901$features$has_single_reheat)
+    expect_true(prof_901$features$has_recovery)
+    expect_true(prof_901$features$has_humidifier)
+    expect_true(prof_901$features$has_humidity_control)
+    expect_true(prof_901$features$has_single_humidity)
+    expect_true(prof_901$features$has_supply_rh_ems)
+    expect_false(prof_901$features$has_multi_humidity)
+
+    prof_910 <- hvac_direct__target_profile(eplusr::empty_idf("9.1.0"), sources)
+    expect_true(prof_910$use_uncontrolled)
+    expect_true(prof_910$eq_has_seq_fraction)
+    expect_true(prof_910$hx_has_75_fields)
+
+    prof_262 <- hvac_direct__target_profile(
+        eplusr::empty_idf("26.2.0"),
+        sources
+    )
+    expect_false(prof_262$use_uncontrolled)
+    expect_false(prof_262$eq_has_seq_fraction)
+    expect_false(prof_262$hx_has_75_fields)
+    expect_identical(
+        prof_262$humidistat_rh_fields,
+        c(
+            "Humidifying Setpoint Schedule Name",
+            "Dehumidifying Setpoint Schedule Name"
+        )
+    )
+
+    # Missing required IDD class fails cleanly with the typed condition class.
+    fake_model <- list(
+        class_name = function(all = FALSE) c("AirLoopHVAC", "Branch"),
+        version = function() numeric_version("9.0.1")
+    )
+    expect_error(
+        hvac_direct__target_profile(fake_model, sources),
+        class = "destep_unsupported_hvac_target_capability"
+    )
+})
+
+test_that("batch collector vectorizes homogeneous class batches and partitions variable schemas", {
+    batch <- hvac_direct__new_batch(c(
+        "Pipe:Adiabatic" = 3L,
+        "Fan:VariableVolume" = 3L,
+        "Controller:WaterCoil" = 2L
+    ))
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P1", inlet_node_name = "I1", outlet_node_name = "O1")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P2", inlet_node_name = "I2", outlet_node_name = "O2")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P3", inlet_node_name = "I3", outlet_node_name = "O3")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Ret1",
+            fan_power_minimum_flow_rate_input_method = "Fraction",
+            fan_power_minimum_flow_fraction = 0
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Sup1",
+            fan_power_minimum_flow_rate_input_method = "FixedFlowRate",
+            fan_power_minimum_air_flow_rate = 0.5
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Ret2",
+            fan_power_minimum_flow_rate_input_method = "Fraction",
+            fan_power_minimum_flow_fraction = 0
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Controller:WaterCoil",
+        list(name = "CC1", control_variable = "TemperatureAndHumidityRatio"),
+        comment = c("Line 1", "Line 2")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Controller:WaterCoil",
+        list(name = "HC1", control_variable = "Temperature")
+    )
+
+    compiled <- hvac_direct__compile_batch_specs(batch)
+    # Homogeneous 3-pipe batch collapses to 1 column-vectorized dot-arg.
+    expect_identical(
+        names(compiled$specs),
+        c(
+            "Pipe:Adiabatic",
+            "Fan:VariableVolume",
+            "Fan:VariableVolume",
+            "Controller:WaterCoil"
+        )
+    )
+    expect_identical(compiled$specs[[1L]]$name, c("P1", "P2", "P3"))
+    expect_identical(compiled$specs[[2L]]$name, c("Ret1", "Ret2"))
+    expect_identical(compiled$specs[[3L]]$name, "Sup1")
+    expect_identical(compiled$specs[[4L]]$name, c("CC1", "HC1"))
+    expect_identical(compiled$comments_by_name$CC1, c("Line 1", "Line 2"))
+})
