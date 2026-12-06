@@ -2,9 +2,8 @@
 # converter modules to assemble EnergyPlus IDF objects.
 
 # Give non-ASCII objects stable names accepted by the EnergyPlus 9.0.1 parser.
-# Normalize only when the target or external preprocessor version requires ASCII
-# (<= 9.0.1), so newer targets retain UTF-8/Chinese names consistently even when
-# generated from the 9.0.1 baseline.
+# Normalize only when the target version requires ASCII (<= 9.0.1), so newer
+# targets retain UTF-8/Chinese names consistently.
 conv__normalize_object_names <- function(ep, target_version = ep$version()) {
     if (
         as.numeric_version(target_version) >

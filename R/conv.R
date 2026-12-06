@@ -392,9 +392,6 @@ to_idf <- function(
     if (!is.null(conv$ventilation)) {
         attr(ep, "ventilation") <- attr(conv$ventilation, "table")
     }
-    # All modes now emit directly at target_version so this is normally a no-op;
-    # retain the hook for any explicit legacy baseline requiring upward transition.
-    ep <- conv__transition(ep, target_version, verbose)
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {
@@ -413,11 +410,7 @@ to_idf <- function(
     audit$versions <- list(
         generation = as.character(generation_version),
         target = as.character(target_version),
-        transition = if (generation_version == target_version) {
-            "none"
-        } else {
-            "eplusr"
-        }
+        transition = "none"
     )
     audit$options <- options
     audit$state_controls <- state_control_audit

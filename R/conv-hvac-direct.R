@@ -749,7 +749,7 @@ hvac_direct__add_air_system <- function(
     hw_out <- hvac__component_name(system_name, "Heating Coil HW Outlet")
 
     # Single-zone CAV orders Heating Coil before Cooling Coil; multizone orders
-    # Cooling Coil before Heating Coil (matching verified ExpandObjects layout).
+    # Cooling Coil before Heating Coil.
     if (is_single_cav) {
         heat_air_in <- mixed_out
         cool_air_in <- heat_out

@@ -127,43 +127,6 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
     )
 }
 
-# Generate only water-loop scaffolding, with temporary district objects that
-# ExpandObjects can wire without fabricating a chiller, boiler or tower.
-hvac__add_boundary_plants <- function(model, options) {
-    model$add(
-        `HVACTemplate:Plant:ChilledWaterLoop` = list(
-            name = hvac__plant_loop_name("cooling", expanded = FALSE),
-            pump_control_type = "Intermittent",
-            chilled_water_design_setpoint = options$chilled_water_design_setpoint_c,
-            chilled_water_pump_configuration = "ConstantPrimaryNoSecondary",
-            primary_chilled_water_pump_rated_head = 0,
-            chilled_water_setpoint_reset_type = "None"
-        ),
-        `HVACTemplate:Plant:Chiller` = list(
-            name = "DeST Water Cooling Boundary",
-            chiller_type = "DistrictChilledWater",
-            capacity = "autosize",
-            # Required by the template IDD but explicitly ignored for district
-            # cooling. This temporary field never enters the emitted model.
-            nominal_cop = 1
-        ),
-        `HVACTemplate:Plant:HotWaterLoop` = list(
-            name = hvac__plant_loop_name("heating", expanded = FALSE),
-            pump_control_type = "Intermittent",
-            hot_water_design_setpoint = options$hot_water_design_setpoint_c,
-            hot_water_pump_configuration = "ConstantFlow",
-            hot_water_pump_rated_head = 0,
-            hot_water_setpoint_reset_type = "None"
-        ),
-        `HVACTemplate:Plant:Boiler` = list(
-            name = "DeST Water Heating Boundary",
-            boiler_type = "DistrictHotWater",
-            capacity = "autosize"
-        )
-    )
-    invisible(model)
-}
-
 # Preserve boundary provenance and target assumptions when a saved IDF loses
 # its R audit attributes. Water-source heat is thermal boundary exchange, not
 # purchased heat or equipment electricity.
@@ -206,66 +169,6 @@ hvac__water_comments <- function(water, effective) {
     )
 }
 
-# Replace temporary district objects while retaining their branch nodes and
-# equipment-list ownership. Native scheduled source temperature is independent
-# of loop demand; no district-energy meters or fictitious COP remain.
-hvac__replace_boundary_plants <- function(model, water) {
-    for (index in seq_len(nrow(water))) {
-        cold <- water$role[[index]] == "cooling"
-        class <- if (cold) "DistrictCooling" else "DistrictHeating"
-        objects <- model$to_table(
-            class = class,
-            wide = TRUE
-        )
-        checkmate::assert_data_table(objects, nrows = 1L)
-        name <- objects$Name[[1L]]
-        inlet <- objects$`Chilled Water Inlet Node Name`[[1L]]
-        outlet <- objects$`Chilled Water Outlet Node Name`[[1L]]
-        if (!cold) {
-            inlet <- objects$`Hot Water Inlet Node Name`[[1L]]
-            outlet <- objects$`Hot Water Outlet Node Name`[[1L]]
-        }
-        suppressMessages(model$del(objects$id, .force = TRUE))
-        model$add(
-            `PlantComponent:TemperatureSource` = list(
-                name = name,
-                inlet_node = inlet,
-                outlet_node = outlet,
-                design_volume_flow_rate = "autosize",
-                temperature_specification_type = "Scheduled",
-                source_temperature_schedule_name = water$schedule_name[[index]]
-            )
-        )
-        # Update every typed equipment reference, not just the visible branch.
-        references <- model$to_table(class = c("Branch", "PlantEquipmentList"))
-        # Evaluate outside data.table's column scope: its `class` column must
-        # not shadow the local equipment class being replaced.
-        positions <- which(!is.na(references$value) & references$value == class)
-        refs <- references[positions]
-        for (row in seq_len(nrow(refs))) {
-            do.call(
-                model$object(refs$id[[row]])$set,
-                stats::setNames(
-                    list("PlantComponent:TemperatureSource"),
-                    refs$field[[row]]
-                )
-            )
-        }
-        loop_name <- hvac__plant_loop_name(water$role[[index]], expanded = TRUE)
-        loop <- model$object(loop_name)
-        # Two-pipe schedules can deliver cold water to either equivalent
-        # stage. The template's 10 C heating-loop floor must not clip them.
-        loop$set(
-            minimum_loop_temperature = 0.1,
-            maximum_loop_temperature = 99.9
-        )
-        manager_name <- hvac__plant_temp_manager_name(water$role[[index]])
-        model$object(manager_name)$set(
-            schedule_name = water$schedule_name[[index]]
-        )
-    }
-    invisible(model)
-}
 # Classify two-pipe operating water only when its temperature is outside the
 # source supply-air interval. In that subset, the cooling/heating role is
 # unambiguous without a season threshold or a DeST control algorithm. Water
