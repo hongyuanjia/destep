@@ -71,11 +71,17 @@ test_that("read_dest()", {
     )
     DBI::dbDisconnect(dest)
 
-    # requesting a missing table fails with error_mdb_schema_failed
-    expect_error(
-        read__access_to_sqlite_mdbtools(path, tables = "NO_SUCH_DEST_TABLE"),
-        class = "error_mdb_schema_failed"
-    )
+    # requesting a missing table fails with error_mdb_schema_failed when
+    # mdbtools CLI utilities are available (macOS/Linux)
+    if (all(nzchar(Sys.which(c("mdb-tables", "mdb-schema", "mdb-export"))))) {
+        expect_error(
+            read__access_to_sqlite_mdbtools(
+                path,
+                tables = "NO_SUCH_DEST_TABLE"
+            ),
+            class = "error_mdb_schema_failed"
+        )
+    }
 })
 
 test_that("read__parse_mdb_schemas splits multi-table schema output cleanly", {
