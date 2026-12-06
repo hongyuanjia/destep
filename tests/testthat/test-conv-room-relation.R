@@ -83,20 +83,20 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         "documented outdoor-temperature-band rule"
     )
 
-    expect_type(ventilation, "list")
-    expect_named(ventilation, c("object", "value"))
+    expect_true(conv__is_result(ventilation))
+    expect_named(ventilation$objects, c("object", "value"))
     expect_equal(
-        unique(ventilation$object$class_name),
+        unique(ventilation$objects$object$class_name),
         "ZoneVentilation:DesignFlowRate"
     )
-    expect_s3_class(attr(ventilation, "table"), "data.table")
+    expect_s3_class(ventilation$facts$table, "data.table")
     expect_equal(
-        attr(ventilation, "table")$ENERGYPLUS_NAME,
+        ventilation$facts$table$ENERGYPLUS_NAME,
         c("Room 101 Outdoor Ventilation", "Custom Ventilation")
     )
     expect_equal(
-        ventilation$value$value_chr[
-            ventilation$value$field_name == "Schedule Name"
+        ventilation$objects$value$value_chr[
+            ventilation$objects$value$field_name == "Schedule Name"
         ],
         c(
             rep("Ventilation 0.5 ACH", 2L),
@@ -104,57 +104,57 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         )
     )
     expect_equal(
-        ventilation$value$value_num[
-            ventilation$value$field_name == "Air Changes per Hour"
+        ventilation$objects$value$value_num[
+            ventilation$objects$value$field_name == "Air Changes per Hour"
         ],
         c(1, 1, 9.5)
     )
     expect_equal(
-        attr(ventilation, "table")[VENT_TYPE == 1L, MAX_SCHEDULE_NAME],
+        ventilation$facts$table[VENT_TYPE == 1L, MAX_SCHEDULE_NAME],
         "Ventilation 10 ACH"
     )
     expect_true(
-        attr(ventilation, "table")[VENT_TYPE == 1L, RANGE_CONTROL_CONVERTED]
+        ventilation$facts$table[VENT_TYPE == 1L, RANGE_CONTROL_CONVERTED]
     )
     expect_equal(
-        attr(ventilation, "table")[
+        ventilation$facts$table[
             VENT_TYPE == 1L,
             RANGE_CONTROL_FIDELITY
         ],
         "documented_rule_not_solver_equivalent"
     )
     expect_false(
-        attr(ventilation, "table")[
+        ventilation$facts$table[
             VENT_TYPE == 1L,
             HVAC_AVAILABILITY_GATED
         ]
     )
     expect_equal(
-        ventilation$value$value_chr[
-            ventilation$value$field_name ==
+        ventilation$objects$value$value_chr[
+            ventilation$objects$value$field_name ==
                 "Minimum Outdoor Temperature Schedule Name"
         ],
         "Heating Setpoint"
     )
     expect_equal(
-        ventilation$value$value_chr[
-            ventilation$value$field_name ==
+        ventilation$objects$value$value_chr[
+            ventilation$objects$value$field_name ==
                 "Maximum Outdoor Temperature Schedule Name"
         ],
         "Cooling Setpoint"
     )
     expect_true(
         "DeST Derived Ventilation Range 22 Minus 20" %in%
-            attr(schedule, "table")$NAME
+            schedule$facts$table$NAME
     )
     expect_equal(
-        unique(attr(schedule, "table")[
+        unique(schedule$facts$table[
             NAME == "DeST Derived Ventilation Range 22 Minus 20"
         ]$DATA[[1L]]),
         1
     )
-    vent_records <- attr(ventilation, "ventilation_records")
-    range_controls <- attr(ventilation, "range_controls")
+    vent_records <- ventilation$facts$ventilation_records
+    range_controls <- ventilation$facts$range_controls
     expect_s3_class(vent_records, "data.table")
     expect_equal(nrow(vent_records), 3L)
     expect_identical(vent_records$role, c("base", "base", "range_supplement"))
@@ -194,20 +194,22 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         derived = ventilation__range_schedule_rows(dest)
     )
     expect_no_warning(non_ac <- ventilation__convert(dest, non_ac_ep))
-    expect_equal(nrow(non_ac$object), 2L)
+    expect_equal(nrow(non_ac$objects$object), 2L)
     expect_equal(
-        non_ac$value$value_chr[non_ac$value$field_name == "Schedule Name"],
+        non_ac$objects$value$value_chr[
+            non_ac$objects$value$field_name == "Schedule Name"
+        ],
         rep("Ventilation 0.5 ACH", 2L)
     )
     expect_equal(
-        attr(non_ac, "table")$RANGE_CONTROL_METHOD,
+        non_ac$facts$table$RANGE_CONTROL_METHOD,
         c("non_air_conditioned_minimum_only", "fixed_schedule")
     )
     expect_false(any(grepl(
         "DeST Derived Ventilation",
-        attr(non_ac_schedules, "table")$NAME
+        non_ac_schedules$facts$table$NAME
     )))
-    expect_false(any(attr(non_ac, "table")$HVAC_AVAILABILITY_GATED))
+    expect_false(any(non_ac$facts$table$HVAC_AVAILABILITY_GATED))
 
     # A shared min/max pair must still yield a derived schedule when its first
     # room is non-AC and a later room is AC-enabled.
@@ -226,11 +228,11 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         derived = ventilation__range_schedule_rows(dest)
     )
     expect_warning(mixed <- ventilation__convert(dest, mixed_ep), "in AC zones")
-    expect_equal(nrow(mixed$object), 3L)
+    expect_equal(nrow(mixed$objects$object), 3L)
     expect_equal(
         sum(grepl(
             "DeST Derived Ventilation",
-            attr(mixed_schedules, "table")$NAME
+            mixed_schedules$facts$table$NAME
         )),
         1L
     )
@@ -353,28 +355,30 @@ test_that("normalizes a varying DeST ventilation range increment", {
         derived = ventilation__range_schedule_rows(dest)
     )
     expect_no_warning(disabled <- ventilation__convert(dest, ep))
-    expect_equal(nrow(disabled$object), 1L)
+    expect_equal(nrow(disabled$objects$object), 1L)
     expect_equal(
-        disabled$value$value_chr[disabled$value$field_name == "Schedule Name"],
+        disabled$objects$value$value_chr[
+            disabled$objects$value$field_name == "Schedule Name"
+        ],
         "Minimum"
     )
     expect_equal(
-        disabled$value$value_num[
-            disabled$value$field_name == "Air Changes per Hour"
+        disabled$objects$value$value_num[
+            disabled$objects$value$field_name == "Air Changes per Hour"
         ],
         1
     )
     expect_false(any(grepl(
         "DeST Derived Ventilation",
-        attr(disabled_schedule, "table")$NAME
+        disabled_schedule$facts$table$NAME
     )))
     expect_identical(
-        attr(disabled, "table")$RANGE_CONTROL_METHOD,
+        disabled$facts$table$RANGE_CONTROL_METHOD,
         "saved_switch_minimum_only"
     )
-    expect_false(attr(disabled, "table")$VARIANT_VENT_ENABLED)
+    expect_false(disabled$facts$table$VARIANT_VENT_ENABLED)
     expect_identical(
-        attr(disabled, "table")$VARIANT_VENT_SELECTION,
+        disabled$facts$table$VARIANT_VENT_SELECTION,
         "saved_option"
     )
 
@@ -631,10 +635,10 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     ep23 <- eplusr::empty_idf(23.1)
     expect_no_warning(conv <- ventilation__convert(dest, ep23))
     expect_equal(
-        conv$object$class_name,
+        conv$objects$object$class_name,
         c("ZoneVentilation:DesignFlowRate", "ZoneMixing")
     )
-    tab <- attr(conv, "table")
+    tab <- conv$facts$table
     expect_equal(tab$RELATION_KIND, c("outdoor", "interzone"))
     expect_equal(
         tab$ENERGYPLUS_CLASS,
@@ -648,7 +652,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
         )
     )
 
-    mix_vals <- conv$value[class_name == "ZoneMixing"]
+    mix_vals <- conv$objects$value[class_name == "ZoneMixing"]
     expect_equal(
         mix_vals[field_name == "Zone or Space Name", value_chr],
         "Office"
@@ -673,7 +677,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
         1
     )
 
-    mix_rec <- attr(conv, "mixing_records")
+    mix_rec <- conv$audit$mixing_records
     expect_s3_class(mix_rec, "data.table")
     expect_equal(nrow(mix_rec), 1L)
     expect_identical(mix_rec$zone_name, "Office")
@@ -685,10 +689,10 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     # emits ZoneMixing and empty typed ventilation_records/range_controls.
     DBI::dbExecute(dest, "DELETE FROM ROOM_RELATION WHERE ID = 100")
     expect_no_warning(mix_only <- ventilation__convert(dest, ep23))
-    expect_equal(mix_only$object$class_name, "ZoneMixing")
-    expect_equal(nrow(attr(mix_only, "ventilation_records")), 0L)
-    expect_equal(nrow(attr(mix_only, "range_controls")), 0L)
-    expect_equal(nrow(attr(mix_only, "mixing_records")), 1L)
+    expect_equal(mix_only$objects$object$class_name, "ZoneMixing")
+    expect_equal(nrow(mix_only$facts$ventilation_records), 0L)
+    expect_equal(nrow(mix_only$facts$range_controls), 0L)
+    expect_equal(nrow(mix_only$audit$mixing_records), 1L)
 
     # EnergyPlus 9.0.1 uses "Zone Name" and "Source Zone Name".
     if ("9.0.1" %in% eplusr::avail_eplus()) {
@@ -698,7 +702,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
             list(zone = "Zone Name", source_zone = "Source Zone Name")
         )
         conv90 <- ventilation__convert(dest, ep90)
-        mix90 <- conv90$value[class_name == "ZoneMixing"]
+        mix90 <- conv90$objects$value[class_name == "ZoneMixing"]
         expect_equal(mix90[field_name == "Zone Name", value_chr], "Office")
         expect_equal(
             mix90[field_name == "Source Zone Name", value_chr],
@@ -795,10 +799,10 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
         ventilation <- ventilation__convert(dest, ep),
         "documented outdoor-temperature-band rule"
     )
-    tab <- attr(ventilation, "table")
+    tab <- ventilation$facts$table
 
     expect_equal(
-        unique(ventilation$object$class_name),
+        unique(ventilation$objects$object$class_name),
         "ZoneVentilation:DesignFlowRate"
     )
     # This source fixture has 28 outdoor relations, of which five belong to
@@ -808,7 +812,7 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
         28L
     )
     expect_equal(sum(tab$IS_AC_ROOM == 0L), 5L)
-    expect_equal(nrow(ventilation$object), 51L)
+    expect_equal(nrow(ventilation$objects$object), 51L)
     expect_true(all(tab$IS_OUTDOOR_RELATION))
     expect_true(all(tab$VENT_TYPE == 1L))
     expect_equal(unique(tab$SCHEDULE_NAME), "通风全0.5")
@@ -837,8 +841,8 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
     expect_false(anyNA(tab$ROOM_NAME))
     expect_false(anyNA(tab$SCHEDULE_NAME))
     expect_identical(unique(tab$DENSITY_BASIS), "outdoor")
-    expect_equal(nrow(attr(ventilation, "ventilation_records")), 51L)
-    expect_equal(nrow(attr(ventilation, "range_controls")), 23L)
+    expect_equal(nrow(ventilation$facts$ventilation_records), 51L)
+    expect_equal(nrow(ventilation$facts$range_controls), 23L)
 })
 
 test_that("ventilation emits standard density and target-prediction metadata upfront", {
@@ -914,7 +918,7 @@ test_that("ventilation emits standard density and target-prediction metadata upf
         ventilation_control = "target_prediction"
     )
     expect_no_warning(ventilation <- ventilation__convert(dest, ep, opts))
-    tab <- attr(ventilation, "table")
+    tab <- ventilation$facts$table
     expect_identical(tab$DENSITY_BASIS, "standard")
     expect_identical(
         tab$RANGE_CONTROL_METHOD,
@@ -925,16 +929,16 @@ test_that("ventilation emits standard density and target-prediction metadata upf
         "one_zone_step_lag_target_approximation"
     )
     expect_identical(
-        ventilation$value$value_chr[
-            ventilation$value$field_name == "Density Basis"
+        ventilation$objects$value$value_chr[
+            ventilation$objects$value$field_name == "Density Basis"
         ],
         c("Standard", "Standard")
     )
     expect_identical(
-        attr(ventilation, "ventilation_records")$density_basis,
+        ventilation$facts$ventilation_records$density_basis,
         c("Standard", "Standard")
     )
-    expect_identical(attr(ventilation, "range_controls")$volume_m3, 120.5)
+    expect_identical(ventilation$facts$range_controls$volume_m3, 120.5)
 })
 
 test_that("ventilation__range_controls checks heating > cooling only on active supplement hours and warns", {

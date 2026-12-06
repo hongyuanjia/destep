@@ -11,8 +11,8 @@ hvac_test__branch_components <- function(branch) {
     list(object_type = types[keep], name = names[keep])
 }
 
-test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.1.0 to 26.2.0 without ExpandObjects", {
-    versions <- c("9.1.0", "9.2.0", "23.1.0", "26.2.0")
+test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to 26.2.0 without ExpandObjects", {
+    versions <- c("9.0.1", "9.1.0", "9.2.0", "23.1.0", "26.2.0")
 
     # Single-zone CAV without reheat: version-aware terminal class and EquipmentList fractions.
     con_plain <- hvac_test__synthetic_dest(
@@ -55,7 +55,15 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.1.0 to
             )
         }
         eq <- ep$to_table(class = "ZoneHVAC:EquipmentList", wide = TRUE)
-        if (ver == "9.1.0") {
+        if (ver == "9.0.1") {
+            expect_false(
+                "Zone Equipment 1 Sequential Cooling Fraction" %in% names(eq)
+            )
+            expect_false(
+                "Zone Equipment 1 Sequential Cooling Fraction Schedule Name" %in%
+                    names(eq)
+            )
+        } else if (ver == "9.1.0") {
             expect_equal(
                 as.numeric(eq[[
                     "Zone Equipment 1 Sequential Cooling Fraction"
@@ -320,6 +328,79 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
             "Fraction of Motor Inefficiencies to Fluid Stream"
         ]]),
         c(0, 0)
+    )
+    # Single-pass emission binds final two-pipe coil/loop availability, cooling
+    # coil dehumidification override, and object comments directly at birth.
+    expect_identical(
+        unname(unlist(
+            ep_sz$object("DeST AC_SYS 1 Cooling Coil")$value(
+                "availability_schedule_name"
+            )
+        )),
+        "DeST Two Pipe Cooling Availability"
+    )
+    expect_identical(
+        unname(unlist(
+            ep_sz$object("DeST AC_SYS 1 Heating Coil")$value(
+                "availability_schedule_name"
+            )
+        )),
+        "DeST Two Pipe Heating Availability"
+    )
+    expect_identical(
+        unname(unlist(
+            ep_sz$object(
+                "DeST Chilled Water Loop Chilled Water Loop"
+            )$value("availability_manager_list_name")
+        )),
+        "DeST Two Pipe Cooling Availability Manager List"
+    )
+    expect_identical(
+        unname(unlist(
+            ep_sz$object("DeST Hot Water Loop Hot Water Loop")$value(
+                "availability_manager_list_name"
+            )
+        )),
+        "DeST Two Pipe Heating Availability Manager List"
+    )
+    cool_ctrl <- ep_sz$object("DeST AC_SYS 1 Cooling Coil Controller")
+    expect_identical(
+        unname(unlist(cool_ctrl$value("control_variable"))),
+        "TemperatureAndHumidityRatio"
+    )
+    expect_match(
+        paste(cool_ctrl$comment(), collapse = "\n"),
+        "Room RH maximum",
+        fixed = TRUE
+    )
+    expect_match(
+        paste(
+            ep_sz$object("Zone_1 Terminal Electric Reheat")$comment(),
+            collapse = "\n"
+        ),
+        "SET_TERMINAL_MAX=1500 W",
+        fixed = TRUE
+    )
+    expect_match(
+        paste(hx$comment(), collapse = "\n"),
+        "DeST HEAT_RECOVER=2",
+        fixed = TRUE
+    )
+    expect_match(
+        paste(
+            ep_sz$object("DeST AC_SYS 1 Humidifier")$comment(),
+            collapse = "\n"
+        ),
+        "DeST AHU.HUMIDIFIER=2",
+        fixed = TRUE
+    )
+    expect_match(
+        paste(
+            ep_sz$object("DeST Two Pipe Cooling Availability")$comment(),
+            collapse = "\n"
+        ),
+        "Derived from source two-pipe water",
+        fixed = TRUE
     )
 
     # 2. Multizone CAV: Cooling Coil before Heating Coil, Humidifier before

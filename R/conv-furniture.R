@@ -98,7 +98,6 @@ furniture__convert <- function(dest, ep) {
             convection_coefficient_1 = 8.7
         )
     )
-    attr(out, "table") <- room
     # These identify the tested solver rule, not an inferred database version.
     # Density and specific heat are an equivalent factorization of rho*cp.
     assumptions <- c(
@@ -114,6 +113,9 @@ furniture__convert <- function(dest, ep) {
         "comment",
         rep(list(assumptions), nrow(out$object))
     )
-    attr(out, "assumptions") <- assumptions
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = room),
+        audit = list(assumptions = assumptions)
+    )
 }

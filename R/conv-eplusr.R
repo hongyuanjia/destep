@@ -91,82 +91,82 @@ conv__add <- function(dest, ep, ..., .env = parent.frame()) {
     )
 }
 
-# Expand a list of value records into objects of one EnergyPlus class. This is
-# the shared boundary for converters that previously rebuilt the same NSE call.
-conv__add_objects <- function(dest, ep, class, values) {
-    if (!is_string(class)) {
-        stop("'class' should be a single character string.", call. = FALSE)
-    }
-    if (!is.list(values)) {
-        stop(
-            "'values' should be a list of EnergyPlus value records.",
-            call. = FALSE
-        )
-    }
-    if (length(values) == 0L) {
-        return(NULL)
-    }
+# Construct an explicit converter result bundling expanded EnergyPlus objects,
+# downstream conversion facts, and audit metadata without relying on implicit
+# object attributes.
+conv__result <- function(objects = NULL, facts = list(), audit = list()) {
+    structure(
+        list(
+            objects = objects,
+            facts = facts,
+            audit = audit
+        ),
+        class = "destep_conv_result"
+    )
+}
 
-    # expand_idf_dots_value() accepts repeated class names as ordinary named
-    # arguments, which avoids evaluating dynamically constructed `:=` calls.
-    objects <- stats::setNames(values, rep(class, length(values)))
-    do.call(conv__add, c(list(dest, ep), objects))
+# Predicate identifying explicit conv__result() bundles returned by converter
+# modules.
+conv__is_result <- function(x) {
+    inherits(x, "destep_conv_result")
 }
 
 # Combine partial EnergyPlus expansion results and rebase their object ids so
-# independently generated sections can be appended without collisions.
-conv__combine_outputs <- function(outputs, table = NULL, attach_table = TRUE) {
-    outputs <- Filter(Negate(is.null), outputs)
-    if (length(outputs) == 0L) {
+# independently generated sections can be appended without collisions. Accepts
+# both conv__result() bundles (reading $objects without discarding $facts or
+# $audit) and raw list(object, value) fragments from conv__add()/conv__load().
+conv__combine_outputs <- function(outputs) {
+    n_in <- length(outputs)
+    if (n_in == 0L) {
         return(NULL)
     }
 
+    parts <- vector("list", n_in)
+    n_parts <- 0L
+    for (i in seq_len(n_in)) {
+        item <- outputs[[i]]
+        if (is.null(item)) {
+            next
+        }
+        obj_part <- if (conv__is_result(item)) item$objects else item
+        if (
+            is.null(obj_part) ||
+                is.null(obj_part$object) ||
+                nrow(obj_part$object) == 0L
+        ) {
+            next
+        }
+        n_parts <- n_parts + 1L
+        parts[[n_parts]] <- obj_part
+    }
+    if (n_parts == 0L) {
+        return(NULL)
+    }
+    parts <- parts[seq_len(n_parts)]
+
     num_obj <- 0L
-    for (i in seq_along(outputs)) {
+    for (i in seq_len(n_parts)) {
         if (num_obj > 0L) {
             data.table::set(
-                outputs[[i]]$object,
+                parts[[i]]$object,
                 NULL,
                 "rleid",
-                outputs[[i]]$object$rleid + num_obj
+                parts[[i]]$object$rleid + num_obj
             )
             data.table::set(
-                outputs[[i]]$value,
+                parts[[i]]$value,
                 NULL,
                 "rleid",
-                outputs[[i]]$value$rleid + num_obj
+                parts[[i]]$value$rleid + num_obj
             )
         }
-        num_obj <- max(outputs[[i]]$object$rleid)
+        num_obj <- max(parts[[i]]$object$rleid)
     }
 
-    out <- list(
-        object = data.table::rbindlist(lapply(outputs, .subset2, "object")),
-        value = data.table::rbindlist(lapply(outputs, .subset2, "value"))
+    list(
+        object = data.table::rbindlist(lapply(parts, .subset2, "object")),
+        value = data.table::rbindlist(lapply(parts, .subset2, "value"))
     )
-
-    if (isTRUE(attach_table)) {
-        if (is.null(table)) {
-            table <- data.table::rbindlist(
-                lapply(names(outputs), function(name) {
-                    tbl <- attr(outputs[[name]], "table")
-                    if (is.null(tbl)) {
-                        return(NULL)
-                    }
-                    data.table::set(
-                        data.table::copy(tbl),
-                        NULL,
-                        "SOURCE_TABLE",
-                        name
-                    )
-                }),
-                fill = TRUE
-            )
-        }
-        # Preserve the source snapshot for diagnostics and downstream converters.
-        attr(out, "table") <- table
-    }
-    out
 }
 
 # Expand literal EnergyPlus IDF strings into eplusr object/value tables.
@@ -185,6 +185,9 @@ conv__load <- function(dest, ep, ..., .env = parent.frame()) {
 # eplusr private-environment seam, updating internal order, UUID, and unsaved
 # state atomically.
 conv__commit_outputs <- function(ep, combined) {
+    if (conv__is_result(combined)) {
+        combined <- combined$objects
+    }
     if (is.null(combined) || nrow(combined$object) == 0L) {
         return(invisible(ep))
     }
@@ -215,11 +218,6 @@ conv__detach_temporary_path <- function(object) {
     private <- eplusr::get_priv_env(object)
     private$m_path <- NULL
     object
-}
-
-# Read a single field value from an IdfObject as an unnamed scalar/vector.
-conv__object_value <- function(object, field) {
-    un_list(object$value(field), recursive = TRUE)
 }
 
 # Resolve one positional IDD field name for an EnergyPlus class.

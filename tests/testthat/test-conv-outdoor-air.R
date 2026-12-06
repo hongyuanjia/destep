@@ -7,15 +7,23 @@ destep_test_outdoor_air_db <- function(
 ) {
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
 
-    DBI::dbWriteTable(dest, "ROOM", data.frame(
-        ID = seq_along(room_type),
-        NAME = paste("Room", seq_along(room_type)),
-        TYPE = room_type
-    ))
-    DBI::dbWriteTable(dest, "ROOM_TYPE_DATA", data.frame(
-        ID = type_id,
-        O_MIN_REQUIRE_FRESH_AIR = fresh_air
-    ))
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = seq_along(room_type),
+            NAME = paste("Room", seq_along(room_type)),
+            TYPE = room_type
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = type_id,
+            O_MIN_REQUIRE_FRESH_AIR = fresh_air
+        )
+    )
 
     dest
 }
@@ -26,10 +34,16 @@ test_that("can convert occupant minimum fresh air to DesignSpecification:Outdoor
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     outdoor_air <- outdoor_air__convert(dest, ep)
-    tab <- attr(outdoor_air, "table")
-    value <- outdoor_air$value
+    tab <- outdoor_air$facts$table
+    value <- outdoor_air$objects$value
 
-    expect_equal(sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"), 2L)
+    expect_equal(
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
+        2L
+    )
     expect_equal(tab$ROOM_NAME, c("Room 1", "Room 2"))
     expect_equal(tab$OUTDOOR_AIR_FLOW_PER_PERSON, c(25, 10) / 3600)
     expect_equal(
@@ -59,8 +73,14 @@ test_that("reuses one room-type outdoor-air requirement across rooms", {
 
     outdoor_air <- outdoor_air__convert(dest, ep)
 
-    expect_equal(sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"), 2L)
-    expect_equal(attr(outdoor_air, "table")$ROOM_NAME, c("Room 1", "Room 2"))
+    expect_equal(
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
+        2L
+    )
+    expect_equal(outdoor_air$facts$table$ROOM_NAME, c("Room 1", "Room 2"))
 })
 
 test_that("skips zero or missing occupant outdoor-air requirements", {
@@ -95,15 +115,18 @@ test_that("can convert occupant outdoor air from a real DeST model", {
 
     path_tmp <- tempfile(fileext = ".sql")
     dest <- DBI::dbConnect(RSQLite::SQLite(), path_tmp)
-    on.exit({
-        DBI::dbDisconnect(dest)
-        unlink(path_tmp)
-    }, add = TRUE)
+    on.exit(
+        {
+            DBI::dbDisconnect(dest)
+            unlink(path_tmp)
+        },
+        add = TRUE
+    )
     RSQLite::sqliteCopyDatabase(src, dest)
     conv__update_names(dest)
 
     outdoor_air <- outdoor_air__convert(dest, ep)
-    tab <- attr(outdoor_air, "table")
+    tab <- outdoor_air$facts$table
 
     expect_equal(nrow(tab), 27L)
     expect_equal(
@@ -111,7 +134,27 @@ test_that("can convert occupant outdoor air from a real DeST model", {
         c(20, 30) / 3600
     )
     expect_equal(
-        sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"),
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
         27L
     )
+})
+
+test_that("outdoor_air__occupant_table caches per conversion and returns isolated copies", {
+    dest <- destep_test_outdoor_air_db(fresh_air = c(25, 10))
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    first <- outdoor_air__occupant_table(dest)
+    data.table::set(first, 1L, "MIN_REQUIRE_FRESH_AIR", 999)
+    DBI::dbExecute(
+        dest,
+        "UPDATE ROOM_TYPE_DATA SET O_MIN_REQUIRE_FRESH_AIR = 0"
+    )
+
+    second <- outdoor_air__occupant_table(dest)
+    expect_equal(second$MIN_REQUIRE_FRESH_AIR, c(25, 10))
 })

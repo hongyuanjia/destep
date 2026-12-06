@@ -184,10 +184,10 @@ test_that("can convert internal gains", {
         class = "destep_unsupported_gain_distribution"
     )
 
-    expect_type(gains, "list")
-    expect_named(gains, c("object", "value"))
+    expect_true(conv__is_result(gains))
+    expect_named(gains$objects, c("object", "value"))
     expect_equal(
-        unique(gains$object$class_name),
+        unique(gains$objects$object$class_name),
         c(
             "Schedule:Constant",
             "People",
@@ -202,73 +202,74 @@ test_that("can convert internal gains", {
         )
     )
     expect_equal(
-        unique(gains$value$value_chr[
-            gains$value$class_name == "People" &
-                gains$value$field_name == "Activity Level Schedule Name"
+        unique(gains$objects$value$value_chr[
+            gains$objects$value$class_name == "People" &
+                gains$objects$value$field_name == "Activity Level Schedule Name"
         ]),
         "People Sensible Heat 61 W"
     )
-    activity_object <- gains$value[
+    activity_object <- gains$objects$value[
         class_name == "Schedule:Constant" &
             field_name == "Name" &
             value_chr == "People Sensible Heat 61 W",
         rleid
     ]
     expect_equal(
-        gains$value[
+        gains$objects$value[
             rleid == activity_object & field_name == "Hourly Value",
             value_num
         ],
         61
     )
     expect_equal(
-        unique(gains$value$value_num[
-            gains$value$class_name == "People" &
-                gains$value$field_name == "Sensible Heat Fraction"
+        unique(gains$objects$value$value_num[
+            gains$objects$value$class_name == "People" &
+                gains$objects$value$field_name == "Sensible Heat Fraction"
         ]),
         1
     )
-    expect_equal(sum(gains$object$class_name == "People"), 2L)
+    expect_equal(sum(gains$objects$object$class_name == "People"), 2L)
     expect_equal(
-        gains$value$value_chr[
-            gains$value$class_name == "People" &
-                gains$value$field_name == "Number of People Schedule Name"
+        gains$objects$value$value_chr[
+            gains$objects$value$class_name == "People" &
+                gains$objects$value$field_name ==
+                    "Number of People Schedule Name"
         ],
         c("Always On", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
-        gains$value$value_num[
-            gains$value$class_name == "People" &
-                gains$value$field_name == "People per Floor Area"
+        gains$objects$value$value_num[
+            gains$objects$value$class_name == "People" &
+                gains$objects$value$field_name == "People per Floor Area"
         ],
         c(0.10, 0.05)
     )
-    expect_equal(sum(gains$object$class_name == "Lights"), 2L)
+    expect_equal(sum(gains$objects$object$class_name == "Lights"), 2L)
     expect_equal(
-        gains$value$value_chr[
-            gains$value$class_name == "Lights" &
-                gains$value$field_name == "Schedule Name"
+        gains$objects$value$value_chr[
+            gains$objects$value$class_name == "Lights" &
+                gains$objects$value$field_name == "Schedule Name"
         ],
         c("Always On", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
-        gains$value$value_num[
-            gains$value$class_name == "Lights" &
-                grepl("Watts per .*Floor Area", gains$value$field_name)
+        gains$objects$value$value_num[
+            gains$objects$value$class_name == "Lights" &
+                grepl("Watts per .*Floor Area", gains$objects$value$field_name)
         ],
         c(10, 2)
     )
     expect_equal(
-        unique(gains$value$value_num[
-            gains$value$class_name == "Lights" &
-                gains$value$field_name == "Fraction Visible"
+        unique(gains$objects$value$value_num[
+            gains$objects$value$class_name == "Lights" &
+                gains$objects$value$field_name == "Fraction Visible"
         ]),
         0
     )
     expect_equal(
-        unique(gains$value$value_num[
-            gains$value$class_name == "Lights" &
-                gains$value$field_name == "Fraction Replaceable"
+        unique(gains$objects$value$value_num[
+            gains$objects$value$class_name == "Lights" &
+                gains$objects$value$field_name == "Fraction Replaceable"
         ]),
         0
     )
@@ -278,12 +279,12 @@ test_that("can convert internal gains", {
     expect_true(any(
         grepl(
             "Room 101 People Moisture",
-            gains$value$value_chr,
+            gains$objects$value$value_chr,
             fixed = TRUE
         ),
         na.rm = TRUE
     ))
-    programs <- gains$value[
+    programs <- gains$objects$value[
         class_name == "EnergyManagementSystem:Program",
         value_chr
     ]
@@ -291,12 +292,12 @@ test_that("can convert internal gains", {
     expect_false(any(
         grepl(
             "5.536|DeST_People_T_|Temperature Correction",
-            gains$value$value_chr
+            gains$objects$value$value_chr
         ),
         na.rm = TRUE
     ))
     expect_equal(
-        gains$value[
+        gains$objects$value[
             class_name == "EnergyManagementSystem:ProgramCallingManager" &
                 field_name == "EnergyPlus Model Calling Point",
             value_chr
@@ -316,14 +317,14 @@ test_that("can convert internal gains", {
     )
     zero <- internal_gains__convert(dest, ep)
     expect_equal(
-        zero$value[
+        zero$objects$value[
             class_name == "People" & field_name == "Sensible Heat Fraction",
             value_num
         ],
         c(1, 1)
     )
     expect_equal(
-        zero$value[
+        zero$objects$value[
             class_name == "Schedule:Constant" & field_name == "Hourly Value",
             value_num
         ],
@@ -331,14 +332,18 @@ test_that("can convert internal gains", {
     )
     expect_false(any(grepl(
         "EnergyManagementSystem|OtherEquipment",
-        zero$object$class_name
+        zero$objects$object$class_name
     )))
 
     # Moisture remains an independent source after removing redistribution.
     DBI::dbExecute(dest, "UPDATE ROOM_TYPE_DATA SET E_MAX_HUM=1")
     wet <- internal_gains__convert(dest, ep)
     expect_true(any(
-        grepl("Room 101 Equipment Moisture", wet$value$value_chr, fixed = TRUE),
+        grepl(
+            "Room 101 Equipment Moisture",
+            wet$objects$value$value_chr,
+            fixed = TRUE
+        ),
         na.rm = TRUE
     ))
 
@@ -389,7 +394,7 @@ test_that("lighting heat ratio preserves electricity and scales minimum and vari
 
     gains <- internal_gains__convert(dest, ep)
     expect_equal(
-        gains$value[
+        gains$objects$value[
             class_name == "Lights" &
                 grepl("Watts per .*Floor Area", field_name),
             value_num
@@ -397,34 +402,34 @@ test_that("lighting heat ratio preserves electricity and scales minimum and vari
         c(10, 2)
     )
     expect_equal(
-        gains$value[
+        gains$objects$value[
             class_name == "OtherEquipment" & field_name == "Design Level",
             value_num
         ],
         c(-10, -2)
     )
     expect_equal(
-        gains$value[
+        gains$objects$value[
             class_name == "OtherEquipment" & field_name == "Schedule Name",
             value_chr
         ],
         c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_true(all(
-        gains$value[
+        gains$objects$value[
             class_name == "OtherEquipment" & field_name == "Fuel Type",
             value_chr
         ] ==
             "None"
     ))
     expect_equal(
-        gains$value[
+        gains$objects$value[
             class_name == "OtherEquipment" & field_name == "Fraction Radiant",
             value_num
         ],
         c(0.7, 0.7)
     )
-    correction_levels <- gains$value[
+    correction_levels <- gains$objects$value[
         class_name == "OtherEquipment" & field_name == "Design Level",
         value_num
     ]
@@ -439,7 +444,7 @@ test_that("lighting heat ratio preserves electricity and scales minimum and vari
     # Unity heat ratio emits no OtherEquipment correction.
     DBI::dbExecute(dest, "UPDATE ROOM_TYPE_DATA SET L_HEAT_RATE=1")
     unity <- internal_gains__convert(dest, ep)
-    expect_equal(sum(unity$object$class_name == "OtherEquipment"), 0L)
+    expect_equal(sum(unity$objects$object$class_name == "OtherEquipment"), 0L)
 
     # Zero heat ratio with total lighting power cancels total electrical heat.
     DBI::dbExecute(
@@ -451,7 +456,7 @@ test_that("lighting heat ratio preserves electricity and scales minimum and vari
     )
     zero <- internal_gains__convert(dest, ep)
     expect_equal(
-        zero$value[
+        zero$objects$value[
             class_name == "OtherEquipment" & field_name == "Design Level",
             value_num
         ],
@@ -469,14 +474,14 @@ test_that("lighting heat ratio preserves electricity and scales minimum and vari
     )
     above_unity <- internal_gains__convert(dest, ep)
     expect_equal(
-        above_unity$value[
+        above_unity$objects$value[
             class_name == "OtherEquipment" & field_name == "Design Level",
             value_num
         ],
         4
     )
     expect_identical(
-        above_unity$value[
+        above_unity$objects$value[
             class_name == "OtherEquipment" &
                 field_name == "Zone or ZoneList or Space or SpaceList Name",
             value_chr
@@ -540,14 +545,14 @@ test_that("internal gains resolve target zone-reference fields", {
 
     for (class in c("People", "Lights", "ElectricEquipment")) {
         expect_identical(
-            old_gains$value[
+            old_gains$objects$value[
                 class_name == class & field_index == 2L,
                 field_name
             ],
             "Zone or ZoneList Name"
         )
         expect_identical(
-            current_gains$value[
+            current_gains$objects$value[
                 class_name == class & field_index == 2L,
                 field_name
             ],
@@ -556,11 +561,11 @@ test_that("internal gains resolve target zone-reference fields", {
     }
     expect_true(
         "People per Zone Floor Area" %in%
-            old_gains$value[class_name == "People", field_name]
+            old_gains$objects$value[class_name == "People", field_name]
     )
     expect_true(
         "People per Floor Area" %in%
-            current_gains$value[class_name == "People", field_name]
+            current_gains$objects$value[class_name == "People", field_name]
     )
 })
 
@@ -643,10 +648,10 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         ),
         "Nonzero equipment moisture requires EnergyPlus 9.1.0 or newer"
     )
-    expect_equal(sum(gain$object$class_name == "ElectricEquipment"), 1L)
-    expect_equal(sum(gain$object$class_name == "OtherEquipment"), 1L)
+    expect_equal(sum(gain$objects$object$class_name == "ElectricEquipment"), 1L)
+    expect_equal(sum(gain$objects$object$class_name == "OtherEquipment"), 1L)
     expect_equal(
-        gain$value[
+        gain$objects$value[
             class_name == "ElectricEquipment" &
                 field_name == "Design Level",
             value_num
@@ -654,7 +659,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         40
     )
     expect_equal(
-        gain$value[
+        gain$objects$value[
             class_name == "ElectricEquipment" &
                 field_name == "Fraction Latent",
             value_num
@@ -662,7 +667,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         0
     )
     expect_equal(
-        gain$value[
+        gain$objects$value[
             class_name == "OtherEquipment" &
                 field_name == "Fuel Type",
             value_chr
@@ -670,7 +675,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         "None"
     )
     expect_equal(
-        gain$value[
+        gain$objects$value[
             class_name == "OtherEquipment" &
                 field_name == "Fraction Latent",
             value_num
@@ -678,7 +683,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         1
     )
     expect_equal(
-        gain$value[
+        gain$objects$value[
             class_name == "OtherEquipment" &
                 field_name %in% c("Fraction Radiant", "Fraction Lost"),
             value_num
@@ -687,7 +692,8 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
     )
     expect_equal(
         sum(
-            gain$object$class_name == "EnergyManagementSystem:InternalVariable"
+            gain$objects$object$class_name ==
+                "EnergyManagementSystem:InternalVariable"
         ),
         0L
     )
@@ -702,7 +708,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
     )
     area_gain <- internal_gains__convert(dest, ep)
     expect_equal(
-        area_gain$value[
+        area_gain$objects$value[
             class_name == "OtherEquipment" &
                 field_name == "Design Level Calculation Method",
             value_chr
@@ -710,7 +716,7 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         "Watts/Area"
     )
     expect_equal(
-        area_gain$value[
+        area_gain$objects$value[
             class_name == "EnergyManagementSystem:InternalVariable" &
                 field_name == "Internal Data Type",
             value_chr
@@ -745,7 +751,10 @@ test_that("equipment moisture preserves sensible gains and uses an unmetered sou
         dest,
         eplusr::empty_idf("9.0.1")
     )
-    expect_equal(unique(dry_gain$object$class_name), "ElectricEquipment")
+    expect_equal(
+        unique(dry_gain$objects$object$class_name),
+        "ElectricEquipment"
+    )
 })
 
 test_that("equipment moisture rejects non-finite and inverted source ranges", {
@@ -836,7 +845,8 @@ test_that("attaches structured people records and moisture EMS provenance", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     nominal <- internal_gains__convert(dest, ep)
-    records <- attr(nominal, "people_records")
+    expect_true(conv__is_result(nominal))
+    records <- nominal$facts$people_records
     expect_s3_class(records, "data.table")
     expect_named(
         records,
@@ -863,7 +873,7 @@ test_that("attaches structured people records and moisture EMS provenance", {
     expect_equal(records$sensible_heat_fraction, c(1, 1))
     expect_identical(records$temperature_feedback, c(FALSE, FALSE))
 
-    prov <- attr(nominal, "ems_provenance")
+    prov <- nominal$audit$ems_provenance
     expect_s3_class(prov, "data.table")
     expect_named(
         prov,
@@ -881,16 +891,30 @@ test_that("attaches structured people records and moisture EMS provenance", {
         c("Room 101 People Moisture", "Room 101 Equipment Moisture")
     )
 
-    # Temperature-feedback option flags people_records and emits the feedback
-    # People comment upfront without post-commit comment rewriting.
+    # Temperature-feedback option binds feedback activity schedule names and
+    # comments upfront so state controls never patch People after commit.
     feedback <- internal_gains__convert(
         dest,
         ep,
         options = destep_opts(occupant_sensible = "temperature_feedback")
     )
-    expect_identical(feedback$value, nominal$value)
+    expect_identical(
+        feedback$objects$value[
+            class_name == "People" &
+                field_name == "Activity Level Schedule Name",
+            value_chr
+        ],
+        rep("DeST_People_Feedback_1_Activity", 2L)
+    )
+    expect_false(
+        "People Sensible Heat 61 W" %in%
+            feedback$objects$value[
+                class_name == "Schedule:Constant" & field_name == "Name",
+                value_chr
+            ]
+    )
     fb_people_comments <- unlist(
-        feedback$object[class_name == "People", comment],
+        feedback$objects$object[class_name == "People", comment],
         use.names = FALSE
     )
     expect_false(any(grepl(
@@ -904,7 +928,11 @@ test_that("attaches structured people records and moisture EMS provenance", {
         fixed = TRUE
     )))
     expect_identical(
-        attr(feedback, "people_records")$temperature_feedback,
+        feedback$facts$people_records$activity_schedule_name,
+        rep("DeST_People_Feedback_1_Activity", 2L)
+    )
+    expect_identical(
+        feedback$facts$people_records$temperature_feedback,
         c(TRUE, TRUE)
     )
 
@@ -915,11 +943,11 @@ test_that("attaches structured people records and moisture EMS provenance", {
     )
     min_only <- internal_gains__convert(dest, ep)
     expect_identical(
-        attr(min_only, "people_records")$people_name,
+        min_only$facts$people_records$people_name,
         "Room 101 People Minimum"
     )
 
-    # Lights-only models return typed empty tables for both attributes.
+    # Lights-only models return typed empty tables for both facts and audit.
     DBI::dbExecute(
         dest,
         paste(
@@ -928,14 +956,14 @@ test_that("attaches structured people records and moisture EMS provenance", {
         )
     )
     lights_only <- internal_gains__convert(dest, ep)
-    expect_equal(nrow(attr(lights_only, "people_records")), 0L)
-    expect_equal(nrow(attr(lights_only, "ems_provenance")), 0L)
+    expect_equal(nrow(lights_only$facts$people_records), 0L)
+    expect_equal(nrow(lights_only$audit$ems_provenance), 0L)
     expect_named(
-        attr(lights_only, "people_records"),
+        lights_only$facts$people_records,
         names(records)
     )
     expect_named(
-        attr(lights_only, "ems_provenance"),
+        lights_only$audit$ems_provenance,
         names(prov)
     )
 })
@@ -986,25 +1014,25 @@ test_that("can convert internal gains from a real DeST model", {
     )
 
     expect_equal(
-        sum(gains$object$class_name == "People"),
+        sum(gains$objects$object$class_name == "People"),
         expected$PEOPLE[[1L]]
     )
     expect_equal(
-        sum(gains$object$class_name == "Lights"),
+        sum(gains$objects$object$class_name == "Lights"),
         expected$LIGHTS[[1L]]
     )
     expect_equal(
-        sum(gains$object$class_name == "ElectricEquipment"),
+        sum(gains$objects$object$class_name == "ElectricEquipment"),
         expected$EQUIPMENT[[1L]]
     )
-    expect_equal(unique(attr(gains, "table")$SOURCE_TABLE), "ROOM_TYPE_DATA")
+    expect_equal(unique(gains$facts$table$SOURCE_TABLE), "ROOM_TYPE_DATA")
     expect_equal(
-        nrow(attr(gains, "people_records")),
+        nrow(gains$facts$people_records),
         expected$PEOPLE[[1L]]
     )
     expect_equal(
-        nrow(attr(gains, "ems_provenance")),
-        sum(gains$object$class_name == "EnergyManagementSystem:Program")
+        nrow(gains$audit$ems_provenance),
+        sum(gains$objects$object$class_name == "EnergyManagementSystem:Program")
     )
 })
 
@@ -1063,29 +1091,30 @@ test_that("shares one always-on Schedule:Constant across all minimum internal ga
     )
 
     gains <- internal_gains__convert(dest, ep)
-    const_names <- gains$value$value_chr[
-        gains$value$class_name == "Schedule:Constant" &
-            gains$value$field_name == "Name"
+    const_names <- gains$objects$value$value_chr[
+        gains$objects$value$class_name == "Schedule:Constant" &
+            gains$objects$value$field_name == "Name"
     ]
     expect_equal(sum(const_names == DEST_INTERNAL_GAIN_ALWAYS_ON), 1L)
     expect_equal(
-        gains$value$value_chr[
-            gains$value$class_name == "People" &
-                gains$value$field_name == "Number of People Schedule Name"
+        gains$objects$value$value_chr[
+            gains$objects$value$class_name == "People" &
+                gains$objects$value$field_name ==
+                    "Number of People Schedule Name"
         ],
         c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
-        gains$value$value_chr[
-            gains$value$class_name == "Lights" &
-                gains$value$field_name == "Schedule Name"
+        gains$objects$value$value_chr[
+            gains$objects$value$class_name == "Lights" &
+                gains$objects$value$field_name == "Schedule Name"
         ],
         c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
     expect_equal(
-        gains$value$value_chr[
-            gains$value$class_name == "ElectricEquipment" &
-                gains$value$field_name == "Schedule Name"
+        gains$objects$value$value_chr[
+            gains$objects$value$class_name == "ElectricEquipment" &
+                gains$objects$value$field_name == "Schedule Name"
         ],
         c("Occupancy", DEST_INTERNAL_GAIN_ALWAYS_ON)
     )
@@ -1254,7 +1283,7 @@ test_that("source radiant fractions retain all input digits", {
     ep <- eplusr::empty_idf("23.1")
     gains <- internal_gains__convert(db, ep)
     for (class in c("People", "Lights", "ElectricEquipment")) {
-        values <- gains$value
+        values <- gains$objects$value
         actual <- values$value_num[
             values$class_name == class & values$field_name == "Fraction Radiant"
         ]
@@ -1274,7 +1303,7 @@ test_that("people mass source preserves counts units and version restrictions", 
     DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET L_MAXPOWER=0, E_MAXPOWER=0")
     ep <- eplusr::empty_idf("23.1")
     gain <- internal_gains__convert(db, ep)
-    values <- gain$value
+    values <- gain$objects$value
     lines <- values$value_chr[
         values$class_name == "EnergyManagementSystem:Program"
     ]
@@ -1315,7 +1344,7 @@ test_that("people mass source preserves counts units and version restrictions", 
     area <- internal_gains__convert(db, ep)
     expect_true(
         "SET MassRate = MassRate * DeST_People_Moisture_1_Area" %in%
-            area$value$value_chr
+            area$objects$value$value_chr
     )
     for (invalid in c(Inf, -1)) {
         DBI::dbExecute(
@@ -1338,7 +1367,80 @@ test_that("people mass source preserves counts units and version restrictions", 
     )
     DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON=0")
     dry <- internal_gains__convert(db, eplusr::empty_idf("9.0.1"))
-    expect_false(any(dry$object$class_name == "OtherEquipment"))
+    expect_false(any(dry$objects$object$class_name == "OtherEquipment"))
     DBI::dbExecute(db, "UPDATE ROOM_TYPE_DATA SET O_MAXNUMBER=0, O_MINNUMBER=0")
     expect_null(internal_gains__convert(db, ep))
+})
+
+test_that("vectorized internal gains handle mixed total and per-area methods", {
+    ep <- eplusr::empty_idf("23.1")
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1:2,
+            NAME = c("Total Room", "Area Room"),
+            AREA = c(20, 30),
+            TYPE = 1:2
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(SCHEDULE_ID = 1L, NAME = "Occ")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DIST_MODE",
+        data.frame(DIST_MODE_ID = 1L, DIST_AIR = 0.6)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1:2,
+            NAME = c("Total Type", "Area Type"),
+            O_SCHEDULE = 1L,
+            O_MAXNUMBER = c(4, 0.2),
+            O_MINNUMBER = c(1, 0),
+            O_HEAT_PER_PERSON = c(60, 65),
+            O_DAMP_PER_PERSON = c(0, 0),
+            O_PER_AREA = c(0L, 1L),
+            O_DIST_MODE = 1L,
+            L_SCHEDULE = 1L,
+            L_MAXPOWER = c(100, 10),
+            L_MINPOWER = c(0, 2),
+            L_HEAT_RATE = c(0.8, 0.9),
+            L_PER_AREA = c(0L, 1L),
+            L_DIST_MODE = 1L,
+            E_SCHEDULE = 1L,
+            E_MAXPOWER = c(200, 15),
+            E_MINPOWER = c(50, 0),
+            E_MAX_HUM = c(0, 0),
+            E_MIN_HUM = c(0, 0),
+            E_PER_AREA = c(0L, 1L),
+            E_DIST_MODE = 1L
+        )
+    )
+
+    res <- internal_gains__convert(dest, ep)
+    expect_true(conv__is_result(res))
+    vals <- res$objects$value
+    expect_equal(
+        vals[class_name == "People" & field_name == "Name", value_chr],
+        c("Total Room People", "Total Room People Minimum", "Area Room People")
+    )
+    expect_equal(
+        res$facts$people_records$people_name,
+        c("Total Room People", "Total Room People Minimum", "Area Room People")
+    )
+    expect_equal(
+        vals[
+            class_name == "OtherEquipment" & field_name == "Design Level",
+            value_num
+        ],
+        c(-20, -24, -6)
+    )
 })

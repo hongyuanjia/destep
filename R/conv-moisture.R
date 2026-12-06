@@ -139,16 +139,20 @@ moisture__objects <- function(
 
     specs <- unlist(bundles, recursive = FALSE)
     out <- ems__build_objects(dest, ep, specs, class_order = classes)
-    if (!is.null(out)) {
-        # Record emitted moisture EMS provenance so callers and audits can read
-        # structured program identities without re-scraping the EnergyPlus IDF.
-        attr(out, "ems_provenance") <- data.table::data.table(
-            program = paste0(prefix_base, rows, "_Control"),
-            purpose = rep.int(purpose, length(rows)),
-            requirement = rep.int("source_input", length(rows)),
-            zone_name = as.character(source$ROOM_NAME[rows]),
-            object_name = paste(source$NAME[rows], "Moisture")
-        )
+    if (is.null(out)) {
+        return(NULL)
     }
-    out
+    # Return emitted moisture EMS provenance explicitly so callers and audits
+    # read structured program identities without hidden object attributes.
+    ems_provenance <- data.table::data.table(
+        program = paste0(prefix_base, rows, "_Control"),
+        purpose = rep.int(purpose, length(rows)),
+        requirement = rep.int("source_input", length(rows)),
+        zone_name = as.character(source$ROOM_NAME[rows]),
+        object_name = paste(source$NAME[rows], "Moisture")
+    )
+    conv__result(
+        objects = out,
+        audit = list(ems_provenance = ems_provenance)
+    )
 }

@@ -1,7 +1,7 @@
-# Apply explicit target-state controls using structured conversion facts passed
-# directly from upstream converters. Consumes no source simulation results,
-# avoids post-commit IDF scraping, and returns typed EMS provenance alongside
-# the state-control audit summary.
+# Build explicit target-state control EMS objects using structured conversion
+# facts passed directly from upstream converters. Consumes no source simulation
+# results, performs zero in-place IDF mutation, and returns an explicit
+# conv__result(objects, audit) ready for unified conv__commit_outputs().
 state_controls__apply <- function(model, options, facts) {
     options <- conv__resolve_options(options)
     if (is.null(facts) || !is.list(facts)) {
@@ -19,10 +19,15 @@ state_controls__apply <- function(model, options, facts) {
     people_res <- if (options$occupant_sensible == "temperature_feedback") {
         state_controls__people(model, facts$people)
     } else {
-        list(registers = list(), ems_provenance = ems__empty_provenance())
+        list(
+            objects = NULL,
+            registers = list(),
+            ems_provenance = ems__empty_provenance()
+        )
     }
 
     prediction_res <- list(
+        objects = NULL,
         registers = list(),
         ems_provenance = ems__empty_provenance()
     )
@@ -42,7 +47,13 @@ state_controls__apply <- function(model, options, facts) {
         }
     }
 
-    list(
+    objects <- conv__combine_outputs(
+        list(
+            people = people_res$objects,
+            ventilation = prediction_res$objects
+        )
+    )
+    audit <- list(
         ventilation_density = options$ventilation_density,
         occupant_sensible = options$occupant_sensible,
         ventilation_control = options$ventilation_control,
@@ -65,14 +76,17 @@ state_controls__apply <- function(model, options, facts) {
             "No native coupled-network prediction or mode equivalence"
         )
     )
+    conv__result(objects = objects, facts = list(), audit = audit)
 }
 
-# Clone activity schedules per zone and nominal sensible level from structured
-# people_records, sharing a single EMS feedback loop between minimum and
-# scheduled People objects in the same physical room.
+# Build actuated activity schedules and EMS feedback loops per (zone, level)
+# from structured people_records, sharing a single loop between minimum and
+# scheduled People objects in the same physical room. People objects already
+# bind to these schedule names upfront during internal_gains__convert().
 state_controls__people <- function(model, people_records) {
     if (is.null(people_records) || nrow(people_records) == 0L) {
         return(list(
+            objects = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
@@ -82,11 +96,8 @@ state_controls__people <- function(model, people_records) {
     registers <- list()
     spec_chunks <- vector("list", n_people)
     prov_chunks <- vector("list", n_people)
-    target_names <- character(n_people)
-    target_activities <- character(n_people)
 
     for (idx in seq_len(n_people)) {
-        person_name <- as.character(people_records$people_name[[idx]])
         zone_name <- as.character(people_records$zone_name[[idx]])
         sensible_fraction <- as.numeric(
             people_records$sensible_heat_fraction[[idx]]
@@ -182,40 +193,13 @@ state_controls__people <- function(model, people_records) {
                 schedule = activity
             )
         }
-        target_names[[idx]] <- person_name
-        target_activities[[idx]] <- registers[[key]]$schedule
     }
 
     specs <- unlist(spec_chunks, recursive = FALSE)
-    # eplusr validates references immediately: add schedules and their EMS
-    # before pointing existing People at those new schedules.
-    ems__add_to_model(model, specs)
-
-    # Batch all People activity-schedule rebinds into one model$update() call
-    # so upfront People comments emitted by internal_gains__convert() stay intact.
-    ids <- model$object_id(class = "People", simplify = TRUE)
-    obj_names <- model$object_name(class = "People", simplify = TRUE)
-    id_pos <- collapse::fmatch(target_names, obj_names)
-    if (anyNA(id_pos)) {
-        stop(
-            sprintf(
-                "Cannot resolve People object(s) for temperature feedback: %s.",
-                paste(target_names[collapse::whichNA(id_pos)], collapse = ", ")
-            ),
-            call. = FALSE
-        )
-    }
-    activity_index <- unname(
-        model$definition("People")$field_index("Activity Level Schedule Name")
-    )
-    invisible(model$update(data.table::data.table(
-        id = as.integer(ids[id_pos]),
-        class = rep.int("People", length(target_activities)),
-        index = rep.int(as.integer(activity_index), length(target_activities)),
-        value = target_activities
-    )))
+    objects <- ems__build_objects(NULL, model, specs)
 
     list(
+        objects = objects,
         registers = unname(registers),
         ems_provenance = do.call(ems__combine_provenance, prov_chunks)
     )
@@ -272,6 +256,7 @@ state_controls__ventilation <- function(model, facts) {
     vents <- facts$ventilation
     if (is.null(vents) || nrow(vents) == 0L) {
         return(list(
+            objects = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
@@ -280,6 +265,7 @@ state_controls__ventilation <- function(model, facts) {
     supp_idx <- collapse::whichv(vents$role, "range_supplement")
     if (length(supp_idx) == 0L) {
         return(list(
+            objects = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
@@ -668,8 +654,9 @@ state_controls__ventilation <- function(model, facts) {
     }
 
     specs <- unlist(spec_chunks, recursive = FALSE)
-    ems__add_to_model(model, specs)
+    objects <- ems__build_objects(NULL, model, specs)
     list(
+        objects = objects,
         registers = registers,
         ems_provenance = do.call(ems__combine_provenance, prov_chunks)
     )

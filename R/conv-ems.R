@@ -1,5 +1,5 @@
-# Shared EnergyPlus EMS object builder for pre-load assembly (conv-moisture.R)
-# and post-load IDF mutation (conv-state-controls.R, conv-hvac-treatment.R).
+# Shared EnergyPlus EMS object builder for pure object assembly across
+# conv-moisture.R, conv-state-controls.R, and conv-hvac-direct.R.
 # Centralizes version-aware extensible IDD field lookups (e.g. A4, A5, ... on
 # EnergyManagementSystem:Program and GlobalVariable) so callers supply named
 # fields or clean line/variable vectors without duplicating IDD queries.
@@ -202,16 +202,6 @@ ems__resolve_specs <- function(ep, specs) {
     }
 
     resolved
-}
-
-# Add a batch of EMS (and companion) object specifications directly to an
-# existing eplusr::Idf model in a single model$add() call.
-ems__add_to_model <- function(model, specs, .default = TRUE) {
-    resolved <- ems__resolve_specs(model, specs)
-    if (length(resolved) == 0L) {
-        return(invisible(NULL))
-    }
-    invisible(do.call(model$add, c(resolved, list(.default = .default))))
 }
 
 # Expand a batch of EMS (and companion) object specifications through the
