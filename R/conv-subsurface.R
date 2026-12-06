@@ -963,11 +963,12 @@ subsurface__convert <- function(
         }
     }
     out <- conv__combine_outputs(
-        list(opening = opening, convection = convection),
-        table = subsurface
+        list(opening = opening, convection = convection)
     )
-    attr(out, "table") <- subsurface
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = subsurface)
+    )
 }
 
 # Warn when DeST window-level transmitted-solar fractions cannot be projected

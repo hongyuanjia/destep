@@ -19,14 +19,13 @@ test_that("conv__result wraps objects, facts, and audit with S3 class", {
     expect_equal(res$audit$count, 1L)
 })
 
-test_that("conv__combine_outputs transparently mixes conv__result and legacy outputs", {
+test_that("conv__combine_outputs combines conv__result bundles and raw fragments cleanly", {
     ep <- eplusr::empty_idf("23.1")
-    legacy <- conv__add(
+    fragment <- conv__add(
         NULL,
         ep,
-        "Schedule:Constant" := list(name = "Legacy", hourly_value = 1)
+        "Schedule:Constant" := list(name = "Fragment", hourly_value = 1)
     )
-    attr(legacy, "table") <- data.table::data.table(ID = 1L)
 
     modern_objs <- conv__add(
         NULL,
@@ -51,7 +50,7 @@ test_that("conv__combine_outputs transparently mixes conv__result and legacy out
     )
 
     combined <- conv__combine_outputs(list(
-        LEGACY = legacy,
+        FRAGMENT = fragment,
         SKIP = NULL,
         EMPTY = empty_res,
         MODERN = modern
@@ -61,16 +60,13 @@ test_that("conv__combine_outputs transparently mixes conv__result and legacy out
     expect_identical(combined$object$rleid, 1:3)
     expect_identical(
         combined$value[field_name == "Name", value_chr],
-        c("Legacy", "Modern A", "Modern B")
+        c("Fragment", "Modern A", "Modern B")
     )
-    # Caller conv__result facts and audit must remain intact after combining.
+    # Caller conv__result facts and audit remain intact and no hidden table
+    # attribute is propagated onto the combined object list.
     expect_identical(modern$facts$tag, "keep_me")
     expect_identical(modern$audit$note, "preserved")
-    # Source tables are collected from both legacy attributes and conv__result facts.
-    tbl <- attr(combined, "table")
-    expect_s3_class(tbl, "data.table")
-    expect_identical(tbl$ID, c(1L, 2L, 3L))
-    expect_identical(tbl$SOURCE_TABLE, c("LEGACY", "MODERN", "MODERN"))
+    expect_null(attr(combined, "table"))
 
     # conv__commit_outputs accepts both conv__result and combined lists.
     ep2 <- eplusr::empty_idf("23.1")

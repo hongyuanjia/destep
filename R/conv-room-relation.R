@@ -468,8 +468,7 @@ ventilation__convert <- function(
             base = base_out,
             range = range_out,
             mixing = mixing_out
-        ),
-        attach_table = FALSE
+        )
     )
 
     base_records <- data.table::data.table(

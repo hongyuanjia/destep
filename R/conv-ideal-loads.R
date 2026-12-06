@@ -81,16 +81,21 @@ ideal_loads__convert <- function(dest, ep) {
                 ep,
                 converted
             )
-        ),
-        table = ideal
+        )
     )
-    attr(out, "ideal_loads_records") <- data.table::data.table(
+    ideal_loads_records <- data.table::data.table(
         zone_name = converted$ROOM_NAME,
         object_name = converted$ENERGYPLUS_IDEAL_LOADS_NAME,
         availability_schedule = converted$AC_SCHEDULE_NAME
     )
 
-    out
+    conv__result(
+        objects = out,
+        facts = list(
+            table = ideal,
+            ideal_loads_records = ideal_loads_records
+        )
+    )
 }
 
 # Warn when a conditioned room references a DeST air-conditioning system that

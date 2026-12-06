@@ -100,8 +100,8 @@ building__convert <- function(dest, ep, which = NULL) {
         )
     )
 
-    # always attach the table to the output in case it is useful later
-    attr(out, "table") <- bld
-
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = bld)
+    )
 }

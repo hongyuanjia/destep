@@ -23,9 +23,10 @@ outdoor_air__convert <- function(dest, ep) {
             outdoor_air_schedule_name = NULL
         )
     )
-    attr(out, "table") <- outdoor_air
-
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = outdoor_air)
+    )
 }
 
 # Build one row per room for positive room-type outdoor-air requirements. The

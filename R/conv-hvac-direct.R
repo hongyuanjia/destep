@@ -2318,8 +2318,7 @@ hvac_direct__build <- function(
             list(two_pipe$objects, loop_out),
             zone_built$outputs,
             air_built$extra_outputs
-        ),
-        attach_table = FALSE
+        )
     )
     conv__commit_outputs(model, combined)
 

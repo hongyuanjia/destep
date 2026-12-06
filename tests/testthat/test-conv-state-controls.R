@@ -68,8 +68,7 @@ test_that("state_controls__apply returns pure conv__result without mutating mode
     conv__commit_outputs(
         ep,
         conv__combine_outputs(
-            list(people = people_objs, state_controls = res),
-            attach_table = FALSE
+            list(people = people_objs, state_controls = res)
         )
     )
 

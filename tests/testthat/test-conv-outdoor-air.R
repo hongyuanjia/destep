@@ -34,11 +34,14 @@ test_that("can convert occupant minimum fresh air to DesignSpecification:Outdoor
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     outdoor_air <- outdoor_air__convert(dest, ep)
-    tab <- attr(outdoor_air, "table")
-    value <- outdoor_air$value
+    tab <- outdoor_air$facts$table
+    value <- outdoor_air$objects$value
 
     expect_equal(
-        sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"),
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
         2L
     )
     expect_equal(tab$ROOM_NAME, c("Room 1", "Room 2"))
@@ -71,10 +74,13 @@ test_that("reuses one room-type outdoor-air requirement across rooms", {
     outdoor_air <- outdoor_air__convert(dest, ep)
 
     expect_equal(
-        sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"),
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
         2L
     )
-    expect_equal(attr(outdoor_air, "table")$ROOM_NAME, c("Room 1", "Room 2"))
+    expect_equal(outdoor_air$facts$table$ROOM_NAME, c("Room 1", "Room 2"))
 })
 
 test_that("skips zero or missing occupant outdoor-air requirements", {
@@ -120,7 +126,7 @@ test_that("can convert occupant outdoor air from a real DeST model", {
     conv__update_names(dest)
 
     outdoor_air <- outdoor_air__convert(dest, ep)
-    tab <- attr(outdoor_air, "table")
+    tab <- outdoor_air$facts$table
 
     expect_equal(nrow(tab), 27L)
     expect_equal(
@@ -128,7 +134,10 @@ test_that("can convert occupant outdoor air from a real DeST model", {
         c(20, 30) / 3600
     )
     expect_equal(
-        sum(outdoor_air$object$class_name == "DesignSpecification:OutdoorAir"),
+        sum(
+            outdoor_air$objects$object$class_name ==
+                "DesignSpecification:OutdoorAir"
+        ),
         27L
     )
 })

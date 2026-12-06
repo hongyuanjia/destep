@@ -1484,8 +1484,7 @@ window__convert_constructions <- function(dest, ep, options = destep_opts()) {
                 list(
                     build_sg_batch(has_vt, TRUE),
                     build_sg_batch(no_vt, FALSE)
-                ),
-                attach_table = FALSE
+                )
             )
             comments <- comments[order_idx]
         } else if (length(has_vt) > 0L) {

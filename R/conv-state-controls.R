@@ -51,8 +51,7 @@ state_controls__apply <- function(model, options, facts) {
         list(
             people = people_res$objects,
             ventilation = prediction_res$objects
-        ),
-        attach_table = FALSE
+        )
     )
     audit <- list(
         ventilation_density = options$ventilation_density,

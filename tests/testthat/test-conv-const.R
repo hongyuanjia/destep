@@ -577,12 +577,12 @@ test_that("can convert 'Construction' and 'Material'", {
 
     # can convert 'Material', 'Construction'
     const <- const__convert(dest, ep)
-    expect_type(const, "list")
-    expect_named(const, c("object", "value"))
+    expect_true(conv__is_result(const))
+    expect_named(const$objects, c("object", "value"))
     # The real fixture's positive N2 type now uses recovered SC optics despite
     # its dormant .78/.80 visible placeholders; object order is not physical.
     expect_setequal(
-        unique(const$object$class_name),
+        unique(const$objects$object$class_name),
         c(
             "Material",
             "WindowMaterial:Glazing",
@@ -592,7 +592,7 @@ test_that("can convert 'Construction' and 'Material'", {
             "Table:Lookup"
         )
     )
-    glazing <- const$value[
+    glazing <- const$objects$value[
         class_name == "WindowMaterial:Glazing"
     ]
     expect_true(all(
@@ -606,7 +606,7 @@ test_that("can convert 'Construction' and 'Material'", {
         ) %in%
             glazing$field_name
     ))
-    diagnostics <- attr(const, "windows")
+    diagnostics <- const$audit$windows
     expect_true(nrow(diagnostics) > 0L)
     expect_true(all(diagnostics$DETAILED_EQUIVALENT))
     expect_equal(
@@ -621,24 +621,24 @@ test_that("can convert 'Construction' and 'Material'", {
     expect_equal(diagnostics$NOMINAL_SHGC, 0.87 * diagnostics$SC)
     expect_true(all(is.finite(diagnostics$SIDE1_BLACKNESS)))
     expect_true(all(is.finite(diagnostics$SIDE2_BLACKNESS)))
-    comments <- unlist(const$object$comment[
-        const$object$class_name == "WindowMaterial:Glazing"
+    comments <- unlist(const$objects$object$comment[
+        const$objects$object$class_name == "WindowMaterial:Glazing"
     ])
     expect_true(any(grepl("BLACKNESS", comments, fixed = TRUE)))
-    material_thickness <- const$value[
+    material_thickness <- const$objects$value[
         class_name == "Material" & field_name == "Thickness",
         value_num
     ]
     expect_equal(max(material_thickness, na.rm = TRUE), 1.2)
     expect_true(any(material_thickness == 0.02))
     expect_true(any(material_thickness == 1.2))
-    table <- attr(const, "table")
+    table <- const$facts$table
     soil <- table[
         KIND == 4L & MATERIAL_NAME == "DeST Automatic Soil 1200mm"
     ]
     expect_gt(nrow(soil), 0L)
     expect_equal(unique(soil$LENGTH), 1200)
-    construction <- const$value[class_name == "Construction"]
+    construction <- const$objects$value[class_name == "Construction"]
     layer_count <- construction[field_name != "Name", .N, by = "rleid"]
     regular_id <- layer_count[N > 1L]$rleid[[1L]]
     regular_name <- construction[

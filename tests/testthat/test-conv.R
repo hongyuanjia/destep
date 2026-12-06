@@ -218,9 +218,9 @@ test_that("to_idf() works", {
     )))
 
     # can convert 'Building'
-    expect_type(bld <- building__convert(dest, ep), "list")
-    expect_named(bld, c("object", "value"))
-    expect_s3_class(attr(bld, "table"), "data.table")
+    expect_true(conv__is_result(bld <- building__convert(dest, ep)))
+    expect_named(bld$objects, c("object", "value"))
+    expect_s3_class(bld$facts$table, "data.table")
     # can specify which building to extract
     expect_error(building__convert(dest, ep, TRUE), "integer or character")
     expect_equal(
@@ -229,27 +229,27 @@ test_that("to_idf() works", {
     )
 
     # can convert 'Site:Location'
-    expect_type(loc <- site__convert_location(dest, ep), "list")
-    expect_named(loc, c("object", "value"))
-    expect_s3_class(attr(loc, "table"), "data.table")
-    expect_equal(loc$value$value_chr[[1L]], "DefaultEnvironment")
+    expect_true(conv__is_result(loc <- site__convert_location(dest, ep)))
+    expect_named(loc$objects, c("object", "value"))
+    expect_s3_class(loc$facts$table, "data.table")
+    expect_equal(loc$objects$value$value_chr[[1L]], "DefaultEnvironment")
 
     # can convert 'Zone', 'ZoneList', 'ZoneGroup'
-    expect_type(zn <- zone__convert(dest, ep), "list")
-    expect_named(zn, c("object", "value"))
+    expect_true(conv__is_result(zn <- zone__convert(dest, ep)))
+    expect_named(zn$objects, c("object", "value"))
     expect_equal(
-        unique(zn$object$class_name),
+        unique(zn$objects$object$class_name),
         c("Zone", "ZoneList", "ZoneGroup")
     )
-    expect_s3_class(attr(zn, "table"), "data.table")
+    expect_s3_class(zn$facts$table, "data.table")
 
     # can convert 'Material', 'Construction'
-    expect_type(const <- const__convert(dest, ep), "list")
-    expect_named(const, c("object", "value"))
+    expect_true(conv__is_result(const <- const__convert(dest, ep)))
+    expect_named(const$objects, c("object", "value"))
     # SC-derived N2 glazing replaces the former SimpleGlazing fallback in the
     # real fixture; construction order does not affect this object-class check.
     expect_setequal(
-        unique(const$object$class_name),
+        unique(const$objects$object$class_name),
         c(
             "Material",
             "WindowMaterial:Glazing",
@@ -259,16 +259,16 @@ test_that("to_idf() works", {
             "Table:Lookup"
         )
     )
-    expect_s3_class(attr(const, "table"), "data.table")
+    expect_s3_class(const$facts$table, "data.table")
 
     # can convert 'BuildingSurface:Detailed'
-    expect_type(surface <- surface__convert(dest, ep), "list")
-    expect_named(surface, c("object", "value"))
+    expect_true(conv__is_result(surface <- surface__convert(dest, ep)))
+    expect_named(surface$objects, c("object", "value"))
     expect_setequal(
-        unique(surface$object$class_name),
+        unique(surface$objects$object$class_name),
         c("BuildingSurface:Detailed", "SurfaceProperty:ConvectionCoefficients")
     )
-    expect_s3_class(attr(surface, "table"), "data.table")
+    expect_s3_class(surface$facts$table, "data.table")
 
     # Preserve the exact source value so the integration assertion covers the
     # Access/SQLite numeric representation instead of a rounded decimal.

@@ -142,12 +142,16 @@ schedule__convert <- function(
         list(
             conv__load(dest, ep, type_limits),
             conv__load(dest, ep, records)
-        ),
-        table = schedule
+        )
     )
-    attr(out, "files") <- files
-    attr(out, "temperature_conflicts") <- temperature_conflicts
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = schedule),
+        audit = list(
+            files = files,
+            temperature_conflicts = temperature_conflicts
+        )
+    )
 }
 
 # Validate both decoded and derived schedules before formatting or writing files.
@@ -285,7 +289,9 @@ schedule__run_period <- function(ep, days) {
         values$begin_year <- ref_year
         values$end_year <- ref_year
     }
-    conv__add(NULL, ep, "RunPeriod" := values)
+    conv__result(
+        objects = conv__add(NULL, ep, "RunPeriod" := values)
+    )
 }
 
 # Convert DeST relative-humidity fractions to the percent values required by

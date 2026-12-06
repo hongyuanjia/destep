@@ -425,35 +425,16 @@ conv__validate_target_version <- function(
     target
 }
 
-# Inventory converter-owned EMS programs from structured provenance records
-# supplied by internal gains, HVAC air treatment, and target-state controls.
+# Inventory converter-owned EMS programs from the combined structured provenance
+# table supplied by to_idf() (internal gains, target-state controls, and HVAC).
 conv__mode_audit <- function(
     options,
-    ems_provenance = NULL,
-    hvac_result = NULL
+    ems_provenance = NULL
 ) {
     if (inherits(options, "destep_options")) {
         options <- conv__conversion_options(options)
     }
-    hvac_prov <- if (is.list(hvac_result)) {
-        hvac_result$ems_provenance
-    } else {
-        NULL
-    }
-    prov <- ems__combine_provenance(ems_provenance, hvac_prov)
-    if (nrow(prov) > 0L) {
-        # Collapse duplicate program records if a caller passed both
-        # pre-combined provenance and hvac_result$ems_provenance.
-        dup <- collapse::fduplicated(prov$program)
-        if (any(dup)) {
-            prov <- collapse::ss(prov, which(!dup))
-        }
-        # Normalize HVAC supply-RH purpose label to the canonical audit label.
-        supply_idx <- collapse::whichv(prov$purpose, "supply_rh")
-        if (length(supply_idx) > 0L) {
-            data.table::set(prov, supply_idx, "purpose", "supply_humidity")
-        }
-    }
+    prov <- ems__combine_provenance(ems_provenance)
     effective <- options[setdiff(names(options), "mode")]
     list(
         preset = options$mode,

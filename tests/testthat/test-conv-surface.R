@@ -11,7 +11,7 @@ test_that("can convert 'BuildingSurface:Detailed'", {
         surface <- surface__convert(dest, ep),
         class = "destep_geometry_closure_tolerance"
     )
-    expect_type(surface, "list")
+    expect_true(conv__is_result(surface))
     expect_warning(
         automatic <- surface__convert(
             dest,
@@ -22,19 +22,19 @@ test_that("can convert 'BuildingSurface:Detailed'", {
     )
     expect_false(
         "SurfaceProperty:ConvectionCoefficients" %in%
-            automatic$object$class_name
+            automatic$objects$object$class_name
     )
-    expect_equal(attr(automatic, "table"), attr(surface, "table"))
+    expect_equal(automatic$facts$table, surface$facts$table)
     expect_equal(
-        automatic$value,
-        surface$value[class_name == "BuildingSurface:Detailed"]
+        automatic$objects$value,
+        surface$objects$value[class_name == "BuildingSurface:Detailed"]
     )
-    expect_named(surface, c("object", "value"))
+    expect_named(surface$objects, c("object", "value"))
     expect_setequal(
-        unique(surface$object$class_name),
+        unique(surface$objects$object$class_name),
         c("BuildingSurface:Detailed", "SurfaceProperty:ConvectionCoefficients")
     )
-    table <- attr(surface, "table")
+    table <- surface$facts$table
     expect_s3_class(table, "data.table")
     # Exterior wall, roof, and exposed-floor libraries are already
     # outside-to-inside in DeST; ground and room-to-room faces still need
@@ -75,7 +75,7 @@ test_that("can convert 'BuildingSurface:Detailed'", {
         KIND_ENCLOSURE == 2L & BOUNDARY == "Surface" & SIDE == 2L,
         grepl(" \\[Reverse\\]", CONSTRUCTION)
     ]))
-    convection <- surface$value[
+    convection <- surface$objects$value[
         class_name == "SurfaceProperty:ConvectionCoefficients"
     ]
     inside <- convection[
@@ -690,7 +690,7 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         multiplied <- surface__convert(dest, eplusr::empty_idf(23.1)),
         "joining unequal storey multipliers"
     )
-    original_table <- attr(multiplied, "table")
+    original_table <- multiplied$facts$table
     expect_identical(original_table$BOUNDARY, original_table$SOURCE_BOUNDARY)
     # Material-property variants append an optical-property suffix to the
     # source construction name; they must retain the original layer assembly.
@@ -698,9 +698,9 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         original_table$CONSTRUCTION,
         original_table$SOURCE_CONSTRUCTION
     )))
-    expect_gt(nrow(attr(multiplied, "boundary_diagnostics")), 0L)
+    expect_gt(nrow(multiplied$audit$boundary_diagnostics), 0L)
     DBI::dbExecute(dest, "UPDATE STOREY SET MULTIPLE = 1")
-    surface <- attr(surface__convert(dest, eplusr::empty_idf(23.1)), "table")
+    surface <- surface__convert(dest, eplusr::empty_idf(23.1))$facts$table
     # Keep the fixture close to DeST's 560 SURFACE rows while allowing the
     # separate room-side objects required by EnergyPlus interzone boundaries.
     expect_lte(data.table::uniqueN(surface$OUTPUT_ID), 700L)

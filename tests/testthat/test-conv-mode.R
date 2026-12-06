@@ -198,18 +198,16 @@ test_that("model conversion exports to_idf alongside to_epw", {
 # HVAC-generated coordinate conversion is a required source input; structured
 # provenance records only converter-owned EMS rather than scraping the IDF.
 test_that("conversion audit identifies supply humidity EMS", {
-    hvac_result <- list(
-        ems_provenance = data.table::data.table(
-            program = c("DeST_Supply_RH_1_Cache", "DeST_Supply_RH_1_Convert"),
-            purpose = c("supply_humidity", "supply_humidity"),
-            requirement = c("source_input", "source_input"),
-            zone_name = c(NA_character_, NA_character_),
-            object_name = c("DeST AC_SYS 1", "DeST AC_SYS 1")
-        )
+    supply_prov <- data.table::data.table(
+        program = c("DeST_Supply_RH_1_Cache", "DeST_Supply_RH_1_Convert"),
+        purpose = c("supply_humidity", "supply_humidity"),
+        requirement = c("source_input", "source_input"),
+        zone_name = c(NA_character_, NA_character_),
+        object_name = c("DeST AC_SYS 1", "DeST AC_SYS 1")
     )
     audit <- conv__mode_audit(
         list(mode = "objects"),
-        hvac_result = hvac_result
+        ems_provenance = supply_prov
     )
     expect_identical(
         audit$ems$purpose,
@@ -224,13 +222,7 @@ test_that("conversion audit identifies supply humidity EMS", {
         "supply_humidity:source_input",
         fixed = TRUE
     )
-    # Passing both pre-combined provenance and hvac_result does not duplicate rows.
-    dedup <- conv__mode_audit(
-        list(mode = "objects"),
-        ems_provenance = hvac_result$ems_provenance,
-        hvac_result = hvac_result
-    )
-    expect_equal(nrow(dedup$ems), 2L)
+    expect_equal(nrow(audit$ems), 2L)
 })
 
 # Public options must make approximations explicit and prevent internally

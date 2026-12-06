@@ -294,8 +294,7 @@ hvac__two_pipe_availability <- function(model, sources) {
             heating = list_names[[2L]]
         ),
         objects = conv__combine_outputs(
-            list(sched_out, mgr_out),
-            attach_table = FALSE
+            list(sched_out, mgr_out)
         )
     )
 }

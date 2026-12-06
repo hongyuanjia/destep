@@ -17,9 +17,10 @@ site_test__reflectance_db <- function(value = 0.3, rows = 1L) {
 
 # Extract the twelve generated reflectance values in EnergyPlus IDD order.
 site_test__reflectance_values <- function(out) {
-    as.numeric(out$value$value_num[
-        out$value$class_name == "Site:GroundReflectance" &
-            grepl("Ground Reflectance", out$value$field_name, fixed = TRUE)
+    value <- out$objects$value
+    as.numeric(value$value_num[
+        value$class_name == "Site:GroundReflectance" &
+            grepl("Ground Reflectance", value$field_name, fixed = TRUE)
     ])
 }
 
@@ -66,7 +67,7 @@ site_test__ground_temperature_db <- function(ids = 2L, monthly = list(1:12)) {
 
 # Extract the generated monthly values from a converter output in IDD order.
 site_test__ground_temperature_values <- function(out) {
-    value <- out$value
+    value <- out$objects$value
     as.numeric(value$value_num[
         value$class_name == "Site:GroundTemperature:BuildingSurface" &
             grepl("Ground Temperature", value$field_name, fixed = TRUE)
@@ -84,10 +85,10 @@ test_that("can convert 'Location'", {
     dest <- ensure_dest_sqlite_file()
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
-    expect_type(loc <- site__convert_location(dest, ep), "list")
-    expect_named(loc, c("object", "value"))
-    expect_s3_class(attr(loc, "table"), "data.table")
-    expect_equal(loc$value$value_chr[[1L]], "DefaultEnvironment")
+    expect_true(conv__is_result(loc <- site__convert_location(dest, ep)))
+    expect_named(loc$objects, c("object", "value"))
+    expect_s3_class(loc$facts$table, "data.table")
+    expect_equal(loc$objects$value$value_chr[[1L]], "DefaultEnvironment")
 })
 
 test_that("preserves site precision and decodes the DeST standard meridian", {
@@ -107,7 +108,7 @@ test_that("preserves site precision and decodes the DeST standard meridian", {
     )
     ep <- eplusr::empty_idf(23.1)
 
-    location <- site__convert_location(dest, ep)$value
+    location <- site__convert_location(dest, ep)$objects$value
 
     expect_equal(location[field_name == "Latitude", value_num], 39.833)
     expect_equal(location[field_name == "Longitude", value_num], -104.65)
@@ -135,13 +136,13 @@ test_that("emits keep_site_location_information and structured elevation facts",
 
     retained <- site__convert_location(dest, ep, keep_site_location = TRUE)
     expect_equal(
-        retained$value[
+        retained$objects$value[
             field_name == "Keep Site Location Information",
             value_chr
         ],
         "Yes"
     )
-    facts <- attr(retained, "location")
+    facts <- retained$facts$location
     expect_identical(facts$name, "Chongqing")
     expect_equal(facts$elevation, 259.1)
     expect_equal(
@@ -226,9 +227,12 @@ test_that("converts DeST ground reflectance to all EnergyPlus months", {
 
     ground <- site__convert_ground_reflectance(dest, ep)
 
-    expect_equal(unique(ground$object$class_name), "Site:GroundReflectance")
+    expect_equal(
+        unique(ground$objects$object$class_name),
+        "Site:GroundReflectance"
+    )
     expect_equal(site_test__reflectance_values(ground), rep(0.3, 12L))
-    expect_equal(attr(ground, "table")$GROUND_REFLECTANCE, 0.3)
+    expect_equal(ground$facts$table$GROUND_REFLECTANCE, 0.3)
 })
 
 test_that("supports EnergyPlus 9.0.1 ground reflectance fields", {
@@ -317,14 +321,14 @@ test_that("can convert hourly ground data to monthly BuildingSurface temperature
     ground <- site__convert_ground_temperature(dest, ep)
 
     expect_equal(
-        unique(ground$object$class_name),
+        unique(ground$objects$object$class_name),
         "Site:GroundTemperature:BuildingSurface"
     )
     expect_equal(
         site_test__ground_temperature_values(ground),
         as.numeric(1:12)
     )
-    expect_equal(attr(ground, "table")$GROUND_TEMPERATURE, as.numeric(1:12))
+    expect_equal(ground$facts$table$GROUND_TEMPERATURE, as.numeric(1:12))
 })
 
 test_that("uses SYS_CITY.GROUND_ID when multiple ground data IDs exist", {
@@ -351,7 +355,7 @@ test_that("uses SYS_CITY.GROUND_ID when multiple ground data IDs exist", {
         site_test__ground_temperature_values(ground),
         as.numeric(101:112)
     )
-    expect_equal(unique(attr(ground, "table")$GROUND_DATA_ID), 2)
+    expect_equal(unique(ground$facts$table$GROUND_DATA_ID), 2)
 })
 
 test_that("falls back to the unique GROUND_DATA ID", {
@@ -365,7 +369,7 @@ test_that("falls back to the unique GROUND_DATA ID", {
         site_test__ground_temperature_values(ground),
         as.numeric(11:22)
     )
-    expect_equal(unique(attr(ground, "table")$GROUND_DATA_ID), 8)
+    expect_equal(unique(ground$facts$table$GROUND_DATA_ID), 8)
 })
 
 test_that("stops when multiple ground data IDs cannot be selected", {
@@ -431,7 +435,7 @@ test_that("can convert ground temperatures from a real DeST model", {
     on.exit(DBI::dbDisconnect(src), add = TRUE)
 
     ground <- site__convert_ground_temperature(src, ep)
-    table <- attr(ground, "table")
+    table <- ground$facts$table
     raw <- DBI::dbGetQuery(
         src,
         "
@@ -463,7 +467,8 @@ test_that("can convert ground temperatures from a real DeST model", {
 
     expect_equal(
         sum(
-            ground$object$class_name == "Site:GroundTemperature:BuildingSurface"
+            ground$objects$object$class_name ==
+                "Site:GroundTemperature:BuildingSurface"
         ),
         1L
     )

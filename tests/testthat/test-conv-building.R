@@ -8,9 +8,9 @@ test_that("can convert 'Building'", {
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
     # can convert 'Building'
-    expect_type(bld <- building__convert(dest, ep), "list")
-    expect_named(bld, c("object", "value"))
-    expect_s3_class(attr(bld, "table"), "data.table")
+    expect_true(conv__is_result(bld <- building__convert(dest, ep)))
+    expect_named(bld$objects, c("object", "value"))
+    expect_s3_class(bld$facts$table, "data.table")
     # can specify which building to extract
     expect_error(building__convert(dest, ep, TRUE), "integer or character")
     expect_equal(
@@ -76,7 +76,7 @@ test_that("building__convert rejects multiple buildings and conv__version_commen
         class = "destep_multiple_buildings"
     )
     single <- building__convert(dest, ep, "South Wing")
-    expect_identical(attr(single, "table")$NAME, "South Wing")
+    expect_identical(single$facts$table$NAME, "South Wing")
     expect_null(conv__version_comment(dest, ep))
 })
 

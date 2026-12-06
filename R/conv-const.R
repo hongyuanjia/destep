@@ -556,7 +556,6 @@ const__convert <- function(
         window_const$glazing
     ))
 
-    attr(out, "windows") <- window_const$diagnostics
     opening_schedules <- const__opening_schedule_audit(dest)
     if (nrow(opening_schedules) > 0L) {
         warn(
@@ -581,10 +580,8 @@ const__convert <- function(
             schedules = opening_schedules
         )
     }
-    attr(out, "opening_schedules") <- opening_schedules
 
-    # always attach the table to the output in case it is useful later
-    attr(out, "table") <- data.table::rbindlist(
+    source_table <- data.table::rbindlist(
         list(
             source$const,
             window_const$simple_glazing,
@@ -593,7 +590,14 @@ const__convert <- function(
         fill = TRUE
     )
 
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = source_table),
+        audit = list(
+            windows = window_const$diagnostics,
+            opening_schedules = opening_schedules
+        )
+    )
 }
 
 # Audit non-zero DeST WINDOW.SCHEDULE / DOOR.SCHEDULE opening-schedule

@@ -137,9 +137,11 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
     internal_gains__warn_surface_distribution(dest)
 
     # All three object families are projections of the same room-type record.
-    source_table <- attr(out, "table")
+    source_table <- data.table::rbindlist(
+        lapply(families, function(item) item$facts$table),
+        fill = TRUE
+    )
     data.table::set(source_table, NULL, "SOURCE_TABLE", "ROOM_TYPE_DATA")
-    attr(out, "table") <- NULL
 
     people_records <- if (!is.null(people)) {
         people$facts$people_records
@@ -407,7 +409,7 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
         }
     )
     people_out <- if (n_total > 0L && n_area > 0L) {
-        conv__combine_outputs(people_parts, attach_table = FALSE)
+        conv__combine_outputs(people_parts)
     } else if (n_total > 0L) {
         people_parts[[1L]]
     } else {
@@ -468,7 +470,7 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
     parts$people <- people_out
     parts$moisture <- internal_gains__people_moisture(dest, ep, people)
 
-    out <- conv__combine_outputs(parts, attach_table = FALSE)
+    out <- conv__combine_outputs(parts)
     people_records <- if (length(slot_names) == 0L) {
         internal_gains__empty_people_records()
     } else {
@@ -493,7 +495,9 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             people_records = people_records
         ),
         audit = list(
-            ems_provenance = attr(parts$moisture, "ems_provenance")
+            ems_provenance = if (!is.null(parts$moisture)) {
+                parts$moisture$audit$ems_provenance
+            }
         )
     )
 }
@@ -548,7 +552,7 @@ internal_gains__convert_lights <- function(dest, ep) {
         if (length(area_idx) > 0L) build_lights_batch(area_idx, FALSE)
     )
     lights_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
-        conv__combine_outputs(lights_parts, attach_table = FALSE)
+        conv__combine_outputs(lights_parts)
     } else if (length(total_idx) > 0L) {
         lights_parts[[1L]]
     } else {
@@ -565,7 +569,7 @@ internal_gains__convert_lights <- function(dest, ep) {
         )
     )
 
-    out <- conv__combine_outputs(parts, attach_table = FALSE)
+    out <- conv__combine_outputs(parts)
     conv__result(
         objects = out,
         facts = list(
@@ -627,7 +631,7 @@ internal_gains__convert_equipment <- function(dest, ep) {
         if (length(area_idx) > 0L) build_equipment_batch(area_idx, FALSE)
     )
     equip_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
-        conv__combine_outputs(equip_parts, attach_table = FALSE)
+        conv__combine_outputs(equip_parts)
     } else if (length(total_idx) > 0L) {
         equip_parts[[1L]]
     } else {
@@ -648,7 +652,7 @@ internal_gains__convert_equipment <- function(dest, ep) {
         )
     )
 
-    out <- conv__combine_outputs(parts, attach_table = FALSE)
+    out <- conv__combine_outputs(parts)
     conv__result(
         objects = out,
         facts = list(
@@ -656,7 +660,9 @@ internal_gains__convert_equipment <- function(dest, ep) {
             has_minimum = expanded$has_min
         ),
         audit = list(
-            ems_provenance = attr(parts$moisture, "ems_provenance")
+            ems_provenance = if (!is.null(parts$moisture)) {
+                parts$moisture$audit$ems_provenance
+            }
         )
     )
 }

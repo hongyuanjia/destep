@@ -600,14 +600,10 @@ surface__convert <- function(
         }
     }
     out <- conv__combine_outputs(
-        list(surface = building_surface, convection = convection),
-        table = surface
+        list(surface = building_surface, convection = convection)
     )
 
-    # always attach the table to the output in case it is useful later
-    attr(out, "table") <- surface
     pairs <- surface__multiplier_pairs(surface)
-    attr(out, "boundary_diagnostics") <- pairs
     if (nrow(pairs) > 0L) {
         warning(
             sprintf(
@@ -623,7 +619,11 @@ surface__convert <- function(
         )
     }
 
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = surface),
+        audit = list(boundary_diagnostics = pairs)
+    )
 }
 
 # Build one canonical polygon per source middle plane. Concavity alone does

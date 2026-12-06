@@ -145,10 +145,10 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
     )
     expect_true(
         "DeST Derived Ventilation Range 22 Minus 20" %in%
-            attr(schedule, "table")$NAME
+            schedule$facts$table$NAME
     )
     expect_equal(
-        unique(attr(schedule, "table")[
+        unique(schedule$facts$table[
             NAME == "DeST Derived Ventilation Range 22 Minus 20"
         ]$DATA[[1L]]),
         1
@@ -207,7 +207,7 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
     )
     expect_false(any(grepl(
         "DeST Derived Ventilation",
-        attr(non_ac_schedules, "table")$NAME
+        non_ac_schedules$facts$table$NAME
     )))
     expect_false(any(non_ac$facts$table$HVAC_AVAILABILITY_GATED))
 
@@ -232,7 +232,7 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
     expect_equal(
         sum(grepl(
             "DeST Derived Ventilation",
-            attr(mixed_schedules, "table")$NAME
+            mixed_schedules$facts$table$NAME
         )),
         1L
     )
@@ -370,7 +370,7 @@ test_that("normalizes a varying DeST ventilation range increment", {
     )
     expect_false(any(grepl(
         "DeST Derived Ventilation",
-        attr(disabled_schedule, "table")$NAME
+        disabled_schedule$facts$table$NAME
     )))
     expect_identical(
         disabled$facts$table$RANGE_CONTROL_METHOD,

@@ -406,8 +406,14 @@ shading__load_polygons <- function(
 # is not referenced by any WINDOW.SHADINGID (including inactive windows so stale
 # window-attached shades are never double-counted as standalone building shades).
 shading__standalone_source_table <- function(dest) {
+    empty <- list(
+        data = data.table::data.table(),
+        has_shading_tbl = FALSE,
+        has_shading_tao = FALSE,
+        has_shading_rou = FALSE
+    )
     if (!db_has_schema(dest, list(SURFACE = c("SURFACE_ID", "TYPE")))) {
-        return(data.table::data.table())
+        return(empty)
     }
 
     has_of_shading <- db_has_fields(dest, "SURFACE", "OF_SHADING")
@@ -433,7 +439,7 @@ shading__standalone_source_table <- function(dest) {
         )
     )
     if (nrow(probe) == 0L) {
-        return(data.table::data.table())
+        return(empty)
     }
 
     db_assert_schema(
@@ -513,7 +519,7 @@ shading__standalone_source_table <- function(dest) {
         )
     ))
     if (nrow(standalone) == 0L) {
-        return(standalone)
+        return(empty)
     }
 
     dt_force_numeric(
@@ -554,10 +560,12 @@ shading__standalone_source_table <- function(dest) {
         "SHADING_RECORD_NAME",
         as.character(standalone$SHADING_RECORD_NAME)
     )
-    attr(standalone, "has_shading_tbl") <- has_shading_tbl && has_of_shading
-    attr(standalone, "has_shading_tao") <- has_shading_tao && has_of_shading
-    attr(standalone, "has_shading_rou") <- has_shading_rou && has_of_shading
-    standalone
+    list(
+        data = standalone,
+        has_shading_tbl = has_shading_tbl && has_of_shading,
+        has_shading_tao = has_shading_tao && has_of_shading,
+        has_shading_rou = has_shading_rou && has_of_shading
+    )
 }
 
 # Build deterministic, unique Shading:Building:Detailed names for standalone
@@ -584,11 +592,12 @@ shading__standalone_names <- function(meta, existing = character()) {
 shading__standalone_convert <- function(
     dest,
     ep,
-    standalone,
+    standalone_source,
     profile,
     existing_names = character(),
     tolerance = 1e-7
 ) {
+    standalone <- standalone_source$data
     if (nrow(standalone) == 0L) {
         return(NULL)
     }
@@ -609,9 +618,9 @@ shading__standalone_convert <- function(
         )
     )
 
-    has_shading_tbl <- isTRUE(attr(standalone, "has_shading_tbl"))
-    has_shading_tao <- isTRUE(attr(standalone, "has_shading_tao"))
-    has_shading_rou <- isTRUE(attr(standalone, "has_shading_rou"))
+    has_shading_tbl <- isTRUE(standalone_source$has_shading_tbl)
+    has_shading_tao <- isTRUE(standalone_source$has_shading_tao)
+    has_shading_rou <- isTRUE(standalone_source$has_shading_rou)
 
     if (has_shading_tbl) {
         missing_link <- !is.na(meta$OF_SHADING) &
@@ -803,7 +812,7 @@ shading__convert <- function(
 ) {
     shading <- shading__source_table(dest)
     standalone_source <- shading__standalone_source_table(dest)
-    if (nrow(shading) == 0L && nrow(standalone_source) == 0L) {
+    if (nrow(shading) == 0L && nrow(standalone_source$data) == 0L) {
         return(NULL)
     }
 
@@ -968,7 +977,7 @@ shading__convert <- function(
     )
     assert_unique_name(provenance$SHADING_NAME, "shading")
 
-    conv__combine_outputs(
+    out <- conv__combine_outputs(
         list(
             geometry = zone_geometry,
             building_geometry = if (!is.null(standalone)) standalone$geometry,
@@ -977,7 +986,10 @@ shading__convert <- function(
                 ep,
                 provenance
             )
-        ),
-        table = provenance
+        )
+    )
+    conv__result(
+        objects = out,
+        facts = list(table = provenance)
     )
 }

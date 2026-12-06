@@ -144,20 +144,22 @@ site__convert_location <- function(dest, ep, keep_site_location = FALSE) {
         "Site:Location" := fields
     )
 
-    # Attach structured elevation/pressure facts for downstream state controls
+    # Return structured elevation/pressure facts for downstream state controls
     # alongside the full ENVIRONMENT snapshot.
     elevation <- loc$ELEVATION[[1L]]
-    attr(out, "location") <- list(
-        name = loc$NAME[[1L]],
-        elevation = elevation,
-        standard_pressure = 101325 * (1 - 2.25577e-5 * elevation)^5.2559,
-        keep_site_location = isTRUE(keep_site_location)
+    conv__result(
+        objects = out,
+        facts = list(
+            table = loc,
+            location = list(
+                name = loc$NAME[[1L]],
+                elevation = elevation,
+                standard_pressure = 101325 *
+                    (1 - 2.25577e-5 * elevation)^5.2559,
+                keep_site_location = isTRUE(keep_site_location)
+            )
+        )
     )
-
-    # Always attach the table to the output in case it is useful later.
-    attr(out, "table") <- loc
-
-    out
 }
 
 # ENVIRONMENT.GROUND_REFLECT_COEF -> Site:GroundReflectance.
@@ -188,8 +190,10 @@ site__convert_ground_reflectance <- function(dest, ep) {
         ep,
         "Site:GroundReflectance" := site__ground_reflectance_fields(value)
     )
-    attr(out, "table") <- reflectance
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = reflectance)
+    )
 }
 
 # Build the twelve monthly EnergyPlus fields from DeST's single annual value.
@@ -224,7 +228,6 @@ site__convert_ground_temperature <- function(dest, ep) {
             monthly
         )
     )
-    attr(out, "table") <- monthly
     # The source series has no verified depth metadata. Do not infer that its
     # reference plane matches the restored 1.2 m soil layer from temperatures.
     data.table::set(
@@ -238,7 +241,10 @@ site__convert_ground_temperature <- function(dest, ep) {
         ))
     )
 
-    out
+    conv__result(
+        objects = out,
+        facts = list(table = monthly)
+    )
 }
 
 # Select one GROUND_DATA series and return the validated hourly table used by
