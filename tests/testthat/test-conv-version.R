@@ -232,11 +232,7 @@ test_that("direct target-version emission produces valid IDFs across 9.2 to 26.2
 # with zero transition hops.
 test_that("direct target-version emission works for target_prediction on 26.1 and 26.2", {
     skip_on_cran()
-    targets <- intersect(
-        c("26.1.0", "26.2.0"),
-        as.character(eplusr::avail_eplus())
-    )
-    skip_if(length(targets) == 0L, "EnergyPlus 26.1+ not installed.")
+    targets <- c("26.1.0", "26.2.0")
 
     src <- destep_test__unmultiplied_fixture()
     on.exit(DBI::dbDisconnect(src), add = TRUE)
