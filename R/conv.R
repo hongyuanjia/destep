@@ -170,30 +170,36 @@ to_idf <- function(
         )
     }
 
-    # copy the DeST database to a temporary SQLite database since we need to
-    # update the database
+    # Resolve the requested output version upfront so invalid versions fail
+    # before copying the database.
+    target_version <- eplusr::empty_idf(ver)$version()
+
+    # Copy the DeST database into an in-memory SQLite connection because
+    # binding restoration and name normalization mutate the working copy.
     if (!copy) {
         tmpdb <- dest
     } else {
-        path_tmpdb <- tempfile("destep-tmp-", fileext = ".sql")
-        tmpdb <- DBI::dbConnect(RSQLite::SQLite(), path_tmpdb)
-        # tmpdb is a disposable scratch copy removed on exit; disable disk
-        # fsync waits and keep transient CTE/sort tables in memory.
-        DBI::dbExecute(tmpdb, "PRAGMA synchronous = OFF")
-        DBI::dbExecute(tmpdb, "PRAGMA temp_store = MEMORY")
+        tmpdb <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
         RSQLite::sqliteCopyDatabase(dest, tmpdb)
-        on.exit(
-            {
-                DBI::dbDisconnect(tmpdb)
-                unlink(path_tmpdb)
-            },
-            add = TRUE
-        )
+        on.exit(DBI::dbDisconnect(tmpdb), add = TRUE)
     }
 
-    # Resolve the requested output version, then generate common old syntax.
-    # eplusr owns the upward release transitions after all objects are built.
-    target_version <- eplusr::empty_idf(ver)$version()
+    # Restore only explicit, uniquely hosted window-side ownership before names
+    # or surface geometry are derived. The input connection is copied by default.
+    window_bindings <- window__restore_bindings(tmpdb)
+
+    # Normalize only the DeST tables consumed by to_idf() so unused tables in
+    # full project databases do not add unnecessary SQLite write overhead.
+    conv__update_names(tmpdb, tables = conv__used_name_tables())
+
+    # tmpdb is read-only after window binding restoration and name updates.
+    # Initialize the per-conversion cache BEFORE conv__generation_version() so
+    # repeated queries such as window__type_performance() execute only once.
+    conv__cache_init(tmpdb)
+    on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
+
+    # Generate common old syntax when required; eplusr owns upward transitions
+    # after all objects are built.
     generation_version <- conv__generation_version(
         tmpdb,
         target_version,
@@ -226,22 +232,11 @@ to_idf <- function(
     # Use calendar dates so both schedule formats retain source hour positions.
     schedule__run_period(ep, options$run_period)
 
-    # Restore only explicit, uniquely hosted window-side ownership before names
-    # or surface geometry are derived. The input connection is copied by default.
-    window_bindings <- window__restore_bindings(tmpdb)
-
-    # update object names and make sure all names are unique
-    conv__update_names(tmpdb)
-
-    # tmpdb is read-only after window binding restoration and name updates.
-    # Cache schema metadata and repeated source queries for this conversion,
-    # clearing before tmpdb is disconnected on exit.
-    conv__cache_init(tmpdb)
-    on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
-
-    # update Version comments
+    # update Version comments when VERSION_CONTROL is present
     ver <- conv__version_comment(tmpdb, ep)
-    ep$Version$comment(un_list(ver$object$comment))
+    if (!is.null(ver)) {
+        ep$Version$comment(un_list(ver$object$comment))
+    }
 
     # Surface part geometry must be available when an opening crosses a topology
     # split, because each clipped piece references exactly one host part.
@@ -341,27 +336,7 @@ to_idf <- function(
         )
     }
     combined <- conv__combine_outputs(conv, attach_table = FALSE)
-    obj <- combined$object
-    val <- combined$value
-
-    add <- eplusr::add_idf_object(
-        eplusr::get_priv_env(ep)$idd_env(),
-        eplusr::get_priv_env(ep)$idf_env(),
-        obj,
-        val,
-        default = TRUE,
-        unique = FALSE,
-        empty = TRUE,
-        level = "draft"
-    )
-
-    if (length(add$changed)) {
-        # log
-        eplusr::get_priv_env(ep)$log_new_order(add$changed)
-        eplusr::get_priv_env(ep)$log_unsaved()
-        eplusr::get_priv_env(ep)$log_new_uuid()
-        eplusr::get_priv_env(ep)$update_idf_env(add)
-    }
+    conv__commit_outputs(ep, combined)
 
     # Standalone EMS is assembled only after all normal objects exist, consuming
     # structured conversion facts directly without post-commit IDF scraping.
@@ -394,13 +369,16 @@ to_idf <- function(
     window_diagnostics <- attr(conv$const, "windows")
     window__warn_approximate(window_diagnostics)
 
+    hvac_result <- NULL
     if (hvac == "physical") {
-        ep <- hvac__convert(tmpdb, ep, hvac_options)
+        hvac_out <- hvac__convert(tmpdb, ep, hvac_options)
+        ep <- hvac_out$model
+        hvac_result <- hvac_out$result
     } else {
         # EnergyPlus 9.0.1 rejects non-ASCII object names even when the IDF
-        # passes schema validation. Rename objects and references only after
-        # the complete selected HVAC graph has been assembled.
-        conv__normalize_object_names(ep)
+        # passes schema validation. Normalize only when the target version
+        # requires ASCII, so newer targets consistently preserve UTF-8 names.
+        conv__normalize_object_names(ep, target_version = target_version)
     }
 
     # Keep the selected saved/fallback ventilation state visible.
@@ -410,7 +388,6 @@ to_idf <- function(
     # Audit the actual returned schema. Transition can rename default choices
     # (for example the ShadowCalculation method) and add or remove objects.
     ep <- conv__transition(ep, target_version, verbose)
-    hvac_result <- attr(ep, "hvac_result")
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {

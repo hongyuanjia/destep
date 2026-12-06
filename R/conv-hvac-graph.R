@@ -279,7 +279,7 @@ hvac__add_common_template_objects <- function(model) {
             end_month = 12L,
             end_day_of_month = 31L,
             day_of_week_for_start_day = "Monday",
-            use_weather_file_daylight_saving_period = "Yes",
+            use_weather_file_daylight_saving_period = "No",
             use_weather_file_rain_and_snow_indicators = "No"
         )
     )
@@ -287,15 +287,14 @@ hvac__add_common_template_objects <- function(model) {
 }
 
 # Default production adapter for the template-expansion seam in hvac__convert().
-# Runs the target-version EnergyPlus ExpandObjects binary in a disposable
-# working directory and returns the expanded direct Idf detached from disk.
+# Runs the target-version EnergyPlus ExpandObjects binary via eplusr::ExpandObjects()
+# (which handles platform executable suffixes and Energy+.ini cross-platform)
+# and returns the expanded direct Idf detached from disk.
 hvac__expand_templates <- function(model) {
     checkmate::assert_class(model, "Idf")
     version <- as.character(model$version())
     suppressMessages(eplusr::use_eplus(version))
     installation <- eplusr::eplus_config(version)
-    executable <- file.path(installation$dir, "ExpandObjects")
-    checkmate::assert_file_exists(executable, access = "x")
 
     working_directory <- tempfile("destep-hvac-expand-")
     dir.create(working_directory, recursive = TRUE, showWarnings = FALSE)
@@ -307,31 +306,142 @@ hvac__expand_templates <- function(model) {
     # Keep absolute Schedule:File dependencies in their user-owned directory;
     # copying them into this disposable expansion directory would lose them.
     model$save(input_path, overwrite = TRUE, copy_external = FALSE)
-    writeLines(
-        c("[program]", paste0("dir=", installation$dir, "/")),
-        file.path(working_directory, "Energy+.ini")
+    expanded <- eplusr::ExpandObjects(
+        model = input_path,
+        output_dir = working_directory,
+        output_prefix = "expanded",
+        wait = TRUE,
+        echo = FALSE,
+        eplus = installation$dir
     )
-    process <- processx::run(
-        executable,
-        wd = working_directory,
-        error_on_status = FALSE,
-        echo = FALSE
-    )
-    if (process$status != 0L) {
+    if (!identical(expanded$run$exit_status, 0L)) {
         stop(
             paste(
                 "EnergyPlus ExpandObjects failed.",
-                process$stdout,
-                process$stderr
+                paste(expanded$run$stdout, collapse = "\n"),
+                paste(expanded$run$stderr, collapse = "\n")
             ),
             call. = FALSE
         )
     }
-    expanded_path <- file.path(working_directory, "expanded.idf")
+    expanded_path <- expanded$file$expidf
     checkmate::assert_file_exists(expanded_path, access = "r")
     # Detach the returned model from the directory removed on function exit.
     # This also lets a later save/transition resolve external files correctly.
     conv__detach_temporary_path(eplusr::read_idf(expanded_path, idd = version))
+}
+
+# Read all populated (object_type, name, inlet_node, outlet_node) component
+# slots on an EnergyPlus Branch object in slot order.
+hvac__branch_slots <- function(branch) {
+    tbl <- branch$to_table()
+    # Branch fields: 1 = Name, 2 = Pressure Drop Curve Name; components start at
+    # field 3 in 4-field extensible groups (Type, Name, Inlet, Outlet).
+    comp <- tbl[tbl$index >= 3L, ]
+    if (nrow(comp) == 0L) {
+        return(data.table::data.table(
+            slot = integer(),
+            object_type = character(),
+            name = character(),
+            inlet_node = character(),
+            outlet_node = character()
+        ))
+    }
+    n_slots <- max(comp$index - 2L) %/% 4L
+    if (n_slots == 0L) {
+        return(data.table::data.table(
+            slot = integer(),
+            object_type = character(),
+            name = character(),
+            inlet_node = character(),
+            outlet_node = character()
+        ))
+    }
+    val_at <- function(idx) {
+        pos <- match(idx, comp$index)
+        out <- comp$value[pos]
+        out[is.na(out)] <- ""
+        out
+    }
+    slots <- seq_len(n_slots)
+    base <- 3L + 4L * (slots - 1L)
+    out <- data.table::data.table(
+        slot = slots,
+        object_type = val_at(base),
+        name = val_at(base + 1L),
+        inlet_node = val_at(base + 2L),
+        outlet_node = val_at(base + 3L)
+    )
+    out[nzchar(out$object_type) | nzchar(out$name)]
+}
+
+# Locate the 1-based Branch component slot matching a component name.
+hvac__branch_find_slot <- function(branch, component_name) {
+    slots <- hvac__branch_slots(branch)
+    hit <- which(slots$name == component_name)
+    if (length(hit) != 1L) {
+        abort(sprintf(
+            "Expected exactly one Branch '%s' slot named '%s', found %i.",
+            branch$name(),
+            component_name,
+            length(hit)
+        ))
+    }
+    slots$slot[[hit]]
+}
+
+# Write a complete sequence of component slots back onto a Branch object in one
+# atomic $set() call.
+hvac__branch_write_slots <- function(branch, slots) {
+    args <- list()
+    for (i in seq_len(nrow(slots))) {
+        args[[sprintf("component_%d_object_type", i)]] <- slots$object_type[[i]]
+        args[[sprintf("component_%d_name", i)]] <- slots$name[[i]]
+        args[[sprintf("component_%d_inlet_node_name", i)]] <- slots$inlet_node[[
+            i
+        ]]
+        args[[sprintf(
+            "component_%d_outlet_node_name",
+            i
+        )]] <- slots$outlet_node[[i]]
+    }
+    invisible(do.call(branch$set, args))
+}
+
+# Insert one component immediately before target_name on a Branch object,
+# updating target_name's inlet node and shifting downstream slots dynamically.
+hvac__branch_insert_before <- function(
+    branch,
+    target_name,
+    object_type,
+    name,
+    inlet_node,
+    outlet_node,
+    target_inlet_node = outlet_node
+) {
+    slots <- hvac__branch_slots(branch)
+    pos <- which(slots$name == target_name)
+    if (length(pos) != 1L) {
+        abort(sprintf(
+            "Expected exactly one Branch '%s' slot named '%s', found %i.",
+            branch$name(),
+            target_name,
+            length(pos)
+        ))
+    }
+    data.table::set(slots, i = pos, j = "inlet_node", value = target_inlet_node)
+    new_row <- data.table::data.table(
+        slot = pos,
+        object_type = object_type,
+        name = name,
+        inlet_node = inlet_node,
+        outlet_node = outlet_node
+    )
+    before <- if (pos > 1L) slots[seq_len(pos - 1L)] else slots[0L]
+    after <- slots[seq.int(pos, nrow(slots))]
+    updated <- data.table::rbindlist(list(before, new_row, after))
+    data.table::set(updated, NULL, "slot", seq_len(nrow(updated)))
+    hvac__branch_write_slots(branch, updated)
 }
 
 # Replace invalid loop volume tokens emitted by the 9.0.1 template expander.

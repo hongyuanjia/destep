@@ -1,6 +1,11 @@
 # Read opaque and transparent layers for every distinct DeST door
 # construction referenced directly or through the default setting.
 const__door_layers <- function(dest) {
+    glass_ratio_expr <- if (db_has_fields(dest, "SYS_DOOR", "GLASS_RAT")) {
+        "S.GLASS_RAT"
+    } else {
+        "NULL"
+    }
     DBI::dbGetQuery(
         dest,
         sprintf(
@@ -37,7 +42,8 @@ const__door_layers <- function(dest) {
                 NULL                  AS MATERIAL_GROUP,
                 NULL                  AS MATERIAL_EXTINCTION_COEFFICIENT,
                 NULL                  AS MATERIAL_REFRACTIVE_INDEX,
-                NULL                  AS MATERIAL_EMISSIVITY
+                NULL                  AS MATERIAL_EMISSIVITY,
+                %s                    AS GLASS_RATIO
             FROM DR D
             LEFT JOIN SYS_DOOR S
             ON D.DOOR_CONSTRUCTION = S.DOOR_ID
@@ -62,8 +68,9 @@ const__door_layers <- function(dest) {
                 M.GROUP_ID            AS MATERIAL_GROUP,
                 M.EX_COEF             AS MATERIAL_EXTINCTION_COEFFICIENT,
                 M.RF_COEF             AS MATERIAL_REFRACTIVE_INDEX,
-                M.EMISSIVITY          AS MATERIAL_EMISSIVITY
-            FROM DOOR D
+                M.EMISSIVITY          AS MATERIAL_EMISSIVITY,
+                %s                    AS GLASS_RATIO
+            FROM DR D
             LEFT JOIN SYS_DOOR S
             ON D.DOOR_CONSTRUCTION = S.DOOR_ID AND S.APP_ID != 0 AND S.APP_FLAG = 1
             LEFT JOIN SYS_APP_MATERIAL M
@@ -74,7 +81,9 @@ const__door_layers <- function(dest) {
         ",
             sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
             DEST_ENCLOSURE_KIND$door,
-            DEST_ENCLOSURE_KIND$door
+            glass_ratio_expr,
+            DEST_ENCLOSURE_KIND$door,
+            glass_ratio_expr
         )
     )
 }
@@ -240,6 +249,32 @@ const__append_dest_ground_soil <- function(layer) {
     data.table::rbindlist(list(layer, soil), use.names = TRUE, fill = TRUE)
 }
 
+# Format material names with thickness suffixes. Use rounded millimetre names
+# by default for backwards-stable naming, falling back to exact thickness only
+# when distinct sub-millimetre thicknesses would otherwise collide.
+const__format_thickness_names <- function(names, lengths) {
+    rounded <- paste0(names, " ", round(lengths), "mm")
+    if (length(names) <= 1L) {
+        return(rounded)
+    }
+    g <- collapse::GRP(rounded, sort = FALSE)
+    n_distinct <- collapse::fndistinct(
+        lengths,
+        g,
+        na.rm = FALSE,
+        TRA = "fill"
+    )
+    colliding <- collapse::whichv(n_distinct > 1L, TRUE)
+    if (length(colliding) > 0L) {
+        rounded[colliding] <- sprintf(
+            "%s %gmm",
+            names[colliding],
+            as.double(lengths[colliding])
+        )
+    }
+    rounded
+}
+
 # Normalize the referenced opaque and door DeST layers before EnergyPlus
 # object tables are derived from them.
 const__prepare_layers <- function(dest) {
@@ -247,12 +282,10 @@ const__prepare_layers <- function(dest) {
     const <- const__opaque_layers(dest)
     const <- const__append_dest_ground_soil(const)
 
-    # DOOR -> SYS_DOOR -> SYS_MATERIAL
-    # TODO: GlazedDoor or Door?
-    # NOTE: Doors only have a single layer in DeST. There are 'APP_ID' and
-    # 'APP_FLAG' values to indicate if there are glazings in the door. Here we
-    # form the data in the same format as normal construction: mark the normal
-    # layer as 0 and the glaze layer as 1.
+    # DOOR -> SYS_DOOR -> SYS_MATERIAL / SYS_APP_MATERIAL
+    # Opaque doors use LAYER_NO = 0 (Surface Type = Door). Glazed doors
+    # (APP_FLAG = 1 and APP_ID != 0) carry LAYER_NO = 1 and emit a glazing-only
+    # Construction for Surface Type = GlassDoor in const__door_objects().
     door <- const__door_layers(dest)
 
     assert_unique_name(const$NAME[const$LAYER_NO == 0L], "construction")
@@ -265,28 +298,23 @@ const__prepare_layers <- function(dest) {
     data.table::setorderv(const, c("ID", "KIND", "LAYER_NO"))
     data.table::setorderv(door, c("ID", "LAYER_NO"))
 
-    # NOTE: Here we append thickness to material names. This is because the
-    # same material can be used with different thicknesses. But in EnergyPlus,
-    # each material binds to a specific thickness. During conversion, we have to
-    # create a new material with each thickness. Appending the thickness to the
-    # material name should make them unique, since duplicated names have been
-    # handled by 'conv__update_names()'
+    # Append thickness to material names because EnergyPlus binds each material
+    # object to one thickness. Preserve exact thickness when sub-millimetre
+    # variants would otherwise collide after rounding.
     if (nrow(const) > 0L) {
         data.table::set(
             const,
             NULL,
             "MATERIAL_NAME",
-            with(const, paste0(MATERIAL_NAME, " ", round(LENGTH), "mm"))
+            const__format_thickness_names(const$MATERIAL_NAME, const$LENGTH)
         )
     }
-    # Door body and glazing materials can also vary by thickness, so apply the
-    # same stable suffix used for opaque materials.
     if (nrow(door) > 0L) {
         data.table::set(
             door,
             NULL,
             "MATERIAL_NAME",
-            with(door, paste0(MATERIAL_NAME, " ", round(LENGTH), "mm"))
+            const__format_thickness_names(door$MATERIAL_NAME, door$LENGTH)
         )
     }
 
@@ -322,17 +350,24 @@ const__layered_constructions <- function(layer, by, kind = NULL) {
 
     normal <- layer[,
         by = by,
-        list(name = NAME[[1L]], value = list(c(NAME[[1L]], MATERIAL_NAME)))
+        list(
+            name = .SD[["NAME"]][[1L]],
+            value = list(c(.SD[["NAME"]][[1L]], .SD[["MATERIAL_NAME"]]))
+        )
     ]
     # Retain an explicit reciprocal stack for ground and interzone SIDE1
     # faces. Exterior walls and roofs use the normal outside-to-inside stack.
     reverse <- layer[,
         by = by,
         list(
-            name = surface_property__reverse_construction_name(NAME[[1L]]),
+            name = surface_property__reverse_construction_name(.SD[["NAME"]][[
+                1L
+            ]]),
             value = list(c(
-                surface_property__reverse_construction_name(NAME[[1L]]),
-                rev(MATERIAL_NAME)
+                surface_property__reverse_construction_name(.SD[["NAME"]][[
+                    1L
+                ]]),
+                rev(.SD[["MATERIAL_NAME"]])
             ))
         )
     ]
@@ -360,25 +395,58 @@ const__material_table <- function(layer, rows = NULL) {
     )
 }
 
-# Build door constructions and separate their opaque body from the optional
-# glazing layer used by WindowMaterial:Glazing:RefractionExtinctionMethod.
+# Build door constructions and separate opaque doors (Surface Type = Door)
+# from glazed doors (Surface Type = GlassDoor). EnergyPlus forbids mixing
+# opaque Material and WindowMaterial:* layers in one Construction, so glazed
+# doors use their glazing layer only rather than stacking the opaque door body.
 const__door_objects <- function(door) {
     if (nrow(door) == 0L) {
         empty <- data.table::data.table()
         return(list(construction = empty, material = empty, glazing = empty))
     }
 
+    glazed_rows <- collapse::whichv(door$LAYER_NO, 1L)
+    glazed_ids <- unique(door$ID[glazed_rows])
+    if (length(glazed_ids) > 0L && "GLASS_RATIO" %in% names(door)) {
+        ratios <- as.double(door$GLASS_RATIO[glazed_rows])
+        partial <- which(is.finite(ratios) & ratios > 0 & ratios < 1)
+        if (length(partial) > 0L) {
+            warn(
+                sprintf(
+                    paste(
+                        "Glazed DeST door construction(s) %s specify a partial",
+                        "glass ratio (0 < GLASS_RAT < 1) and are mapped to",
+                        "EnergyPlus GlassDoor using only the glazing layer;",
+                        "opaque frame area is not modeled separately."
+                    ),
+                    paste(
+                        unique(door$NAME[glazed_rows[partial]]),
+                        collapse = ", "
+                    )
+                ),
+                class = "destep_glazed_door_approximation"
+            )
+        }
+    }
+
+    is_glazed_opaque <- door$LAYER_NO == 0L & door$ID %in% glazed_ids
+    construction_layers <- collapse::ss(
+        door,
+        collapse::whichv(is_glazed_opaque, FALSE)
+    )
+    opaque_rows <- door$LAYER_NO == 0L & !is_glazed_opaque
+
     # Door polygons can face either DeST enclosure side, so retain the same
     # explicit normal and reversed construction stacks used by other layers.
     construction <- const__layered_constructions(
-        door,
+        construction_layers,
         "ID",
         kind = DEST_ENCLOSURE_KIND$door
     )
 
     list(
         construction = construction,
-        material = const__material_table(door, door$LAYER_NO == 0L),
+        material = const__material_table(door, opaque_rows),
         glazing = const__material_table(door, door$LAYER_NO == 1L)
     )
 }

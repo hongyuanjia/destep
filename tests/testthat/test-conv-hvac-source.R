@@ -178,7 +178,7 @@ test_that("AE201 AHU controls are read from the original Access input", {
         "SELECT NAME, DATA FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=52"
     )
     expect_identical(
-        schedule__decode(schedule$DATA[[1L]], schedule$NAME[[1L]]),
+        schedule_store__decode(schedule$DATA[[1L]], id = schedule$NAME[[1L]]),
         rep(60, 8760)
     )
 })

@@ -571,9 +571,8 @@ test_that("can convert 'Construction' and 'Material'", {
     eplusr::use_idd(23.1, "auto")
     ep <- eplusr::empty_idf(23.1)
 
-    path <- ensure_dest_test_file()
-    dest <- read_dest(path, verbose = TRUE)
-    on.exit(DBI::dbDisconnect(dest))
+    dest <- destep_test__memory_fixture()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
     conv__update_names(dest)
 
     # can convert 'Material', 'Construction'
@@ -656,4 +655,18 @@ test_that("can convert 'Construction' and 'Material'", {
         rev(construction[rleid == regular_id & field_name != "Name", value_chr])
     )
     expect_s3_class(table, "data.table")
+})
+
+test_that("const__format_thickness_names disambiguates sub-millimetre collisions only", {
+    expect_identical(
+        const__format_thickness_names(c("Concrete", "Brick"), c(120, 25.3)),
+        c("Concrete 120mm", "Brick 25mm")
+    )
+    expect_identical(
+        const__format_thickness_names(
+            c("Film", "Film", "Concrete"),
+            c(1.2, 1.4, 120)
+        ),
+        c("Film 1.2mm", "Film 1.4mm", "Concrete 120mm")
+    )
 })

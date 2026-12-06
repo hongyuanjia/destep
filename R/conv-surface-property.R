@@ -381,11 +381,30 @@ surface_property__assign_subsurface_constructions <- function(subsurface) {
         )
     )
 
+    # Glazed doors (GlassDoor) reference glazing-only constructions rather than
+    # opaque Material layers, so opaque absorptance cloning applies only to
+    # opaque door rows.
+    is_glazed <- if ("SURFACE_TYPE" %in% names(subsurface)) {
+        !is.na(subsurface$SURFACE_TYPE) & subsurface$SURFACE_TYPE == "GlassDoor"
+    } else {
+        rep(FALSE, nrow(subsurface))
+    }
+    opaque_idx <- collapse::whichv(is_glazed, FALSE)
+    if (length(opaque_idx) == 0L) {
+        data.table::set(
+            subsurface,
+            NULL,
+            "BASE_CONSTRUCTION",
+            subsurface$CONSTRUCTION
+        )
+        return(subsurface)
+    }
+
     values <- c(
-        subsurface$INSIDE_SOLAR_ABSORPTANCE,
-        subsurface$INSIDE_THERMAL_ABSORPTANCE,
-        subsurface$OUTSIDE_SOLAR_ABSORPTANCE,
-        subsurface$OUTSIDE_THERMAL_ABSORPTANCE
+        subsurface$INSIDE_SOLAR_ABSORPTANCE[opaque_idx],
+        subsurface$INSIDE_THERMAL_ABSORPTANCE[opaque_idx],
+        subsurface$OUTSIDE_SOLAR_ABSORPTANCE[opaque_idx],
+        subsurface$OUTSIDE_THERMAL_ABSORPTANCE[opaque_idx]
     )
     if (any(!is.finite(values) | values < 0.0 | values > 1.0)) {
         abort("Invalid DeST subsurface absorptance or blackness.")
@@ -399,6 +418,15 @@ surface_property__assign_subsurface_constructions <- function(subsurface) {
         subsurface,
         rep(TRUE, nrow(subsurface))
     )
+    if (any(is_glazed)) {
+        glazed_idx <- collapse::whichv(is_glazed, TRUE)
+        data.table::set(
+            subsurface,
+            i = glazed_idx,
+            j = "CONSTRUCTION",
+            value = subsurface$BASE_CONSTRUCTION[glazed_idx]
+        )
+    }
     subsurface
 }
 
@@ -742,42 +770,6 @@ surface_property__convection_table <- function(
     }
 
     list(object = object, is_outside = is_outside)
-}
-
-# Convert DeST fixed room-side and outdoor-side film coefficients into one
-# SurfaceProperty:ConvectionCoefficients value list per exported surface/piece.
-surface_property__convection_values <- function(
-    dt,
-    kind = c("surface", "subsurface")
-) {
-    checked <- surface_property__convection_table(dt, kind = kind)
-    object <- checked$object
-    is_outside <- checked$is_outside
-    surf_names <- object$NAME
-    inside <- object$INSIDE_CONVECTION_COEFFICIENT
-    outside <- object$OUTSIDE_CONVECTION_COEFFICIENT
-
-    lapply(seq_len(nrow(object)), function(index) {
-        value <- list(
-            surface_name = surf_names[[index]],
-            convection_coefficient_1_location = "Inside",
-            convection_coefficient_1_type = "Value",
-            convection_coefficient_1 = inside[[index]]
-        )
-        # Each interzone copy already represents its own room-facing film. An
-        # exterior coefficient is required only for an outdoor-facing face.
-        if (is_outside[[index]]) {
-            value <- c(
-                value,
-                list(
-                    convection_coefficient_2_location = "Outside",
-                    convection_coefficient_2_type = "Value",
-                    convection_coefficient_2 = outside[[index]]
-                )
-            )
-        }
-        value
-    })
 }
 
 # Build the long field table expected by conv__load() for all opaque-surface or

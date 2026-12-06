@@ -67,7 +67,12 @@ test_that("humidity source schedules require valid annual fractions", {
         "INSERT INTO SCHEDULE_YEAR VALUES (1, 'RH', ?)",
         params = list(list(writeBin(rep(0.4, 8760), raw(), endian = "little")))
     )
-    expect_equal(hvac__rh_schedule(con, 1L), rep(0.4, 8760))
+    expect_equal(
+        schedule_store__read_values(con, 1L, context = "relative-humidity")[[
+            "1"
+        ]],
+        rep(0.4, 8760)
+    )
     DBI::dbExecute(
         con,
         "UPDATE SCHEDULE_YEAR SET DATA=?",
@@ -77,13 +82,15 @@ test_that("humidity source schedules require valid annual fractions", {
             endian = "little"
         )))
     )
-    expect_error(hvac__rh_schedule(con, 1L))
+    expect_error(
+        schedule_store__read_values(con, 1L, context = "relative-humidity")
+    )
     DBI::dbExecute(
         con,
         "UPDATE SCHEDULE_YEAR SET DATA=?",
         params = list(list(writeBin(rep(40, 8760), raw(), endian = "little")))
     )
-    expect_error(hvac__rh_schedule(con, 1L))
+    expect_error(hvac__rh_bounds(con, 1L, 1L, "Room 1"))
 })
 
 # Hourly bounds must be compared in chronological pairs, including shared

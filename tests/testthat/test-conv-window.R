@@ -597,20 +597,9 @@ test_that("source angle table order and references survive EnergyPlus serializat
         window__type_objects(window__type_performance(db))$glazing
     )
     table <- conv__combine_outputs(list(converted))
-    # Add all related classes together, so the IDD validates every named curve
-    # and independent axis reference in the actual material graph.
-    private <- eplusr::get_priv_env(ep)
-    add <- eplusr::add_idf_object(
-        private$idd_env(),
-        private$idf_env(),
-        table$object,
-        table$value,
-        default = TRUE,
-        unique = FALSE,
-        empty = TRUE,
-        level = "draft"
-    )
-    private$update_idf_env(add)
+    # Add all related classes together through the single eplusr commit seam so
+    # the IDD validates every named curve and independent axis reference.
+    conv__commit_outputs(ep, table)
     expect_true(ep$is_valid())
     fragment <- tempfile(fileext = ".idf")
     on.exit(unlink(fragment))

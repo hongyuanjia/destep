@@ -141,7 +141,8 @@ EP_VERSIONS <- list(
     min_transition_check = "9.1.0",
     window_angle_min = "9.2.0",
     state_control_min = "26.1.0",
-    geom_default = "23.1"
+    geom_default = "23.1",
+    geom_validated = c("23.1", "26.1", "26.2")
 )
 
 # Canonical EnergyManagementSystem:Program name prefixes audited by

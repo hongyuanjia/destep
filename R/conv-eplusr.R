@@ -2,9 +2,12 @@
 # converter modules to assemble EnergyPlus IDF objects.
 
 # Give non-ASCII objects stable names accepted by the EnergyPlus 9.0.1 parser.
-conv__normalize_object_names <- function(ep) {
+# Normalize only when the target or external preprocessor version requires ASCII
+# (<= 9.0.1), so newer targets retain UTF-8/Chinese names consistently even when
+# generated from the 9.0.1 baseline.
+conv__normalize_object_names <- function(ep, target_version = ep$version()) {
     if (
-        as.numeric_version(ep$version()) >
+        as.numeric_version(target_version) >
             as.numeric_version(EP_VERSIONS$legacy_base)
     ) {
         return(invisible(ep))
@@ -179,9 +182,50 @@ conv__load <- function(dest, ep, ..., .env = parent.frame()) {
     )
 }
 
+# Commit combined object/value tables into an in-memory Idf through the single
+# eplusr private-environment seam, updating internal order, UUID, and unsaved
+# state atomically.
+conv__commit_outputs <- function(ep, combined) {
+    if (is.null(combined) || nrow(combined$object) == 0L) {
+        return(invisible(ep))
+    }
+    private <- eplusr::get_priv_env(ep)
+    add <- eplusr::add_idf_object(
+        private$idd_env(),
+        private$idf_env(),
+        combined$object,
+        combined$value,
+        default = TRUE,
+        unique = FALSE,
+        empty = TRUE,
+        level = "draft"
+    )
+    if (length(add$changed)) {
+        private$log_new_order(add$changed)
+        private$log_unsaved()
+        private$log_new_uuid()
+        private$update_idf_env(add)
+    }
+    invisible(ep)
+}
+
+# eplusr exposes no public path-reset method for Idf or Epw objects. Clear only
+# the backing path through this single adapter so IDD data, object identities,
+# and external-file references stay intact without reparsing.
+conv__detach_temporary_path <- function(object) {
+    private <- eplusr::get_priv_env(object)
+    private$m_path <- NULL
+    object
+}
+
+# Read a single field value from an IdfObject as an unnamed scalar/vector.
+conv__object_value <- function(object, field) {
+    un_list(object$value(field), recursive = TRUE)
+}
+
 # Resolve one positional IDD field name for an EnergyPlus class.
 conv__idd_field_name <- function(ep, class, field) {
-    fields <- utils::getFromNamespace("get_idd_field", "eplusr")(
+    fields <- eplusr::get_idd_field(
         eplusr::get_priv_env(ep)$idd_env(),
         class = class,
         field = field,
@@ -194,7 +238,7 @@ conv__idd_field_name <- function(ep, class, field) {
 # Resolve a vector of positional IDD field names for one class in a single
 # lookup to avoid per-field IDD queries when assembling many objects.
 conv__idd_field_names <- function(ep, class, fields) {
-    utils::getFromNamespace("get_idd_field", "eplusr")(
+    eplusr::get_idd_field(
         eplusr::get_priv_env(ep)$idd_env(),
         class = class,
         field = fields,
@@ -204,11 +248,21 @@ conv__idd_field_names <- function(ep, class, fields) {
 
 # Build the Version object comment recording the source DeST version.
 conv__version_comment <- function(dest, ep) {
+    if (!"VERSION_CONTROL" %in% db_list_tables(dest)) {
+        return(NULL)
+    }
     ver <- DBI::dbGetQuery(dest, "SELECT MAJOR, MINOR FROM VERSION_CONTROL")
+    if (nrow(ver) == 0L) {
+        return(NULL)
+    }
     conv__comment(
         dest,
         ep,
         "Version",
-        comment = sprintf("Converted from DeST v%i.%i", ver$MAJOR, ver$MINOR)
+        comment = sprintf(
+            "Converted from DeST v%i.%i",
+            ver$MAJOR[[1L]],
+            ver$MINOR[[1L]]
+        )
     )
 }

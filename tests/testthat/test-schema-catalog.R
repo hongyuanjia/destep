@@ -10,31 +10,61 @@ test_that("DeST schema catalog has the expected shape", {
     expect_s3_class(fields, "data.frame")
     expect_s3_class(fields_cn, "data.frame")
     expect_s3_class(observations, "data.frame")
-    expect_named(tables, c(
-        "table", "category", "status", "primary_key", "converter", "used_by",
-        "energyplus_classes",
-        "future_energyplus_classes", "candidate_energyplus_classes",
-        "semantics", "notes"
-    ))
-    expect_named(fields, c("table", "field", "ordinal", "role", "semantics", "notes"))
-    expect_named(fields_cn, c(
-        "source_model", "table", "field", "ordinal", "description_cn"
-    ))
+    expect_named(
+        tables,
+        c(
+            "table",
+            "category",
+            "status",
+            "primary_key",
+            "converter",
+            "used_by",
+            "energyplus_classes",
+            "future_energyplus_classes",
+            "candidate_energyplus_classes",
+            "semantics",
+            "notes"
+        )
+    )
+    expect_named(
+        fields,
+        c("table", "field", "ordinal", "role", "semantics", "notes")
+    )
+    expect_named(
+        fields_cn,
+        c(
+            "source_model",
+            "table",
+            "field",
+            "ordinal",
+            "description_cn"
+        )
+    )
     expect_named(observations, c("source_model", "table", "rows", "notes"))
     expect_gt(nrow(tables), 0L)
     expect_gt(nrow(fields), 0L)
     expect_gt(nrow(fields_cn), 0L)
     expect_gt(nrow(observations), 0L)
     expect_equal(anyDuplicated(tables$table), 0L)
-    expect_equal(anyDuplicated(paste(fields$table, fields$field, sep = "\r")), 0L)
+    expect_equal(
+        anyDuplicated(paste(fields$table, fields$field, sep = "\r")),
+        0L
+    )
     expect_equal(
         anyDuplicated(paste(
-            fields_cn$source_model, fields_cn$table, fields_cn$field, sep = "\r"
+            fields_cn$source_model,
+            fields_cn$table,
+            fields_cn$field,
+            sep = "\r"
         )),
         0L
     )
     expect_equal(
-        anyDuplicated(paste(observations$source_model, observations$table, sep = "\r")),
+        anyDuplicated(paste(
+            observations$source_model,
+            observations$table,
+            sep = "\r"
+        )),
         0L
     )
     expect_true(all(fields$table %in% tables$table))
@@ -46,15 +76,25 @@ test_that("DeST schema catalog has the expected shape", {
 
     field_cn_ordinal <- suppressWarnings(as.integer(fields_cn$ordinal))
     expect_false(anyNA(field_cn_ordinal))
-    for (field_group in split(fields_cn, paste(fields_cn$source_model, fields_cn$table))) {
-        expect_equal(as.integer(field_group$ordinal), seq_len(nrow(field_group)))
+    for (field_group in split(
+        fields_cn,
+        paste(fields_cn$source_model, fields_cn$table)
+    )) {
+        expect_equal(
+            as.integer(field_group$ordinal),
+            seq_len(nrow(field_group))
+        )
     }
 
     fixture_fields_cn <- fields_cn[
         fields_cn$source_model == "CoA_Chongqin_2015",
     ]
     catalog_field_key <- paste(fields$table, fields$field, sep = "\r")
-    fixture_field_key <- paste(fixture_fields_cn$table, fixture_fields_cn$field, sep = "\r")
+    fixture_field_key <- paste(
+        fixture_fields_cn$table,
+        fixture_fields_cn$field,
+        sep = "\r"
+    )
     expect_true(all(catalog_field_key %in% fixture_field_key))
     expect_equal(
         fixture_fields_cn$description_cn[
@@ -79,20 +119,59 @@ test_that("DeST schema catalog has the expected shape", {
     )
 
     required_tables <- c(
-        "BUILDING", "ENVIRONMENT", "STOREY", "ROOM", "SURFACE",
-        "ROOM_TYPE_DATA", "ROOM_RELATION", "MAIN_ENCLOSURE", "PLANE",
-        "GEOMETRY", "LOOP_POINT", "POINT", "SCHEDULE_YEAR", "WINDOW",
-        "OCCUPANT_GAINS", "LIGHT_GAINS", "EQUIPMENT_GAINS"
+        "BUILDING",
+        "ENVIRONMENT",
+        "STOREY",
+        "ROOM",
+        "SURFACE",
+        "ROOM_TYPE_DATA",
+        "ROOM_RELATION",
+        "MAIN_ENCLOSURE",
+        "PLANE",
+        "GEOMETRY",
+        "LOOP_POINT",
+        "POINT",
+        "SCHEDULE_YEAR",
+        "WINDOW",
+        "OCCUPANT_GAINS",
+        "LIGHT_GAINS",
+        "EQUIPMENT_GAINS"
     )
     expect_true(all(required_tables %in% tables$table))
 
     converted_tables <- tables$table[tables$status == "converted"]
-    expect_true(all(c(
-        "BUILDING", "ENVIRONMENT", "ROOM", "SURFACE", "MAIN_ENCLOSURE",
-        "SCHEDULE_YEAR", "WINDOW", "ROOM_GROUP", "ROOM_RELATION",
-        "WINDOW_TYPE_DATA", "OCCUPANT_GAINS", "LIGHT_GAINS",
-        "EQUIPMENT_GAINS", "GROUND_DATA"
-    ) %in% converted_tables))
+    expect_true(all(
+        c(
+            "BUILDING",
+            "ENVIRONMENT",
+            "ROOM",
+            "SURFACE",
+            "MAIN_ENCLOSURE",
+            "SCHEDULE_YEAR",
+            "WINDOW",
+            "DOOR",
+            "SYS_DOOR",
+            "SHADING",
+            "ROOM_GROUP",
+            "ROOM_TYPE_DATA",
+            "ROOM_RELATION",
+            "WINDOW_TYPE_DATA",
+            "CLIMATE_DATA",
+            "GROUND_DATA",
+            "AC_SYS",
+            "AHU"
+        ) %in%
+            converted_tables
+    ))
+    expect_false(any(
+        c(
+            "SYS_WINDOW",
+            "OCCUPANT_GAINS",
+            "LIGHT_GAINS",
+            "EQUIPMENT_GAINS"
+        ) %in%
+            converted_tables
+    ))
 
     for (table_name in tables$table) {
         expect_true(grepl("^[A-Z0-9_]+$", table_name))
