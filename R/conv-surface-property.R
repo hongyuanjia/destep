@@ -1,5 +1,90 @@
 # Unified surface and subsurface thermal/solar absorptance construction-variant
-# assignment and fixed convection-coefficient object builders.
+# assignment, exposed-layer cloning, and fixed convection-coefficient builders.
+
+# Append EnergyPlus's reverse-construction suffix for faces whose layer order
+# runs opposite to the DeST source stack, preserving NA names unchanged.
+surface_property__reverse_construction_name <- function(
+    name,
+    is_reversed = TRUE
+) {
+    if (length(name) == 0L) {
+        return(character())
+    }
+    if (length(is_reversed) == 1L) {
+        is_reversed <- rep_len(is_reversed, length(name))
+    }
+    out <- as.character(name)
+    idx <- which(!is.na(out) & !is.na(is_reversed) & is_reversed)
+    if (length(idx) > 0L) {
+        out[idx] <- paste0(out[idx], EP_SURFACE_PROP$reverse_suffix)
+    }
+    out
+}
+
+# Return the minimal schema identifying an exposed-face construction variant.
+surface_property__spec_columns <- function() {
+    c(
+        "BASE_CONSTRUCTION",
+        "CONSTRUCTION",
+        "INSIDE_SOLAR_ABSORPTANCE",
+        "INSIDE_THERMAL_ABSORPTANCE",
+        "OUTSIDE_SOLAR_ABSORPTANCE",
+        "OUTSIDE_THERMAL_ABSORPTANCE"
+    )
+}
+
+# Extract the minimal deduplicated exposed-face property specification table
+# from converted surface and door geometry tables (or an existing spec table).
+# Filtering and projecting before binding avoids copying vertex columns.
+surface_property__extract_specs <- function(
+    surface_table = NULL,
+    door_table = NULL
+) {
+    cols <- surface_property__spec_columns()
+    empty_spec <- function() {
+        data.table::data.table(
+            BASE_CONSTRUCTION = character(),
+            CONSTRUCTION = character(),
+            INSIDE_SOLAR_ABSORPTANCE = double(),
+            INSIDE_THERMAL_ABSORPTANCE = double(),
+            OUTSIDE_SOLAR_ABSORPTANCE = double(),
+            OUTSIDE_THERMAL_ABSORPTANCE = double()
+        )
+    }
+    extract_one <- function(tbl) {
+        if (
+            is.null(tbl) ||
+                nrow(tbl) == 0L ||
+                !"BASE_CONSTRUCTION" %in% names(tbl)
+        ) {
+            return(NULL)
+        }
+        missing <- setdiff(cols, names(tbl))
+        if (length(missing) > 0L) {
+            abort(sprintf(
+                "Surface property specification fields are missing: %s.",
+                paste(missing, collapse = ", ")
+            ))
+        }
+        changed <- which(tbl$CONSTRUCTION != tbl$BASE_CONSTRUCTION)
+        if (length(changed) == 0L) {
+            return(NULL)
+        }
+        unique(collapse::ss(tbl, changed, cols))
+    }
+
+    parts <- Filter(
+        Negate(is.null),
+        list(extract_one(surface_table), extract_one(door_table))
+    )
+    if (length(parts) == 0L) {
+        return(empty_spec())
+    }
+    if (length(parts) == 1L) {
+        return(parts[[1L]])
+    }
+    unique(data.table::rbindlist(parts, use.names = TRUE))
+}
 
 # Validate one coefficient per exported opaque surface and reduce duplicated
 # vertex rows to the object-level property records used by downstream steps.
@@ -315,6 +400,281 @@ surface_property__assign_subsurface_constructions <- function(subsurface) {
         rep(TRUE, nrow(subsurface))
     )
     subsurface
+}
+
+# Clone only the exposed layers needed by distinct DeST surface properties.
+# Original materials and constructions remain available to windows, doors, or
+# other surfaces that do not request the same absorptance tuple.
+surface_property__apply_constructions <- function(object, specs) {
+    variant <- surface_property__extract_specs(specs)
+    n_var <- nrow(variant)
+    if (n_var == 0L) {
+        return(object)
+    }
+
+    material <- data.table::copy(object$material)
+    construction <- data.table::copy(object$construction)
+    n_orig_mat <- nrow(material)
+    n_orig_const <- nrow(construction)
+
+    # Pre-index base construction and material names in O(N) hash environments
+    # (-1L marks duplicates) so cloning V variants runs in O(V) with one final
+    # rbindlist() per table instead of quadratic repeated scans and copies.
+    const_map <- new.env(hash = TRUE, parent = emptyenv())
+    const_names <- construction$name
+    for (k in seq_len(n_orig_const)) {
+        nm <- const_names[[k]]
+        if (!is.na(nm) && nzchar(nm)) {
+            const_map[[nm]] <- if (
+                exists(nm, envir = const_map, inherits = FALSE)
+            ) {
+                -1L
+            } else {
+                k
+            }
+        }
+    }
+    mat_map <- new.env(hash = TRUE, parent = emptyenv())
+    mat_names <- material$MATERIAL_NAME
+    for (k in seq_len(n_orig_mat)) {
+        nm <- mat_names[[k]]
+        if (!is.na(nm) && nzchar(nm)) {
+            mat_map[[nm]] <- if (
+                exists(nm, envir = mat_map, inherits = FALSE)
+            ) {
+                -1L
+            } else {
+                k
+            }
+        }
+    }
+
+    # Preallocate append buffers: each variant adds 1 construction and <= 2 materials.
+    max_new_mat <- 2L * n_var
+    mat_src_idx <- integer(max_new_mat)
+    mat_new_name <- character(max_new_mat)
+    mat_new_len <- numeric(max_new_mat)
+    mat_new_solar <- numeric(max_new_mat)
+    mat_new_thermal <- numeric(max_new_mat)
+    n_new_mat <- 0L
+
+    const_src_idx <- integer(n_var)
+    const_new_name <- character(n_var)
+    const_new_value <- vector("list", n_var)
+
+    v_base <- variant$BASE_CONSTRUCTION
+    v_const <- variant$CONSTRUCTION
+    v_in_s <- variant$INSIDE_SOLAR_ABSORPTANCE
+    v_in_t <- variant$INSIDE_THERMAL_ABSORPTANCE
+    v_out_s <- variant$OUTSIDE_SOLAR_ABSORPTANCE
+    v_out_t <- variant$OUTSIDE_THERMAL_ABSORPTANCE
+    orig_const_values <- construction$value
+    orig_mat_lengths <- material$LENGTH
+
+    lookup_map <- function(env, nm) {
+        if (is.na(nm) || !nzchar(nm)) {
+            return(NULL)
+        }
+        if (exists(nm, envir = env, inherits = FALSE)) {
+            get(nm, envir = env, inherits = FALSE)
+        } else {
+            NULL
+        }
+    }
+
+    for (index in seq_len(n_var)) {
+        base_const <- v_base[[index]]
+        source_index <- lookup_map(const_map, base_const)
+        if (is.null(source_index) || source_index < 0L) {
+            stop(
+                sprintf(
+                    "Could not resolve one base construction named '%s'.",
+                    base_const
+                ),
+                call. = FALSE
+            )
+        }
+
+        source_val <- if (source_index <= n_orig_const) {
+            orig_const_values[[source_index]]
+        } else {
+            const_new_value[[source_index - n_orig_const]]
+        }
+        layer <- source_val[-1L]
+        source_layer <- layer
+        in_solar <- v_in_s[[index]]
+        in_thermal <- v_in_t[[index]]
+        out_solar <- v_out_s[[index]]
+        out_thermal <- v_out_t[[index]]
+        has_outside <- is.finite(out_solar) && is.finite(out_thermal)
+        split_single_layer <- length(layer) == 1L &&
+            has_outside &&
+            (out_solar != in_solar || out_thermal != in_thermal)
+        if (split_single_layer) {
+            # Two half-thickness clones preserve total resistance and heat
+            # capacity while exposing independent material properties.
+            base_name <- source_layer[[1L]]
+            material_index <- lookup_map(mat_map, base_name)
+            if (is.null(material_index) || material_index < 0L) {
+                stop(
+                    sprintf(
+                        "Could not resolve one base material named '%s'.",
+                        base_name
+                    ),
+                    call. = FALSE
+                )
+            }
+            base_src <- if (material_index <= n_orig_mat) {
+                material_index
+            } else {
+                mat_src_idx[[material_index - n_orig_mat]]
+            }
+            base_len <- if (material_index <= n_orig_mat) {
+                orig_mat_lengths[[material_index]]
+            } else {
+                mat_new_len[[material_index - n_orig_mat]]
+            }
+            face_labels <- c("Outside", "Inside")
+            face_solar <- c(out_solar, in_solar)
+            face_thermal <- c(out_thermal, in_thermal)
+            layer <- character(2L)
+            for (face_index in 1:2) {
+                clone_name <- sprintf(
+                    "%s [DeST %s a%.15g-e%.15g]",
+                    base_name,
+                    face_labels[[face_index]],
+                    face_solar[[face_index]],
+                    face_thermal[[face_index]]
+                )
+                if (is.null(lookup_map(mat_map, clone_name))) {
+                    n_new_mat <- n_new_mat + 1L
+                    mat_src_idx[[n_new_mat]] <- base_src
+                    mat_new_name[[n_new_mat]] <- clone_name
+                    mat_new_len[[n_new_mat]] <- base_len / 2.0
+                    mat_new_solar[[n_new_mat]] <- face_solar[[face_index]]
+                    mat_new_thermal[[n_new_mat]] <- face_thermal[[face_index]]
+                    mat_map[[clone_name]] <- n_orig_mat + n_new_mat
+                }
+                layer[[face_index]] <- clone_name
+            }
+            exposed_pos <- integer()
+        } else if (has_outside) {
+            exposed_pos <- c(1L, length(layer))
+            exposed_solar <- c(out_solar, in_solar)
+            exposed_thermal <- c(out_thermal, in_thermal)
+        } else {
+            exposed_pos <- length(layer)
+            exposed_solar <- in_solar
+            exposed_thermal <- in_thermal
+        }
+
+        for (f_i in seq_along(exposed_pos)) {
+            # Read from the immutable source stack because a one-layer
+            # construction can expose the same material on both faces.
+            pos <- exposed_pos[[f_i]]
+            base_name <- source_layer[[pos]]
+            material_index <- lookup_map(mat_map, base_name)
+            if (is.null(material_index) || material_index < 0L) {
+                stop(
+                    sprintf(
+                        "Could not resolve one base material named '%s'.",
+                        base_name
+                    ),
+                    call. = FALSE
+                )
+            }
+            clone_name <- sprintf(
+                "%s [DeST a%.15g-e%.15g]",
+                base_name,
+                exposed_solar[[f_i]],
+                exposed_thermal[[f_i]]
+            )
+            existing <- lookup_map(mat_map, clone_name)
+            if (is.null(existing)) {
+                base_src <- if (material_index <= n_orig_mat) {
+                    material_index
+                } else {
+                    mat_src_idx[[material_index - n_orig_mat]]
+                }
+                base_len <- if (material_index <= n_orig_mat) {
+                    orig_mat_lengths[[material_index]]
+                } else {
+                    mat_new_len[[material_index - n_orig_mat]]
+                }
+                n_new_mat <- n_new_mat + 1L
+                mat_src_idx[[n_new_mat]] <- base_src
+                mat_new_name[[n_new_mat]] <- clone_name
+                mat_new_len[[n_new_mat]] <- base_len
+                mat_new_solar[[n_new_mat]] <- exposed_solar[[f_i]]
+                mat_new_thermal[[n_new_mat]] <- exposed_thermal[[f_i]]
+                mat_map[[clone_name]] <- n_orig_mat + n_new_mat
+            } else if (existing < 0L) {
+                stop(
+                    sprintf(
+                        "Duplicated cloned material name '%s'.",
+                        clone_name
+                    ),
+                    call. = FALSE
+                )
+            }
+            layer[[pos]] <- clone_name
+        }
+
+        const_name <- v_const[[index]]
+        const_src_idx[[index]] <- if (source_index <= n_orig_const) {
+            source_index
+        } else {
+            const_src_idx[[source_index - n_orig_const]]
+        }
+        const_new_name[[index]] <- const_name
+        const_new_value[[index]] <- c(const_name, layer)
+        if (!is.na(const_name) && nzchar(const_name)) {
+            const_map[[const_name]] <- if (
+                exists(const_name, envir = const_map, inherits = FALSE)
+            ) {
+                -1L
+            } else {
+                n_orig_const + index
+            }
+        }
+    }
+
+    if (n_new_mat > 0L) {
+        m_seq <- seq_len(n_new_mat)
+        added_mat <- collapse::ss(material, mat_src_idx[m_seq])
+        data.table::set(added_mat, NULL, "LENGTH", mat_new_len[m_seq])
+        data.table::set(added_mat, NULL, "MATERIAL_NAME", mat_new_name[m_seq])
+        data.table::set(
+            added_mat,
+            NULL,
+            "SOLAR_ABSORPTANCE",
+            mat_new_solar[m_seq]
+        )
+        data.table::set(
+            added_mat,
+            NULL,
+            "THERMAL_ABSORPTANCE",
+            mat_new_thermal[m_seq]
+        )
+        material <- data.table::rbindlist(
+            list(material, added_mat),
+            use.names = TRUE,
+            fill = TRUE
+        )
+    }
+
+    added_const <- collapse::ss(construction, const_src_idx)
+    data.table::set(added_const, NULL, "name", const_new_name)
+    data.table::set(added_const, NULL, "value", const_new_value)
+    construction <- data.table::rbindlist(
+        list(construction, added_const),
+        use.names = TRUE,
+        fill = TRUE
+    )
+
+    object$material <- material
+    object$construction <- construction
+    object
 }
 
 # Validate fixed film coefficients on every exported opaque surface or final

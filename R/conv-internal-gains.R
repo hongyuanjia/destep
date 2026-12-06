@@ -1,13 +1,113 @@
-# Collect nominal room-type gains without reproducing DeST solver feedback.
-# Emit the shared constant-1 minimum schedule once across People, Lights, and
-# ElectricEquipment when any family defines a positive minimum gain.
-internal_gains__convert <- function(dest, ep) {
+# Declarative specification of the three ROOM_TYPE_DATA internal-gain families.
+# Keeping SQL column mappings, EnergyPlus calculation methods, sensible-factor
+# columns, and moisture-presence predicates in one table eliminates per-family
+# cross-file indirection and keeps schema knowledge localized to this module.
+INTERNAL_GAINS_FAMILIES <- list(
+    people = list(
+        key = "PEOPLE",
+        prefix = "O",
+        suffix = "People",
+        label = "occupant",
+        idf_class = "People",
+        max_col = "O_MAXNUMBER",
+        min_col = "O_MINNUMBER",
+        sensible_factor_col = "O_HEAT_PER_PERSON",
+        total_method = "People",
+        per_area_method = "People/Area",
+        total_col = "NUMBER_OF_PEOPLE",
+        area_col = "PEOPLE_PER_AREA",
+        min_total_col = "MIN_NUMBER_OF_PEOPLE",
+        min_area_col = "MIN_PEOPLE_PER_AREA",
+        active_extra = NULL,
+        extra_select = c(
+            "T.O_HEAT_PER_PERSON AS ACTIVITY_LEVEL",
+            "T.O_DAMP_PER_PERSON AS MOISTURE_GRAMS_PER_HOUR",
+            "1.0 AS SENSIBLE_HEAT_FRACTION"
+        ),
+        extra_numeric = c(
+            "ACTIVITY_LEVEL",
+            "MOISTURE_GRAMS_PER_HOUR",
+            "SENSIBLE_HEAT_FRACTION"
+        ),
+        moisture_fields = c(
+            "O_MAXNUMBER",
+            "O_MINNUMBER",
+            "O_DAMP_PER_PERSON"
+        ),
+        moisture_where = "(T.O_MAXNUMBER > 0 OR T.O_MINNUMBER > 0) AND T.O_DAMP_PER_PERSON > 0"
+    ),
+    lights = list(
+        key = "LIGHTS",
+        prefix = "L",
+        suffix = "Lights",
+        label = "lighting",
+        idf_class = "Lights",
+        max_col = "L_MAXPOWER",
+        min_col = "L_MINPOWER",
+        sensible_factor_col = "L_HEAT_RATE",
+        total_method = "LightingLevel",
+        per_area_method = "Watts/Area",
+        total_col = "LIGHTING_LEVEL",
+        area_col = "WATTS_PER_AREA",
+        min_total_col = "MIN_LIGHTING_LEVEL",
+        min_area_col = "MIN_WATTS_PER_AREA",
+        active_extra = NULL,
+        extra_select = c(
+            "R.AREA AS ROOM_AREA",
+            "T.L_HEAT_RATE AS HEAT_TO_ELECTRIC_RATIO"
+        ),
+        extra_numeric = c("ROOM_AREA", "HEAT_TO_ELECTRIC_RATIO"),
+        moisture_fields = NULL,
+        moisture_where = NULL
+    ),
+    equipment = list(
+        key = "EQUIPMENT",
+        prefix = "E",
+        suffix = "Equipment",
+        label = "equipment",
+        idf_class = "ElectricEquipment",
+        max_col = "E_MAXPOWER",
+        min_col = "E_MINPOWER",
+        sensible_factor_col = "",
+        total_method = "EquipmentLevel",
+        per_area_method = "Watts/Area",
+        total_col = "DESIGN_LEVEL",
+        area_col = "WATTS_PER_AREA",
+        min_total_col = "MIN_DESIGN_LEVEL",
+        min_area_col = "MIN_WATTS_PER_AREA",
+        active_extra = "T.E_MAX_HUM != 0 OR T.E_MIN_HUM != 0",
+        extra_select = c(
+            "T.E_MAX_HUM AS MAX_HUM",
+            "T.E_MIN_HUM AS MIN_HUM"
+        ),
+        extra_numeric = c("MAX_HUM", "MIN_HUM"),
+        moisture_fields = c("E_MAX_HUM", "E_MIN_HUM"),
+        moisture_where = "T.E_MAX_HUM > 0 OR T.E_MIN_HUM > 0"
+    )
+)
+
+# Convert all ROOM_TYPE_DATA internal gains (People, Lights, ElectricEquipment),
+# lighting heat-ratio corrections, prescribed moisture companions, and the
+# single shared constant-1 minimum schedule when any family defines a positive
+# minimum gain. Also attaches structured `people_records` and `ems_provenance`
+# tables so downstream state controls and audits avoid scraping the IDF.
+internal_gains__convert <- function(dest, ep, options = destep_opts()) {
+    options <- conv__resolve_options(options)
+    temperature_feedback <- identical(
+        options$occupant_sensible,
+        "temperature_feedback"
+    )
+
+    people <- internal_gains__convert_people(dest, ep, temperature_feedback)
+    lights <- internal_gains__convert_lights(dest, ep)
+    equipment <- internal_gains__convert_equipment(dest, ep)
+
     families <- Filter(
         Negate(is.null),
         list(
-            PEOPLE = people__convert(dest, ep, emit_always_on = FALSE),
-            LIGHTS = light__convert(dest, ep, emit_always_on = FALSE),
-            EQUIPMENT = equipment__convert(dest, ep, emit_always_on = FALSE)
+            PEOPLE = people,
+            LIGHTS = lights,
+            EQUIPMENT = equipment
         )
     )
     if (length(families) == 0L) {
@@ -37,7 +137,78 @@ internal_gains__convert <- function(dest, ep) {
 
     # All three object families are projections of the same room-type record.
     data.table::set(attr(out, "table"), NULL, "SOURCE_TABLE", "ROOM_TYPE_DATA")
+
+    # Attach structured records for downstream state-control and EMS provenance
+    # consumers while keeping emitted EnergyPlus objects unchanged.
+    attr(out, "people_records") <- if (!is.null(people)) {
+        attr(people, "people_records")
+    } else {
+        internal_gains__empty_people_records()
+    }
+    prov_list <- Filter(
+        function(x) !is.null(x) && nrow(x) > 0L,
+        list(
+            if (!is.null(people)) attr(people, "ems_provenance"),
+            if (!is.null(equipment)) attr(equipment, "ems_provenance")
+        )
+    )
+    attr(out, "ems_provenance") <- if (length(prov_list) > 0L) {
+        data.table::rbindlist(prov_list)
+    } else {
+        internal_gains__empty_ems_provenance()
+    }
     out
+}
+
+# Detect whether any room-referenced ROOM_TYPE_DATA record defines a nonzero
+# moisture source before selecting EnergyPlus generation syntax. When `family`
+# is NULL, returns TRUE if either people or equipment has nonzero moisture;
+# otherwise checks only the requested family subset ("people", "equipment").
+internal_gains__has_moisture <- function(dest, family = NULL) {
+    if (!internal_gains__has_room_type_data(dest)) {
+        return(FALSE)
+    }
+
+    moisture_specs <- INTERNAL_GAINS_FAMILIES[c("people", "equipment")]
+    selected <- if (is.null(family)) {
+        names(moisture_specs)
+    } else {
+        checkmate::assert_subset(
+            family,
+            names(moisture_specs),
+            empty.ok = FALSE
+        )
+        unique(family)
+    }
+
+    clauses <- character(length(selected))
+    for (i in seq_along(selected)) {
+        spec <- moisture_specs[[selected[[i]]]]
+        if (db_has_fields(dest, "ROOM_TYPE_DATA", spec$moisture_fields)) {
+            clauses[[i]] <- paste0("(", spec$moisture_where, ")")
+        }
+    }
+    clauses <- clauses[nzchar(clauses)]
+    if (length(clauses) == 0L) {
+        return(FALSE)
+    }
+
+    nrow(DBI::dbGetQuery(
+        dest,
+        paste(
+            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
+            "WHERE",
+            paste(clauses, collapse = " OR "),
+            "LIMIT 1"
+        )
+    )) >
+        0L
+}
+
+# Internal gains used by Calload exist only when rooms can select a room-type
+# template; per-room drawing objects are not the authoritative numeric source.
+internal_gains__has_room_type_data <- function(dest) {
+    db_has_rows(dest, "ROOM") && db_has_rows(dest, "ROOM_TYPE_DATA")
 }
 
 # Only the air/total-radiant split has an established target projection. Warn
@@ -62,21 +233,12 @@ internal_gains__warn_surface_distribution <- function(dest) {
 
     # These three fixed schema branches allow reduced input schemas without
     # querying absent gain-family columns. The UNION removes repeated room types.
-    branches <- character(3L)
-    families <- c("O", "L", "E")
-    for (i in seq_along(families)) {
-        prefix <- families[[i]]
-        bounds <- if (prefix == "O") {
-            c("MINNUMBER", "MAXNUMBER")
-        } else {
-            c("MINPOWER", "MAXPOWER")
-        }
-        fields <- paste0(prefix, "_", c("DIST_MODE", bounds))
-        factor <- c(
-            O = "O_HEAT_PER_PERSON",
-            L = "L_HEAT_RATE",
-            E = ""
-        )[[prefix]]
+    branches <- character(length(INTERNAL_GAINS_FAMILIES))
+    for (i in seq_along(INTERNAL_GAINS_FAMILIES)) {
+        spec <- INTERNAL_GAINS_FAMILIES[[i]]
+        dist_col <- paste0(spec$prefix, "_DIST_MODE")
+        fields <- c(dist_col, spec$min_col, spec$max_col)
+        factor <- spec$sensible_factor_col
         if (
             !db_has_fields(
                 dest,
@@ -101,10 +263,10 @@ internal_gains__warn_surface_distribution <- function(dest) {
                 "AND D.DIST_AIR < 1",
                 "AND (D.DIST_AROUND > 0 OR D.DIST_FLOOR > 0 OR D.DIST_ROOF > 0)"
             ),
-            prefix,
-            fields[[1L]],
-            fields[[2L]],
-            fields[[3L]],
+            spec$prefix,
+            dist_col,
+            spec$min_col,
+            spec$max_col,
             sensible
         )
     }
@@ -139,34 +301,469 @@ internal_gains__warn_surface_distribution <- function(dest) {
     invisible(TRUE)
 }
 
-# Internal gains used by Calload exist only when rooms can select a room-type
-# template; per-room drawing objects are not the authoritative numeric source.
-internal_gains__has_room_type_data <- function(dest) {
-    db_has_rows(dest, "ROOM") && db_has_rows(dest, "ROOM_TYPE_DATA")
+# Convert ROOM_TYPE_DATA occupant fields into People, constant activity
+# schedules, and unmetered moisture companions. Outdoor air is owned separately
+# by outdoor_air__convert() so People stays focused on internal sensible and
+# latent heat gains.
+internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
+    spec <- INTERNAL_GAINS_FAMILIES$people
+    # O_DAMP_PER_PERSON is g/h/person in the serialized native inputs, despite
+    # old Access comments saying kg/h. It is a nominal input: native bshell's
+    # --const_occupant preserves it, while default occupant moisture varies
+    # with temperature. Convert the nominal source without that algorithm.
+    # A fixed 2500 kJ/kg conversion changes the effective water source in E+.
+    people <- internal_gains__query_family(dest, spec)
+    if (is.null(people)) {
+        return(NULL)
+    }
+
+    data.table::set(
+        people,
+        NULL,
+        "ACTIVITY_SCHEDULE_NAME",
+        sprintf("People Sensible Heat %.17g W", people$ACTIVITY_LEVEL)
+    )
+
+    # Preserve first-appearance order explicitly regardless of collapse sort.
+    activity <- collapse::funique(
+        collapse::get_vars(
+            people,
+            c("ACTIVITY_SCHEDULE_NAME", "ACTIVITY_LEVEL")
+        ),
+        sort = FALSE
+    )
+
+    # In DeST, actual occupant count is min_val + sch_val * (max_val - min_val).
+    # Represent a positive minimum with a constant minimum object plus a
+    # scheduled (max - min) object referencing the shared always-on schedule.
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
+    zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
+    field_names <- internal_gains__people_field_names(ep)
+    value_factory <- function(gain, row, name, schedule) {
+        value <- list(
+            name = name,
+            number_of_people_schedule_name = schedule,
+            number_of_people_calculation_method = gain$METHOD[[row]],
+            fraction_radiant = gain$FRACTION_RADIANT[[row]],
+            sensible_heat_fraction = gain$SENSIBLE_HEAT_FRACTION[[row]],
+            activity_level_schedule_name = gain$ACTIVITY_SCHEDULE_NAME[[row]]
+        )
+        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
+        for (field in field_names) {
+            value[[field]] <- NULL
+        }
+        value
+    }
+    built <- internal_gains__build_family_values(
+        people,
+        c(spec$min_total_col, spec$min_area_col),
+        function(gain, i) {
+            internal_gains__family_row_values(
+                gain,
+                i,
+                spec,
+                field_names[["number"]],
+                field_names[["per_area"]],
+                always_on,
+                value_factory
+            )
+        }
+    )
+
+    # EnergyPlus People activity levels use schedules, whereas DeST stores a
+    # fixed sensible heat per person. Create one constant schedule per distinct
+    # nominal activity level.
+    parts <- list(
+        activity = conv__add(
+            dest,
+            ep,
+            # TODO: handle the case when a generated activity-level schedule
+            #       name already exists in the converted model.
+            "Schedule:Constant" := list(
+                name = activity$ACTIVITY_SCHEDULE_NAME,
+                schedule_type_limits_name = NULL,
+                hourly_value = activity$ACTIVITY_LEVEL
+            )
+        )
+    )
+
+    parts$people <- conv__add_objects(dest, ep, "People", built$objects)
+    # Preserve nominal source inputs independently of the DeST execution mode.
+    # Keep this boundary visible when the generated IDF is saved or shared.
+    data.table::set(
+        parts$people$object,
+        NULL,
+        "comment",
+        rep(
+            list(c(
+                "People sensible heat and moisture preserve nominal source inputs; DeST occupant temperature feedback is not reproduced.",
+                "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
+                "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
+                "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced."
+            )),
+            nrow(parts$people$object)
+        )
+    )
+    parts$moisture <- internal_gains__people_moisture(dest, ep, people)
+
+    out <- conv__combine_outputs(parts, table = people)
+    attr(out, "has_minimum") <- built$has_min
+    attr(out, "people_records") <- internal_gains__people_records(
+        people,
+        built$by_room,
+        built$objects,
+        temperature_feedback
+    )
+    attr(out, "ems_provenance") <- attr(parts$moisture, "ems_provenance")
+    out
 }
 
-# Detect whether any referenced room-type record satisfies a moisture-presence
-# SQL predicate before selecting generation syntax.
-internal_gains__has_moisture <- function(dest, where_clause) {
-    if (!internal_gains__has_room_type_data(dest)) {
-        return(FALSE)
+# Convert ROOM_TYPE_DATA lighting fields into Lights objects plus signed
+# OtherEquipment sensible corrections whenever L_HEAT_RATE differs from 1.
+internal_gains__convert_lights <- function(dest, ep) {
+    spec <- INTERNAL_GAINS_FAMILIES$lights
+    lights <- internal_gains__query_family(dest, spec)
+    if (is.null(lights)) {
+        return(NULL)
     }
-    nrow(DBI::dbGetQuery(
-        dest,
-        paste(
-            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
-            "WHERE",
-            where_clause,
-            "LIMIT 1"
+
+    watts_per_area_field <- conv__idd_field_name(ep, spec$idf_class, 6L)
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
+    zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
+    value_factory <- function(gain, row, name, schedule) {
+        value <- list(
+            name = name,
+            schedule_name = schedule,
+            design_level_calculation_method = gain$METHOD[[row]],
+            lighting_level = NULL,
+            watts_per_person = NULL,
+            return_air_fraction = 0,
+            fraction_radiant = gain$FRACTION_RADIANT[[row]],
+            # DeST DIST_MODE already allocates the thermal lighting gain between
+            # zone air and surfaces. A separate visible fraction would divert
+            # heat into EnergyPlus' optical path and can lose it on
+            # zero-absorptance surfaces, which is not part of DeST's definition.
+            fraction_visible = 0,
+            # DeST L_HEAT_RATE is a heat-to-electricity ratio. It does not
+            # describe the fraction eligible for EnergyPlus daylighting control.
+            fraction_replaceable = 0,
+            end_use_subcategory = "General"
         )
-    )) >
-        0L
+        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
+        value
+    }
+
+    # Retain each room's minimum/variable pair for its heat-ratio correction;
+    # rebuilding those objects would repeat both validation and allocation.
+    built <- internal_gains__build_family_values(
+        lights,
+        c(spec$min_total_col, spec$min_area_col),
+        function(gain, i) {
+            internal_gains__family_row_values(
+                gain,
+                i,
+                spec,
+                "lighting_level",
+                watts_per_area_field,
+                always_on,
+                value_factory
+            )
+        }
+    )
+
+    parts <- list(
+        lights = conv__add_objects(dest, ep, "Lights", built$objects)
+    )
+
+    # Native lighting heat equals scheduled electrical power times HEAT_RATE.
+    # Keep Lights electricity unchanged and apply the thermal difference with
+    # an unmetered source following the exact same minimum/variable schedules.
+    # Leave the unity-ratio path free of the OtherEquipment IDD lookup while
+    # still validating every ratio inside internal_gains__lights_ratio_values().
+    correction_zone_field <- if (
+        any(lights$HEAT_TO_ELECTRIC_RATIO != 1, na.rm = TRUE)
+    ) {
+        conv__idd_field_name(ep, "OtherEquipment", 3L)
+    }
+    heat_ratio_objects <- unlist(
+        lapply(seq_len(nrow(lights)), function(i) {
+            internal_gains__lights_ratio_values(
+                lights,
+                i,
+                built$by_room[[i]],
+                watts_per_area_field,
+                correction_zone_field
+            )
+        }),
+        recursive = FALSE
+    )
+    if (length(heat_ratio_objects)) {
+        parts$heat_ratio <- conv__add_objects(
+            dest,
+            ep,
+            "OtherEquipment",
+            heat_ratio_objects
+        )
+    }
+
+    out <- conv__combine_outputs(parts, table = lights)
+    attr(out, "has_minimum") <- built$has_min
+    out
+}
+
+# Convert ROOM_TYPE_DATA equipment fields into sensible ElectricEquipment
+# objects and independent unmetered moisture companions.
+internal_gains__convert_equipment <- function(dest, ep) {
+    spec <- INTERNAL_GAINS_FAMILIES$equipment
+    equipment <- internal_gains__query_family(dest, spec)
+    if (is.null(equipment)) {
+        return(NULL)
+    }
+
+    # Validate moisture bounds before constructing target objects so invalid
+    # humidity ranges fail with an actionable equipment diagnostic.
+    internal_gains__assert_moisture_values(
+        equipment$NAME,
+        equipment$MAX_HUM,
+        equipment$MIN_HUM,
+        error_prefix = "Invalid ROOM_TYPE_DATA equipment moisture generation (require finite 0 <= MIN_HUM <= MAX_HUM)"
+    )
+
+    watts_per_area_field <- conv__idd_field_name(ep, spec$idf_class, 6L)
+    always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
+    zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
+    value_factory <- function(gain, row, name, schedule) {
+        value <- list(
+            name = name,
+            schedule_name = schedule,
+            design_level_calculation_method = gain$METHOD[[row]],
+            design_level = NULL,
+            watts_per_person = NULL,
+            fraction_latent = 0,
+            fraction_radiant = gain$FRACTION_RADIANT[[row]],
+            fraction_lost = 0,
+            end_use_subcategory = "General"
+        )
+        value[[zone_field_name]] <- gain$ROOM_NAME[[row]]
+        value
+    }
+
+    built <- internal_gains__build_family_values(
+        equipment,
+        c(spec$min_total_col, spec$min_area_col),
+        function(gain, i) {
+            internal_gains__family_row_values(
+                gain,
+                i,
+                spec,
+                "design_level",
+                watts_per_area_field,
+                always_on,
+                value_factory
+            )
+        }
+    )
+
+    parts <- list(
+        equipment = conv__add_objects(
+            dest,
+            ep,
+            "ElectricEquipment",
+            built$objects
+        ),
+        # Native source = MIN_HUM + (MAX_HUM - MIN_HUM) * E_SCHEDULE; multiply
+        # by room floor area only for E_PER_AREA = 1. Sensible watts stay
+        # independent.
+        moisture = moisture__objects(
+            dest,
+            ep,
+            equipment,
+            EP_EMS_PREFIXES$moisture,
+            "Equipment"
+        )
+    )
+
+    out <- conv__combine_outputs(parts, table = equipment)
+    attr(out, "has_minimum") <- built$has_min
+    attr(out, "ems_provenance") <- attr(parts$moisture, "ems_provenance")
+    out
+}
+
+# Resolve the version-specific People design-level fields from the target IDD.
+internal_gains__people_field_names <- function(ep) {
+    stats::setNames(
+        conv__idd_field_names(ep, "People", 5:7),
+        c("number", "per_area", "area_per_person")
+    )
+}
+
+# Convert nominal g/h/person and min/max occupant counts to kg/h or kg/h/m2.
+# People carries sensible heat only; the unmetered latent companion therefore
+# preserves prescribed water input without a second sensible or electric source.
+# This is not a reproduction of DeST's temperature-dependent occupant model.
+internal_gains__people_moisture <- function(dest, ep, people) {
+    damp <- internal_gains__assert_moisture_values(
+        people$NAME,
+        people$MOISTURE_GRAMS_PER_HOUR,
+        error_prefix = "Invalid O_DAMP_PER_PERSON (require finite nonnegative g/h/person)"
+    )
+    per_area <- people$CALCULATION_BASIS == 1L
+    maximum <- data.table::fifelse(
+        per_area,
+        people$PEOPLE_PER_AREA,
+        people$NUMBER_OF_PEOPLE
+    )
+    minimum <- data.table::fifelse(
+        per_area,
+        people$MIN_PEOPLE_PER_AREA,
+        people$MIN_NUMBER_OF_PEOPLE
+    )
+    source <- data.table::data.table(
+        NAME = people$NAME,
+        ROOM_NAME = people$ROOM_NAME,
+        SCHEDULE_NAME = people$SCHEDULE_NAME,
+        CALCULATION_BASIS = people$CALCULATION_BASIS,
+        METHOD = data.table::fifelse(per_area, "Watts/Area", "EquipmentLevel"),
+        MAX_HUM = maximum * damp / 1000,
+        MIN_HUM = minimum * damp / 1000
+    )
+    moisture__objects(
+        dest,
+        ep,
+        source,
+        EP_EMS_PREFIXES$people_moisture,
+        "People"
+    )
+}
+
+# Build the structured per-object People metadata table exposed as
+# attr(out, "people_records") for downstream state controls. Row order matches
+# the emitted People IDF objects 1-to-1, including minimum companion objects.
+internal_gains__people_records <- function(
+    people,
+    by_room,
+    objects,
+    temperature_feedback
+) {
+    n_total <- length(objects)
+    if (n_total == 0L) {
+        return(internal_gains__empty_people_records())
+    }
+    row_idx <- rep.int(seq_len(nrow(people)), lengths(by_room))
+    data.table::data.table(
+        zone_name = as.character(people$ROOM_NAME[row_idx]),
+        people_name = vapply(objects, .subset2, character(1L), "name"),
+        activity_schedule_name = as.character(
+            people$ACTIVITY_SCHEDULE_NAME[row_idx]
+        ),
+        activity_level = as.numeric(people$ACTIVITY_LEVEL[row_idx]),
+        sensible_heat_fraction = as.numeric(
+            people$SENSIBLE_HEAT_FRACTION[row_idx]
+        ),
+        temperature_feedback = rep.int(isTRUE(temperature_feedback), n_total)
+    )
+}
+
+# Typed empty schema for attr(out, "people_records") when no People are emitted.
+internal_gains__empty_people_records <- function() {
+    data.table::data.table(
+        zone_name = character(),
+        people_name = character(),
+        activity_schedule_name = character(),
+        activity_level = numeric(),
+        sensible_heat_fraction = numeric(),
+        temperature_feedback = logical()
+    )
+}
+
+# Typed empty schema for attr(out, "ems_provenance") when no moisture EMS is
+# emitted by People or ElectricEquipment.
+internal_gains__empty_ems_provenance <- function() {
+    data.table::data.table(
+        program = character(),
+        purpose = character(),
+        requirement = character(),
+        zone_name = character(),
+        object_name = character()
+    )
+}
+
+# Correct only room sensible heat; OtherEquipment supports signed design
+# levels, so a constant heat ratio needs no EMS or additional timestep delay.
+internal_gains__lights_ratio_values <- function(
+    lights,
+    i,
+    source,
+    watts_per_area_field,
+    zone_field
+) {
+    ratio <- lights$HEAT_TO_ELECTRIC_RATIO[[i]]
+    if (!is.finite(ratio) || ratio < 0) {
+        stop(
+            sprintf(
+                "Lighting heat-to-electricity ratio for '%s' must be finite and non-negative.",
+                lights$NAME[[i]]
+            ),
+            call. = FALSE
+        )
+    }
+    if (ratio == 1) {
+        return(list())
+    }
+    if (!length(source)) {
+        return(list())
+    }
+    # Both minimum and variable objects share the source basis and room area.
+    per_area <- lights$METHOD[[i]] == "Watts/Area"
+    area <- if (per_area) lights$ROOM_AREA[[i]] else 1
+    if (!is.finite(area) || area <= 0) {
+        stop(
+            sprintf(
+                "Lighting heat correction for '%s' requires a positive finite room area.",
+                lights$NAME[[i]]
+            ),
+            call. = FALSE
+        )
+    }
+    lapply(source, function(light) {
+        value <- list(
+            name = paste(light$name, "Heat Ratio Correction"),
+            fuel_type = "None",
+            schedule_name = light$schedule_name,
+            design_level_calculation_method = "EquipmentLevel",
+            fraction_latent = 0,
+            fraction_radiant = light$fraction_radiant,
+            fraction_lost = 0,
+            end_use_subcategory = "DeST Lighting Heat Ratio"
+        )
+        value[[zone_field]] <- lights$ROOM_NAME[[i]]
+        # Sum of the Lights source and this correction is ratio * P, with
+        # convective/radiant shares retained and zero change to electric power.
+        # EnergyPlus accepts negative total design power, but rejects a
+        # negative per-area input despite the IDD's general signed-input note.
+        # ROOM.AREA is also copied without rounding to the EnergyPlus Zone.
+        watts <- if (per_area) {
+            light[[watts_per_area_field]] * area
+        } else {
+            light$lighting_level
+        }
+        value$design_level <- (ratio - 1) * watts
+        value
+    })
 }
 
 # Query, validate references, filter active rows, and coerce numeric columns for
 # one ROOM_TYPE_DATA internal-gain family (occupants, lighting, or equipment).
+# Reduced schemas that omit a family's min/max columns are skipped cleanly.
 internal_gains__query_family <- function(dest, spec) {
-    if (!internal_gains__has_room_type_data(dest)) {
+    if (
+        !internal_gains__has_room_type_data(dest) ||
+            !db_has_fields(
+                dest,
+                "ROOM_TYPE_DATA",
+                c(spec$max_col, spec$min_col)
+            )
+    ) {
         return(NULL)
     }
 
@@ -237,10 +834,11 @@ internal_gains__query_family <- function(dest, spec) {
 
     gain <- data.table::setDT(DBI::dbGetQuery(dest, sql))
     internal_gains__assert_references(gain, spec$label)
-    gain <- gain[gain$ACTIVE != 0L]
-    if (nrow(gain) == 0L) {
+    active_rows <- collapse::whichv(gain$ACTIVE, 1L)
+    if (length(active_rows) == 0L) {
         return(NULL)
     }
+    gain <- gain[active_rows]
 
     dt_force_numeric(
         gain,
@@ -270,6 +868,37 @@ internal_gains__build_family_values <- function(gain, min_cols, row_factory) {
         has_min = has_min,
         by_room = by_room,
         objects = unlist(by_room, recursive = FALSE)
+    )
+}
+
+# Select total vs per-area source bounds and EnergyPlus target field for one
+# family row, then split into scheduled variable and constant minimum objects.
+internal_gains__family_row_values <- function(
+    gain,
+    i,
+    spec,
+    total_field,
+    area_field,
+    always_on,
+    value_factory
+) {
+    if (gain$METHOD[[i]] == spec$total_method) {
+        max_value <- gain[[spec$total_col]][[i]]
+        min_value <- gain[[spec$min_total_col]][[i]]
+        field <- total_field
+    } else {
+        max_value <- gain[[spec$area_col]][[i]]
+        min_value <- gain[[spec$min_area_col]][[i]]
+        field <- area_field
+    }
+    internal_gains__split_minimum(
+        gain,
+        i,
+        max_value,
+        min_value,
+        field,
+        always_on,
+        value_factory
     )
 }
 

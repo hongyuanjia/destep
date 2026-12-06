@@ -32,20 +32,7 @@ surface__source_table <- function(dest, geometry_profile) {
                 WHEN E.KIND = %d                THEN 'Floor'
             END                                            AS TYPE,
             E.SIDE                                         AS SIDE,
-            -- DeST exterior-wall, roof, and exposed-floor libraries are already
-            -- stored from outdoors to indoors. Preserve that order only on a
-            -- true outdoor boundary; the same construction kinds can also occur
-            -- between rooms, where the reciprocal SIDE1 reversal is still
-            -- required. Inner-wall layers ascend from SIDE1 to SIDE2, so
-            -- EnergyPlus's outside-to-inside convention likewise requires
-            -- SIDE1 to use the reverse stack and SIDE2 to retain the source
-            -- stack.
-            CASE
-                WHEN E.KIND IN (%d, %d, %d) AND PEER.TYPE = %d
-                    THEN E.CONSTRUCTION
-                WHEN E.SIDE = 1 THEN E.CONSTRUCTION || '%s'
-                ELSE E.CONSTRUCTION
-            END                                            AS CONSTRUCTION,
+            E.CONSTRUCTION                                 AS CONSTRUCTION,
             COALESCE(ROOM.NAME, OUTSIDE.NAME, GROUND.NAME) AS ROOM,
             -- DeST represents outdoors and ground as peer pseudo-surfaces
             -- (TYPE 1 and 2). Only a peer that is another room surface maps to
@@ -122,11 +109,6 @@ surface__source_table <- function(dest, geometry_profile) {
             DEST_AZIMUTH_SENTINEL$floor_down,
             DEST_ENCLOSURE_KIND$ground_floor,
             DEST_ENCLOSURE_KIND$air_floor,
-            DEST_ENCLOSURE_KIND$outwall,
-            DEST_ENCLOSURE_KIND$roof,
-            DEST_ENCLOSURE_KIND$air_floor,
-            DEST_SURFACE_TYPE$outdoors,
-            EP_SURFACE_PROP$reverse_suffix,
             DEST_SURFACE_TYPE$outdoors,
             DEST_SURFACE_TYPE$ground,
             DEST_SURFACE_TYPE$outdoors,
@@ -139,6 +121,29 @@ surface__source_table <- function(dest, geometry_profile) {
     )
     assert_unique_name(surface$NAME[surface$POINT_NO == 0L], "surface")
     data.table::setDT(surface)
+    # DeST exterior-wall, roof, and exposed-floor libraries are already stored
+    # from outdoors to indoors. Preserve that order only on a true outdoor
+    # boundary; the same construction kinds can also occur between rooms, where
+    # the reciprocal SIDE1 reversal is still required. Inner-wall layers ascend
+    # from SIDE1 to SIDE2, so EnergyPlus's outside-to-inside convention likewise
+    # requires SIDE1 to use the reverse stack and SIDE2 to retain the source stack.
+    is_reversed <- surface$SIDE == 1L &
+        !(surface$KIND_ENCLOSURE %in%
+            c(
+                DEST_ENCLOSURE_KIND$outwall,
+                DEST_ENCLOSURE_KIND$roof,
+                DEST_ENCLOSURE_KIND$air_floor
+            ) &
+            surface$BOUNDARY == "Outdoors")
+    data.table::set(
+        surface,
+        NULL,
+        "CONSTRUCTION",
+        surface_property__reverse_construction_name(
+            surface$CONSTRUCTION,
+            is_reversed
+        )
+    )
     data.table::setorderv(surface, c("ID", "POINT_NO"))
     surface__canonical_source_vertices(surface, geometry_profile)
 }
