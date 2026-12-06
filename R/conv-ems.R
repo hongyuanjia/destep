@@ -1,77 +1,31 @@
-# Shared EnergyPlus EMS object builder for pure object assembly across
+# Shared EnergyPlus EMS object compiler for pure object assembly across
 # conv-moisture.R, conv-state-controls.R, and conv-hvac-direct.R.
-# Centralizes version-aware extensible IDD field lookups (e.g. A4, A5, ... on
-# EnergyManagementSystem:Program and GlobalVariable) so callers supply named
-# fields or clean line/variable vectors without duplicating IDD queries.
+# Compiles EMS and companion object specs directly into one flat long
+# data.table(id, class, index, value) using EnergyPlus fixed field positions
+# (verified invariant across IDD 9.0.1 through 26.2.0) and loads the entire
+# batch in one conv__load() call, avoiding per-object dot-arg expansion and
+# index -> field_name -> index IDD round-trips.
 
-# Build a named field list for one EnergyManagementSystem:Program object using
-# the target IDD's extensible line field names.
-ems__program_fields <- function(ep, name, lines, line_fields = NULL) {
-    checkmate::assert_string(name, min.chars = 1L)
-    checkmate::assert_character(lines, any.missing = FALSE)
-    n <- length(lines)
-    if (n == 0L) {
-        return(list(name = name))
-    }
-    if (is.null(line_fields)) {
-        line_fields <- conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:Program",
-            seq_len(n) + 1L
-        )
-    } else {
-        line_fields <- line_fields[seq_len(n)]
-    }
-    c(list(name = name), stats::setNames(as.list(lines), line_fields))
-}
-
-# Build a named field list for one EnergyManagementSystem:GlobalVariable object
-# using the target IDD's extensible variable field names.
-ems__global_variable_fields <- function(ep, variables, var_fields = NULL) {
-    checkmate::assert_character(variables, min.len = 1L, any.missing = FALSE)
-    n <- length(variables)
-    if (is.null(var_fields)) {
-        var_fields <- conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:GlobalVariable",
-            seq_len(n)
-        )
-    } else {
-        var_fields <- var_fields[seq_len(n)]
-    }
-    stats::setNames(as.list(variables), var_fields)
-}
-
-# Build a named field list for one EnergyManagementSystem:ProgramCallingManager
-# object supporting one or more programs in order.
-ems__calling_manager_fields <- function(
-    ep,
-    name,
-    calling_point,
-    programs,
-    program_fields = NULL
-) {
-    checkmate::assert_string(name, min.chars = 1L)
-    checkmate::assert_string(calling_point, min.chars = 1L)
-    checkmate::assert_character(programs, min.len = 1L, any.missing = FALSE)
-    n <- length(programs)
-    if (is.null(program_fields)) {
-        program_fields <- conv__idd_field_names(
-            ep,
-            "EnergyManagementSystem:ProgramCallingManager",
-            seq_len(n) + 2L
-        )
-    } else {
-        program_fields <- program_fields[seq_len(n)]
-    }
-    c(
-        list(
-            name = name,
-            energyplus_model_calling_point = calling_point
-        ),
-        stats::setNames(as.list(programs), program_fields)
-    )
-}
+# Fixed 1-based IDD field positions for OtherEquipment (fields 3 and 7 changed
+# display names in 23.1 and 26.2, while all 13 positions stayed invariant).
+EMS__OTHER_EQUIPMENT_INDEX <- c(
+    name = 1L,
+    fuel_type = 2L,
+    zone_name = 3L,
+    zone_or_zonelist_name = 3L,
+    zone_or_zonelist_or_space_or_spacelist_name = 3L,
+    schedule_name = 4L,
+    design_level_calculation_method = 5L,
+    design_level = 6L,
+    power_per_zone_floor_area = 7L,
+    power_per_floor_area = 7L,
+    power_per_person = 8L,
+    fraction_latent = 9L,
+    fraction_radiant = 10L,
+    fraction_lost = 11L,
+    carbon_dioxide_generation_rate = 12L,
+    end_use_subcategory = 13L
+)
 
 # Replace the shared placeholder token in EMS identifiers and Erl lines with a
 # concrete per-object prefix (e.g. "P_Flow" -> "DeST_Vent_Predict_1_Flow").
@@ -79,13 +33,97 @@ ems__substitute_prefix <- function(prefix, text, placeholder = "P_") {
     gsub(placeholder, paste0(prefix, "_"), text, fixed = TRUE)
 }
 
-# Resolve a named list of EMS/supporting object specifications into eplusr field
-# lists, caching extensible IDD field names once per class across the batch.
-ems__resolve_specs <- function(ep, specs) {
-    specs <- Filter(Negate(is.null), specs)
-    if (length(specs) == 0L) {
-        return(list())
+# Return an empty typed long-table records frame matching conv__load() input.
+ems__empty_records <- function() {
+    data.table::data.table(
+        id = integer(),
+        class = character(),
+        index = integer(),
+        value = character()
+    )
+}
+
+# Extract a scalar character representation from a spec field value, mapping
+# NULL or zero-length values to NA_character_.
+ems__scalar_chr <- function(x) {
+    if (is.null(x) || length(x) == 0L) {
+        return(NA_character_)
     }
+    as.character(x[[1L]])
+}
+
+# Compile one OtherEquipment spec into positional (index, value) vectors using
+# the version-invariant field index map, skipping NULL/NA optional fields.
+ems__compile_other_equipment <- function(spec) {
+    raw_names <- names(spec)
+    if (is.null(raw_names) || any(!nzchar(raw_names))) {
+        stop(
+            "OtherEquipment spec must be a named list of fields.",
+            call. = FALSE
+        )
+    }
+    key_names <- names(EMS__OTHER_EQUIPMENT_INDEX)
+    pos <- collapse::fmatch(raw_names, key_names)
+    if (anyNA(pos)) {
+        norm_names <- tolower(gsub("[^[:alnum:]]+", "_", raw_names))
+        pos <- collapse::fmatch(norm_names, key_names)
+    }
+    if (anyNA(pos)) {
+        stop(
+            sprintf(
+                "Unsupported OtherEquipment field(s): %s.",
+                paste(raw_names[collapse::whichNA(pos)], collapse = ", ")
+            ),
+            call. = FALSE
+        )
+    }
+
+    n_fields <- length(spec)
+    idx <- integer(n_fields)
+    val <- character(n_fields)
+    n_keep <- 0L
+    for (j in seq_len(n_fields)) {
+        elem <- spec[[j]]
+        if (is.null(elem) || length(elem) == 0L || is.na(elem[[1L]])) {
+            next
+        }
+        n_keep <- n_keep + 1L
+        idx[[n_keep]] <- EMS__OTHER_EQUIPMENT_INDEX[[pos[[j]]]]
+        val[[n_keep]] <- as.character(elem[[1L]])
+    }
+    if (n_keep == 0L) {
+        stop(
+            "OtherEquipment spec must contain at least one field.",
+            call. = FALSE
+        )
+    }
+    idx <- idx[seq_len(n_keep)]
+    val <- val[seq_len(n_keep)]
+    if (collapse::any_duplicated(idx)) {
+        stop(
+            "OtherEquipment spec maps multiple fields to the same IDD index.",
+            call. = FALSE
+        )
+    }
+    ord <- collapse::radixorder(idx)
+    list(index = idx[ord], value = val[ord])
+}
+
+# Compile a named list of EMS and companion object specifications directly into
+# one flat long data.table(id, class, index, value) ordered deterministically
+# by class_order (or first-appearance class order) and input position.
+ems__compile_records <- function(specs, class_order = NULL) {
+    if (length(specs) == 0L) {
+        return(ems__empty_records())
+    }
+    non_null <- !vapply(specs, is.null, logical(1L))
+    if (!any(non_null)) {
+        return(ems__empty_records())
+    }
+    if (!all(non_null)) {
+        specs <- specs[non_null]
+    }
+
     classes <- names(specs)
     if (is.null(classes) || any(!nzchar(classes))) {
         stop(
@@ -94,139 +132,211 @@ ems__resolve_specs <- function(ep, specs) {
         )
     }
 
-    # Resolve extensible IDD field names once up to the widest spec per class
-    # instead of calling eplusr:::get_idd_field() per object, and touch only
-    # the three extensible EMS classes rather than re-scanning every sensor.
-    resolved <- specs
-
-    prog_idx <- collapse::whichv(classes, "EnergyManagementSystem:Program")
-    if (length(prog_idx) > 0L) {
-        prog_idx <- prog_idx[vapply(
-            specs[prog_idx],
-            function(s) "lines" %in% names(s),
-            logical(1L)
-        )]
-        if (length(prog_idx) > 0L) {
-            max_lines <- max(vapply(
-                specs[prog_idx],
-                function(s) length(s$lines),
-                integer(1L)
-            ))
-            line_fields <- if (max_lines > 0L) {
-                conv__idd_field_names(
-                    ep,
-                    "EnergyManagementSystem:Program",
-                    seq_len(max_lines) + 1L
-                )
-            }
-            for (i in prog_idx) {
-                spec <- specs[[i]]
-                resolved[[i]] <- ems__program_fields(
-                    ep,
-                    spec$name,
-                    spec$lines,
-                    line_fields
-                )
-            }
-        }
-    }
-
-    var_idx <- collapse::whichv(
-        classes,
-        "EnergyManagementSystem:GlobalVariable"
-    )
-    if (length(var_idx) > 0L) {
-        var_idx <- var_idx[vapply(
-            specs[var_idx],
-            function(s) "variables" %in% names(s),
-            logical(1L)
-        )]
-        if (length(var_idx) > 0L) {
-            max_vars <- max(vapply(
-                specs[var_idx],
-                function(s) length(s$variables),
-                integer(1L)
-            ))
-            var_fields <- if (max_vars > 0L) {
-                conv__idd_field_names(
-                    ep,
-                    "EnergyManagementSystem:GlobalVariable",
-                    seq_len(max_vars)
-                )
-            }
-            for (i in var_idx) {
-                spec <- specs[[i]]
-                resolved[[i]] <- ems__global_variable_fields(
-                    ep,
-                    spec$variables,
-                    var_fields
-                )
-            }
-        }
-    }
-
-    mgr_idx <- collapse::whichv(
-        classes,
-        "EnergyManagementSystem:ProgramCallingManager"
-    )
-    if (length(mgr_idx) > 0L) {
-        mgr_idx <- mgr_idx[vapply(
-            specs[mgr_idx],
-            function(s) "programs" %in% names(s),
-            logical(1L)
-        )]
-        if (length(mgr_idx) > 0L) {
-            max_progs <- max(vapply(
-                specs[mgr_idx],
-                function(s) length(s$programs),
-                integer(1L)
-            ))
-            prog_fields <- if (max_progs > 0L) {
-                conv__idd_field_names(
-                    ep,
-                    "EnergyManagementSystem:ProgramCallingManager",
-                    seq_len(max_progs) + 2L
-                )
-            }
-            for (i in mgr_idx) {
-                spec <- specs[[i]]
-                resolved[[i]] <- ems__calling_manager_fields(
-                    ep,
-                    spec$name,
-                    spec$energyplus_model_calling_point,
-                    spec$programs,
-                    prog_fields
-                )
-            }
-        }
-    }
-
-    resolved
-}
-
-# Expand a batch of EMS (and companion) object specifications through the
-# pre-load conv__add() pipeline in one call, preserving deterministic class and
-# input order without per-class expansion overhead.
-ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
-    resolved <- ems__resolve_specs(ep, specs)
-    if (length(resolved) == 0L) {
-        return(NULL)
-    }
-    classes <- names(resolved)
     ordered_classes <- if (is.null(class_order)) {
-        unique(classes)
+        collapse::funique(classes)
     } else {
         class_order
     }
     cls_rank <- collapse::fmatch(classes, ordered_classes)
     keep <- collapse::whichNA(cls_rank, invert = TRUE)
     if (length(keep) == 0L) {
-        return(NULL)
+        return(ems__empty_records())
     }
     # Radix ordering preserves original within-class order while grouping
-    # specs by ordered_classes for a single expand_idf_dots_value() pass.
+    # specs by ordered_classes for deterministic object emission.
     ord <- keep[collapse::radixorder(cls_rank[keep])]
-    do.call(conv__add, c(list(dest, ep), resolved[ord]))
+    specs <- specs[ord]
+    classes <- classes[ord]
+
+    n_obj <- length(specs)
+    idx_list <- vector("list", n_obj)
+    val_list <- vector("list", n_obj)
+    counts <- integer(n_obj)
+
+    for (k in seq_len(n_obj)) {
+        cls <- classes[[k]]
+        s <- specs[[k]]
+        if (cls == "EnergyManagementSystem:Sensor") {
+            idx <- 1:3
+            val <- c(
+                ems__scalar_chr(s$name),
+                ems__scalar_chr(
+                    s$output_variable_or_output_meter_index_key_name
+                ),
+                ems__scalar_chr(s$output_variable_or_output_meter_name)
+            )
+        } else if (cls == "EnergyManagementSystem:InternalVariable") {
+            idx <- 1:3
+            val <- c(
+                ems__scalar_chr(s$name),
+                ems__scalar_chr(s$internal_data_index_key_name),
+                ems__scalar_chr(s$internal_data_type)
+            )
+        } else if (cls == "EnergyManagementSystem:Actuator") {
+            idx <- 1:4
+            val <- c(
+                ems__scalar_chr(s$name),
+                ems__scalar_chr(s$actuated_component_unique_name),
+                ems__scalar_chr(s$actuated_component_type),
+                ems__scalar_chr(s$actuated_component_control_type)
+            )
+        } else if (cls == "EnergyManagementSystem:GlobalVariable") {
+            vars <- s$variables
+            if (!is.character(vars) || length(vars) == 0L || anyNA(vars)) {
+                stop(
+                    "EnergyManagementSystem:GlobalVariable requires a non-empty character 'variables' vector without NA.",
+                    call. = FALSE
+                )
+            }
+            idx <- seq_along(vars)
+            val <- vars
+        } else if (cls == "EnergyManagementSystem:Program") {
+            nm <- s$name
+            lines <- s$lines
+            if (
+                !is.character(nm) ||
+                    length(nm) != 1L ||
+                    is.na(nm) ||
+                    !nzchar(nm)
+            ) {
+                stop(
+                    "EnergyManagementSystem:Program requires a non-empty string 'name'.",
+                    call. = FALSE
+                )
+            }
+            if (is.null(lines)) {
+                lines <- character()
+            }
+            if (!is.character(lines) || anyNA(lines)) {
+                stop(
+                    "EnergyManagementSystem:Program 'lines' must be a character vector without NA.",
+                    call. = FALSE
+                )
+            }
+            idx <- seq_len(length(lines) + 1L)
+            val <- c(nm, lines)
+        } else if (cls == "EnergyManagementSystem:ProgramCallingManager") {
+            nm <- s$name
+            cp <- s$energyplus_model_calling_point
+            progs <- s$programs
+            if (
+                !is.character(nm) ||
+                    length(nm) != 1L ||
+                    is.na(nm) ||
+                    !nzchar(nm)
+            ) {
+                stop(
+                    "EnergyManagementSystem:ProgramCallingManager requires a non-empty string 'name'.",
+                    call. = FALSE
+                )
+            }
+            if (
+                !is.character(cp) ||
+                    length(cp) != 1L ||
+                    is.na(cp) ||
+                    !nzchar(cp)
+            ) {
+                stop(
+                    "EnergyManagementSystem:ProgramCallingManager requires a non-empty 'energyplus_model_calling_point'.",
+                    call. = FALSE
+                )
+            }
+            if (!is.character(progs) || length(progs) == 0L || anyNA(progs)) {
+                stop(
+                    "EnergyManagementSystem:ProgramCallingManager requires a non-empty character 'programs' vector without NA.",
+                    call. = FALSE
+                )
+            }
+            idx <- seq_len(length(progs) + 2L)
+            val <- c(nm, cp, progs)
+        } else if (cls == "EnergyManagementSystem:OutputVariable") {
+            idx <- integer(6L)
+            val <- character(6L)
+            idx[1:4] <- 1:4
+            val[1:4] <- c(
+                ems__scalar_chr(s$name),
+                ems__scalar_chr(s$ems_variable_name),
+                ems__scalar_chr(s$type_of_data_in_variable),
+                ems__scalar_chr(s$update_frequency)
+            )
+            n_keep <- 4L
+            prog_sub <- s$ems_program_or_subroutine_name
+            if (
+                !is.null(prog_sub) &&
+                    length(prog_sub) > 0L &&
+                    !is.na(prog_sub[[1L]])
+            ) {
+                n_keep <- n_keep + 1L
+                idx[[n_keep]] <- 5L
+                val[[n_keep]] <- as.character(prog_sub[[1L]])
+            }
+            units <- s$units
+            if (!is.null(units) && length(units) > 0L && !is.na(units[[1L]])) {
+                n_keep <- n_keep + 1L
+                idx[[n_keep]] <- 6L
+                val[[n_keep]] <- as.character(units[[1L]])
+            }
+            idx <- idx[seq_len(n_keep)]
+            val <- val[seq_len(n_keep)]
+        } else if (cls == "Schedule:Constant") {
+            idx <- integer(3L)
+            val <- character(3L)
+            idx[[1L]] <- 1L
+            val[[1L]] <- ems__scalar_chr(s$name)
+            n_keep <- 1L
+            limits <- s$schedule_type_limits_name
+            if (
+                !is.null(limits) &&
+                    length(limits) > 0L &&
+                    !is.na(limits[[1L]])
+            ) {
+                n_keep <- n_keep + 1L
+                idx[[n_keep]] <- 2L
+                val[[n_keep]] <- as.character(limits[[1L]])
+            }
+            hv <- s$hourly_value
+            if (!is.null(hv) && length(hv) > 0L && !is.na(hv[[1L]])) {
+                n_keep <- n_keep + 1L
+                idx[[n_keep]] <- 3L
+                val[[n_keep]] <- as.character(hv[[1L]])
+            }
+            idx <- idx[seq_len(n_keep)]
+            val <- val[seq_len(n_keep)]
+        } else if (cls == "OtherEquipment") {
+            oe <- ems__compile_other_equipment(s)
+            idx <- oe$index
+            val <- oe$value
+        } else {
+            stop(
+                sprintf(
+                    "Unsupported EMS object class '%s' in ems__compile_records().",
+                    cls
+                ),
+                call. = FALSE
+            )
+        }
+        idx_list[[k]] <- idx
+        val_list[[k]] <- val
+        counts[[k]] <- length(idx)
+    }
+
+    data.table::data.table(
+        id = rep.int(seq_len(n_obj), counts),
+        class = rep.int(classes, counts),
+        index = unlist(idx_list, recursive = FALSE, use.names = FALSE),
+        value = unlist(val_list, recursive = FALSE, use.names = FALSE)
+    )
+}
+
+# Compile a batch of EMS (and companion) object specifications directly into
+# one long field table and expand through a single conv__load() call,
+# preserving deterministic class and input order with one IDD lookup.
+ems__build_objects <- function(dest, ep, specs, class_order = NULL) {
+    records <- ems__compile_records(specs, class_order = class_order)
+    if (nrow(records) == 0L) {
+        return(NULL)
+    }
+    conv__load(dest, ep, records)
 }
 
 # Return an empty typed EMS provenance table matching the canonical schema
