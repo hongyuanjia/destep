@@ -13,15 +13,14 @@
 #'        requires 9.1 or newer, effective detailed N2 source angle tables and
 #'        standalone occupant temperature feedback require 9.2 or newer, and
 #'        standard-density ventilation or target prediction require 26.1 or
-#'        newer. Non-physical HVAC modes (`ideal_loads` and `none`) emit
-#'        objects directly at the requested target version without
-#'        [eplusr::transition()] hops. Physical HVAC generates objects on the
-#'        minimum feature baseline using that version's local ExpandObjects and
-#'        transitions upward with [eplusr::transition()]. The
-#'        generation/target versions and transition status are recorded in the
-#'        conversion audit.
-#'        Geometry compatibility has been validated against EnergyPlus 23.1;
-#'        other versions currently reuse that profile with an explicit warning.
+#'        newer. All HVAC modes (`none`, `ideal_loads`, and native direct
+#'        `physical` HVAC) emit objects directly at the requested target
+#'        version without [eplusr::transition()] hops or external
+#'        `ExpandObjects` binaries. The generation/target versions and
+#'        transition status are recorded in the conversion audit.
+#'        Geometry compatibility has been validated against EnergyPlus 23.1,
+#'        26.1, and 26.2; other versions reuse that profile with an explicit
+#'        warning.
 #'
 #' @param copy \[logical\] Whether to copy the input DeST database to a
 #'        temporary SQLite database. Note that if `FALSE`, the input database
@@ -201,13 +200,12 @@ to_idf <- function(
     conv__cache_init(tmpdb)
     on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
 
-    # Emit directly at the target version for non-physical HVAC modes; keep
-    # physical HVAC on its maintained generation baseline and transition upward.
+    # Emit directly at the requested target version for all HVAC modes after
+    # validating feature minimum-version gates.
     generation_version <- conv__generation_version(
         tmpdb,
         target_version,
-        options,
-        hvac = hvac
+        options
     )
     if (verbose) {
         ep <- eplusr::with_verbose(eplusr::empty_idf(generation_version))

@@ -18,30 +18,21 @@ version_test__source <- function() {
     con
 }
 
-test_that("only active source features gate target versions and physical baselines", {
+test_that("only active source features gate target versions for direct emission", {
     con <- version_test__source()
     on.exit(DBI::dbDisconnect(con))
-    # Non-physical HVAC emits directly at the normalized target version.
+    # All HVAC modes emit directly at the normalized target version.
     expect_identical(
         as.character(conv__generation_version(con, "23.1")),
-        "23.1.0"
-    )
-    expect_identical(
-        as.character(conv__generation_version(con, "23.1", hvac = "none")),
         "23.1.0"
     )
     expect_identical(
         as.character(conv__generation_version(
             con,
             "23.1",
-            hvac = "ideal_loads"
+            destep_opts(hvac = "physical")
         )),
         "23.1.0"
-    )
-    # Physical HVAC keeps the maintained minimum feature baseline.
-    expect_identical(
-        as.character(conv__generation_version(con, "23.1", hvac = "physical")),
-        "9.0.1"
     )
     expect_error(
         conv__generation_version(con, "8.6"),
@@ -53,8 +44,12 @@ test_that("only active source features gate target versions and physical baselin
         "23.1.0"
     )
     expect_identical(
-        as.character(conv__generation_version(con, "23.1", hvac = "physical")),
-        "9.1.0"
+        as.character(conv__generation_version(
+            con,
+            "23.1",
+            destep_opts(hvac = "physical")
+        )),
+        "23.1.0"
     )
     expect_error(
         conv__generation_version(con, "9.0.1"),
@@ -69,8 +64,12 @@ test_that("only active source features gate target versions and physical baselin
         "23.1.0"
     )
     expect_identical(
-        as.character(conv__generation_version(con, "23.1", hvac = "physical")),
-        "9.1.0"
+        as.character(conv__generation_version(
+            con,
+            "23.1",
+            destep_opts(hvac = "physical")
+        )),
+        "23.1.0"
     )
 })
 
@@ -317,7 +316,11 @@ test_that("effective angular glazing raises the complete conversion baseline", {
         "9.0.1"
     )
     expect_identical(
-        as.character(conv__generation_version(con, "9.0.1", hvac = "physical")),
+        as.character(conv__generation_version(
+            con,
+            "9.0.1",
+            destep_opts(hvac = "physical")
+        )),
         "9.0.1"
     )
     DBI::dbExecute(con, "INSERT INTO WINDOW VALUES (1,46,4,1,1,2)")
@@ -326,8 +329,12 @@ test_that("effective angular glazing raises the complete conversion baseline", {
         "26.1.0"
     )
     expect_identical(
-        as.character(conv__generation_version(con, "26.1", hvac = "physical")),
-        "9.2.0"
+        as.character(conv__generation_version(
+            con,
+            "26.1",
+            destep_opts(hvac = "physical")
+        )),
+        "26.1.0"
     )
     expect_error(
         conv__generation_version(con, "9.1"),
@@ -339,8 +346,12 @@ test_that("effective angular glazing raises the complete conversion baseline", {
         "26.1.0"
     )
     expect_identical(
-        as.character(conv__generation_version(con, "26.1", hvac = "physical")),
-        "9.2.0"
+        as.character(conv__generation_version(
+            con,
+            "26.1",
+            destep_opts(hvac = "physical")
+        )),
+        "26.1.0"
     )
 })
 

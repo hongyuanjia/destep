@@ -11,14 +11,13 @@ conv__normalize_version <- function(version) {
 
 # Select the EnergyPlus IDD version used to build objects. Every minimum-version
 # feature gate is validated against the requested target first (transition can
-# never downgrade an unsupported feature). Non-physical HVAC paths (ideal_loads
-# and none) emit directly at the target version with zero transition hops;
-# physical HVAC retains the maintained feature baseline and transitions upward.
+# never downgrade an unsupported feature). All HVAC modes (none, ideal_loads,
+# and pure-R native direct physical HVAC) emit directly at the requested target
+# version with zero eplusr::transition() hops.
 conv__generation_version <- function(
     dest,
     target,
-    options = destep_opts(),
-    hvac = options$hvac
+    options = destep_opts()
 ) {
     target <- conv__normalize_version(target)
     legacy_base <- numeric_version(EP_VERSIONS$legacy_base)
@@ -32,8 +31,7 @@ conv__generation_version <- function(
             class = "destep_unsupported_target_version"
         )
     }
-    moisture <- internal_gains__has_moisture(dest)
-    if (moisture && target < min_transition) {
+    if (internal_gains__has_moisture(dest) && target < min_transition) {
         abort(
             paste(
                 "Nonzero people or equipment moisture requires EnergyPlus 9.1.0",
@@ -43,36 +41,24 @@ conv__generation_version <- function(
             class = "destep_unsupported_moisture_target"
         )
     }
-    baseline <- if (moisture) {
-        min_transition
-    } else {
-        legacy_base
+    window__angle_generation_version(dest, target)
+    # Explicit standalone state controls and density syntax need their minimum
+    # supported EnergyPlus version. Never silently drop a selected feature.
+    if (
+        options$occupant_sensible == "temperature_feedback" &&
+            target < window_angle_min
+    ) {
+        abort(
+            "Selected density/state controls require EnergyPlus 9.2 or newer."
+        )
     }
-    angle <- window__angle_generation_version(dest, target)
-    if (!is.null(angle) && angle > baseline) {
-        baseline <- angle
-    }
-    # Explicit standalone state controls and density syntax need a maintained
-    # common baseline. Never silently drop a selected feature on an old target.
-    state <- options$occupant_sensible == "temperature_feedback"
-    if (state) {
-        if (target < window_angle_min) {
-            abort(
-                "Selected density/state controls require EnergyPlus 9.2 or newer."
-            )
-        }
-        baseline <- max(baseline, window_angle_min)
-    }
-    if (options$ventilation_density == "standard") {
-        if (target < state_control_min) {
-            abort(
-                "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
-            )
-        }
-        baseline <- max(baseline, state_control_min)
-    }
-    if (identical(hvac, "physical")) {
-        return(baseline)
+    if (
+        options$ventilation_density == "standard" &&
+            target < state_control_min
+    ) {
+        abort(
+            "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer."
+        )
     }
     target
 }

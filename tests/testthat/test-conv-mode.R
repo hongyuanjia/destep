@@ -267,10 +267,12 @@ test_that("state control choices are explicit and validated", {
         as.character(conv__generation_version(
             db,
             "26.2",
-            options,
-            hvac = "physical"
+            destep_opts(
+                ventilation_density = "standard",
+                hvac = "physical"
+            )
         )),
-        "26.1.0"
+        "26.2.0"
     )
     feedback_opts <- destep_opts(occupant_sensible = "temperature_feedback")
     expect_error(conv__generation_version(db, "9.1", feedback_opts), "9.2")
@@ -282,10 +284,12 @@ test_that("state control choices are explicit and validated", {
         as.character(conv__generation_version(
             db,
             "26.2",
-            feedback_opts,
-            hvac = "physical"
+            destep_opts(
+                occupant_sensible = "temperature_feedback",
+                hvac = "physical"
+            )
         )),
-        "9.2.0"
+        "26.2.0"
     )
 })
 

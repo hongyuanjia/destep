@@ -18,15 +18,14 @@ Targets earlier than 9.0.1 are not maintained. Effective moisture
 requires 9.1 or newer, effective detailed N2 source angle tables and
 standalone occupant temperature feedback require 9.2 or newer, and
 standard-density ventilation or target prediction require 26.1 or
-newer. Non-physical HVAC modes (\code{ideal_loads} and \code{none}) emit
-objects directly at the requested target version without
-\code{\link[eplusr:transition]{eplusr::transition()}} hops. Physical HVAC generates objects on the
-minimum feature baseline using that version's local ExpandObjects and
-transitions upward with \code{\link[eplusr:transition]{eplusr::transition()}}. The
-generation/target versions and transition status are recorded in the
-conversion audit.
-Geometry compatibility has been validated against EnergyPlus 23.1;
-other versions currently reuse that profile with an explicit warning.}
+newer. All HVAC modes (\code{none}, \code{ideal_loads}, and native direct
+\code{physical} HVAC) emit objects directly at the requested target
+version without \code{\link[eplusr:transition]{eplusr::transition()}} hops or external
+\code{ExpandObjects} binaries. The generation/target versions and
+transition status are recorded in the conversion audit.
+Geometry compatibility has been validated against EnergyPlus 23.1,
+26.1, and 26.2; other versions reuse that profile with an explicit
+warning.}
 
 \item{copy}{[logical] Whether to copy the input DeST database to a
 temporary SQLite database. Note that if \code{FALSE}, the input database
