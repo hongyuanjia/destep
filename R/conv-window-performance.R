@@ -1465,8 +1465,8 @@ window__convert_constructions <- function(dest, ep, options = destep_opts()) {
     # individual panes. Emit one equivalent simple glazing system per type.
     simple_glazing_output <- if (nrow(simple_glazing) > 0L) {
         sg_vt <- simple_glazing$LIGHT_TRANS_RATIO
-        has_vt <- which(!is.na(sg_vt))
-        no_vt <- which(is.na(sg_vt))
+        has_vt <- collapse::whichNA(sg_vt, invert = TRUE)
+        no_vt <- collapse::whichNA(sg_vt)
         build_sg_batch <- function(pos, include_vt) {
             fields <- list(
                 name = simple_glazing$SIMPLE_GLAZING_NAME[pos],

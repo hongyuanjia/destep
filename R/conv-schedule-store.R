@@ -93,7 +93,7 @@ schedule_store__read_values <- function(dest, ids, context = NULL) {
                 paste(missing_ids, collapse = ", ")
             )
         ))
-        if (anyDuplicated(rows$SCHEDULE_ID)) {
+        if (collapse::any_duplicated(rows$SCHEDULE_ID)) {
             stop("Duplicate SCHEDULE_YEAR IDs.", call. = FALSE)
         }
         unresolved <- setdiff(missing_ids, rows$SCHEDULE_ID)

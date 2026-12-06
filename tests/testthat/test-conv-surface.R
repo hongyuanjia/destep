@@ -435,14 +435,39 @@ test_that("surface polygons start at EnergyPlus's declared upper-left corner", {
         floor = c(0, 0, 0)
     )
 
+    azimuth <- c(
+        east = 90.0,
+        west = 270.0,
+        north = 0.0,
+        south = 180.0,
+        roof = DEST_AZIMUTH_SENTINEL$roof_up,
+        floor = DEST_AZIMUTH_SENTINEL$floor_down
+    )
+    tilt <- c(
+        east = 90.0,
+        west = 90.0,
+        north = 90.0,
+        south = 90.0,
+        roof = 0.0,
+        floor = 0.0
+    )
+
     for (name in names(polygon)) {
         input <- data.table::as.data.table(polygon[[name]])
         data.table::setnames(input, c("POINT_X", "POINT_Y", "POINT_Z"))
-        input[, POINT_NO := seq_len(.N) - 1L]
+        data.table::set(input, j = "OUTPUT_ID", value = name)
+        data.table::set(input, j = "NAME", value = name)
+        data.table::set(input, j = "AZIMUTH", value = azimuth[[name]])
+        data.table::set(input, j = "TILT", value = tilt[[name]])
+        data.table::set(
+            input,
+            j = "POINT_NO",
+            value = seq_len(nrow(input)) - 1L
+        )
         normal_before <- geom__unit_normal(input)
         area_before <- geom__polygon_area(input)
 
-        normalized <- geom__rotate_polygon_upper_left(input)
+        normalized <- geom__orient_polygons_by_group(input, "OUTPUT_ID", 270.0)
 
         expect_equal(
             unname(unlist(normalized[1L, .(POINT_X, POINT_Y, POINT_Z)])),
@@ -725,20 +750,19 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
             STOREY_MULTIPLIER
         )
     ]
-    metric[,
-        EXPECTED := list(list(geom__expected_surface_normal(
-            AZIMUTH,
-            TILT,
-            building__south_direction(dest)
-        ))),
-        by = "OUTPUT_ID"
-    ]
-    metric[,
-        ALIGNMENT := NX *
-            vapply(EXPECTED, `[[`, numeric(1L), 1L) +
-            NY * vapply(EXPECTED, `[[`, numeric(1L), 2L) +
-            NZ * vapply(EXPECTED, `[[`, numeric(1L), 3L)
-    ]
+    expected_norm <- geom__expected_surface_normal(
+        metric$AZIMUTH,
+        metric$TILT,
+        building__south_direction(dest)
+    )
+    data.table::set(
+        metric,
+        j = "ALIGNMENT",
+        value = metric$NX *
+            expected_norm$nx +
+            metric$NY * expected_norm$ny +
+            metric$NZ * expected_norm$nz
+    )
     expect_true(all(metric$ALIGNMENT > 1.0 - 1e-6))
 
     original <- unique(metric, by = "ID")

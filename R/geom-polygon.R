@@ -321,46 +321,6 @@ geom__canonicalize_polygon <- function(value, normal_tolerance = 1e-12) {
     value
 }
 
-# Rotate a correctly wound polygon to EnergyPlus's declared UpperLeftCorner.
-# The local frame is viewed from outside: global Z defines up for non-horizontal
-# faces, while roofs and floors use opposite drawing-page Y directions.
-geom__rotate_polygon_upper_left <- function(
-    value,
-    normal_tolerance = 1e-12,
-    coordinate_tolerance = 1e-9
-) {
-    value <- data.table::copy(value)
-    frame <- geom__polygon_frame(value, normal_tolerance)
-    if (!frame$valid) {
-        return(value)
-    }
-
-    normal <- frame$normal
-    up_reference <- if (abs(normal[[3L]]) < 1.0 - coordinate_tolerance) {
-        c(0.0, 0.0, 1.0)
-    } else {
-        c(0.0, sign(normal[[3L]]), 0.0)
-    }
-    up <- up_reference - sum(up_reference * normal) * normal
-    up <- up / sqrt(sum(up^2))
-
-    # A viewer faces inward along -normal; inward cross up is screen-right.
-    right <- c(
-        -normal[[2L]] * up[[3L]] + normal[[3L]] * up[[2L]],
-        -normal[[3L]] * up[[1L]] + normal[[1L]] * up[[3L]],
-        -normal[[1L]] * up[[2L]] + normal[[2L]] * up[[1L]]
-    )
-    coordinates <- frame$coordinates
-    up_score <- as.vector(coordinates %*% up)
-    top <- which(max(up_score) - up_score <= coordinate_tolerance)
-    right_score <- as.vector(coordinates %*% right)
-    first <- top[[which.min(right_score[top])]]
-    order <- c(seq.int(first, nrow(value)), seq_len(first - 1L))
-    value <- value[order]
-    data.table::set(value, NULL, "POINT_NO", seq_len(nrow(value)) - 1L)
-    value
-}
-
 # Return whether a planar four-vertex polygon is a rectangle within the shared
 # EnergyPlus angular and distance tolerances.
 geom__polygon_is_rectangle <- function(
@@ -423,65 +383,41 @@ geom__polygon_is_convex <- function(
     length(turn) > 0L && (all(turn > 0.0) || all(turn < 0.0))
 }
 
-# Convert DeST azimuth and tilt metadata into one drawing-coordinate unit normal.
+# Convert DeST azimuth and tilt metadata into drawing-coordinate unit normals
+# (returned as list(nx, ny, nz), matching geom__newell_by_group()).
 geom__expected_surface_normal <- function(azimuth, tilt, south_direction) {
     if (
-        length(azimuth) != 1L ||
-            length(tilt) != 1L ||
-            is.na(azimuth) ||
-            is.na(tilt)
+        length(azimuth) != length(tilt) ||
+            length(azimuth) == 0L ||
+            anyNA(azimuth) ||
+            anyNA(tilt)
     ) {
         stop(
             "A DeST surface must have one azimuth and tilt to determine its orientation."
         )
     }
-    # DeST uses sentinel azimuths for downward and upward horizontal faces.
-    if (azimuth == DEST_AZIMUTH_SENTINEL$floor_down) {
-        return(c(0.0, 0.0, -1.0))
-    }
-    if (azimuth == DEST_AZIMUTH_SENTINEL$roof_up) {
-        return(c(0.0, 0.0, 1.0))
-    }
 
     direction <- (south_direction - 180.0 - azimuth) * pi / 180.0
     inclination <- tilt * pi / 180.0
-    c(
-        cos(direction) * sin(inclination),
-        sin(direction) * sin(inclination),
-        cos(inclination)
-    )
-}
+    ex <- cos(direction) * sin(inclination)
+    ey <- sin(direction) * sin(inclination)
+    ez <- cos(inclination)
 
-# Reverse a polygon only when its geometric normal opposes the DeST outward
-# direction, while rejecting coordinates inconsistent with direction metadata.
-geom__orient_surface_polygon <- function(
-    surface,
-    south_direction,
-    profile = eplus_geom__profile()
-) {
-    surface <- data.table::copy(surface)
-    expected <- geom__expected_surface_normal(
-        surface$AZIMUTH[[1L]],
-        surface$TILT[[1L]],
-        south_direction
-    )
-    alignment <- sum(
-        geom__unit_normal(surface, profile$normal_magnitude) * expected
-    )
-    if (abs(alignment) <= profile$plane_distance) {
-        stop(sprintf(
-            "DeST surface '%s' polygon is inconsistent with its azimuth and tilt.",
-            surface$NAME[[1L]]
-        ))
+    # DeST uses sentinel azimuths for downward and upward horizontal faces.
+    is_floor <- azimuth == DEST_AZIMUTH_SENTINEL$floor_down
+    if (any(is_floor)) {
+        ex[is_floor] <- 0.0
+        ey[is_floor] <- 0.0
+        ez[is_floor] <- -1.0
     }
-    if (alignment < 0.0) {
-        surface <- surface[nrow(surface):1L]
+    is_roof <- azimuth == DEST_AZIMUTH_SENTINEL$roof_up
+    if (any(is_roof)) {
+        ex[is_roof] <- 0.0
+        ey[is_roof] <- 0.0
+        ez[is_roof] <- 1.0
     }
-    geom__rotate_polygon_upper_left(
-        surface,
-        profile$normal_magnitude,
-        profile$plane_distance
-    )
+
+    list(nx = ex, ny = ey, nz = ez)
 }
 
 # Vectorized orientation and UpperLeftCorner rotation across all grouped
@@ -512,11 +448,7 @@ geom__orient_polygons_by_group <- function(
 
     az <- surface$AZIMUTH[starts]
     ti <- surface$TILT[starts]
-    if (anyNA(az) || anyNA(ti)) {
-        stop(
-            "A DeST surface must have one azimuth and tilt to determine its orientation."
-        )
-    }
+    expected <- geom__expected_surface_normal(az, ti, south_direction)
 
     newell <- geom__newell_by_group(
         surface$POINT_X,
@@ -537,28 +469,10 @@ geom__orient_polygons_by_group <- function(
         stop(sprintf("DeST surface '%s' has a degenerate polygon.", name))
     }
 
-    direction <- (south_direction - 180.0 - az) * pi / 180.0
-    inclination <- ti * pi / 180.0
-    ex <- cos(direction) * sin(inclination)
-    ey <- sin(direction) * sin(inclination)
-    ez <- cos(inclination)
-    is_floor <- az == DEST_AZIMUTH_SENTINEL$floor_down
-    if (any(is_floor)) {
-        ex[is_floor] <- 0.0
-        ey[is_floor] <- 0.0
-        ez[is_floor] <- -1.0
-    }
-    is_roof <- az == DEST_AZIMUTH_SENTINEL$roof_up
-    if (any(is_roof)) {
-        ex[is_roof] <- 0.0
-        ey[is_roof] <- 0.0
-        ez[is_roof] <- 1.0
-    }
-
     ux <- newell$nx / newell$magnitude
     uy <- newell$ny / newell$magnitude
     uz <- newell$nz / newell$magnitude
-    alignment <- ux * ex + uy * ey + uz * ez
+    alignment <- ux * expected$nx + uy * expected$ny + uz * expected$nz
     bad_align <- which(abs(alignment) <= profile$plane_distance)
     if (length(bad_align) > 0L) {
         stop(sprintf(

@@ -571,7 +571,10 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
                     ext_index = ext_index
                 )
                 count <- nrow(selected)
-                if (anyNA(selected$NAME) || anyDuplicated(selected$NAME)) {
+                if (
+                    anyNA(selected$NAME) ||
+                        collapse::any_duplicated(selected$NAME)
+                ) {
                     abort(
                         "An AHU property chain must contain unique non-missing names.",
                         class = "destep_unresolved_hvac_property"

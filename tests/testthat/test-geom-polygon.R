@@ -189,12 +189,73 @@ test_that("geom__orient_polygons_by_group matches per-polygon orientation", {
     )
 
     profile <- eplus_geom__profile()
-    expected <- faces[,
-        geom__orient_surface_polygon(.SD, 270.0, profile),
-        by = "OUTPUT_ID"
-    ]
     actual <- geom__orient_polygons_by_group(faces, "OUTPUT_ID", 270.0, profile)
-    expect_equal(actual, expected, tolerance = 1e-12)
+
+    # CW wall is flipped to outward normal (0, 1, 0) and rotated to
+    # UpperLeftCorner (4, 0, 3), matching the already-CCW wall identically.
+    expected_wall <- matrix(
+        c(4, 0, 3, 4, 0, 0, 0, 0, 0, 0, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expected_floor <- matrix(
+        c(0, 0, 0, 0, 2, 0, 3, 2, 0, 3, 0, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expected_roof <- matrix(
+        c(0, 2, 3, 0, 0, 3, 3, 0, 3, 3, 2, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_equal(
+        unname(as.matrix(actual[
+            OUTPUT_ID == "wall-cw",
+            .(POINT_X, POINT_Y, POINT_Z)
+        ])),
+        expected_wall,
+        tolerance = 1e-12
+    )
+    expect_equal(
+        unname(as.matrix(actual[
+            OUTPUT_ID == "wall-ccw",
+            .(POINT_X, POINT_Y, POINT_Z)
+        ])),
+        expected_wall,
+        tolerance = 1e-12
+    )
+    expect_equal(
+        unname(as.matrix(actual[
+            OUTPUT_ID == "floor",
+            .(POINT_X, POINT_Y, POINT_Z)
+        ])),
+        expected_floor,
+        tolerance = 1e-12
+    )
+    expect_equal(
+        unname(as.matrix(actual[
+            OUTPUT_ID == "roof",
+            .(POINT_X, POINT_Y, POINT_Z)
+        ])),
+        expected_roof,
+        tolerance = 1e-12
+    )
+    expect_identical(actual$POINT_NO, rep(0:3, 4L))
+    expect_equal(
+        geom__unit_normal(actual[OUTPUT_ID == "wall-cw"]),
+        c(0, 1, 0),
+        tolerance = 1e-12
+    )
+    expect_equal(
+        geom__unit_normal(actual[OUTPUT_ID == "floor"]),
+        c(0, 0, -1),
+        tolerance = 1e-12
+    )
+    expect_equal(
+        geom__unit_normal(actual[OUTPUT_ID == "roof"]),
+        c(0, 0, 1),
+        tolerance = 1e-12
+    )
 
     # Interleaved rows produce the same first-appearance group order and vertices.
     perm <- c(
@@ -221,7 +282,7 @@ test_that("geom__orient_polygons_by_group matches per-polygon orientation", {
         270.0,
         profile
     )
-    expect_equal(actual_interleaved, expected, tolerance = 1e-12)
+    expect_equal(actual_interleaved, actual, tolerance = 1e-12)
 
     # Empty table preserves schema with group column first.
     empty_out <- geom__orient_polygons_by_group(
@@ -233,7 +294,8 @@ test_that("geom__orient_polygons_by_group matches per-polygon orientation", {
     expect_equal(nrow(empty_out), 0L)
     expect_identical(names(empty_out)[[1L]], "OUTPUT_ID")
 
-    # Error contracts match scalar geom__orient_surface_polygon().
+    # Error contracts reject missing orientation metadata, degenerate faces,
+    # and polygons whose geometric normal contradicts azimuth/tilt.
     bad_az <- data.table::copy(faces[1:4])
     data.table::set(bad_az, j = "AZIMUTH", value = NA_real_)
     expect_error(

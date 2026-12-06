@@ -854,7 +854,7 @@ hvac__convert <- function(dest, model, options = NULL) {
             class = "destep_unsupported_hvac_water_loop_mapping"
         )
     }
-    water <- water[!duplicated(water$role)]
+    water <- water[!collapse::fduplicated(water$role)]
     available_classes <- hvac_direct__assert_capabilities(model, sources)
 
     # Guard <= 9.0.1 ASCII normalization behind the legacy version gate so

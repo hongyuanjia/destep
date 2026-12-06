@@ -103,26 +103,6 @@ test_that("conv__update_names prefixes storeys in multi-building models", {
     )
 })
 
-test_that("conv__add_objects expands one EnergyPlus class", {
-    ep <- eplusr::empty_idf(23.1)
-    values <- list(
-        list(name = "First", hourly_value = 1),
-        list(name = "Second", hourly_value = 2)
-    )
-
-    out <- conv__add_objects(NULL, ep, "Schedule:Constant", values)
-
-    expect_equal(out$object$class_name, rep("Schedule:Constant", 2L))
-    expect_equal(
-        out$value[
-            field_name == "Name",
-            value_chr
-        ],
-        c("First", "Second")
-    )
-    expect_null(conv__add_objects(NULL, ep, "Schedule:Constant", list()))
-})
-
 test_that("EnergyPlus 9.0.1 object names remain executable", {
     ep <- eplusr::empty_idf("9.0.1")
     ep$add(

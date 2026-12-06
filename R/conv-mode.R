@@ -332,7 +332,7 @@ conv__resolve_options <- function(options) {
     fields <- setdiff(names(formals(destep_opts)), "...")
     if (
         is.null(names(options)) ||
-            anyDuplicated(names(options)) ||
+            collapse::any_duplicated(names(options)) ||
             !setequal(names(options), fields)
     ) {
         stop(

@@ -515,9 +515,11 @@ read__split_mdb_inserts <- function(sql, batch_size = 500L) {
 }
 
 # Export requested Access tables to per-table SQL files in `out_dir`.
-# Uses bounded parallel POSIX sh workers for multi-table imports and puts
-# BLOB-bearing tables (such as SCHEDULE_YEAR) on their own worker so large BLOB
-# exports overlap with smaller tables.
+# On Unix systems (macOS/Linux, where mdbtools is supported; Windows uses ODBC
+# via read__access_to_sqlite_odbc()), uses bounded parallel POSIX sh workers
+# for multi-table imports and isolates BLOB-bearing tables (such as
+# SCHEDULE_YEAR) on their own worker. Falls back to sequential system2() on
+# non-Unix platforms, small table counts, or when `sh` is unavailable.
 read__export_mdb_tables <- function(
     mdb_export,
     accdb,
@@ -529,8 +531,9 @@ read__export_mdb_tables <- function(
     sql_files <- file.path(out_dir, paste0(seq_len(n_tables), ".sql"))
     err_files <- file.path(out_dir, paste0(seq_len(n_tables), ".err"))
 
-    sh_bin <- Sys.which("sh")
-    workers <- if (n_tables <= 4L || !nzchar(sh_bin)) {
+    is_unix <- identical(.Platform$OS.type, "unix")
+    sh_bin <- if (is_unix) Sys.which("sh") else ""
+    workers <- if (!is_unix || n_tables <= 4L || !nzchar(sh_bin)) {
         1L
     } else if (nzchar(Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = ""))) {
         2L
@@ -621,30 +624,28 @@ read__export_mdb_tables <- function(
     )
 
     launch_script <- file.path(out_dir, "export_launch.sh")
-    launch_lines <- "pids=\"\""
-    for (chunk in chunks) {
-        if (length(chunk) == 0L) {
-            next
-        }
+    non_empty_chunks <- Filter(length, chunks)
+    n_chunks <- length(non_empty_chunks)
+    launch_lines <- character(n_chunks + 6L)
+    launch_lines[[1L]] <- "pids=\"\""
+    sh_q <- function(x) shQuote(x, type = "sh")
+    for (ci in seq_len(n_chunks)) {
+        chunk <- non_empty_chunks[[ci]]
         pairs <- paste(
-            shQuote(paste0(chunk, ":", tables[chunk])),
+            sh_q(paste0(chunk, ":", tables[chunk])),
             collapse = " "
         )
-        launch_lines <- c(
-            launch_lines,
-            sprintf(
-                "%s %s %s %s %s %s & pids=\"$pids $!\"",
-                shQuote(sh_bin),
-                shQuote(worker_script),
-                shQuote(mdb_export),
-                shQuote(accdb),
-                shQuote(out_dir),
-                pairs
-            )
+        launch_lines[[ci + 1L]] <- sprintf(
+            "%s %s %s %s %s %s & pids=\"$pids $!\"",
+            sh_q(sh_bin),
+            sh_q(worker_script),
+            sh_q(mdb_export),
+            sh_q(accdb),
+            sh_q(out_dir),
+            pairs
         )
     }
-    launch_lines <- c(
-        launch_lines,
+    launch_lines[(n_chunks + 2L):(n_chunks + 6L)] <- c(
         "rc=0",
         "for p in $pids; do",
         "    wait \"$p\" || rc=1",
@@ -653,7 +654,7 @@ read__export_mdb_tables <- function(
     )
     writeLines(launch_lines, launch_script)
 
-    rc <- system2(sh_bin, shQuote(launch_script))
+    rc <- system2(sh_bin, sh_q(launch_script))
     if (!identical(rc, 0L)) {
         fail_files <- list.files(
             out_dir,

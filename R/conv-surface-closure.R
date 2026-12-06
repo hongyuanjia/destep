@@ -616,12 +616,12 @@ surface__apply_local_cut <- function(surface, id, parts) {
         by = "ID"
     )
     names_new <- paste0(
-        base_names$ORIGINAL_NAME[match(renamed$ID, base_names$ID)],
+        base_names$ORIGINAL_NAME[collapse::fmatch(renamed$ID, base_names$ID)],
         " [Local ",
         renamed$PART,
         "]"
     )
-    object_index <- match(value$NAME, renamed$NAME)
+    object_index <- collapse::fmatch(value$NAME, renamed$NAME)
     rows <- collapse::whichNA(object_index, invert = TRUE)
     data.table::set(
         value,
@@ -629,7 +629,7 @@ surface__apply_local_cut <- function(surface, id, parts) {
         j = "NAME",
         value = names_new[object_index[rows]]
     )
-    peer_index <- match(value$BOUNDARY_OBJECT, renamed$NAME)
+    peer_index <- collapse::fmatch(value$BOUNDARY_OBJECT, renamed$NAME)
     rows <- collapse::whichNA(peer_index, invert = TRUE)
     data.table::set(
         value,
@@ -696,7 +696,7 @@ surface__restore_local_cuts <- function(
         g_orig
     )
     roles <- original_affected$TYPE[g_orig$group.starts]
-    priority <- match(roles, c("Roof", "Floor", "Ceiling", "Wall"))
+    priority <- collapse::fmatch(roles, c("Roof", "Floor", "Ceiling", "Wall"))
     replacements <- c(
         lapply(orig_row_groups[order(priority)], function(idx) {
             collapse::ss(original_affected, idx)
@@ -783,7 +783,10 @@ surface__repair_source_edges <- function(
                 # Repair final-pass failing edges before considering harmless
                 # first-pass T-junctions elsewhere in the same room.
                 !objects$OUTPUT_ID %in% diagnostic$bad_output_ids,
-                match(objects$TYPE, c("Floor", "Ceiling", "Wall", "Roof")),
+                collapse::fmatch(
+                    objects$TYPE,
+                    c("Floor", "Ceiling", "Wall", "Roof")
+                ),
                 objects$PLANE %in% window$PLANE
             ),
         ]

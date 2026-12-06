@@ -924,6 +924,21 @@ hvac_direct__heat_recovery_record <- function(
     record
 }
 
+# Flatten a named list of per-class record lists into one named object-spec list
+# suitable for do.call(conv__add, ...).
+hvac_direct__flatten_class_batches <- function(class_batches) {
+    unlist(
+        lapply(names(class_batches), function(cls) {
+            recs <- class_batches[[cls]]
+            if (length(recs) == 0L) {
+                return(list())
+            }
+            stats::setNames(recs, rep(cls, length(recs)))
+        }),
+        recursive = FALSE
+    )
+}
+
 # Build all air-loop systems (fans, OA systems, optional heat recovery, water
 # coils with final two-pipe/four-pipe availability, water-coil controllers with
 # final dehumidification control variable and comments, optional electric steam
@@ -943,48 +958,58 @@ hvac_direct__air_system_objects <- function(
     n_systems <- length(sources)
 
     coil_links <- vector("list", n_systems)
-    ems_specs <- list()
+    ems_specs_by_sys <- vector("list", n_systems)
     ems_pieces <- vector("list", n_systems)
 
-    fan_cv_recs <- list()
-    fan_vv_recs <- list()
-    hx_recs <- list()
-    hx_comments <- list()
-    hum_recs <- list()
-    hum_comments <- list()
-    oa_nodelist_recs <- list()
-    oa_mixer_recs <- list()
-    oa_ctrl_recs <- list()
-    ctrl_list_recs <- list()
-    oa_equip_recs <- list()
-    oa_sys_recs <- list()
-    cool_coil_recs <- list()
-    heat_coil_recs <- list()
-    water_ctrl_recs <- list()
+    fan_cv_recs <- vector("list", 2L * n_systems)
+    n_fan_cv <- 0L
+    fan_vv_recs <- vector("list", 2L * n_systems)
+    n_fan_vv <- 0L
+    hx_recs <- vector("list", n_systems)
+    hx_comments <- vector("list", n_systems)
+    n_hx <- 0L
+    hum_recs <- vector("list", n_systems)
+    hum_comments <- vector("list", n_systems)
+    n_hum <- 0L
+    oa_nodelist_recs <- vector("list", n_systems)
+    oa_mixer_recs <- vector("list", n_systems)
+    oa_ctrl_recs <- vector("list", n_systems)
+    ctrl_list_recs <- vector("list", 2L * n_systems)
+    oa_equip_recs <- vector("list", n_systems)
+    oa_sys_recs <- vector("list", n_systems)
+    cool_coil_recs <- vector("list", n_systems)
+    heat_coil_recs <- vector("list", n_systems)
+    water_ctrl_recs <- vector("list", 2L * n_systems)
     water_ctrl_comments <- vector("list", 2L * n_systems)
-    avail_mgr_recs <- list()
-    avail_list_recs <- list()
-    branch_recs <- list()
-    branch_list_recs <- list()
-    splitter_recs <- list()
-    mixer_recs <- list()
-    supply_path_recs <- list()
-    return_path_recs <- list()
-    airloop_recs <- list()
-    sizing_sys_recs <- list()
-    nodelist_recs <- list()
-    sp_mixed_recs <- list()
-    sp_sz_cool_recs <- list()
-    sp_sz_heat_recs <- list()
-    sp_sched_recs <- list()
-    humidistat_name <- character()
-    humidistat_zone <- character()
-    humidistat_min <- character()
-    humidistat_max <- character()
-    sp_sz_hum_min_recs <- list()
-    sp_mz_hum_min_recs <- list()
-    sp_sz_hum_max_recs <- list()
-    sp_mz_hum_max_recs <- list()
+    avail_mgr_recs <- vector("list", n_systems)
+    avail_list_recs <- vector("list", n_systems)
+    branch_recs <- vector("list", n_systems)
+    branch_list_recs <- vector("list", n_systems)
+    splitter_recs <- vector("list", n_systems)
+    mixer_recs <- vector("list", n_systems)
+    supply_path_recs <- vector("list", n_systems)
+    return_path_recs <- vector("list", n_systems)
+    airloop_recs <- vector("list", n_systems)
+    sizing_sys_recs <- vector("list", n_systems)
+    nodelist_recs <- vector("list", n_systems)
+    sp_mixed_recs <- vector("list", 2L * n_systems)
+    sp_sz_cool_recs <- vector("list", n_systems)
+    sp_sz_heat_recs <- vector("list", n_systems)
+    n_sp_sz <- 0L
+    sp_sched_recs <- vector("list", 2L * n_systems)
+    n_sp_sched <- 0L
+    humidistat_name_by_sys <- vector("list", n_systems)
+    humidistat_zone_by_sys <- vector("list", n_systems)
+    humidistat_min_by_sys <- vector("list", n_systems)
+    humidistat_max_by_sys <- vector("list", n_systems)
+    sp_sz_hum_min_recs <- vector("list", n_systems)
+    n_sp_sz_hum_min <- 0L
+    sp_mz_hum_min_recs <- vector("list", n_systems)
+    n_sp_mz_hum_min <- 0L
+    sp_sz_hum_max_recs <- vector("list", n_systems)
+    n_sp_sz_hum_max <- 0L
+    sp_mz_hum_max_recs <- vector("list", n_systems)
+    n_sp_mz_hum_max <- 0L
 
     dehum_comment <- c(
         "Room RH maximum: native EnergyPlus humidity override on the existing cooling coil.",
@@ -1090,9 +1115,11 @@ hvac_direct__air_system_objects <- function(
             ret_fan_fields$fan_power_coefficient_3 <- options$return_fan_power_coefficient_3
             ret_fan_fields$fan_power_coefficient_4 <- options$return_fan_power_coefficient_4
             ret_fan_fields$fan_power_coefficient_5 <- options$return_fan_power_coefficient_5
-            fan_vv_recs[[length(fan_vv_recs) + 1L]] <- ret_fan_fields
+            n_fan_vv <- n_fan_vv + 1L
+            fan_vv_recs[[n_fan_vv]] <- ret_fan_fields
         } else {
-            fan_cv_recs[[length(fan_cv_recs) + 1L]] <- ret_fan_fields
+            n_fan_cv <- n_fan_cv + 1L
+            fan_cv_recs[[n_fan_cv]] <- ret_fan_fields
         }
 
         sup_fan_fields <- list(
@@ -1116,9 +1143,11 @@ hvac_direct__air_system_objects <- function(
             sup_fan_fields$fan_power_coefficient_3 <- -0.54137364
             sup_fan_fields$fan_power_coefficient_4 <- 0.87198823
             sup_fan_fields$fan_power_coefficient_5 <- 0
-            fan_vv_recs[[length(fan_vv_recs) + 1L]] <- sup_fan_fields
+            n_fan_vv <- n_fan_vv + 1L
+            fan_vv_recs[[n_fan_vv]] <- sup_fan_fields
         } else {
-            fan_cv_recs[[length(fan_cv_recs) + 1L]] <- sup_fan_fields
+            n_fan_cv <- n_fan_cv + 1L
+            fan_cv_recs[[n_fan_cv]] <- sup_fan_fields
         }
 
         # Outdoor-air system and optional constant sensible heat recovery.
@@ -1152,8 +1181,9 @@ hvac_direct__air_system_objects <- function(
                 hr_exhaust_outlet = hr_exh_out,
                 has_75_fields = idd_meta$hx_has_75_fields
             )
-            hx_recs[[length(hx_recs) + 1L]] <- hr_record
-            hx_comments[[length(hx_comments) + 1L]] <- c(
+            n_hx <- n_hx + 1L
+            hx_recs[[n_hx]] <- hr_record
+            hx_comments[[n_hx]] <- c(
                 "DeST HEAT_RECOVER=2; equal seasonal sensible maxima retained.",
                 recovery$target_assumptions
             )
@@ -1192,56 +1222,58 @@ hvac_direct__air_system_objects <- function(
         ctrl_list_name <- hvac__component_name(system_name, "Controllers")
 
         # Assemble Main Branch slots in exact physical air-flow sequence.
-        branch_slots <- list(
-            list(
-                type = ret_fan_type,
-                name = ret_fan_name,
-                inlet = air_loop_inlet,
-                outlet = ret_fan_out
-            ),
-            list(
-                type = "AirLoopHVAC:OutdoorAirSystem",
-                name = oa_sys_name,
-                inlet = ret_fan_out,
-                outlet = mixed_out
-            )
+        branch_slots <- vector("list", if (has_humidifier) 6L else 5L)
+        branch_slots[[1L]] <- list(
+            type = ret_fan_type,
+            name = ret_fan_name,
+            inlet = air_loop_inlet,
+            outlet = ret_fan_out
+        )
+        branch_slots[[2L]] <- list(
+            type = "AirLoopHVAC:OutdoorAirSystem",
+            name = oa_sys_name,
+            inlet = ret_fan_out,
+            outlet = mixed_out
         )
         if (is_single_cav) {
-            branch_slots[[length(branch_slots) + 1L]] <- list(
+            branch_slots[[3L]] <- list(
                 type = "Coil:Heating:Water",
                 name = heat_coil_name,
                 inlet = heat_air_in,
                 outlet = heat_out
             )
-            branch_slots[[length(branch_slots) + 1L]] <- list(
+            branch_slots[[4L]] <- list(
                 type = "Coil:Cooling:Water",
                 name = cool_coil_name,
                 inlet = cool_air_in,
                 outlet = cool_out
             )
         } else {
-            branch_slots[[length(branch_slots) + 1L]] <- list(
+            branch_slots[[3L]] <- list(
                 type = "Coil:Cooling:Water",
                 name = cool_coil_name,
                 inlet = cool_air_in,
                 outlet = cool_out
             )
-            branch_slots[[length(branch_slots) + 1L]] <- list(
+            branch_slots[[4L]] <- list(
                 type = "Coil:Heating:Water",
                 name = heat_coil_name,
                 inlet = heat_air_in,
                 outlet = heat_out
             )
         }
+        next_slot <- 5L
         if (has_humidifier) {
             hum_name <- hvac__component_name(system_name, "Humidifier")
-            branch_slots[[length(branch_slots) + 1L]] <- list(
+            branch_slots[[next_slot]] <- list(
                 type = "Humidifier:Steam:Electric",
                 name = hum_name,
                 inlet = coils_out,
                 outlet = hum_out
             )
-            hum_recs[[length(hum_recs) + 1L]] <- list(
+            next_slot <- next_slot + 1L
+            n_hum <- n_hum + 1L
+            hum_recs[[n_hum]] <- list(
                 name = hum_name,
                 availability_schedule_name = availability,
                 rated_capacity = "Autosize",
@@ -1251,9 +1283,9 @@ hvac_direct__air_system_objects <- function(
                 air_inlet_node_name = coils_out,
                 air_outlet_node_name = hum_out
             )
-            hum_comments[[length(hum_comments) + 1L]] <- hum_comment
+            hum_comments[[n_hum]] <- hum_comment
         }
-        branch_slots[[length(branch_slots) + 1L]] <- list(
+        branch_slots[[next_slot]] <- list(
             type = sup_fan_type,
             name = sup_fan_name,
             inlet = sup_fan_in,
@@ -1309,17 +1341,17 @@ hvac_direct__air_system_objects <- function(
             )]] <- zone_nodes$zone_returns[[zi]]
         }
 
-        oa_nodelist_recs[[length(oa_nodelist_recs) + 1L]] <- list(
+        oa_nodelist_recs[[s]] <- list(
             node_or_nodelist_name_1 = oa_inlet
         )
-        oa_mixer_recs[[length(oa_mixer_recs) + 1L]] <- list(
+        oa_mixer_recs[[s]] <- list(
             name = oa_mixer_name,
             mixed_air_node_name = mixed_out,
             outdoor_air_stream_node_name = oa_mixer_in,
             relief_air_stream_node_name = relief_out,
             return_air_stream_node_name = ret_fan_out
         )
-        oa_ctrl_recs[[length(oa_ctrl_recs) + 1L]] <- list(
+        oa_ctrl_recs[[s]] <- list(
             name = oa_ctrl_name,
             relief_air_outlet_node_name = relief_out,
             return_air_node_name = ret_fan_out,
@@ -1334,12 +1366,12 @@ hvac_direct__air_system_objects <- function(
             lockout_type = "NoLockout",
             minimum_limit_type = "FixedMinimum"
         )
-        ctrl_list_recs[[length(ctrl_list_recs) + 1L]] <- list(
+        ctrl_list_recs[[2L * s - 1L]] <- list(
             name = oa_ctrl_list,
             controller_1_object_type = "Controller:OutdoorAir",
             controller_1_name = oa_ctrl_name
         )
-        ctrl_list_recs[[length(ctrl_list_recs) + 1L]] <- list(
+        ctrl_list_recs[[2L * s]] <- list(
             name = ctrl_list_name,
             controller_1_object_type = "Controller:WaterCoil",
             controller_1_name = if (is_single_cav) {
@@ -1354,8 +1386,8 @@ hvac_direct__air_system_objects <- function(
                 heat_ctrl_name
             }
         )
-        oa_equip_recs[[length(oa_equip_recs) + 1L]] <- oa_equip
-        oa_sys_recs[[length(oa_sys_recs) + 1L]] <- list(
+        oa_equip_recs[[s]] <- oa_equip
+        oa_sys_recs[[s]] <- list(
             name = oa_sys_name,
             controller_list_name = oa_ctrl_list,
             outdoor_air_equipment_list_name = oa_equip_name
@@ -1363,7 +1395,7 @@ hvac_direct__air_system_objects <- function(
 
         # Bind final coil availability at birth: shared two-pipe schedules when
         # active, otherwise blank (cooling) / system availability (heating).
-        cool_coil_recs[[length(cool_coil_recs) + 1L]] <- list(
+        cool_coil_recs[[s]] <- list(
             name = cool_coil_name,
             availability_schedule_name = if (isTRUE(two_pipe$active)) {
                 two_pipe$coil_schedule$cooling
@@ -1384,7 +1416,7 @@ hvac_direct__air_system_objects <- function(
             type_of_analysis = "DetailedAnalysis",
             heat_exchanger_configuration = "CrossFlow"
         )
-        heat_coil_recs[[length(heat_coil_recs) + 1L]] <- list(
+        heat_coil_recs[[s]] <- list(
             name = heat_coil_name,
             availability_schedule_name = if (isTRUE(two_pipe$active)) {
                 two_pipe$coil_schedule$heating
@@ -1407,7 +1439,7 @@ hvac_direct__air_system_objects <- function(
 
         # Emit final Controller:WaterCoil control variable and dehumidification
         # comment at birth instead of patching post-commit.
-        water_ctrl_recs[[length(water_ctrl_recs) + 1L]] <- list(
+        water_ctrl_recs[[2L * s - 1L]] <- list(
             name = cool_ctrl_name,
             control_variable = if (has_dehum) {
                 "TemperatureAndHumidityRatio"
@@ -1425,7 +1457,7 @@ hvac_direct__air_system_objects <- function(
         if (has_dehum) {
             water_ctrl_comments[[2L * s - 1L]] <- dehum_comment
         }
-        water_ctrl_recs[[length(water_ctrl_recs) + 1L]] <- list(
+        water_ctrl_recs[[2L * s]] <- list(
             name = heat_ctrl_name,
             control_variable = "Temperature",
             action = "Normal",
@@ -1437,7 +1469,7 @@ hvac_direct__air_system_objects <- function(
             minimum_actuated_flow = 0
         )
 
-        avail_mgr_recs[[length(avail_mgr_recs) + 1L]] <- list(
+        avail_mgr_recs[[s]] <- list(
             name = avail_mgr_name,
             applicability_schedule_name = sched$always_on,
             fan_schedule_name = availability,
@@ -1446,31 +1478,31 @@ hvac_direct__air_system_objects <- function(
             cycling_run_time_control_type = "FixedRunTime",
             cycling_run_time = 3600
         )
-        avail_list_recs[[length(avail_list_recs) + 1L]] <- list(
+        avail_list_recs[[s]] <- list(
             name = avail_list_name,
             availability_manager_1_object_type = "AvailabilityManager:NightCycle",
             availability_manager_1_name = avail_mgr_name
         )
-        branch_recs[[length(branch_recs) + 1L]] <- main_branch_fields
-        branch_list_recs[[length(branch_list_recs) + 1L]] <- list(
+        branch_recs[[s]] <- main_branch_fields
+        branch_list_recs[[s]] <- list(
             name = branch_list_name,
             branch_1_name = main_branch_name
         )
-        splitter_recs[[length(splitter_recs) + 1L]] <- splitter_fields
-        mixer_recs[[length(mixer_recs) + 1L]] <- mixer_fields
-        supply_path_recs[[length(supply_path_recs) + 1L]] <- list(
+        splitter_recs[[s]] <- splitter_fields
+        mixer_recs[[s]] <- mixer_fields
+        supply_path_recs[[s]] <- list(
             name = supply_path_name,
             supply_air_path_inlet_node_name = supply_path_in,
             component_1_object_type = "AirLoopHVAC:ZoneSplitter",
             component_1_name = splitter_name
         )
-        return_path_recs[[length(return_path_recs) + 1L]] <- list(
+        return_path_recs[[s]] <- list(
             name = return_path_name,
             return_air_path_outlet_node_name = return_air_out,
             component_1_object_type = "AirLoopHVAC:ZoneMixer",
             component_1_name = mixer_name
         )
-        airloop_recs[[length(airloop_recs) + 1L]] <- list(
+        airloop_recs[[s]] <- list(
             name = system_name,
             controller_list_name = ctrl_list_name,
             availability_manager_list_name = avail_list_name,
@@ -1500,7 +1532,7 @@ hvac_direct__air_system_objects <- function(
             10
         }
 
-        sizing_sys_recs[[length(sizing_sys_recs) + 1L]] <- list(
+        sizing_sys_recs[[s]] <- list(
             airloop_name = system_name,
             type_of_load_to_size_on = "Sensible",
             design_outdoor_air_flow_rate = system$outdoor_air_flow_m3_s[[1L]],
@@ -1528,12 +1560,12 @@ hvac_direct__air_system_objects <- function(
             heating_design_capacity = "Autosize",
             central_cooling_capacity_control_method = "OnOff"
         )
-        nodelist_recs[[length(nodelist_recs) + 1L]] <- list(
+        nodelist_recs[[s]] <- list(
             name = mixed_nodes_name,
             node_1_name = cool_out,
             node_2_name = mixed_out
         )
-        sp_mixed_recs[[length(sp_mixed_recs) + 1L]] <- list(
+        sp_mixed_recs[[2L * s - 1L]] <- list(
             name = hvac__component_name(
                 system_name,
                 "Cooling Coil Air Temp Manager"
@@ -1544,7 +1576,7 @@ hvac_direct__air_system_objects <- function(
             fan_outlet_node_name = sup_fan_out,
             setpoint_node_or_nodelist_name = mixed_nodes_name
         )
-        sp_mixed_recs[[length(sp_mixed_recs) + 1L]] <- list(
+        sp_mixed_recs[[2L * s]] <- list(
             name = hvac__component_name(
                 system_name,
                 "Heating Coil Air Temp Manager"
@@ -1560,7 +1592,8 @@ hvac_direct__air_system_objects <- function(
             ctrl_zone <- zones$zone_name[[1L]]
             zone_air_node <- paste(ctrl_zone, "Zone Air Node")
             zone_inlet <- zone_nodes$zone_inlets[[1L]]
-            sp_sz_cool_recs[[length(sp_sz_cool_recs) + 1L]] <- list(
+            n_sp_sz <- n_sp_sz + 1L
+            sp_sz_cool_recs[[n_sp_sz]] <- list(
                 name = hvac__component_name(
                     system_name,
                     "Cooling Supply Air Temp Manager"
@@ -1573,7 +1606,7 @@ hvac_direct__air_system_objects <- function(
                 zone_inlet_node_name = zone_inlet,
                 setpoint_node_or_nodelist_name = sup_fan_out
             )
-            sp_sz_heat_recs[[length(sp_sz_heat_recs) + 1L]] <- list(
+            sp_sz_heat_recs[[n_sp_sz]] <- list(
                 name = hvac__component_name(
                     system_name,
                     "Heating Supply Air Temp Manager"
@@ -1588,7 +1621,8 @@ hvac_direct__air_system_objects <- function(
             )
         } else {
             sp_sched <- system$supply_temperature_schedule[[1L]]
-            sp_sched_recs[[length(sp_sched_recs) + 1L]] <- list(
+            n_sp_sched <- n_sp_sched + 1L
+            sp_sched_recs[[n_sp_sched]] <- list(
                 name = hvac__component_name(
                     system_name,
                     "Cooling Supply Air Temp Manager"
@@ -1597,7 +1631,8 @@ hvac_direct__air_system_objects <- function(
                 schedule_name = sp_sched,
                 setpoint_node_or_nodelist_name = sup_fan_out
             )
-            sp_sched_recs[[length(sp_sched_recs) + 1L]] <- list(
+            n_sp_sched <- n_sp_sched + 1L
+            sp_sched_recs[[n_sp_sched]] <- list(
                 name = hvac__component_name(
                     system_name,
                     "Heating Supply Air Temp Manager"
@@ -1631,19 +1666,15 @@ hvac_direct__air_system_objects <- function(
                     paste(humidity_zones, "Humidistat")
                 )
             }
-            humidistat_name <- c(humidistat_name, hm_names)
-            humidistat_zone <- c(humidistat_zone, humidity_zones)
-            humidistat_min <- c(humidistat_min, schedules[seq_len(count)])
-            humidistat_max <- c(
-                humidistat_max,
-                schedules[count + seq_len(count)]
-            )
+            humidistat_name_by_sys[[s]] <- hm_names
+            humidistat_zone_by_sys[[s]] <- humidity_zones
+            humidistat_min_by_sys[[s]] <- schedules[seq_len(count)]
+            humidistat_max_by_sys[[s]] <- schedules[count + seq_len(count)]
 
             if (has_dehum) {
                 if (count == 1L) {
-                    sp_sz_hum_max_recs[[
-                        length(sp_sz_hum_max_recs) + 1L
-                    ]] <- list(
+                    n_sp_sz_hum_max <- n_sp_sz_hum_max + 1L
+                    sp_sz_hum_max_recs[[n_sp_sz_hum_max]] <- list(
                         name = hvac__component_name(
                             system_name,
                             "Dehumidification Setpoint Manager"
@@ -1655,9 +1686,8 @@ hvac_direct__air_system_objects <- function(
                         )
                     )
                 } else {
-                    sp_mz_hum_max_recs[[
-                        length(sp_mz_hum_max_recs) + 1L
-                    ]] <- list(
+                    n_sp_mz_hum_max <- n_sp_mz_hum_max + 1L
+                    sp_mz_hum_max_recs[[n_sp_mz_hum_max]] <- list(
                         name = hvac__component_name(
                             system_name,
                             "Dehumidification Setpoint Manager"
@@ -1677,7 +1707,8 @@ hvac_direct__air_system_objects <- function(
 
         if (has_humidifier) {
             if (length(humidity_zones) == 1L) {
-                sp_sz_hum_min_recs[[length(sp_sz_hum_min_recs) + 1L]] <- list(
+                n_sp_sz_hum_min <- n_sp_sz_hum_min + 1L
+                sp_sz_hum_min_recs[[n_sp_sz_hum_min]] <- list(
                     name = hvac__component_name(
                         system_name,
                         "Humidification Setpoint Manager"
@@ -1689,7 +1720,8 @@ hvac_direct__air_system_objects <- function(
                     )
                 )
             } else {
-                sp_mz_hum_min_recs[[length(sp_mz_hum_min_recs) + 1L]] <- list(
+                n_sp_mz_hum_min <- n_sp_mz_hum_min + 1L
+                sp_mz_hum_min_recs[[n_sp_mz_hum_min]] <- list(
                     name = hvac__component_name(
                         system_name,
                         "Humidification Setpoint Manager"
@@ -1712,7 +1744,7 @@ hvac_direct__air_system_objects <- function(
                 supply_fan_outlet_node = sup_fan_out
             )
             if (length(supply_ems$specs) > 0L) {
-                ems_specs <- c(ems_specs, supply_ems$specs)
+                ems_specs_by_sys[[s]] <- supply_ems$specs
                 ems_pieces[[s]] <- supply_ems$ems_provenance
             }
         }
@@ -1739,13 +1771,28 @@ hvac_direct__air_system_objects <- function(
         )
     }
 
+    fan_cv_recs <- fan_cv_recs[seq_len(n_fan_cv)]
+    fan_vv_recs <- fan_vv_recs[seq_len(n_fan_vv)]
+    hx_recs <- hx_recs[seq_len(n_hx)]
+    hx_comments <- hx_comments[seq_len(n_hx)]
+    hum_recs <- hum_recs[seq_len(n_hum)]
+    hum_comments <- hum_comments[seq_len(n_hum)]
+    sp_sz_cool_recs <- sp_sz_cool_recs[seq_len(n_sp_sz)]
+    sp_sz_heat_recs <- sp_sz_heat_recs[seq_len(n_sp_sz)]
+    sp_sched_recs <- sp_sched_recs[seq_len(n_sp_sched)]
+    sp_sz_hum_max_recs <- sp_sz_hum_max_recs[seq_len(n_sp_sz_hum_max)]
+    sp_mz_hum_max_recs <- sp_mz_hum_max_recs[seq_len(n_sp_mz_hum_max)]
+    sp_sz_hum_min_recs <- sp_sz_hum_min_recs[seq_len(n_sp_sz_hum_min)]
+    sp_mz_hum_min_recs <- sp_mz_hum_min_recs[seq_len(n_sp_mz_hum_min)]
+
+    humidistat_name <- unlist(humidistat_name_by_sys, use.names = FALSE)
     humidistat_out <- if (length(humidistat_name) > 0L) {
         hm_values <- stats::setNames(
             list(
                 humidistat_name,
-                humidistat_zone,
-                humidistat_min,
-                humidistat_max
+                unlist(humidistat_zone_by_sys, use.names = FALSE),
+                unlist(humidistat_min_by_sys, use.names = FALSE),
+                unlist(humidistat_max_by_sys, use.names = FALSE)
             ),
             c("name", "zone_name", idd_meta$humidistat_rh_fields)
         )
@@ -1788,16 +1835,7 @@ hvac_direct__air_system_objects <- function(
         "SetpointManager:SingleZone:Humidity:Minimum" = sp_sz_hum_min_recs,
         "SetpointManager:MultiZone:Humidity:Minimum" = sp_mz_hum_min_recs
     )
-    specs <- unlist(
-        lapply(names(class_batches), function(cls) {
-            recs <- class_batches[[cls]]
-            if (length(recs) == 0L) {
-                return(list())
-            }
-            stats::setNames(recs, rep(cls, length(recs)))
-        }),
-        recursive = FALSE
-    )
+    specs <- hvac_direct__flatten_class_batches(class_batches)
 
     comments_by_name <- list()
     for (i in seq_along(hx_recs)) {
@@ -1816,6 +1854,7 @@ hvac_direct__air_system_objects <- function(
         }
     }
 
+    ems_specs <- unlist(ems_specs_by_sys, recursive = FALSE)
     ems_out <- if (length(ems_specs) > 0L) {
         ems__build_objects(NULL, model, ems_specs)
     } else {
@@ -1851,25 +1890,28 @@ hvac_direct__plant_loop_objects <- function(
 ) {
     sched <- hvac_direct__schedule_names()
     design_options <- sources[[1L]]$options
+    n_water <- nrow(water)
 
-    pump_recs <- list()
-    source_recs <- list()
-    pipe_recs <- list()
-    branch_recs <- list()
-    branch_list_recs <- list()
-    splitter_recs <- list()
-    mixer_recs <- list()
-    conn_list_recs <- list()
-    eq_list_recs <- list()
-    op_cool_recs <- list()
-    op_heat_recs <- list()
-    op_scheme_recs <- list()
-    nodelist_recs <- list()
-    sp_sched_recs <- list()
-    plant_loop_recs <- list()
-    sizing_plant_recs <- list()
+    pump_recs <- vector("list", n_water)
+    source_recs <- vector("list", n_water)
+    pipe_batches <- vector("list", n_water)
+    branch_batches <- vector("list", n_water)
+    branch_list_batches <- vector("list", n_water)
+    splitter_batches <- vector("list", n_water)
+    mixer_batches <- vector("list", n_water)
+    conn_list_batches <- vector("list", n_water)
+    eq_list_recs <- vector("list", n_water)
+    op_cool_recs <- vector("list", n_water)
+    n_op_cool <- 0L
+    op_heat_recs <- vector("list", n_water)
+    n_op_heat <- 0L
+    op_scheme_recs <- vector("list", n_water)
+    nodelist_recs <- vector("list", n_water)
+    sp_sched_recs <- vector("list", n_water)
+    plant_loop_recs <- vector("list", n_water)
+    sizing_plant_recs <- vector("list", n_water)
 
-    for (index in seq_len(nrow(water))) {
+    for (index in seq_len(n_water)) {
         role <- water$role[[index]]
         cold <- role == "cooling"
         base <- hvac__plant_loop_name(role, expanded = FALSE)
@@ -1952,15 +1994,15 @@ hvac_direct__plant_loop_objects <- function(
         # Demand coil branches (one per air system) and dynamic BranchList /
         # Connector:Splitter / Connector:Mixer entries.
         coil_branch_names <- vapply(coils, `[[`, character(1L), "branch")
-        for (cinfo in coils) {
-            branch_recs[[length(branch_recs) + 1L]] <- list(
+        coil_branch_recs <- lapply(coils, function(cinfo) {
+            list(
                 name = cinfo$branch,
                 component_1_object_type = coil_class,
                 component_1_name = cinfo$name,
                 component_1_inlet_node_name = cinfo$inlet,
                 component_1_outlet_node_name = cinfo$outlet
             )
-        }
+        })
 
         all_dem_branches <- c(
             dem_in_br,
@@ -1998,7 +2040,7 @@ hvac_direct__plant_loop_objects <- function(
 
         # Zero-head variable-speed pump introduces no invented pump electricity
         # while matching coil flow demand cleanly on prescribed water loops.
-        pump_recs[[length(pump_recs) + 1L]] <- list(
+        pump_recs[[index]] <- list(
             name = pump_name,
             inlet_node_name = sup_in,
             outlet_node_name = pump_out,
@@ -2014,7 +2056,7 @@ hvac_direct__plant_loop_objects <- function(
             design_minimum_flow_rate = 0,
             pump_control_type = "Intermittent"
         )
-        source_recs[[length(source_recs) + 1L]] <- list(
+        source_recs[[index]] <- list(
             name = source_name,
             inlet_node = src_in,
             outlet_node = src_out,
@@ -2022,38 +2064,35 @@ hvac_direct__plant_loop_objects <- function(
             temperature_specification_type = "Scheduled",
             source_temperature_schedule_name = water$schedule_name[[index]]
         )
-        pipe_recs <- c(
-            pipe_recs,
+        pipe_batches[[index]] <- list(
             list(
-                list(
-                    name = sup_byp_pipe,
-                    inlet_node_name = sup_byp_in,
-                    outlet_node_name = sup_byp_out
-                ),
-                list(
-                    name = sup_out_pipe,
-                    inlet_node_name = sup_out_pipe_in,
-                    outlet_node_name = sup_out
-                ),
-                list(
-                    name = dem_in_pipe,
-                    inlet_node_name = dem_in,
-                    outlet_node_name = dem_in_pipe_out
-                ),
-                list(
-                    name = dem_byp_pipe,
-                    inlet_node_name = dem_byp_in,
-                    outlet_node_name = dem_byp_out
-                ),
-                list(
-                    name = dem_out_pipe,
-                    inlet_node_name = dem_out_pipe_in,
-                    outlet_node_name = dem_out
-                )
+                name = sup_byp_pipe,
+                inlet_node_name = sup_byp_in,
+                outlet_node_name = sup_byp_out
+            ),
+            list(
+                name = sup_out_pipe,
+                inlet_node_name = sup_out_pipe_in,
+                outlet_node_name = sup_out
+            ),
+            list(
+                name = dem_in_pipe,
+                inlet_node_name = dem_in,
+                outlet_node_name = dem_in_pipe_out
+            ),
+            list(
+                name = dem_byp_pipe,
+                inlet_node_name = dem_byp_in,
+                outlet_node_name = dem_byp_out
+            ),
+            list(
+                name = dem_out_pipe,
+                inlet_node_name = dem_out_pipe_in,
+                outlet_node_name = dem_out
             )
         )
-        branch_recs <- c(
-            branch_recs,
+        branch_batches[[index]] <- c(
+            coil_branch_recs,
             list(
                 list(
                     name = sup_in_br,
@@ -2106,63 +2145,51 @@ hvac_direct__plant_loop_objects <- function(
                 )
             )
         )
-        branch_list_recs <- c(
-            branch_list_recs,
+        branch_list_batches[[index]] <- list(
             list(
-                list(
-                    name = sup_br_list,
-                    branch_1_name = sup_in_br,
-                    branch_2_name = src_br,
-                    branch_3_name = sup_byp_br,
-                    branch_4_name = sup_out_br
-                ),
-                dem_branch_list_fields
+                name = sup_br_list,
+                branch_1_name = sup_in_br,
+                branch_2_name = src_br,
+                branch_3_name = sup_byp_br,
+                branch_4_name = sup_out_br
+            ),
+            dem_branch_list_fields
+        )
+        splitter_batches[[index]] <- list(
+            list(
+                name = sup_splitter,
+                inlet_branch_name = sup_in_br,
+                outlet_branch_1_name = src_br,
+                outlet_branch_2_name = sup_byp_br
+            ),
+            dem_splitter_fields
+        )
+        mixer_batches[[index]] <- list(
+            list(
+                name = sup_mixer,
+                outlet_branch_name = sup_out_br,
+                inlet_branch_1_name = src_br,
+                inlet_branch_2_name = sup_byp_br
+            ),
+            dem_mixer_fields
+        )
+        conn_list_batches[[index]] <- list(
+            list(
+                name = sup_conn_list,
+                connector_1_object_type = "Connector:Splitter",
+                connector_1_name = sup_splitter,
+                connector_2_object_type = "Connector:Mixer",
+                connector_2_name = sup_mixer
+            ),
+            list(
+                name = dem_conn_list,
+                connector_1_object_type = "Connector:Splitter",
+                connector_1_name = dem_splitter,
+                connector_2_object_type = "Connector:Mixer",
+                connector_2_name = dem_mixer
             )
         )
-        splitter_recs <- c(
-            splitter_recs,
-            list(
-                list(
-                    name = sup_splitter,
-                    inlet_branch_name = sup_in_br,
-                    outlet_branch_1_name = src_br,
-                    outlet_branch_2_name = sup_byp_br
-                ),
-                dem_splitter_fields
-            )
-        )
-        mixer_recs <- c(
-            mixer_recs,
-            list(
-                list(
-                    name = sup_mixer,
-                    outlet_branch_name = sup_out_br,
-                    inlet_branch_1_name = src_br,
-                    inlet_branch_2_name = sup_byp_br
-                ),
-                dem_mixer_fields
-            )
-        )
-        conn_list_recs <- c(
-            conn_list_recs,
-            list(
-                list(
-                    name = sup_conn_list,
-                    connector_1_object_type = "Connector:Splitter",
-                    connector_1_name = sup_splitter,
-                    connector_2_object_type = "Connector:Mixer",
-                    connector_2_name = sup_mixer
-                ),
-                list(
-                    name = dem_conn_list,
-                    connector_1_object_type = "Connector:Splitter",
-                    connector_1_name = dem_splitter,
-                    connector_2_object_type = "Connector:Mixer",
-                    connector_2_name = dem_mixer
-                )
-            )
-        )
-        eq_list_recs[[length(eq_list_recs) + 1L]] <- list(
+        eq_list_recs[[index]] <- list(
             name = eq_list_name,
             equipment_1_object_type = "PlantComponent:TemperatureSource",
             equipment_1_name = source_name
@@ -2175,23 +2202,25 @@ hvac_direct__plant_loop_objects <- function(
             range_1_equipment_list_name = eq_list_name
         )
         if (cold) {
-            op_cool_recs[[length(op_cool_recs) + 1L]] <- op_fields
+            n_op_cool <- n_op_cool + 1L
+            op_cool_recs[[n_op_cool]] <- op_fields
         } else {
-            op_heat_recs[[length(op_heat_recs) + 1L]] <- op_fields
+            n_op_heat <- n_op_heat + 1L
+            op_heat_recs[[n_op_heat]] <- op_fields
         }
 
-        op_scheme_recs[[length(op_scheme_recs) + 1L]] <- list(
+        op_scheme_recs[[index]] <- list(
             name = op_scheme_name,
             control_scheme_1_object_type = op_class,
             control_scheme_1_name = op_name,
             control_scheme_1_schedule_name = sched$always_on
         )
-        nodelist_recs[[length(nodelist_recs) + 1L]] <- list(
+        nodelist_recs[[index]] <- list(
             name = sp_nodes_name,
             node_1_name = src_out,
             node_2_name = sup_out
         )
-        sp_sched_recs[[length(sp_sched_recs) + 1L]] <- list(
+        sp_sched_recs[[index]] <- list(
             name = mgr_name,
             control_variable = "Temperature",
             schedule_name = water$schedule_name[[index]],
@@ -2225,9 +2254,9 @@ hvac_direct__plant_loop_objects <- function(
                 role
             ]]
         }
-        plant_loop_recs[[length(plant_loop_recs) + 1L]] <- plant_loop_fields
+        plant_loop_recs[[index]] <- plant_loop_fields
 
-        sizing_plant_recs[[length(sizing_plant_recs) + 1L]] <- list(
+        sizing_plant_recs[[index]] <- list(
             plant_or_condenser_loop_name = loop_name,
             loop_type = if (cold) "Cooling" else "Heating",
             design_loop_exit_temperature = if (cold) {
@@ -2242,31 +2271,26 @@ hvac_direct__plant_loop_objects <- function(
     class_batches <- list(
         "Pump:VariableSpeed" = pump_recs,
         "PlantComponent:TemperatureSource" = source_recs,
-        "Pipe:Adiabatic" = pipe_recs,
-        "Branch" = branch_recs,
-        "BranchList" = branch_list_recs,
-        "Connector:Splitter" = splitter_recs,
-        "Connector:Mixer" = mixer_recs,
-        "ConnectorList" = conn_list_recs,
+        "Pipe:Adiabatic" = unlist(pipe_batches, recursive = FALSE),
+        "Branch" = unlist(branch_batches, recursive = FALSE),
+        "BranchList" = unlist(branch_list_batches, recursive = FALSE),
+        "Connector:Splitter" = unlist(splitter_batches, recursive = FALSE),
+        "Connector:Mixer" = unlist(mixer_batches, recursive = FALSE),
+        "ConnectorList" = unlist(conn_list_batches, recursive = FALSE),
         "PlantEquipmentList" = eq_list_recs,
-        "PlantEquipmentOperation:CoolingLoad" = op_cool_recs,
-        "PlantEquipmentOperation:HeatingLoad" = op_heat_recs,
+        "PlantEquipmentOperation:CoolingLoad" = op_cool_recs[seq_len(
+            n_op_cool
+        )],
+        "PlantEquipmentOperation:HeatingLoad" = op_heat_recs[seq_len(
+            n_op_heat
+        )],
         "PlantEquipmentOperationSchemes" = op_scheme_recs,
         "NodeList" = nodelist_recs,
         "SetpointManager:Scheduled" = sp_sched_recs,
         "PlantLoop" = plant_loop_recs,
         "Sizing:Plant" = sizing_plant_recs
     )
-    unlist(
-        lapply(names(class_batches), function(cls) {
-            recs <- class_batches[[cls]]
-            if (length(recs) == 0L) {
-                return(list())
-            }
-            stats::setNames(recs, rep(cls, length(recs)))
-        }),
-        recursive = FALSE
-    )
+    hvac_direct__flatten_class_batches(class_batches)
 }
 
 # Build the complete direct EnergyPlus HVAC graph on `model` from canonical

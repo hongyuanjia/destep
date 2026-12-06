@@ -63,7 +63,7 @@ surface__canonical_source_vertices <- function(
         by = c("PLANE", "POINT_NO")
     )
     key <- paste(value$PLANE, value$POINT_NO, sep = "/")
-    reference <- match(
+    reference <- collapse::fmatch(
         key,
         paste(canonical$PLANE, canonical$POINT_NO, sep = "/")
     )

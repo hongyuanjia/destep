@@ -28,7 +28,7 @@ test_that("DeST south direction maps to EnergyPlus north axis", {
     DBI::dbExecute(dest, "UPDATE ENVIRONMENT SET SOUTH_DIRECTION = 0")
     expect_equal(building__north_axis(dest), 90)
     expect_equal(
-        geom__expected_surface_normal(0, 90, 0),
+        unlist(geom__expected_surface_normal(0, 90, 0), use.names = FALSE),
         c(-1, 0, 0),
         tolerance = 1e-12
     )

@@ -58,7 +58,7 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
         )
     ))
     if (
-        anyDuplicated(schedules$SCHEDULE_ID) ||
+        collapse::any_duplicated(schedules$SCHEDULE_ID) ||
             length(setdiff(unique_ids, schedules$SCHEDULE_ID)) > 0L
     ) {
         abort(
