@@ -150,6 +150,178 @@ hvac_test__synthetic_dest <- function(
     con
 }
 
+# Build a synthetic multi-system DeST SQLite database with System 1 (single-zone
+# CAV, 1 room) and System 2 (multizone VAV, 2 rooms) sharing a 4-pipe water
+# boundary so multi-system plant-loop demand branching is exercised end-to-end.
+hvac_test__synthetic_multi_system_dest <- function() {
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    DBI::dbWriteTable(
+        con,
+        "ROOM",
+        data.frame(
+            ID = 1:3,
+            NAME = c("SZ_Zone", "VAV_Zone_1", "VAV_Zone_2"),
+            TYPE = 1:3,
+            OF_ROOM_GROUP = c(1L, 2L, 2L),
+            VOLUME = c(100, 120, 80),
+            SET_AIR_FLOWNUM_MIN = c(2, 2, 2),
+            SET_AIR_FLOWNUM_MAX = c(6, 6, 6),
+            SET_TERMINAL_MAX = c(0, 2500, 0),
+            MIN_FRESH_FLOW_NUM = c(0, 0, 0),
+            EXT_PROPERTY = c(0L, 0L, 0L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "ROOM_GROUP",
+        data.frame(
+            ROOM_GROUP_ID = c(1L, 2L),
+            IS_AC_ROOM = c(1L, 1L),
+            OF_AC_SYS = c(1L, 2L),
+            EXT_PROPERTY = c(0L, 0L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1:3,
+            AC_SCHEDULE_ID = c(1L, 1L, 1L),
+            SET_T_MIN_SCHEDULE = c(2L, 2L, 2L),
+            SET_T_MAX_SCHEDULE = c(3L, 3L, 3L),
+            SET_RH_MIN_SCHEDULE = c(4L, 4L, 4L),
+            SET_RH_MAX_SCHEDULE = c(5L, 5L, 5L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "AC_SYS",
+        data.frame(
+            AC_SYS_ID = c(1L, 2L),
+            NAME = c("SZ System", "VAV System"),
+            AC_SYS_TYPE = c(0L, 1L),
+            WATER_TYPE = c(0L, 0L),
+            FRESH_AIR_TYPE = c(5L, 1L),
+            MIN_FRESH_AIR_VOLUME = c(120, 240),
+            MAX_FRESH_AIR_VOLUME = c(360, 720),
+            SUPPLY_T_MIN = c(6L, 6L),
+            SUPPLY_T_MAX = c(7L, 6L),
+            SUPPLY_STATE_FLAG = c(0L, 0L),
+            EXT_PROPERTY = c(100L, 110L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "AHU",
+        data.frame(
+            AHU_ID = c(10L, 20L),
+            OF_AC_SYS = c(1L, 2L),
+            HEATER = c(-1L, -1L),
+            REHEAT_TYPE = c(0L, 0L),
+            COOLING_COIL = c(30L, 31L),
+            FAN = c(600, 1200),
+            AHURES = c(0L, 0L),
+            HUMIDIFIER = c(0L, 0L),
+            HEAT_RECOVER = c(0L, 0L),
+            MIN_T_EX_COEF = c(0, 0),
+            MAX_T_EX_COEF = c(0, 0),
+            MIN_D_EX_COEF = c(0, 0),
+            MAX_D_EX_COEF = c(0, 0),
+            EXT_PROPERTY = c(200L, 210L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "EXT_PROPERTY",
+        data.frame(
+            PROPERTY_ID = c(
+                100L,
+                101L,
+                110L,
+                111L,
+                200L,
+                201L,
+                202L,
+                203L,
+                210L,
+                211L,
+                212L,
+                213L
+            ),
+            NEXT_PROPERTY = c(
+                101L,
+                0L,
+                111L,
+                0L,
+                201L,
+                202L,
+                203L,
+                0L,
+                211L,
+                212L,
+                213L,
+                0L
+            ),
+            NAME = c(
+                "AC_SYS_MINF_SCH",
+                "AC_SYS_MAXF_SCH",
+                "AC_SYS_MINF_SCH",
+                "AC_SYS_MAXF_SCH",
+                "AHU_WATER_TYPE",
+                "AHU_TWO_PIPE_WATER_SCH",
+                "AHU_FOUR_PIPE_COLD_WATER_SCH",
+                "AHU_FOUR_PIPE_HOT_WATER_SCH",
+                "AHU_WATER_TYPE",
+                "AHU_TWO_PIPE_WATER_SCH",
+                "AHU_FOUR_PIPE_COLD_WATER_SCH",
+                "AHU_FOUR_PIPE_HOT_WATER_SCH"
+            ),
+            TYPE = rep(0L, 12L),
+            DATA_LONG = c(
+                11L,
+                12L,
+                11L,
+                12L,
+                2L,
+                8L,
+                9L,
+                10L,
+                2L,
+                8L,
+                9L,
+                10L
+            ),
+            DATA_DOUBLE = rep(0, 12L)
+        )
+    )
+    schedule_specs <- list(
+        list(id = 1L, name = "AC Avail", values = rep(1, 8760L)),
+        list(id = 2L, name = "Heat SP", values = rep(20, 8760L)),
+        list(id = 3L, name = "Cool SP", values = rep(26, 8760L)),
+        list(id = 4L, name = "Room RH Min", values = rep(0, 8760L)),
+        list(id = 5L, name = "Room RH Max", values = rep(1, 8760L)),
+        list(id = 6L, name = "Supply T Min", values = rep(14, 8760L)),
+        list(id = 7L, name = "Supply T Max", values = rep(32, 8760L)),
+        list(id = 8L, name = "Two Pipe Water", values = rep(7, 8760L)),
+        list(id = 9L, name = "Cold Water", values = rep(7, 8760L)),
+        list(id = 10L, name = "Hot Water", values = rep(60, 8760L)),
+        list(id = 11L, name = "Supply RH Min", values = rep(0, 8760L)),
+        list(id = 12L, name = "Supply RH Max", values = rep(1, 8760L))
+    )
+    DBI::dbWriteTable(
+        con,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = vapply(schedule_specs, `[[`, integer(1L), "id"),
+            NAME = vapply(schedule_specs, `[[`, character(1L), "name"),
+            DATA = I(lapply(schedule_specs, function(s) {
+                destep_test_schedule_blob(s$values)
+            }))
+        )
+    )
+    con
+}
+
 # Build a matching base Idf containing the zones and Schedule:Constant objects
 # expected by hvac__convert() before template expansion.
 hvac_test__base_idf <- function(con, version = "9.1.0") {

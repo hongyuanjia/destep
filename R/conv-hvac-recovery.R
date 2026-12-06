@@ -120,12 +120,22 @@ hvac__refine_heat_recovery <- function(model, system_id, recovery, zone_name) {
     system_name <- hvac__system_name(system_id)
     name <- hvac__component_name(system_name, "Heat Recovery")
     exchanger <- model$object(name)
+    exchanger_fields <- model$definition(
+        "HeatExchanger:AirToAir:SensibleAndLatent"
+    )$field_name()
     fields <- c(
         "sensible_effectiveness_at_100_heating_air_flow",
-        "sensible_effectiveness_at_75_heating_air_flow",
-        "sensible_effectiveness_at_100_cooling_air_flow",
-        "sensible_effectiveness_at_75_cooling_air_flow"
+        "sensible_effectiveness_at_100_cooling_air_flow"
     )
+    if (
+        "Sensible Effectiveness at 75% Heating Air Flow" %in% exchanger_fields
+    ) {
+        fields <- c(
+            fields,
+            "sensible_effectiveness_at_75_heating_air_flow",
+            "sensible_effectiveness_at_75_cooling_air_flow"
+        )
+    }
     values <- stats::setNames(
         rep(list(recovery$sensible_effectiveness), length(fields)),
         fields

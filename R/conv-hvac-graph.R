@@ -286,7 +286,7 @@ hvac__add_common_template_objects <- function(model) {
     invisible(model)
 }
 
-# Default production adapter for the template-expansion seam in hvac__convert().
+# Optional legacy adapter for the template-expansion seam in hvac__convert().
 # Runs the target-version EnergyPlus ExpandObjects binary via eplusr::ExpandObjects()
 # (which handles platform executable suffixes and Energy+.ini cross-platform)
 # and returns the expanded direct Idf detached from disk.

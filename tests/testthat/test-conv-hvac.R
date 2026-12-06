@@ -779,7 +779,11 @@ test_that("hvac__convert works end-to-end with the live ExpandObjects adapter", 
     on.exit(DBI::dbDisconnect(con), add = TRUE)
     base <- hvac_test__base_idf(con, candidate)
     expect_warning(
-        live_out <- hvac__convert(con, base),
+        live_out <- hvac__convert(
+            con,
+            base,
+            expander = hvac__expand_templates
+        ),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct <- live_out$model

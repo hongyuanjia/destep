@@ -439,23 +439,27 @@ hvac__refine_room_humidity <- function(model, treatment, schedules, zone_name) {
     count <- length(zone_name)
     checkmate::assert_character(zone_name, any.missing = FALSE, unique = TRUE)
     checkmate::assert_character(schedules, len = 2L * count)
+    rh_fields <- conv__idd_field_names(
+        model,
+        "ZoneControl:Humidistat",
+        c(3L, 4L)
+    )
     humidistats <- lapply(seq_len(count), function(i) {
-        list(
-            name = if (count == 1L) {
-                hvac__component_name(system_name, "Humidistat")
-            } else {
-                hvac__component_name(
-                    system_name,
-                    paste(zone_name[[i]], "Humidistat")
-                )
-            },
-            zone_name = zone_name[[i]],
-            humidifying_relative_humidity_setpoint_schedule_name = schedules[[
-                i
-            ]],
-            dehumidifying_relative_humidity_setpoint_schedule_name = schedules[[
-                count + i
-            ]]
+        stats::setNames(
+            list(
+                if (count == 1L) {
+                    hvac__component_name(system_name, "Humidistat")
+                } else {
+                    hvac__component_name(
+                        system_name,
+                        paste(zone_name[[i]], "Humidistat")
+                    )
+                },
+                zone_name[[i]],
+                schedules[[i]],
+                schedules[[count + i]]
+            ),
+            c("name", "zone_name", rh_fields)
         )
     })
     do.call(

@@ -1452,17 +1452,109 @@ hvac__assert_target_capabilities <- function(model, paths) {
     invisible(model)
 }
 
-# Expand supported DeST air systems using an injected template-expansion
-# adapter (defaulting to the production ExpandObjects process adapter).
+# Capture referenced schedule object identifiers before 9.0.1 ASCII name
+# normalization so direct HVAC assembly always binds post-normalization names.
+hvac__capture_source_schedule_ids <- function(model, sources) {
+    lookup_ids <- function(names_vec) {
+        if (length(names_vec) == 0L) {
+            return(integer())
+        }
+        vapply(
+            names_vec,
+            function(name) model$object(name)$id(),
+            integer(1L),
+            USE.NAMES = FALSE
+        )
+    }
+    lapply(sources, function(descriptor) {
+        system <- hvac__descriptor_system(descriptor)
+        zones <- hvac__descriptor_zones(descriptor)
+        list(
+            system_availability = lookup_ids(system$availability_schedule),
+            system_supply_temp = if (
+                "supply_temperature_schedule" %in% names(system)
+            ) {
+                lookup_ids(system$supply_temperature_schedule)
+            } else {
+                integer()
+            },
+            zone_availability = lookup_ids(zones$availability_schedule),
+            zone_heating = lookup_ids(zones$heating_schedule),
+            zone_cooling = lookup_ids(zones$cooling_schedule)
+        )
+    })
+}
+
+# Refresh normalized schedule names on canonical HVAC system descriptors after
+# model-wide ASCII name normalization.
+hvac__refresh_source_schedules <- function(model, sources, schedule_ids) {
+    lookup_names <- function(ids) {
+        if (length(ids) == 0L) {
+            return(character())
+        }
+        vapply(
+            ids,
+            function(id) model$object(id)$name(),
+            character(1L),
+            USE.NAMES = FALSE
+        )
+    }
+    for (index in seq_along(sources)) {
+        ids <- schedule_ids[[index]]
+        system <- hvac__descriptor_system(sources[[index]])
+        zones <- hvac__descriptor_zones(sources[[index]])
+        data.table::set(
+            system,
+            NULL,
+            "availability_schedule",
+            lookup_names(ids$system_availability)
+        )
+        if (length(ids$system_supply_temp)) {
+            data.table::set(
+                system,
+                NULL,
+                "supply_temperature_schedule",
+                lookup_names(ids$system_supply_temp)
+            )
+        }
+        data.table::set(
+            zones,
+            NULL,
+            "availability_schedule",
+            lookup_names(ids$zone_availability)
+        )
+        data.table::set(
+            zones,
+            NULL,
+            "heating_schedule",
+            lookup_names(ids$zone_heating)
+        )
+        data.table::set(
+            zones,
+            NULL,
+            "cooling_schedule",
+            lookup_names(ids$zone_cooling)
+        )
+    }
+    sources
+}
+
+# Convert supported DeST air systems into direct EnergyPlus HVAC objects.
+# Defaults to the pure-R native direct graph builder (`expander = NULL`), which
+# requires no external ExpandObjects binary or HVACTemplate:* objects. Pass
+# `expander = hvac__expand_templates` (or a custom expander function) to run
+# the legacy template-expansion path for side-by-side comparison.
 # Returns list(model, result) so structured HVAC metadata never leaks as an
 # undocumented attribute on user-facing Idf objects.
 hvac__convert <- function(
     dest,
     model,
     options = NULL,
-    expander = hvac__expand_templates
+    expander = NULL
 ) {
-    checkmate::assert_function(expander)
+    if (!is.null(expander)) {
+        checkmate::assert_function(expander)
+    }
     # Source schedules control operation; missing target-only inputs receive
     # per-system defaults instead of requiring a fictitious plant selection.
     boundary <- hvac__boundary_options(dest, options)
@@ -1487,12 +1579,8 @@ hvac__convert <- function(
         }
         model$object(item$supply_rh$name)$id()
     })
-    hvac__assert_target_capabilities(
-        model,
-        vapply(sources, `[[`, character(1L), "path")
-    )
     water <- data.table::rbindlist(lapply(sources, `[[`, "water"))
-    # Shared template loops are valid only for identical operational boundaries.
+    # Shared loops are valid only for identical operational boundaries.
     # Do not attach different AHU water schedules to one shared loop.
     if (
         any(
@@ -1519,120 +1607,192 @@ hvac__convert <- function(
     zone_ids <- vector("list", length(sources))
     zones_before <- hvac__zone_lookup(model)
 
-    for (index in seq_along(sources)) {
-        descriptor <- sources[[index]]
-        include_common <- index == 1L
-        if (descriptor$path == "single_zone_cav") {
-            hvac__add_single_zone_cav_template(
+    if (is.null(expander)) {
+        hvac_direct__assert_capabilities(model, sources)
+        schedule_ids <- hvac__capture_source_schedule_ids(model, sources)
+        for (index in seq_along(sources)) {
+            zone_ids[[index]] <- hvac__zone_object_ids(
                 model,
-                descriptor,
-                descriptor$options,
-                include_common
+                hvac__descriptor_zone_names(sources[[index]]),
+                zones = zones_before
             )
-        } else {
-            hvac__add_multizone_airside_template(
+        }
+        conv__normalize_object_names(model)
+        humidity_names <- lapply(humidity_ids, function(ids) {
+            vapply(ids, function(id) model$object(id)$name(), character(1L))
+        })
+        supply_rh_names <- lapply(supply_rh_ids, function(id) {
+            if (is.null(id)) {
+                return(NULL)
+            }
+            model$object(id)$name()
+        })
+        zones_after <- hvac__zone_lookup(model)
+        for (index in seq_along(sources)) {
+            sources[[index]] <- hvac__refresh_system_zone_names(
                 model,
-                descriptor,
-                descriptor$options,
-                include_common
+                sources[[index]],
+                zone_ids[[index]],
+                zones = zones_after
             )
         }
-        zone_ids[[index]] <- hvac__zone_object_ids(
-            model,
-            hvac__descriptor_zone_names(descriptor),
-            zones = zones_before
+        sources <- hvac__refresh_source_schedules(model, sources, schedule_ids)
+        data.table::set(
+            water,
+            NULL,
+            "schedule_name",
+            vapply(
+                water_ids,
+                function(id) model$object(id)$name(),
+                character(1L)
+            )
         )
-        hvac__configure_recovery_template(
-            model,
-            descriptor$system_id,
-            descriptor$recovery
+        ems_provenance <- hvac_direct__build(
+            model = model,
+            sources = sources,
+            water = water,
+            humidity_names = humidity_names,
+            supply_rh_names = supply_rh_names
         )
-    }
+        direct <- model
+    } else {
+        hvac__assert_target_capabilities(
+            model,
+            vapply(sources, `[[`, character(1L), "path")
+        )
+        for (index in seq_along(sources)) {
+            descriptor <- sources[[index]]
+            include_common <- index == 1L
+            if (descriptor$path == "single_zone_cav") {
+                hvac__add_single_zone_cav_template(
+                    model,
+                    descriptor,
+                    descriptor$options,
+                    include_common
+                )
+            } else {
+                hvac__add_multizone_airside_template(
+                    model,
+                    descriptor,
+                    descriptor$options,
+                    include_common
+                )
+            }
+            zone_ids[[index]] <- hvac__zone_object_ids(
+                model,
+                hvac__descriptor_zone_names(descriptor),
+                zones = zones_before
+            )
+            hvac__configure_recovery_template(
+                model,
+                descriptor$system_id,
+                descriptor$recovery
+            )
+        }
 
-    # Normalize the base model and every HVAC template as one reference graph
-    # before the template-expansion adapter expands the objects.
-    conv__normalize_object_names(model)
-    humidity_names <- lapply(humidity_ids, function(ids) {
-        vapply(ids, function(id) model$object(id)$name(), character(1L))
-    })
-    supply_rh_names <- lapply(supply_rh_ids, function(id) {
-        if (is.null(id)) {
-            return(NULL)
+        # Normalize the base model and every HVAC template as one reference graph
+        # before the template-expansion adapter expands the objects.
+        conv__normalize_object_names(model)
+        humidity_names <- lapply(humidity_ids, function(ids) {
+            vapply(ids, function(id) model$object(id)$name(), character(1L))
+        })
+        supply_rh_names <- lapply(supply_rh_ids, function(id) {
+            if (is.null(id)) {
+                return(NULL)
+            }
+            model$object(id)$name()
+        })
+        zones_after <- hvac__zone_lookup(model)
+        for (index in seq_along(sources)) {
+            sources[[index]] <- hvac__refresh_system_zone_names(
+                model,
+                sources[[index]],
+                zone_ids[[index]],
+                zones = zones_after
+            )
         }
-        model$object(id)$name()
-    })
-    zones_after <- hvac__zone_lookup(model)
-    for (index in seq_along(sources)) {
-        sources[[index]] <- hvac__refresh_system_zone_names(
-            model,
-            sources[[index]],
-            zone_ids[[index]],
-            zones = zones_after
-        )
-    }
 
-    data.table::set(
-        water,
-        NULL,
-        "schedule_name",
-        vapply(water_ids, function(id) model$object(id)$name(), character(1L))
-    )
-    direct <- expander(model)
-    checkmate::assert_class(direct, "Idf", .var.name = "expanded HVAC model")
-    hvac__normalize_loop_volumes(direct)
-    hvac__replace_boundary_plants(direct, water)
-    for (descriptor in sources) {
-        if (descriptor$path == "single_zone_cav") {
-            hvac__refine_single_zone_cav(
-                direct,
-                descriptor,
-                descriptor$options
+        data.table::set(
+            water,
+            NULL,
+            "schedule_name",
+            vapply(
+                water_ids,
+                function(id) model$object(id)$name(),
+                character(1L)
             )
-            hvac__refine_single_terminal(direct, descriptor$zones)
-        } else {
-            hvac__refine_multizone_airside(
-                direct,
-                descriptor,
-                descriptor$options
-            )
+        )
+        direct <- expander(model)
+        checkmate::assert_class(
+            direct,
+            "Idf",
+            .var.name = "expanded HVAC model"
+        )
+        hvac__normalize_loop_volumes(direct)
+        hvac__replace_boundary_plants(direct, water)
+        for (descriptor in sources) {
+            if (descriptor$path == "single_zone_cav") {
+                hvac__refine_single_zone_cav(
+                    direct,
+                    descriptor,
+                    descriptor$options
+                )
+                hvac__refine_single_terminal(direct, descriptor$zones)
+            } else {
+                hvac__refine_multizone_airside(
+                    direct,
+                    descriptor,
+                    descriptor$options
+                )
+            }
         }
-    }
-    hvac__apply_water_phase(direct, sources)
-    ems_pieces <- vector("list", length(sources))
-    for (index in seq_along(sources)) {
-        descriptor <- sources[[index]]
-        item_treatment <- descriptor$air_treatment
-        # Source-control order may differ from the airside zone inventory.
-        zone_source <- hvac__descriptor_zones(descriptor)
-        humidity_zones <- zone_source$zone_name[collapse::fmatch(
-            item_treatment$controls$ROOM_ID,
-            zone_source$room_id
-        )]
-        hvac__refine_heat_recovery(
-            direct,
-            descriptor$system_id,
-            descriptor$recovery,
-            hvac__descriptor_zone_names(descriptor)
-        )
-        hvac__refine_room_humidity(
-            direct,
-            item_treatment,
-            humidity_names[[index]],
-            humidity_zones
-        )
-        if (item_treatment$target_type != "None") {
-            hvac__refine_humidifier(
+        hvac__apply_water_phase(direct, sources)
+        ems_pieces <- vector("list", length(sources))
+        for (index in seq_along(sources)) {
+            descriptor <- sources[[index]]
+            item_treatment <- descriptor$air_treatment
+            # Source-control order may differ from the airside zone inventory.
+            zone_source <- hvac__descriptor_zones(descriptor)
+            humidity_zones <- zone_source$zone_name[collapse::fmatch(
+                item_treatment$controls$ROOM_ID,
+                zone_source$room_id
+            )]
+            hvac__refine_heat_recovery(
+                direct,
+                descriptor$system_id,
+                descriptor$recovery,
+                hvac__descriptor_zone_names(descriptor)
+            )
+            hvac__refine_room_humidity(
                 direct,
                 item_treatment,
+                humidity_names[[index]],
                 humidity_zones
             )
-            ems_pieces[[index]] <- hvac__refine_supply_humidity(
-                direct,
-                item_treatment,
-                supply_rh_names[[index]]
-            )
+            if (item_treatment$target_type != "None") {
+                hvac__refine_humidifier(
+                    direct,
+                    item_treatment,
+                    humidity_zones
+                )
+                ems_pieces[[index]] <- hvac__refine_supply_humidity(
+                    direct,
+                    item_treatment,
+                    supply_rh_names[[index]]
+                )
+            }
+        }
+        ems_pieces <- Filter(
+            function(x) !is.null(x) && nrow(x) > 0L,
+            ems_pieces
+        )
+        ems_provenance <- if (length(ems_pieces) > 0L) {
+            data.table::rbindlist(ems_pieces)
+        } else {
+            hvac__empty_ems_provenance()
         }
     }
+
     conv__normalize_object_names(direct)
     checkmate::assert_true(
         direct$is_valid(),
@@ -1682,12 +1842,6 @@ hvac__convert <- function(
             water = item$water
         )
     })
-    ems_pieces <- Filter(function(x) !is.null(x) && nrow(x) > 0L, ems_pieces)
-    ems_provenance <- if (length(ems_pieces) > 0L) {
-        data.table::rbindlist(ems_pieces)
-    } else {
-        hvac__empty_ems_provenance()
-    }
     result <- list(
         systems = sources,
         terminals = terminals,
