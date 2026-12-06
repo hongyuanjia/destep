@@ -120,7 +120,7 @@ Zone outdoor-air design allocation preserves source room minima and
 system total. \code{zone_outdoor_air_flow_m3_s} is an optional named ROOM.ID
 override, subject to the same total and terminal flow bounds.
 Effective values and origins are recorded per system in
-\code{attr(model, "conversion")$hvac$effective_options} and IDF comments.}
+\code{destep_audit(model)$hvac$effective_options} and IDF comments.}
 
 \item{surface_convection}{[string] \code{"dest"} (default)
 retains fixed source coefficients on walls, floors, roofs, windows and
@@ -259,5 +259,5 @@ opts <- destep_opts(
 # to_idf(dest, "23.1", options = opts)
 }
 \seealso{
-\code{\link[=to_idf]{to_idf()}}
+\code{\link[=to_idf]{to_idf()}}, \code{\link[=destep_audit]{destep_audit()}}
 }

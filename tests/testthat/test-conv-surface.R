@@ -888,7 +888,7 @@ test_that("unmultiplied fixture passes EnergyPlus detailed diagnostics", {
     # The returned 23.1 schema uses Periodic, not the generation baseline's
     # AverageOverDaysInFrequency spelling, in both audit and persisted header.
     expect_identical(
-        attr(idf, "conversion")$simulation$effective$shadow_update_method,
+        destep_audit(idf)$simulation$effective$shadow_update_method,
         "Periodic"
     )
     expect_true(any(grepl(

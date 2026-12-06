@@ -34,9 +34,10 @@
 #' and candidate diagnostics. Automatic-selection errors inherit from
 #' `destep_radiation_time_error` and expose these diagnostics as `$candidates`.
 #'
-#' @return An `eplusr::Epw` object. The `destep_audit` attribute records input
-#'   repairs and radiation diagnostics.
+#' @return An `eplusr::Epw` object. Use [destep_audit()] to read the attached
+#'   input repairs and radiation diagnostics.
 #'
+#' @seealso [destep_audit()], [to_idf()]
 #' @export
 to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     radiation_time <- match.arg(radiation_time)

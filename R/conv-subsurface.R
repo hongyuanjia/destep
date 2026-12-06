@@ -778,10 +778,12 @@ subsurface__convert <- function(
     surface_type,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     checkmate::assert_data_table(source, min.rows = 1L)
     checkmate::assert_choice(surface_type, c("Window", "Door"))
+    checkmate::assert_flag(compile)
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
 
     # One middle-plane polygon becomes one room-facing copy for an exterior
@@ -835,23 +837,29 @@ subsurface__convert <- function(
     )
 
     opening_records <- subsurface__object_records(subsurface, surface_type)
-    opening <- if (nrow(opening_records) > 0L) {
-        conv__load(dest, ep, opening_records)
-    }
     # Use the same explicit film policy for windows and opaque doors as for
     # their hosts; do not remove unrelated furniture exchange definitions.
-    convection <- if (surface_convection == "dest") {
-        convection_records <- surface_property__convection_records(
+    convection_records <- if (surface_convection == "dest") {
+        surface_property__convection_records(
             subsurface,
             kind = "subsurface"
         )
-        if (nrow(convection_records) > 0L) {
-            conv__load(dest, ep, convection_records)
-        }
     }
-    out <- conv__combine_outputs(
-        list(opening = opening, convection = convection)
+    record_list <- list(
+        opening = if (nrow(opening_records) > 0L) opening_records,
+        convection = if (
+            !is.null(convection_records) && nrow(convection_records) > 0L
+        ) {
+            convection_records
+        }
     )
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = subsurface)
+        ))
+    }
+    out <- conv__compile_records(ep, record_list)
     conv__result(
         objects = out,
         facts = list(table = subsurface)
@@ -872,7 +880,7 @@ window__warn_transmitted_solar_distribution <- function(dest) {
         return(invisible(FALSE))
     }
     warn(
-        "DeST window transmitted-solar distribution weights are audit-only; EnergyPlus determines the target receiving-surface distribution. See conversion$solar for saved bindings, weights, unresolved references and receiver metadata.",
+        "DeST window transmitted-solar distribution weights are audit-only; EnergyPlus determines the target receiving-surface distribution. See destep_audit(idf)$solar for saved bindings, weights, unresolved references and receiver metadata.",
         class = "destep_unsupported_solar_distribution",
         distributions = data.table::copy(audit$bindings)
     )
@@ -885,7 +893,8 @@ window__convert <- function(
     ep,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     if (!db_has_rows(dest, "WINDOW")) {
         return(NULL)
@@ -902,7 +911,8 @@ window__convert <- function(
         "Window",
         surface,
         geometry_profile,
-        surface_convection
+        surface_convection,
+        compile = compile
     )
 }
 
@@ -912,7 +922,8 @@ door__convert <- function(
     ep,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     if (!db_has_rows(dest, "DOOR")) {
         return(NULL)
@@ -926,6 +937,7 @@ door__convert <- function(
         "Door",
         surface,
         geometry_profile,
-        surface_convection
+        surface_convection,
+        compile = compile
     )
 }

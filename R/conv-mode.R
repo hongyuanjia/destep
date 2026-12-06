@@ -102,7 +102,7 @@
 #'       system total. `zone_outdoor_air_flow_m3_s` is an optional named ROOM.ID
 #'       override, subject to the same total and terminal flow bounds.
 #'       Effective values and origins are recorded per system in
-#'       `attr(model, "conversion")$hvac$effective_options` and IDF comments.
+#'       `destep_audit(model)$hvac$effective_options` and IDF comments.
 #'
 #' @section HVAC support and equivalent representations:
 #'       Room terminal reheat retains `ROOM.SET_TERMINAL_MAX` in total W and
@@ -190,7 +190,7 @@
 #'       the same site reference. It does not read external simulation results.
 #'
 #' @return An object of class `destep_options`, accepted by `to_idf(options = )`.
-#' @seealso [to_idf()]
+#' @seealso [to_idf()], [destep_audit()]
 #' @section People inputs and interzone surfaces:
 #' Conversion retains nominal `O_DAMP_PER_PERSON`. Sensible heat uses the
 #' selected nominal or target-temperature-feedback representation. Nonzero people moisture
@@ -339,17 +339,51 @@ conv__resolve_options <- function(options) {
     do.call(destep_opts, unclass(options))
 }
 
-# Adapt the single public configuration to the owning converters' internal inputs.
-conv__conversion_options <- function(options) {
-    c(
-        list(mode = options$preset),
-        unclass(options[c(
-            "surface_convection",
-            "ventilation_density",
-            "occupant_sensible",
-            "ventilation_control"
-        )])
-    )
+#' Inspect conversion audit metadata
+#'
+#' Read the structured audit metadata attached by [to_idf()] or [to_epw()].
+#'
+#' @param x An [eplusr::Idf] returned by [to_idf()] or an [eplusr::Epw]
+#'   returned by [to_epw()].
+#'
+#' @return A named list recording conversion options, provenance, diagnostics,
+#'   and source-to-target metadata:
+#'   - For [to_idf()] models, top-level fields include `preset`, `effective`,
+#'     `ems`, `equipment_moisture_policy`, `versions`, `options`,
+#'     `state_controls`, `window_bindings`, `surface_boundaries`,
+#'     `surface_geometry`, `hvac`, `windows`, `opening_schedules`,
+#'     `ventilation`, `interzone_mixing`, `schedules`, `simulation`, and
+#'     `solar`.
+#'   - For [to_epw()] weather objects, top-level fields include weather
+#'     identification, wind-fill counts, supersaturation adjustments,
+#'     radiation-time selection, and candidate diagnostics.
+#'
+#' @seealso [to_idf()], [to_epw()], [destep_opts()]
+#' @examples
+#' \dontrun{
+#' idf <- to_idf(dest, "23.1")
+#' destep_audit(idf)$versions
+#' destep_audit(idf)$ventilation
+#'
+#' epw <- to_epw(dest)
+#' destep_audit(epw)$radiation_time
+#' }
+#' @export
+destep_audit <- function(x) {
+    if (!inherits(x, c("Idf", "Epw"))) {
+        abort(
+            "`x` must be an eplusr Idf or Epw object returned by to_idf() or to_epw().",
+            class = "destep_invalid_audit_target"
+        )
+    }
+    audit <- attr(x, "destep_audit", exact = TRUE)
+    if (is.null(audit) || !is.list(audit)) {
+        abort(
+            "`x` does not carry destep audit metadata. Pass an object returned by to_idf() or to_epw().",
+            class = "destep_invalid_audit_target"
+        )
+    }
+    audit
 }
 
 # Normalize a two-part EnergyPlus version ("26.1") to three-part ("26.1.0") so
@@ -423,28 +457,20 @@ conv__validate_target_version <- function(
 
 # Inventory converter-owned EMS programs from the combined structured provenance
 # table supplied by to_idf() (internal gains, target-state controls, and HVAC).
-# Accepts destep_options directly without routing through
-# conv__conversion_options(); transitional list(mode = ...) callers remain
-# supported until to_idf() retires conv__conversion_options().
 conv__mode_audit <- function(
     options,
     ems_provenance = NULL
 ) {
-    if (inherits(options, "destep_options")) {
-        preset <- options$preset
-        effective <- unclass(options[c(
-            "surface_convection",
-            "ventilation_density",
-            "occupant_sensible",
-            "ventilation_control"
-        )])
-    } else {
-        preset <- options$mode
-        effective <- options[setdiff(names(options), "mode")]
-    }
+    options <- conv__resolve_options(options)
+    effective <- unclass(options[c(
+        "surface_convection",
+        "ventilation_density",
+        "occupant_sensible",
+        "ventilation_control"
+    )])
     prov <- ems__combine_provenance(ems_provenance)
     list(
-        preset = preset,
+        preset = options$preset,
         effective = effective,
         ems = prov,
         equipment_moisture_policy = "preserve_source_input"

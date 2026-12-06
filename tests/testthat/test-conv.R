@@ -274,8 +274,8 @@ test_that("to_idf() works", {
         fixed = TRUE
     )))
     expect_s3_class(idf, "Idf")
-    expect_true(nrow(attr(idf, "conversion")$windows) > 0L)
-    expect_false("window_optics" %in% names(attr(idf, "conversion")$options))
+    expect_true(nrow(destep_audit(idf)$windows) > 0L)
+    expect_false("window_optics" %in% names(destep_audit(idf)$options))
     expect_true("Table:Lookup" %in% idf$to_table()$class)
     expect_true(idf$is_valid())
     saved <- tempfile(fileext = ".idf")
@@ -472,7 +472,7 @@ test_that("public temperature diagnostics respect each availability schedule", {
             expect_equal(conflicts$ROOM_IDS[[i]], expected)
         }
         expect_identical(
-            attr(idf, "conversion")$schedules$temperature_conflicts,
+            destep_audit(idf)$schedules$temperature_conflicts,
             conflicts
         )
         expect_true(idf$is_valid(level = "final"))
@@ -730,12 +730,12 @@ test_that("public conversion preserves the envelope independently of multipliers
         expect_equal(actual, expected, info = class)
     }
 
-    pairs <- attr(converted, "conversion")$surface_boundaries
+    pairs <- destep_audit(converted)$surface_boundaries
     expect_s3_class(pairs, "data.table")
     expect_gt(nrow(pairs), 0L)
     expect_true(all(pairs$multiplier != pairs$peer_multiplier))
     expect_equal(
-        nrow(attr(unweighted, "conversion")$surface_boundaries),
+        nrow(destep_audit(unweighted)$surface_boundaries),
         0L
     )
     expect_identical(DBI::dbListTables(source), tables)
@@ -791,4 +791,320 @@ test_that("public conversion identifies missing enclosure references without mut
         )
     }
     expect_identical(tools::md5sum(source_path), source_hash)
+})
+
+test_that("conv__source_tables() and conv__mutable_tables() gate SCHEDULE_YEAR copy cleanly", {
+    src_tables <- conv__source_tables()
+    expect_false(anyDuplicated(src_tables) > 0L)
+    expect_true(all(conv__used_name_tables() %in% src_tables))
+    expect_true(all(conv__mutable_tables() %in% src_tables))
+    expect_true("SCHEDULE_YEAR" %in% conv__mutable_tables())
+
+    # Clean SCHEDULE_YEAR names skip materializing SCHEDULE_YEAR in TEMP.
+    clean <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(clean), add = TRUE)
+    DBI::dbWriteTable(
+        clean,
+        "SCHEDULE_YEAR",
+        data.frame(SCHEDULE_ID = 1:2, NAME = c("Sched A", "Sched B"))
+    )
+    expect_false("SCHEDULE_YEAR" %in% conv__mutable_tables(clean))
+
+    # NULL, '.', or duplicate SCHEDULE_YEAR names keep SCHEDULE_YEAR mutable.
+    for (bad_names in list(
+        c("Sched A", NA_character_),
+        c("Sched A", "."),
+        c("Dup", "Dup")
+    )) {
+        dirty <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+        DBI::dbWriteTable(
+            dirty,
+            "SCHEDULE_YEAR",
+            data.frame(SCHEDULE_ID = 1:2, NAME = bad_names)
+        )
+        expect_true("SCHEDULE_YEAR" %in% conv__mutable_tables(dirty))
+        DBI::dbDisconnect(dirty)
+    }
+})
+
+test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and unified audit on real fixtures", {
+    skip_on_cran()
+    sql_path <- destep_test_fixture_file(
+        "CoA_Chongqin_2015.sql",
+        "DESTEP_TEST_SQLITE"
+    )
+    skip_if_not(file.exists(sql_path), "Real SQLite fixture is required.")
+    sql_hash <- tools::md5sum(sql_path)
+
+    idf <- suppressWarnings(to_idf(sql_path, "23.1"))
+    expect_true(idf$is_valid(level = "final"))
+    expect_identical(tools::md5sum(sql_path), sql_hash)
+
+    # Demand-driven compilation emits only active schedules (~13) instead of all
+    # 298 SCHEDULE_YEAR templates while maintaining zero dangling references.
+    n_sched <- idf$object_num(class = "Schedule:Compact")
+    expect_gt(n_sched, 0L)
+    expect_lt(n_sched, 30L)
+    expect_lt(nrow(idf$to_table(class = "Schedule:Compact")), 10000L)
+
+    # Unified audit exposes folded ventilation table with zero legacy attributes.
+    audit <- destep_audit(idf)
+    expect_null(attr(idf, "conversion"))
+    expect_null(attr(idf, "ventilation"))
+    expect_s3_class(audit$ventilation, "data.table")
+    expect_gt(nrow(audit$ventilation), 0L)
+
+    # Scoped .accdb ingest with zero-copy working copy emits identical structure.
+    accdb_path <- destep_test_fixture_file(
+        "CoA_Chongqin_2015.accdb",
+        "DESTEP_TEST_ACCDB"
+    )
+    if (file.exists(accdb_path)) {
+        idf_accdb <- suppressWarnings(to_idf(accdb_path, "23.1"))
+        expect_true(idf_accdb$is_valid(level = "final"))
+        expect_identical(
+            idf_accdb$object_num(class = "Schedule:Compact"),
+            n_sched
+        )
+        expect_identical(
+            nrow(idf_accdb$to_table()),
+            nrow(idf$to_table())
+        )
+        expect_null(attr(idf_accdb, "conversion"))
+        expect_null(attr(idf_accdb, "ventilation"))
+        expect_s3_class(destep_audit(idf_accdb)$ventilation, "data.table")
+    }
+})
+
+test_that("deferred compile = FALSE matches eager compilation for surface, subsurface, and state controls", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+    conv__update_names(src, tables = conv__used_name_tables())
+    conv__cache_init(src)
+    on.exit(conv__cache_clear(src), add = TRUE, after = FALSE)
+
+    ep_eager <- eplusr::empty_idf("23.1")
+    ep_defer <- eplusr::empty_idf("23.1")
+    profile <- eplus_geom__profile(ep_eager$version())
+
+    surf_e <- suppressWarnings(surface__convert(
+        src,
+        ep_eager,
+        profile,
+        compile = TRUE
+    ))
+    surf_d <- suppressWarnings(surface__convert(
+        src,
+        ep_defer,
+        profile,
+        compile = FALSE
+    ))
+    expect_null(surf_d$objects)
+    expect_false(is.null(surf_d$records))
+    win_e <- suppressWarnings(window__convert(
+        src,
+        ep_eager,
+        surf_e$facts$table,
+        profile,
+        compile = TRUE
+    ))
+    win_d <- suppressWarnings(window__convert(
+        src,
+        ep_defer,
+        surf_d$facts$table,
+        profile,
+        compile = FALSE
+    ))
+    expect_null(win_d$objects)
+    expect_false(is.null(win_d$records))
+
+    conv__commit_outputs(ep_eager, conv__combine_outputs(list(surf_e, win_e)))
+    conv__commit_outputs(
+        ep_defer,
+        conv__combine_outputs(list(surf_d, win_d), ep = ep_defer)
+    )
+    expect_identical(ep_eager$to_table(), ep_defer$to_table())
+})
+
+test_that("to_idf() converges physical HVAC with demand-driven schedules on modern and 9.0.1 targets", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    # Isolate one conditioned room on a synthetic single-zone CAV physical HVAC
+    # system (disabling windows/moisture so both 23.1.0 and 9.0.1 are eligible).
+    DBI::dbExecute(src, "DELETE FROM WINDOW")
+    DBI::dbExecute(
+        src,
+        "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = 0, E_MAX_HUM = 0, E_MIN_HUM = 0"
+    )
+    first_ac <- DBI::dbGetQuery(
+        src,
+        "SELECT R.ID AS ROOM_ID, R.OF_ROOM_GROUP, R.VOLUME FROM ROOM R JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID WHERE G.IS_AC_ROOM <> 0 ORDER BY R.ID LIMIT 1"
+    )
+    expect_equal(nrow(first_ac), 1L)
+    DBI::dbExecute(src, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0, OF_AC_SYS = 0")
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_GROUP SET IS_AC_ROOM = 1, OF_AC_SYS = 1 WHERE ROOM_GROUP_ID = %d",
+            first_ac$OF_ROOM_GROUP[[1L]]
+        )
+    )
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM SET NAME = '\u529e\u516c\u5ba41', SET_AIR_FLOWNUM_MAX = 6, SET_TERMINAL_MAX = 0 WHERE ID = %d",
+            first_ac$ROOM_ID[[1L]]
+        )
+    )
+
+    max_sid <- DBI::dbGetQuery(
+        src,
+        "SELECT MAX(SCHEDULE_ID) AS M FROM SCHEDULE_YEAR"
+    )$M[[1L]]
+    new_sids <- as.integer(max_sid + 1:6)
+    sched_rows <- data.frame(
+        SCHEDULE_ID = new_sids,
+        NAME = c(
+            "Synth Supply T Min",
+            "Synth Supply T Max",
+            "Synth Cold Water",
+            "Synth Hot Water",
+            "Synth Supply RH Min",
+            "Synth Supply RH Max"
+        ),
+        TYPE = rep(4L, 6L),
+        DATA = I(list(
+            destep_test_schedule_blob(rep(14, 8760L)),
+            destep_test_schedule_blob(rep(32, 8760L)),
+            destep_test_schedule_blob(rep(7, 8760L)),
+            destep_test_schedule_blob(rep(60, 8760L)),
+            destep_test_schedule_blob(rep(0, 8760L)),
+            destep_test_schedule_blob(rep(1, 8760L))
+        ))
+    )
+    DBI::dbWriteTable(src, "SCHEDULE_YEAR", sched_rows, append = TRUE)
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_TYPE_DATA SET SET_RH_MIN_SCHEDULE = %d, SET_RH_MAX_SCHEDULE = %d",
+            new_sids[[5L]],
+            new_sids[[6L]]
+        )
+    )
+
+    max_pid <- DBI::dbGetQuery(
+        src,
+        "SELECT COALESCE(MAX(PROPERTY_ID), 0) AS M FROM EXT_PROPERTY"
+    )$M[[1L]]
+    p <- as.integer(max_pid + 1:5)
+    ext_rows <- data.frame(
+        PROPERTY_ID = p,
+        NEXT_PROPERTY = c(p[[2L]], p[[3L]], 0L, p[[5L]], 0L),
+        NAME = c(
+            "AHU_WATER_TYPE",
+            "AHU_FOUR_PIPE_COLD_WATER_SCH",
+            "AHU_FOUR_PIPE_HOT_WATER_SCH",
+            "AC_SYS_MINF_SCH",
+            "AC_SYS_MAXF_SCH"
+        ),
+        TYPE = rep(0L, 5L),
+        DATA_LONG = c(
+            2L,
+            new_sids[[3L]],
+            new_sids[[4L]],
+            new_sids[[5L]],
+            new_sids[[6L]]
+        ),
+        DATA_DOUBLE = rep(0, 5L),
+        DATA_STRING = rep(NA_character_, 5L),
+        DATA_BIN = I(vector("list", 5L))
+    )
+    DBI::dbWriteTable(src, "EXT_PROPERTY", ext_rows, append = TRUE)
+
+    DBI::dbExecute(src, "DELETE FROM AC_SYS")
+    DBI::dbExecute(src, "DELETE FROM AHU")
+    supply_m3_h <- first_ac$VOLUME[[1L]] * 6
+    ac_row <- data.frame(
+        AC_SYS_ID = 1L,
+        NAME = "Synth CAV",
+        OF_STOREY = 1L,
+        OF_BUILDING = 1L,
+        SUPPLY_T_MIN = new_sids[[1L]],
+        SUPPLY_T_MAX = new_sids[[2L]],
+        WATER_TYPE = 2L,
+        AC_SYS_TYPE = 0L,
+        FRESH_AIR_TYPE = 1L,
+        MIN_FRESH_AIR_RATIO = 0.2,
+        MAX_FRESH_AIR_RATIO = 0.5,
+        MIN_FRESH_AIR_VOLUME = supply_m3_h * 0.2,
+        MAX_FRESH_AIR_VOLUME = supply_m3_h * 0.5,
+        SUPPLY_STATE_FLAG = 0L,
+        USER_DEF_SUPPLY_T = 0L,
+        USER_DEF_SUPPLY_D = 0L,
+        FRESH_AIR_OUTSIDE = 0L,
+        VIEW_COOL_LOAD = 0L,
+        VIEW_HEAT_LOAD = 0L,
+        VIEW_HUMI_LOAD = 0L,
+        VIEW_FLOW = 0L,
+        VIEW_FRESH_AIR_RATIO = 0L,
+        X = 0,
+        Y = 0,
+        Z = 0,
+        EXT_PROPERTY = p[[4L]]
+    )
+    DBI::dbWriteTable(src, "AC_SYS", ac_row, append = TRUE)
+    ahu_row <- data.frame(
+        AHU_ID = 1L,
+        NAME = "Synth AHU",
+        OF_AC_SYS = 1L,
+        TYPE = 0L,
+        COOLING_COIL = 1L,
+        COIL_TYPE = 0L,
+        COIL_NUM = 0L,
+        SPRAYER = 0L,
+        HEATER = 0L,
+        HUMIDIFIER = 0L,
+        REHEAT_TYPE = 0L,
+        HEAT_RECOVER = 0L,
+        MIN_T_EX_COEF = 0,
+        MAX_T_EX_COEF = 0,
+        MIN_D_EX_COEF = 0,
+        MAX_D_EX_COEF = 0,
+        SECOND_AIR = 0L,
+        MIN_SECOND_AIR_RATIO = 0,
+        MAX_SECOND_AIR_RATIO = 0,
+        FAN = 0L,
+        AHURES = 0L,
+        EXT_PROPERTY = p[[1L]]
+    )
+    DBI::dbWriteTable(src, "AHU", ahu_row, append = TRUE)
+
+    for (ver in c("23.1.0", "9.0.1")) {
+        idf <- suppressWarnings(to_idf(src, ver = ver))
+        expect_true(idf$is_valid(level = "final"), info = ver)
+        expect_equal(idf$object_num(class = "AirLoopHVAC"), 1L, info = ver)
+        expect_equal(
+            idf$object_num(class = "PlantComponent:TemperatureSource"),
+            2L,
+            info = ver
+        )
+        # Demand-driven schedules omit the ~280 unused SCHEDULE_YEAR templates.
+        expect_lt(
+            idf$object_num(class = "Schedule:Compact"),
+            30L
+        )
+        aud <- destep_audit(idf)
+        expect_identical(aud$hvac$resolved, "physical", info = ver)
+        expect_equal(nrow(aud$hvac$water), 2L, info = ver)
+        expect_equal(nrow(aud$hvac$terminals), 1L, info = ver)
+        expect_length(aud$hvac$air_treatment, 1L)
+        expect_length(aud$hvac$effective_options, 1L)
+        if (ver == "9.0.1") {
+            all_names <- unlist(idf$object_name(), use.names = FALSE)
+            expect_false(any(grepl("[^\\x01-\\x7f]", all_names, perl = TRUE)))
+        }
+    }
 })

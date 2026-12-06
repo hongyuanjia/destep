@@ -420,10 +420,10 @@ test_that("real model uses valid date-based schedules in both formats", {
         }
         expect_gt(nrow(idf$to_table(class = class)), 0L)
         expect_identical(
-            attr(idf, "conversion")$schedules$run_period,
+            destep_audit(idf)$schedules$run_period,
             c(59L, 61L)
         )
-        files <- attr(idf, "conversion")$schedules$files
+        files <- destep_audit(idf)$schedules$files
         expect_true(all(file.exists(files)))
     }
 })

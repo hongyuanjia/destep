@@ -909,19 +909,18 @@ hvac__source_inventory <- function(dest) {
         }
     }
 
-    rooms <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        "
-        SELECT R.ID AS ROOM_ID, R.NAME AS ROOM_NAME,
-            R.OF_ROOM_GROUP AS ROOM_GROUP_REFERENCE,
-            G.ROOM_GROUP_ID, G.IS_AC_ROOM, G.OF_AC_SYS,
-            T.AC_SCHEDULE_ID
-        FROM ROOM R
-        LEFT JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID
-        LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID
-        ORDER BY R.ID
-        "
-    ))
+    # Reuse the shared cached ROOM + ROOM_GROUP + ROOM_TYPE_DATA query so
+    # HVAC inventory and downstream room consumers avoid repeating the join.
+    ctrl <- control__room_table(dest)
+    rooms <- data.table::data.table(
+        ROOM_ID = ctrl$ROOM_ID,
+        ROOM_NAME = ctrl$ROOM_NAME,
+        ROOM_GROUP_REFERENCE = ctrl$OF_ROOM_GROUP,
+        ROOM_GROUP_ID = ctrl$ROOM_GROUP_ID,
+        IS_AC_ROOM = ctrl$IS_AC_ROOM,
+        OF_AC_SYS = ctrl$OF_AC_SYS,
+        AC_SCHEDULE_ID = ctrl$AC_SCHEDULE_ID
+    )
     hvac__assert_unique_key(rooms$ROOM_ID, "ROOM.ID after HVAC joins")
     data.table::set(
         rooms,

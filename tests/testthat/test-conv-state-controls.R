@@ -87,7 +87,7 @@ test_that("state_controls__apply returns pure conv__result without mutating mode
     expect_true(any(grepl("IF TimeStepNum == 1", programs, fixed = TRUE)))
     expect_true(any(grepl("5.536", programs, fixed = TRUE)))
     ems <- conv__mode_audit(
-        conv__conversion_options(destep_opts()),
+        destep_opts(),
         ems_provenance = audit$ems_provenance
     )$ems
     expect_equal(nrow(ems), 6L)

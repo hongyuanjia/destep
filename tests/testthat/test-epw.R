@@ -67,7 +67,7 @@ test_that("to_epw() maps a complete CLIMATE_DATA year", {
     location <- epw$location()
     period <- epw$period()
     humidity <- epw_test__humidity(20, 7.5, 101325)
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
 
     expect_s3_class(epw, "Epw")
     expect_equal(nrow(data), 8760L)
@@ -123,7 +123,7 @@ test_that("to_epw() derives finite direct normal radiation and source flags", {
     expect_true(all(
         data$direct_normal_radiation[data$global_horizontal_radiation == 0] == 0
     ))
-    expect_lt(attr(epw, "destep_audit")$maximum_derived_dni_w_m2, 1500)
+    expect_lt(destep_audit(epw)$maximum_derived_dni_w_m2, 1500)
 })
 
 # Keep every positional pair and row name intact when expanding the two flags.
@@ -221,7 +221,7 @@ test_that("to_epw() records an explicit interval without moving source rows", {
         following$data()$direct_normal_radiation,
         centered$data()$direct_normal_radiation
     ))
-    expect_equal(attr(following, "destep_audit")$radiation_time, "hour_start")
+    expect_equal(destep_audit(following)$radiation_time, "hour_start")
     expect_match(following$comment2(), "hour_start")
     expect_error(to_epw(dest, radiation_time = "automatic"), "arg.*should be")
 })
@@ -432,7 +432,7 @@ test_that("to_epw() propagates automatic selection and preserves weather values"
     automatic <- to_epw(dest, "auto")
     explicit <- to_epw(dest, "hour_start")
     expect_equal(automatic$data(), explicit$data())
-    expect_equal(attr(automatic, "destep_audit")$radiation_time, "hour_start")
+    expect_equal(destep_audit(automatic)$radiation_time, "hour_start")
     expect_match(
         automatic$comment2(),
         "radiation_time=hour_start; requested=auto",
@@ -483,7 +483,7 @@ test_that("to_epw() expands sparse DeST wind observations", {
 
     epw <- to_epw(dest)
     data <- epw$data()
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
 
     expect_equal(data$wind_speed[1:8], c(0, 0, rep(2, 6)))
     expect_equal(data$wind_direction[1:8], c(0, 0, rep(22.5, 6)))
@@ -507,7 +507,7 @@ test_that("to_epw() selects a city-linked climate series", {
     epw <- to_epw(dest)
 
     expect_equal(epw$data()$dry_bulb_temperature[[1L]], 30)
-    expect_equal(attr(epw, "destep_audit")$climate_id, 2)
+    expect_equal(destep_audit(epw)$climate_id, 2)
 })
 
 test_that("to_epw() rejects ambiguous or incomplete climate series", {
@@ -538,7 +538,7 @@ test_that("to_epw() audits small radiation rounding and rejects larger inversion
         )
     )
     epw <- to_epw(rounded)
-    expect_equal(attr(epw, "destep_audit")$dhi_above_ghi_rounding_hours, 1L)
+    expect_equal(destep_audit(epw)$dhi_above_ghi_rounding_hours, 1L)
     expect_equal(epw$data()$global_horizontal_radiation[[13L]], 100)
 
     invalid <- epw_test__database()
@@ -559,7 +559,7 @@ test_that("to_epw() caps mild supersaturation and rejects larger violations", {
     # At 20 C and 101325 Pa, 14.8 g/kg is only mildly supersaturated.
     DBI::dbExecute(mild, "UPDATE CLIMATE_DATA SET DAMP = 14.8 WHERE HOUR = 0")
     epw <- to_epw(mild)
-    expect_equal(attr(epw, "destep_audit")$supersaturation_hours, 1L)
+    expect_equal(destep_audit(epw)$supersaturation_hours, 1L)
     expect_equal(epw$data()$relative_humidity[[1L]], 100)
     expect_equal(epw$data()$dew_point_temperature[[1L]], 20)
 
@@ -583,9 +583,9 @@ test_that("to_epw() converts the real DeST climate series", {
     epw <- to_epw(src)
     automatic <- to_epw(src, "auto")
     expect_equal(automatic$data(), epw$data())
-    expect_equal(attr(automatic, "destep_audit")$radiation_time, "centered")
+    expect_equal(destep_audit(automatic)$radiation_time, "centered")
     data <- epw$data()
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
     raw <- data.table::as.data.table(DBI::dbReadTable(src, "CLIMATE_DATA"))
     data.table::setorder(raw, HOUR)
 
@@ -886,7 +886,7 @@ test_that("to_epw() on real Access fixture matches SQLite with 3-table scoped in
     expect_null(epw_accdb$path())
     expect_equal(epw_accdb$data(), epw_sql$data(), tolerance = 0)
     expect_identical(
-        attr(epw_accdb, "destep_audit"),
-        attr(epw_sql, "destep_audit")
+        destep_audit(epw_accdb),
+        destep_audit(epw_sql)
     )
 })

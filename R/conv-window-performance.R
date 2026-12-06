@@ -1426,7 +1426,7 @@ window__warn_approximate <- function(windows) {
             "Grey symmetric visible reflection does not reproduce native daylighting room reflection.",
             "One-degree angular interpolation, grey spectra and EnergyPlus diffuse integration are approximations.",
             "Native absorption node placement and glass heat capacity are not reproduced.",
-            "See attr(idf, 'conversion')$windows and IDF glazing comments."
+            "See destep_audit(idf)$windows and IDF glazing comments."
         ),
         class = "destep_approximate_windows",
         windows = data.table::copy(windows)

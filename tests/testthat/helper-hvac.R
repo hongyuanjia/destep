@@ -354,3 +354,11 @@ hvac_test__base_idf <- function(con, version = "9.1.0") {
     }
     ep
 }
+
+# Build and commit physical HVAC objects onto a test base Idf through the
+# unified hvac__convert() -> conv__commit_outputs() seam.
+hvac_test__commit <- function(con, base, options = NULL) {
+    res <- hvac__convert(con, base, options = options)
+    conv__commit_outputs(base, res)
+    list(model = base, result = res)
+}

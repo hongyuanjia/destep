@@ -9,7 +9,8 @@ read__access_to_sqlite_odbc(
   sqlite = ":memory:",
   tables = NULL,
   drop = TRUE,
-  verbose = FALSE
+  verbose = FALSE,
+  allow_missing = FALSE
 )
 }
 \arguments{

@@ -650,12 +650,14 @@ hvac__system_sources <- function(dest, options = NULL) {
     sources[order(priority, ids)]
 }
 
-# Apply a lowercase old -> new rename dictionary to a character vector.
+# Apply a lowercase old -> new rename dictionary to a character vector. Trim
+# surrounding whitespace before lookup because eplusr trims committed IDF object
+# names while DeST NAME fields can carry leading/trailing spaces.
 hvac__remap_names <- function(values, dictionary) {
     if (is.null(values) || length(values) == 0L || length(dictionary) == 0L) {
         return(values)
     }
-    hit <- collapse::fmatch(tolower(values), names(dictionary))
+    hit <- collapse::fmatch(tolower(trimws(values)), names(dictionary))
     found <- collapse::whichNA(hit, invert = TRUE)
     if (length(found) > 0L) {
         values[found] <- unname(dictionary[hit[found]])
@@ -841,10 +843,12 @@ hvac__referenced_schedule_ids <- function(dest, sources, water) {
     collapse::funique(ids[ids > 0L])
 }
 
-# Build the complete physical HVAC conversion output as a unified conv__result()
-# bundle (objects, unexpanded EMS records, facts including schedule_ids and
-# ems_provenance, and audit metadata) without committing onto `model`.
-hvac__convert_result <- function(dest, model, options = NULL) {
+# Resolve and validate physical HVAC system descriptors, shared water-loop
+# boundaries, and the exact union of referenced SCHEDULE_YEAR IDs independently
+# of any committed target IDF. Used by to_idf() on legacy <= 9.0.1 targets to
+# drive demand-driven schedule compilation before base-model commit and reused
+# by hvac__convert() without repeating source queries.
+hvac__prepare_sources <- function(dest, options = NULL) {
     # Source schedules control operation; missing target-only inputs receive
     # per-system defaults instead of requiring a fictitious plant selection.
     boundary <- hvac__boundary_options(dest, options)
@@ -869,6 +873,28 @@ hvac__convert_result <- function(dest, model, options = NULL) {
         )
     }
     water <- water[!collapse::fduplicated(water$role)]
+    schedule_ids <- hvac__referenced_schedule_ids(dest, sources, water)
+    list(
+        boundary = boundary,
+        sources = sources,
+        water = water,
+        schedule_ids = schedule_ids
+    )
+}
+
+# Build the complete physical HVAC conversion output via the pure-R direct graph
+# builder (no external ExpandObjects binary or HVACTemplate:* intermediates) as
+# a unified conv__result() bundle (objects, unexpanded EMS records, facts
+# including schedule_ids and ems_provenance, and audit metadata) without
+# committing onto `model`.
+hvac__convert <- function(dest, model, options = NULL, prepared = NULL) {
+    if (is.null(prepared)) {
+        prepared <- hvac__prepare_sources(dest, options)
+    }
+    boundary <- prepared$boundary
+    sources <- prepared$sources
+    water <- prepared$water
+    schedule_ids <- prepared$schedule_ids
     target_profile <- hvac_direct__target_profile(model, sources)
 
     # Guard <= 9.0.1 ASCII normalization behind the legacy version gate so
@@ -932,7 +958,6 @@ hvac__convert_result <- function(dest, model, options = NULL) {
             water = item$water
         )
     })
-    schedule_ids <- hvac__referenced_schedule_ids(dest, sources, water)
     air_treatment <- lapply(sources, `[[`, "air_treatment")
     ems_provenance <- built$facts$ems_provenance
     hvac__warn_terminal_defaults(terminals)
@@ -956,23 +981,4 @@ hvac__convert_result <- function(dest, model, options = NULL) {
             ems_provenance = ems_provenance
         )
     )
-}
-
-# Convert supported DeST air systems directly into native EnergyPlus HVAC
-# objects via the pure-R direct graph builder (no external ExpandObjects binary
-# or HVACTemplate:* intermediates) and commit the conv__result() bundle onto
-# `model`. Returns list(model, result) for the current R/conv.R caller while
-# exposing the pure conv__result() seam via hvac__convert_result().
-hvac__convert <- function(dest, model, options = NULL) {
-    conv_res <- hvac__convert_result(dest, model, options)
-    conv__commit_outputs(model, conv_res)
-    result <- list(
-        systems = conv_res$facts$systems,
-        terminals = conv_res$audit$terminals,
-        water = conv_res$audit$water,
-        air_treatment = conv_res$audit$air_treatment,
-        effective_options = conv_res$audit$effective_options,
-        ems_provenance = conv_res$audit$ems_provenance
-    )
-    list(model = model, result = result)
 }

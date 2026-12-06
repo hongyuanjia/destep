@@ -556,8 +556,10 @@ surface__convert <- function(
     dest,
     ep,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
     surface <- surface__source_table(dest, geometry_profile)
     window <- surface__opening_table(dest)
@@ -601,19 +603,18 @@ surface__convert <- function(
     # TODO: how does EnergyPlus handle "empty floor slab"?
 
     surface_records <- surface__object_records(surface, ep)
-    building_surface <- if (nrow(surface_records) > 0L) {
-        conv__load(dest, ep, surface_records)
-    }
     # Omitting these overrides selects EnergyPlus's own surface algorithms;
     # source geometry and construction properties remain the same.
-    convection <- if (surface_convection == "dest") {
-        convection_records <- surface_property__convection_records(surface)
-        if (nrow(convection_records) > 0L) {
-            conv__load(dest, ep, convection_records)
-        }
+    convection_records <- if (surface_convection == "dest") {
+        surface_property__convection_records(surface)
     }
-    out <- conv__combine_outputs(
-        list(surface = building_surface, convection = convection)
+    record_list <- list(
+        surface = if (nrow(surface_records) > 0L) surface_records,
+        convection = if (
+            !is.null(convection_records) && nrow(convection_records) > 0L
+        ) {
+            convection_records
+        }
     )
 
     pairs <- surface__multiplier_pairs(surface)
@@ -624,7 +625,7 @@ surface__convert <- function(
                     "Preserved %d source interzone surface pair(s) joining unequal",
                     "storey multipliers. Representative-zone boundaries are unchanged;",
                     "multiplier-weighted whole-building heat transfer cannot be assumed",
-                    "physically balanced. See attr(idf, 'conversion')$surface_boundaries."
+                    "physically balanced. See destep_audit(idf)$surface_boundaries."
                 ),
                 nrow(pairs)
             ),
@@ -632,6 +633,15 @@ surface__convert <- function(
         )
     }
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = surface),
+            audit = list(boundary_diagnostics = pairs)
+        ))
+    }
+
+    out <- conv__compile_records(ep, record_list)
     conv__result(
         objects = out,
         facts = list(table = surface),

@@ -1,8 +1,9 @@
 # Build explicit target-state control EMS objects using structured conversion
 # facts passed directly from upstream converters. Consumes no source simulation
 # results, performs zero in-place IDF mutation, and returns an explicit
-# conv__result(objects, audit) ready for unified conv__commit_outputs().
-state_controls__apply <- function(model, options, facts) {
+# conv__result(objects/records, audit) ready for unified conv__commit_outputs().
+state_controls__apply <- function(model, options, facts, compile = TRUE) {
+    checkmate::assert_flag(compile)
     options <- conv__resolve_options(options)
     if (is.null(facts) || !is.list(facts)) {
         stop(
@@ -47,14 +48,9 @@ state_controls__apply <- function(model, options, facts) {
         }
     }
 
-    # Compile people-feedback and ventilation-prediction EMS records in one
-    # batched conv__load() pass instead of expanding each subsystem separately.
-    objects <- conv__compile_records(
-        model,
-        list(
-            people = people_res$records,
-            ventilation = prediction_res$records
-        )
+    record_list <- list(
+        people = people_res$records,
+        ventilation = prediction_res$records
     )
     audit <- list(
         ventilation_density = options$ventilation_density,
@@ -79,6 +75,16 @@ state_controls__apply <- function(model, options, facts) {
             "No native coupled-network prediction or mode equivalence"
         )
     )
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(),
+            audit = audit
+        ))
+    }
+    # Compile people-feedback and ventilation-prediction EMS records in one
+    # batched conv__load() pass instead of expanding each subsystem separately.
+    objects <- conv__compile_records(model, record_list)
     conv__result(objects = objects, facts = list(), audit = audit)
 }
 

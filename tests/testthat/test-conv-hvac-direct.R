@@ -26,7 +26,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
 
     for (ver in versions) {
         base <- hvac_test__base_idf(con_plain, ver)
-        out <- hvac__convert(con_plain, base)
+        out <- hvac_test__commit(con_plain, base)
         ep <- out$model
         expect_true(ep$is_valid("final"), info = paste("SZ-CAV plain", ver))
         expect_false(any(grepl(
@@ -109,7 +109,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
     for (ver in versions) {
         base <- hvac_test__base_idf(con_full, ver)
         expect_warning(
-            out <- hvac__convert(con_full, base),
+            out <- hvac_test__commit(con_full, base),
             class = "destep_assumed_hvac_terminal_type"
         )
         ep <- out$model
@@ -124,7 +124,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
             ep$object_num(class = "PlantComponent:TemperatureSource"),
             2L
         )
-        expect_equal(nrow(out$result$ems_provenance), 2L)
+        expect_equal(nrow(out$result$audit$ems_provenance), 2L)
         if (ver == "26.2.0") {
             hm <- ep$to_table(class = "ZoneControl:Humidistat", wide = TRUE)
             expect_identical(
@@ -165,7 +165,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
 
     for (ver in versions) {
         base_cav <- hvac_test__base_idf(con_mzcav, ver)
-        out_cav <- suppressWarnings(hvac__convert(con_mzcav, base_cav))
+        out_cav <- suppressWarnings(hvac_test__commit(con_mzcav, base_cav))
         expect_true(
             out_cav$model$is_valid("final"),
             info = paste("MZ-CAV", ver)
@@ -180,7 +180,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
         )
 
         base_vav <- hvac_test__base_idf(con_mzvav, ver)
-        out_vav <- suppressWarnings(hvac__convert(
+        out_vav <- suppressWarnings(hvac_test__commit(
             con_mzvav,
             base_vav,
             options = list(return_fan_power_coefficient_1 = 0.25)
@@ -195,7 +195,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
         )
 
         base_multi <- hvac_test__base_idf(con_multi, ver)
-        out_multi <- suppressWarnings(hvac__convert(con_multi, base_multi))
+        out_multi <- suppressWarnings(hvac_test__commit(con_multi, base_multi))
         ep_m <- out_multi$model
         expect_true(
             ep_m$is_valid("final"),
@@ -251,7 +251,7 @@ test_that("native direct HVAC normalizes non-ASCII zone and schedule names clean
     )
 
     base <- hvac_test__base_idf(con, "9.0.1")
-    out <- suppressWarnings(hvac__convert(con, base))
+    out <- suppressWarnings(hvac_test__commit(con, base))
     ep <- out$model
     expect_true(ep$is_valid("final"))
     all_names <- unlist(ep$object_name(), use.names = FALSE)
@@ -276,7 +276,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         supply_rh_max = 1
     )
     on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
-    ep_sz <- suppressWarnings(hvac__convert(
+    ep_sz <- suppressWarnings(hvac_test__commit(
         con_sz,
         hvac_test__base_idf(con_sz, "26.2.0")
     ))$model
@@ -416,7 +416,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         room_rh_max = 0.65
     )
     on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
-    ep_mzcav <- suppressWarnings(hvac__convert(
+    ep_mzcav <- suppressWarnings(hvac_test__commit(
         con_mzcav,
         hvac_test__base_idf(con_mzcav, "26.2.0")
     ))$model
@@ -456,7 +456,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         terminal_max = c(3000, 4000)
     )
     on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
-    ep_mzvav <- suppressWarnings(hvac__convert(
+    ep_mzvav <- suppressWarnings(hvac_test__commit(
         con_mzvav,
         hvac_test__base_idf(con_mzvav, "26.2.0"),
         options = list(return_fan_power_coefficient_1 = 0.25)
@@ -493,7 +493,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
     #    and shared PlantComponent:TemperatureSource + Sizing:Plant parameters.
     con_multi <- hvac_test__synthetic_multi_system_dest()
     on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
-    ep_multi <- suppressWarnings(hvac__convert(
+    ep_multi <- suppressWarnings(hvac_test__commit(
         con_multi,
         hvac_test__base_idf(con_multi, "26.2.0")
     ))$model

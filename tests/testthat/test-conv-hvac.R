@@ -218,7 +218,7 @@ test_that("single-room main water coil uses the source water boundary", {
         target$class_name()
     )))
     expect_equal(target$object_num(class = "Coil:Heating:Electric"), 0L)
-    water <- attr(target, "conversion")$hvac$water
+    water <- destep_audit(target)$hvac$water
     expect_equal(water$schedule_id, c(52L, 52L))
     expect_equal(water$minimum_c, c(60, 60))
     manager <- target$to_table(
@@ -398,7 +398,7 @@ test_that("room terminal capacity is independent of central AHU reheat", {
         )]),
         c(10000, 10000)
     )
-    audit <- attr(idf, "conversion")$hvac$terminals
+    audit <- destep_audit(idf)$hvac$terminals
     expect_equal(audit$terminal_capacity_w, c(10000, 10000))
     expect_identical(
         unique(audit$terminal_type_origin),
@@ -727,11 +727,11 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
 
     base <- hvac_test__base_idf(con, "9.1.0")
     expect_warning(
-        hvac_out <- hvac__convert(con, base, options = NULL),
+        hvac_out <- hvac_test__commit(con, base, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct <- hvac_out$model
-    result <- hvac_out$result
+    result <- hvac_out$result$audit
     expect_true(direct$is_valid())
     expect_null(attr(direct, "hvac_result"))
 
@@ -855,11 +855,11 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
     base_cav <- hvac_test__base_idf(con_cav, "9.1.0")
     expect_warning(
-        cav_out <- hvac__convert(con_cav, base_cav, options = NULL),
+        cav_out <- hvac_test__commit(con_cav, base_cav, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct_cav <- cav_out$model
-    res_cav <- cav_out$result
+    res_cav <- cav_out$result$audit
     expect_true(direct_cav$is_valid())
     expect_null(attr(direct_cav, "hvac_result"))
     expect_identical(res_cav$systems[[1L]]$path, "multizone_cav")
@@ -901,7 +901,7 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
     base_vav <- hvac_test__base_idf(con_vav, "9.1.0")
     expect_warning(
-        vav_out <- hvac__convert(
+        vav_out <- hvac_test__commit(
             con_vav,
             base_vav,
             options = list(return_fan_power_coefficient_1 = 0.25)
@@ -909,7 +909,7 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
         class = "destep_assumed_hvac_terminal_type"
     )
     direct_vav <- vav_out$model
-    res_vav <- vav_out$result
+    res_vav <- vav_out$result$audit
     expect_true(direct_vav$is_valid())
     expect_null(attr(direct_vav, "hvac_result"))
     expect_identical(res_vav$systems[[1L]]$path, "multizone_vav")
@@ -934,7 +934,7 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     expect_equal(direct_vav$object_num(class = "Fan:ZoneExhaust"), 2L)
 })
 
-test_that("hvac__convert_result returns a pure conv__result bundle with schedule_ids and deferred commit", {
+test_that("hvac__convert returns a pure conv__result bundle with schedule_ids and deferred commit", {
     con <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
         n_rooms = 1L,
@@ -953,7 +953,7 @@ test_that("hvac__convert_result returns a pure conv__result bundle with schedule
     base <- hvac_test__base_idf(con, "23.1.0")
     before_classes <- base$class_name()
 
-    conv_res <- suppressWarnings(hvac__convert_result(con, base))
+    conv_res <- suppressWarnings(hvac__convert(con, base))
     expect_true(conv__is_result(conv_res))
     expect_true(is.list(conv_res$objects))
     expect_true(nrow(conv_res$objects$object) > 0L)
@@ -996,7 +996,7 @@ test_that("hvac__convert_result returns a pure conv__result bundle with schedule
     )
     on.exit(DBI::dbDisconnect(con_mz), add = TRUE)
     base_mz <- hvac_test__base_idf(con_mz, "23.1.0")
-    res_mz <- suppressWarnings(hvac__convert_result(con_mz, base_mz))
+    res_mz <- suppressWarnings(hvac__convert(con_mz, base_mz))
     expect_true(conv__is_result(res_mz))
     expect_null(res_mz$records)
     expect_equal(nrow(res_mz$facts$ems_provenance), 0L)

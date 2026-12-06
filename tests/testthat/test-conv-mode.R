@@ -200,10 +200,7 @@ test_that("destep_opts eagerly validates hvac_options overrides at construction 
 test_that("conversion audit accepts destep_options directly and labels necessary moisture EMS", {
     opts <- destep_opts()
     expect_equal(nrow(conv__mode_audit(opts)$ems), 0L)
-    expect_identical(
-        conv__mode_audit(opts),
-        conv__mode_audit(conv__conversion_options(opts))
-    )
+    expect_identical(conv__mode_audit(opts)$preset, "objects")
     equip_prov <- data.table::data.table(
         program = "DeST_Moisture_1_Control",
         purpose = "equipment_moisture",
@@ -244,14 +241,16 @@ test_that("preset strings and options objects produce equivalent real conversion
     from_object <- suppressWarnings(to_idf(src, "23.1", options = opts))
     expect_equal(from_object$to_table(), from_string$to_table())
     expect_equal(
-        attr(from_object, "conversion"),
-        attr(from_string, "conversion")
+        destep_audit(from_object),
+        destep_audit(from_string)
     )
+    expect_null(attr(from_object, "conversion"))
+    expect_null(attr(from_object, "ventilation"))
     expect_identical(opts, destep_opts())
     custom <- destep_opts(surface_convection = "energyplus")
     converted <- suppressWarnings(to_idf(src, "23.1", options = custom))
     expect_true(converted$is_valid())
-    audit <- attr(converted, "conversion")
+    audit <- destep_audit(converted)
     expect_identical(audit$options, custom)
     expect_s3_class(audit$hvac$source$components, "data.table")
     expect_true(any(grepl(
@@ -260,7 +259,7 @@ test_that("preset strings and options objects produce equivalent real conversion
         fixed = TRUE
     )))
     expect_equal(audit$effective$surface_convection, "energyplus")
-    expect_equal(audit$simulation, attr(from_string, "conversion")$simulation)
+    expect_equal(audit$simulation, destep_audit(from_string)$simulation)
     expect_true(all(audit$simulation$selection == "retained_default"))
     expect_true(
         "SurfaceProperty:ConvectionCoefficients" %in%
@@ -321,7 +320,7 @@ test_that("conversion audit identifies supply humidity EMS", {
         object_name = c("DeST AC_SYS 1", "DeST AC_SYS 1")
     )
     audit <- conv__mode_audit(
-        list(mode = "objects"),
+        destep_opts(),
         ems_provenance = supply_prov
     )
     expect_identical(
@@ -447,7 +446,7 @@ test_that("target-state controls emit upfront fields and structured provenance",
         fixed = TRUE
     )))
 
-    audit <- attr(idf, "conversion")
+    audit <- destep_audit(idf)
     expect_identical(audit$versions$generation, "26.2.0")
     expect_identical(audit$versions$target, "26.2.0")
     expect_identical(audit$versions$transition, "none")
@@ -461,7 +460,9 @@ test_that("target-state controls emit upfront fields and structured provenance",
         audit$state_controls$prediction_site_policy,
         "source_location_retained_including_elevation"
     )
-    expect_true(all(attr(idf, "ventilation")$DENSITY_BASIS == "standard"))
+    expect_true(all(audit$ventilation$DENSITY_BASIS == "standard"))
+    expect_null(attr(idf, "ventilation"))
+    expect_null(attr(idf, "conversion"))
 })
 
 # A small source database distinguishes effective inputs from unused catalogue
@@ -679,7 +680,7 @@ test_that("direct target-version emission produces valid IDFs across 9.2 to 26.2
 
     for (ver in installed) {
         idf <- suppressWarnings(to_idf(src, ver = ver))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$target, ver)
@@ -748,7 +749,7 @@ test_that("direct target-version emission works for target_prediction on 26.2", 
 
     for (ver in targets) {
         idf <- suppressWarnings(to_idf(src, ver = ver, options = opts))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$target, ver)
@@ -783,11 +784,68 @@ test_that("direct emission handles hvac = none and 9.0.1/9.1.0 targets", {
 
     for (ver in installed) {
         idf <- suppressWarnings(to_idf(src, ver = ver))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(audit$hvac$resolved, "none", info = ver)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$transition, "none")
         expect_true(idf$is_valid(level = "final"), info = ver)
     }
+})
+
+test_that("destep_audit() validates targets and reads unified to_idf()/to_epw() audits", {
+    expect_error(destep_audit(NULL), class = "destep_invalid_audit_target")
+    expect_error(destep_audit(list()), class = "destep_invalid_audit_target")
+    expect_error(destep_audit(42L), class = "destep_invalid_audit_target")
+    fake <- structure(list(), destep_audit = list(preset = "objects"))
+    expect_error(destep_audit(fake), class = "destep_invalid_audit_target")
+    expect_error(
+        destep_audit(eplusr::empty_idf("23.1")),
+        class = "destep_invalid_audit_target"
+    )
+    expect_false(exists(
+        "conv__conversion_options",
+        envir = asNamespace("destep"),
+        inherits = FALSE
+    ))
+
+    # Synthetic EPW output carries the unified destep_audit attribute readable via destep_audit().
+    epw_con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(epw_con), add = TRUE)
+    DBI::dbWriteTable(
+        epw_con,
+        "ENVIRONMENT",
+        data.frame(
+            CITY_ID = 1L,
+            CITY_NAME = "Test City",
+            PROVINCE = "Test Province",
+            COUNTRY = "Test Country",
+            LATITUDE = 0,
+            LONGITUDE = 120,
+            ELEVATION = 10,
+            PROPERTY = 12000L
+        )
+    )
+    DBI::dbWriteTable(
+        epw_con,
+        "CLIMATE_DATA",
+        data.frame(
+            ID = rep(1L, 8760L),
+            HOUR = 0:8759,
+            DRY_BULB_T = rep(20, 8760L),
+            DAMP = rep(7.5, 8760L),
+            HORI_TOTAL_RAD = rep(0, 8760L),
+            HORI_SCATTER_RAD = rep(0, 8760L),
+            T_GROUND = rep(15, 8760L),
+            T_SKY = rep(260, 8760L),
+            WS = rep(2, 8760L),
+            WD = rep(1L, 8760L),
+            B = rep(101325, 8760L)
+        )
+    )
+    epw <- to_epw(epw_con)
+    epw_audit <- destep_audit(epw)
+    expect_type(epw_audit, "list")
+    expect_identical(epw_audit$hour_count, 8760L)
+    expect_null(attr(epw, "conversion"))
 })
