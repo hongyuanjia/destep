@@ -16,12 +16,15 @@ hvac__heat_recovery_source <- function(dest, handler) {
         return(result)
     }
     coefficients <- unlist(
-        handler[c(
-            "MIN_T_EX_COEF",
-            "MAX_T_EX_COEF",
-            "MIN_D_EX_COEF",
-            "MAX_D_EX_COEF"
-        )],
+        collapse::get_vars(
+            handler,
+            c(
+                "MIN_T_EX_COEF",
+                "MAX_T_EX_COEF",
+                "MIN_D_EX_COEF",
+                "MAX_D_EX_COEF"
+            )
+        ),
         use.names = FALSE
     )
     checkmate::assert_numeric(
@@ -145,11 +148,13 @@ hvac__rh_bounds <- function(dest, minimum_ids, maximum_ids, labels) {
 # A schedule shared with room RH can already be scaled to percent. Keep that
 # conversion's unit decision rather than scaling the same source twice.
 hvac__supply_rh_reference <- function(dest, id) {
-    row <- DBI::dbGetQuery(
-        dest,
-        "SELECT NAME FROM SCHEDULE_YEAR WHERE SCHEDULE_ID=?",
-        params = list(id)
-    )
+    schedule_index <- schedule_store__index(dest)
+    rows <- if (length(id) == 1L && !is.na(id)) {
+        collapse::whichv(schedule_index$SCHEDULE_ID, id)
+    } else {
+        integer()
+    }
+    row <- collapse::ss(schedule_index, rows, check = FALSE)
     checkmate::assert_data_frame(row, nrows = 1L)
     percent_ids <- setdiff(
         schedule_store__rh_ids(dest),
@@ -162,11 +167,27 @@ hvac__supply_rh_reference <- function(dest, id) {
 # humidifier does not remove cooling-coil or supply-air humidity requirements;
 # retain absent equipment without silently dropping the source controls.
 hvac__air_treatment_source <- function(dest, system_id) {
-    handler <- DBI::dbGetQuery(
-        dest,
-        "SELECT AHU_ID, AHURES, HUMIDIFIER, HEAT_RECOVER, MIN_T_EX_COEF, MAX_T_EX_COEF, MIN_D_EX_COEF, MAX_D_EX_COEF FROM AHU WHERE OF_AC_SYS=?",
-        params = list(system_id)
+    ahu_cols <- c(
+        "AHU_ID",
+        "AHURES",
+        "HUMIDIFIER",
+        "HEAT_RECOVER",
+        "MIN_T_EX_COEF",
+        "MAX_T_EX_COEF",
+        "MIN_D_EX_COEF",
+        "MAX_D_EX_COEF"
     )
+    handlers <- hvac__read_table(dest, "AHU")
+    checkmate::assert_names(
+        names(handlers),
+        must.include = c("OF_AC_SYS", ahu_cols)
+    )
+    handler_rows <- if (length(system_id) == 1L && !is.na(system_id)) {
+        collapse::whichv(handlers$OF_AC_SYS, system_id)
+    } else {
+        integer()
+    }
+    handler <- collapse::ss(handlers, handler_rows, ahu_cols, check = FALSE)
     checkmate::assert_data_frame(handler, nrows = 1L)
     type <- handler$HUMIDIFIER[[1L]]
     checkmate::assert_choice(
@@ -186,23 +207,32 @@ hvac__air_treatment_source <- function(dest, system_id) {
         humidifier_code = type,
         heat_recovery_code = recovery,
         heat_recovery = heat_recovery,
-        heat_recovery_raw = handler[c(
-            "MIN_T_EX_COEF",
-            "MAX_T_EX_COEF",
-            "MIN_D_EX_COEF",
-            "MAX_D_EX_COEF"
-        )],
+        heat_recovery_raw = collapse::qDF(collapse::get_vars(
+            handler,
+            c(
+                "MIN_T_EX_COEF",
+                "MAX_T_EX_COEF",
+                "MIN_D_EX_COEF",
+                "MAX_D_EX_COEF"
+            )
+        )),
         status = "absent",
         target_type = "None",
         dehumidification = "inactive_unrestricted_upper_rh",
         supply_humidity_control = "unrestricted",
         controls = NULL
     )
-    state <- DBI::dbGetQuery(
-        dest,
-        "SELECT SUPPLY_STATE_FLAG FROM AC_SYS WHERE AC_SYS_ID=?",
-        params = list(system_id)
-    )$SUPPLY_STATE_FLAG
+    ac_sys <- hvac__read_table(dest, "AC_SYS")
+    checkmate::assert_names(
+        names(ac_sys),
+        must.include = c("AC_SYS_ID", "SUPPLY_STATE_FLAG")
+    )
+    sys_rows <- if (length(system_id) == 1L && !is.na(system_id)) {
+        collapse::whichv(ac_sys$AC_SYS_ID, system_id)
+    } else {
+        integer()
+    }
+    state <- ac_sys$SUPPLY_STATE_FLAG[sys_rows]
     if (length(state) != 1L || is.na(state) || state != 0L) {
         abort(
             "User-prescribed supply humidity needs a separate control mapping.",

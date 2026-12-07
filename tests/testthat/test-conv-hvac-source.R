@@ -380,3 +380,22 @@ test_that("hvac__read_table caches snapshots per conversion session", {
     fresh <- hvac__read_table(con, "AC_SYS")
     expect_identical(fresh$NAME, "B")
 })
+
+test_that("hvac__plan_airside_systems returns symmetric plans through the source seam", {
+    con <- hvac_test__synthetic_multi_system_dest()
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    plans <- hvac__plan_airside_systems(con)
+    expect_length(plans, 2L)
+    expect_identical(
+        vapply(plans, `[[`, character(1L), "path"),
+        c(
+            "single_zone_cav",
+            "multizone_vav"
+        )
+    )
+    expect_identical(names(plans[[1L]]$system), names(plans[[2L]]$system))
+    expect_identical(names(plans[[1L]]$zones), names(plans[[2L]]$zones))
+    expect_false("outdoor_air_flow_m3_s" %in% names(plans[[1L]]$zones))
+    expect_false("outdoor_air_flow_m3_s" %in% names(plans[[2L]]$zones))
+})
