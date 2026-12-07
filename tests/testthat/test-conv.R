@@ -1308,3 +1308,58 @@ test_that("to_idf() completes non-physical conversion with empty hvac_options on
     expect_true(idf_typed$is_valid())
     expect_null(destep_audit(idf_typed)$options$hvac_options)
 })
+
+test_that("to_idf() compiles non-HVAC modes in one batched conv__load() with zero conv__add() calls", {
+    skip_on_cran()
+    src_ideal <- destep_test__memory_fixture()
+    on.exit(DBI::dbDisconnect(src_ideal), add = TRUE)
+    src_none <- destep_test__memory_fixture()
+    on.exit(DBI::dbDisconnect(src_none), add = TRUE)
+    DBI::dbExecute(src_none, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0")
+
+    ns <- asNamespace("destep")
+    orig_add <- get("conv__add", envir = ns)
+    orig_load <- get("conv__load", envir = ns)
+    orig_combine <- get("conv__combine_outputs", envir = ns)
+
+    cases <- list(
+        ideal_loads = list(
+            src = src_ideal,
+            opts = destep_opts(hvac = "ideal_loads")
+        ),
+        none = list(
+            src = src_none,
+            opts = destep_opts(hvac = "auto")
+        )
+    )
+    for (mode in names(cases)) {
+        add_n <- 0L
+        load_n <- 0L
+        combine_n <- 0L
+        local_mocked_bindings(
+            conv__add = function(ep, ..., .env = parent.frame()) {
+                add_n <<- add_n + 1L
+                orig_add(ep, ..., .env = .env)
+            },
+            conv__load = function(ep, ..., .env = parent.frame()) {
+                load_n <<- load_n + 1L
+                orig_load(ep, ..., .env = .env)
+            },
+            conv__combine_outputs = function(...) {
+                combine_n <<- combine_n + 1L
+                orig_combine(...)
+            },
+            .package = "destep"
+        )
+        ep <- suppressWarnings(to_idf(
+            cases[[mode]]$src,
+            ver = "23.1",
+            options = cases[[mode]]$opts
+        ))
+        expect_true(ep$is_valid("final"), info = mode)
+        expect_identical(destep_audit(ep)$hvac$resolved, mode, info = mode)
+        expect_identical(add_n, 0L, info = mode)
+        expect_identical(load_n, 1L, info = mode)
+        expect_identical(combine_n, 1L, info = mode)
+    }
+})

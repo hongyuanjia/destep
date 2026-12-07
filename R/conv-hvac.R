@@ -921,10 +921,20 @@ hvac__prepare_sources <- function(dest, options = NULL) {
 
 # Build the complete physical HVAC conversion output via the pure-R direct graph
 # builder (no external ExpandObjects binary or HVACTemplate:* intermediates) as
-# a unified conv__result() bundle (objects, unexpanded EMS records, facts
-# including schedule_ids and ems_provenance, and audit metadata) without
-# committing onto `model`.
-hvac__convert <- function(dest, model, options = NULL, prepared = NULL) {
+# a unified conv__result() bundle (compiled objects when compile = TRUE, or
+# unified deferred records when compile = FALSE, plus facts including
+# schedule_ids and ems_provenance and audit metadata) with zero in-place
+# mutations on `model` on modern targets (> 9.0.1).
+hvac__convert <- function(
+    dest,
+    model,
+    options = NULL,
+    prepared = NULL,
+    include_simulation_control = TRUE,
+    compile = TRUE
+) {
+    checkmate::assert_flag(include_simulation_control)
+    checkmate::assert_flag(compile)
     if (is.null(prepared)) {
         prepared <- hvac__prepare_sources(dest, options)
     }
@@ -950,7 +960,9 @@ hvac__convert <- function(dest, model, options = NULL, prepared = NULL) {
         model = model,
         sources = sources,
         water = water,
-        target_profile = target_profile
+        target_profile = target_profile,
+        include_simulation_control = include_simulation_control,
+        compile = compile
     )
     terminals <- data.table::rbindlist(
         lapply(sources, function(descriptor) {

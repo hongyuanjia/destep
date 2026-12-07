@@ -245,28 +245,30 @@ to_idf <- function(
         options
     )
 
-    # Build GlobalGeometryRules, Timestep, and RunPeriod as pure object tables
-    # committed alongside all other sections through conv__commit_outputs().
+    # Build GlobalGeometryRules, Timestep, and RunPeriod as deferred records
+    # compiled alongside all other sections in one batched conv__load() pass.
     # Use a five-minute solver step so IdealLoads humidity control converges
     # within the converted hourly DeST control bounds. This is explicit for
     # reproducibility instead of relying on EnergyPlus's four-step default.
-    simulation_control <- conv__add(
+    simulation_control <- conv__records_from_specs(
         ep,
-        "GlobalGeometryRules" := list(
-            starting_vertex_position = "UpperLeftCorner",
-            vertex_entry_direction = "Counterclockwise",
-            # DeST POINT coordinates share one building-wide drawing origin. Keep
-            # every EnergyPlus Zone origin at zero and use relative coordinates so
-            # Building North Axis can rotate that drawing to true north.
-            coordinate_system = "Relative",
-            daylighting_reference_point_coordinate_system = "Relative"
-        ),
-        "Timestep" := list(
-            number_of_timesteps_per_hour = 12L
+        list(
+            GlobalGeometryRules = list(
+                starting_vertex_position = "UpperLeftCorner",
+                vertex_entry_direction = "Counterclockwise",
+                # DeST POINT coordinates share one building-wide drawing origin. Keep
+                # every EnergyPlus Zone origin at zero and use relative coordinates so
+                # Building North Axis can rotate that drawing to true north.
+                coordinate_system = "Relative",
+                daylighting_reference_point_coordinate_system = "Relative"
+            ),
+            Timestep = list(
+                number_of_timesteps_per_hour = 12L
+            )
         )
     )
     # Use calendar dates so both schedule formats retain source hour positions.
-    run_period <- schedule__run_period(ep, options$run_period)
+    run_period <- schedule__run_period(ep, options$run_period, compile = FALSE)
 
     # update Version comments when VERSION_CONTROL is present
     ver <- conv__version_comment(tmpdb, ep)
@@ -314,12 +316,18 @@ to_idf <- function(
             if (!is.null(surface_table)) surface_table$NAME,
             if (!is.null(window_table)) window_table$NAME,
             if (!is.null(door_table)) door_table$NAME
-        ))
+        )),
+        compile = FALSE
     )
 
     # Run all schedule consumers before schedule__convert() so schedule
     # compilation is strictly demand-driven from active consumer references.
-    ventilation <- ventilation__convert(tmpdb, ep, options = options)
+    ventilation <- ventilation__convert(
+        tmpdb,
+        ep,
+        options = options,
+        compile = FALSE
+    )
     vent_records <- if (!is.null(ventilation)) {
         ventilation$facts$ventilation_records
     }
@@ -333,45 +341,81 @@ to_idf <- function(
     location <- site__convert_location(
         tmpdb,
         ep,
-        keep_site_location = keep_site_location
+        keep_site_location = keep_site_location,
+        compile = FALSE
     )
-    ground_reflectance <- site__convert_ground_reflectance(tmpdb, ep)
-    ground_temperature <- site__convert_ground_temperature(tmpdb, ep)
-    building <- building__convert(tmpdb, ep)
-    zone <- zone__convert(tmpdb, ep)
-    furniture <- furniture__convert(tmpdb, ep)
+    ground_reflectance <- site__convert_ground_reflectance(
+        tmpdb,
+        ep,
+        compile = FALSE
+    )
+    ground_temperature <- site__convert_ground_temperature(
+        tmpdb,
+        ep,
+        compile = FALSE
+    )
+    building <- building__convert(tmpdb, ep, compile = FALSE)
+    zone <- zone__convert(tmpdb, ep, compile = FALSE)
+    furniture <- furniture__convert(tmpdb, ep, compile = FALSE)
     const <- const__convert(
         tmpdb,
         ep,
         surface_properties = surface_property__extract_specs(
             surface_table,
             door_table
-        )
+        ),
+        compile = FALSE
     )
     thermostat <- if (hvac == "ideal_loads") {
-        thermostat__convert(tmpdb, ep)
+        thermostat__convert(tmpdb, ep, compile = FALSE)
     }
-    outdoor_air <- outdoor_air__convert(tmpdb, ep)
+    outdoor_air <- outdoor_air__convert(tmpdb, ep, compile = FALSE)
     ideal_loads <- if (hvac == "ideal_loads") {
-        ideal_loads__convert(tmpdb, ep)
+        ideal_loads__convert(tmpdb, ep, compile = FALSE)
     }
     internal_gains <- if (internal_gains__has_room_type_data(tmpdb)) {
-        internal_gains__convert(tmpdb, ep, options = options)
+        internal_gains__convert(
+            tmpdb,
+            ep,
+            options = options,
+            compile = FALSE
+        )
     }
 
-    # On targets > 9.0.1, build physical HVAC upfront so its objects and EMS
-    # records join the single unified model commit. On legacy <= 9.0.1 targets,
-    # prepare HVAC sources upfront to supply exact schedule IDs while deferring
-    # object emission until after base non-ASCII zone/schedule normalization.
+    # On targets > 9.0.1, build physical HVAC upfront as deferred records so
+    # all HVAC objects and EMS records join the single unified model commit
+    # with zero in-place mutation of `ep`. On legacy <= 9.0.1 targets, prepare
+    # HVAC sources upfront to supply exact schedule IDs while deferring object
+    # emission until after base non-ASCII zone/schedule normalization.
     is_legacy_target <- as.numeric_version(target_version) <=
         as.numeric_version(EP_VERSIONS$legacy_base)
     hvac_prep <- NULL
     hvac_conv <- NULL
+    hvac_simulation_control <- NULL
     hvac_schedule_ids <- integer()
     hvac_rh_schedule_ids <- integer()
     if (hvac == "physical") {
+        # Emit physical HVAC SimulationControl sizing flags from to_idf() so
+        # hvac__convert() never mutates an existing SimulationControl in place.
+        hvac_simulation_control <- conv__spec_records(
+            ep,
+            "SimulationControl",
+            list(
+                do_zone_sizing_calculation = "Yes",
+                do_system_sizing_calculation = "Yes",
+                do_plant_sizing_calculation = "Yes",
+                run_simulation_for_sizing_periods = "Yes",
+                run_simulation_for_weather_file_run_periods = "Yes"
+            )
+        )
         if (!is_legacy_target) {
-            hvac_conv <- hvac__convert(tmpdb, ep, hvac_options)
+            hvac_conv <- hvac__convert(
+                tmpdb,
+                ep,
+                hvac_options,
+                include_simulation_control = FALSE,
+                compile = FALSE
+            )
             hvac_schedule_ids <- hvac_conv$facts$schedule_ids
             hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
         } else {
@@ -460,6 +504,7 @@ to_idf <- function(
         ventilation = ventilation,
         internal_gains = internal_gains,
         state_controls = state_controls,
+        hvac_simulation_control = hvac_simulation_control,
         hvac = hvac_conv
     )
 
@@ -476,7 +521,9 @@ to_idf <- function(
             tmpdb,
             ep,
             hvac_options,
-            prepared = hvac_prep
+            prepared = hvac_prep,
+            include_simulation_control = FALSE,
+            compile = FALSE
         )
         conv__commit_outputs(ep, hvac_conv)
     } else if (hvac != "physical") {

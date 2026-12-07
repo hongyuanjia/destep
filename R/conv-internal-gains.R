@@ -92,16 +92,27 @@ INTERNAL_GAINS_FAMILIES <- list(
 # minimum gain. Returns an explicit conv__result() bundling expanded objects,
 # structured `table` and `people_records` facts, and `ems_provenance` audit so
 # downstream state controls and audits avoid scraping the IDF.
-internal_gains__convert <- function(dest, ep, options = destep_opts()) {
+internal_gains__convert <- function(
+    dest,
+    ep,
+    options = destep_opts(),
+    compile = TRUE
+) {
     options <- conv__resolve_options(options)
+    checkmate::assert_flag(compile)
     temperature_feedback <- identical(
         options$occupant_sensible,
         "temperature_feedback"
     )
 
-    people <- internal_gains__convert_people(dest, ep, temperature_feedback)
-    lights <- internal_gains__convert_lights(dest, ep)
-    equipment <- internal_gains__convert_equipment(dest, ep)
+    people <- internal_gains__convert_people(
+        dest,
+        ep,
+        temperature_feedback,
+        compile = FALSE
+    )
+    lights <- internal_gains__convert_lights(dest, ep, compile = FALSE)
+    equipment <- internal_gains__convert_equipment(dest, ep, compile = FALSE)
 
     families <- Filter(
         Negate(is.null),
@@ -120,17 +131,20 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
         function(item) isTRUE(item$facts$has_minimum),
         logical(1L)
     ))
-    conv <- if (has_min) {
+    record_list <- if (has_min) {
         c(
-            list(MINIMUM_SCHEDULE = internal_gains__always_on(ep)),
-            families
+            list(
+                MINIMUM_SCHEDULE = internal_gains__always_on(
+                    ep,
+                    compile = FALSE
+                )
+            ),
+            lapply(families, .subset2, "records")
         )
     } else {
-        families
+        lapply(families, .subset2, "records")
     }
-
-    out <- conv__combine_outputs(conv)
-    if (is.null(out)) {
+    if (length(conv__flatten_record_entries(record_list)) == 0L) {
         return(NULL)
     }
 
@@ -155,17 +169,26 @@ internal_gains__convert <- function(dest, ep, options = destep_opts()) {
     schedule_ids <- schedule_store__clean_ids(
         lapply(families, function(item) item$facts$schedule_ids)
     )
+    facts <- list(
+        table = source_table,
+        people_records = people_records,
+        schedule_ids = schedule_ids
+    )
+    audit <- list(
+        ems_provenance = ems_provenance
+    )
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = facts,
+            audit = audit
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = source_table,
-            people_records = people_records,
-            schedule_ids = schedule_ids
-        ),
-        audit = list(
-            ems_provenance = ems_provenance
-        )
+        objects = conv__compile_records(ep, record_list),
+        facts = facts,
+        audit = audit
     )
 }
 
@@ -316,7 +339,13 @@ internal_gains__warn_surface_distribution <- function(dest) {
 # latent heat gains. When temperature_feedback is enabled, bind per-(zone, level)
 # feedback activity schedule names upfront so state controls never patch People
 # after commit.
-internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
+internal_gains__convert_people <- function(
+    dest,
+    ep,
+    temperature_feedback,
+    compile = TRUE
+) {
+    checkmate::assert_flag(compile)
     spec <- INTERNAL_GAINS_FAMILIES$people
     # O_DAMP_PER_PERSON is g/h/person in the serialized native inputs, despite
     # old Access comments saying kg/h. It is a nominal input: native bshell's
@@ -331,7 +360,7 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
     always_on <- DEST_INTERNAL_GAIN_ALWAYS_ON
     expanded <- internal_gains__expand_rows(people, spec, always_on)
     # Group by calculation method so each homogeneous batch emits in a single
-    # vectorized conv__add() pass without NA-padded numeric columns.
+    # vectorized conv__spec_records() pass without NA-padded numeric columns.
     total_idx <- collapse::whichv(expanded$is_total, TRUE)
     area_idx <- collapse::whichv(expanded$is_total, FALSE)
     emit_order <- c(total_idx, area_idx)
@@ -375,6 +404,24 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
         slot_activity_sched <- people$ACTIVITY_SCHEDULE_NAME[src_idx]
     }
 
+    # Emit the final sensible-representation comment directly so downstream
+    # state controls never scrape or rewrite People comments after commit.
+    people_comment <- if (isTRUE(temperature_feedback)) {
+        c(
+            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
+            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
+            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced.",
+            "Standalone EMS sensible feedback uses own previous-hour endpoint approximation; moisture remains nominal."
+        )
+    } else {
+        c(
+            "People sensible heat and moisture preserve nominal source inputs; DeST occupant temperature feedback is not reproduced.",
+            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
+            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
+            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced."
+        )
+    }
+
     zone_field_name <- internal_gains__zone_field_name(ep, spec$idf_class)
     field_names <- internal_gains__people_field_names(ep)
     build_people_batch <- function(pos, use_total) {
@@ -398,7 +445,12 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             slot_design[pos]
         }
         fields[[field_names[["area_per_person"]]]] <- NULL
-        conv__add(ep, "People" := fields)
+        conv__spec_records(
+            ep,
+            "People",
+            fields,
+            comments = rep(list(people_comment), length(pos))
+        )
     }
 
     n_total <- length(total_idx)
@@ -411,37 +463,6 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
                 FALSE
             )
         }
-    )
-    people_out <- if (n_total > 0L && n_area > 0L) {
-        conv__combine_outputs(people_parts)
-    } else if (n_total > 0L) {
-        people_parts[[1L]]
-    } else {
-        people_parts[[2L]]
-    }
-
-    # Emit the final sensible-representation comment directly so downstream
-    # state controls never scrape or rewrite People comments after commit.
-    people_comment <- if (isTRUE(temperature_feedback)) {
-        c(
-            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
-            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
-            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced.",
-            "Standalone EMS sensible feedback uses own previous-hour endpoint approximation; moisture remains nominal."
-        )
-    } else {
-        c(
-            "People sensible heat and moisture preserve nominal source inputs; DeST occupant temperature feedback is not reproduced.",
-            "People carries source sensible heat only; its activity is not a comfort-model metabolic input.",
-            "Nominal O_DAMP_PER_PERSON is represented by the separate unmetered People Moisture source.",
-            "Moisture follows the prescribed input (--const_occupant behavior); DeST's default temperature-dependent occupant moisture is not reproduced."
-        )
-    }
-    data.table::set(
-        people_out$object,
-        NULL,
-        "comment",
-        rep(list(people_comment), nrow(people_out$object))
     )
 
     # EnergyPlus People activity levels use schedules, whereas DeST stores a
@@ -459,21 +480,26 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             ),
             sort = FALSE
         )
-        parts$activity <- conv__add(
+        parts$activity <- conv__spec_records(
             ep,
             # TODO: handle the case when a generated activity-level schedule
             #       name already exists in the converted model.
-            "Schedule:Constant" := list(
+            "Schedule:Constant",
+            list(
                 name = activity$ACTIVITY_SCHEDULE_NAME,
                 schedule_type_limits_name = NULL,
                 hourly_value = activity$ACTIVITY_LEVEL
             )
         )
     }
-    parts$people <- people_out
-    parts$moisture <- internal_gains__people_moisture(ep, people)
+    parts$people <- people_parts
+    moisture_res <- internal_gains__people_moisture(
+        ep,
+        people,
+        compile = FALSE
+    )
+    parts$moisture <- if (!is.null(moisture_res)) moisture_res$records
 
-    out <- conv__combine_outputs(parts)
     people_records <- if (length(slot_names) == 0L) {
         internal_gains__empty_people_records()
     } else {
@@ -508,26 +534,36 @@ internal_gains__convert_people <- function(dest, ep, temperature_feedback) {
             expanded$uses_source_schedule | (max_people * damp > 0)
         ]
     )
+    facts <- list(
+        table = people,
+        has_minimum = expanded$has_min,
+        people_records = people_records,
+        schedule_ids = schedule_ids
+    )
+    audit <- list(
+        ems_provenance = if (!is.null(moisture_res)) {
+            moisture_res$audit$ems_provenance
+        }
+    )
 
+    if (!compile) {
+        return(conv__result(
+            records = parts,
+            facts = facts,
+            audit = audit
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = people,
-            has_minimum = expanded$has_min,
-            people_records = people_records,
-            schedule_ids = schedule_ids
-        ),
-        audit = list(
-            ems_provenance = if (!is.null(parts$moisture)) {
-                parts$moisture$audit$ems_provenance
-            }
-        )
+        objects = conv__compile_records(ep, parts),
+        facts = facts,
+        audit = audit
     )
 }
 
 # Convert ROOM_TYPE_DATA lighting fields into Lights objects plus signed
 # OtherEquipment sensible corrections whenever L_HEAT_RATE differs from 1.
-internal_gains__convert_lights <- function(dest, ep) {
+internal_gains__convert_lights <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     spec <- INTERNAL_GAINS_FAMILIES$lights
     lights <- internal_gains__query_family(dest, spec)
     if (is.null(lights)) {
@@ -567,47 +603,48 @@ internal_gains__convert_lights <- function(dest, ep) {
         } else {
             expanded$design_val[pos]
         }
-        conv__add(ep, "Lights" := fields)
+        conv__spec_records(ep, "Lights", fields)
     }
 
     lights_parts <- list(
         if (length(total_idx) > 0L) build_lights_batch(total_idx, TRUE),
         if (length(area_idx) > 0L) build_lights_batch(area_idx, FALSE)
     )
-    lights_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
-        conv__combine_outputs(lights_parts)
-    } else if (length(total_idx) > 0L) {
-        lights_parts[[1L]]
-    } else {
-        lights_parts[[2L]]
-    }
 
     parts <- list(
-        lights = lights_out,
+        lights = lights_parts,
         heat_ratio = internal_gains__lights_ratio_objects(
             ep,
             lights,
-            expanded
+            expanded,
+            compile = FALSE
         )
     )
 
-    out <- conv__combine_outputs(parts)
     schedule_ids <- schedule_store__clean_ids(
         lights$SCHEDULE_ID[expanded$uses_source_schedule]
     )
+    facts <- list(
+        table = lights,
+        has_minimum = expanded$has_min,
+        schedule_ids = schedule_ids
+    )
+    if (!compile) {
+        return(conv__result(
+            records = parts,
+            facts = facts
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = lights,
-            has_minimum = expanded$has_min,
-            schedule_ids = schedule_ids
-        )
+        objects = conv__compile_records(ep, parts),
+        facts = facts
     )
 }
 
 # Convert ROOM_TYPE_DATA equipment fields into sensible ElectricEquipment
 # objects and independent unmetered moisture companions.
-internal_gains__convert_equipment <- function(dest, ep) {
+internal_gains__convert_equipment <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     spec <- INTERNAL_GAINS_FAMILIES$equipment
     equipment <- internal_gains__query_family(dest, spec)
     if (is.null(equipment)) {
@@ -649,35 +686,29 @@ internal_gains__convert_equipment <- function(dest, ep) {
         } else {
             expanded$design_val[pos]
         }
-        conv__add(ep, "ElectricEquipment" := fields)
+        conv__spec_records(ep, "ElectricEquipment", fields)
     }
 
     equip_parts <- list(
         if (length(total_idx) > 0L) build_equipment_batch(total_idx, TRUE),
         if (length(area_idx) > 0L) build_equipment_batch(area_idx, FALSE)
     )
-    equip_out <- if (length(total_idx) > 0L && length(area_idx) > 0L) {
-        conv__combine_outputs(equip_parts)
-    } else if (length(total_idx) > 0L) {
-        equip_parts[[1L]]
-    } else {
-        equip_parts[[2L]]
-    }
 
+    # Native source = MIN_HUM + (MAX_HUM - MIN_HUM) * E_SCHEDULE; multiply
+    # by room floor area only for E_PER_AREA = 1. Sensible watts stay
+    # independent.
+    moisture_res <- moisture__objects(
+        ep,
+        equipment,
+        EP_EMS_PREFIXES$moisture,
+        "Equipment",
+        compile = FALSE
+    )
     parts <- list(
-        equipment = equip_out,
-        # Native source = MIN_HUM + (MAX_HUM - MIN_HUM) * E_SCHEDULE; multiply
-        # by room floor area only for E_PER_AREA = 1. Sensible watts stay
-        # independent.
-        moisture = moisture__objects(
-            ep,
-            equipment,
-            EP_EMS_PREFIXES$moisture,
-            "Equipment"
-        )
+        equipment = equip_parts,
+        moisture = if (!is.null(moisture_res)) moisture_res$records
     )
 
-    out <- conv__combine_outputs(parts)
     # Include schedules referenced by variable ElectricEquipment slots as well
     # as equipment moisture EMS sensors (active whenever MAX_HUM > 0).
     max_hum <- collapse::copyv(as.numeric(equipment$MAX_HUM), NA_real_, 0)
@@ -686,18 +717,27 @@ internal_gains__convert_equipment <- function(dest, ep) {
             expanded$uses_source_schedule | (max_hum > 0)
         ]
     )
+    facts <- list(
+        table = equipment,
+        has_minimum = expanded$has_min,
+        schedule_ids = schedule_ids
+    )
+    audit <- list(
+        ems_provenance = if (!is.null(moisture_res)) {
+            moisture_res$audit$ems_provenance
+        }
+    )
+    if (!compile) {
+        return(conv__result(
+            records = parts,
+            facts = facts,
+            audit = audit
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = equipment,
-            has_minimum = expanded$has_min,
-            schedule_ids = schedule_ids
-        ),
-        audit = list(
-            ems_provenance = if (!is.null(parts$moisture)) {
-                parts$moisture$audit$ems_provenance
-            }
-        )
+        objects = conv__compile_records(ep, parts),
+        facts = facts,
+        audit = audit
     )
 }
 
@@ -713,7 +753,8 @@ internal_gains__people_field_names <- function(ep) {
 # People carries sensible heat only; the unmetered latent companion therefore
 # preserves prescribed water input without a second sensible or electric source.
 # This is not a reproduction of DeST's temperature-dependent occupant model.
-internal_gains__people_moisture <- function(ep, people) {
+internal_gains__people_moisture <- function(ep, people, compile = TRUE) {
+    checkmate::assert_flag(compile)
     damp <- internal_gains__assert_moisture_values(
         people$NAME,
         people$MOISTURE_GRAMS_PER_HOUR,
@@ -743,7 +784,8 @@ internal_gains__people_moisture <- function(ep, people) {
         ep,
         source,
         EP_EMS_PREFIXES$people_moisture,
-        "People"
+        "People",
+        compile = compile
     )
 }
 
@@ -763,8 +805,14 @@ internal_gains__empty_people_records <- function() {
 # levels, so a constant heat ratio needs no EMS or additional timestep delay.
 # Native lighting heat equals scheduled electrical power times HEAT_RATE; keep
 # Lights electricity unchanged and emit all non-unity corrections in a single
-# vectorized conv__add("OtherEquipment" := ...) pass.
-internal_gains__lights_ratio_objects <- function(ep, lights, expanded) {
+# vectorized conv__spec_records("OtherEquipment", ...) pass.
+internal_gains__lights_ratio_objects <- function(
+    ep,
+    lights,
+    expanded,
+    compile = TRUE
+) {
+    checkmate::assert_flag(compile)
     ratios <- lights$HEAT_TO_ELECTRIC_RATIO
     bad_ratio <- which(!is.finite(ratios) | ratios < 0)
     if (length(bad_ratio) > 0L) {
@@ -820,7 +868,7 @@ internal_gains__lights_ratio_objects <- function(ep, lights, expanded) {
         end_use_subcategory = "DeST Lighting Heat Ratio"
     )
     fields[[zone_field]] <- lights$ROOM_NAME[src]
-    conv__add(ep, "OtherEquipment" := fields)
+    conv__spec_records(ep, "OtherEquipment", fields, compile = compile)
 }
 
 # Query, validate references, filter active rows, and coerce numeric columns for
@@ -1134,14 +1182,18 @@ internal_gains__zone_field_name <- function(ep, class) {
 # Create the constant-1 schedule shared by minimum gain components.
 internal_gains__always_on <- function(
     ep,
-    name = DEST_INTERNAL_GAIN_ALWAYS_ON
+    name = DEST_INTERNAL_GAIN_ALWAYS_ON,
+    compile = TRUE
 ) {
-    conv__add(
+    checkmate::assert_flag(compile)
+    conv__spec_records(
         ep,
-        "Schedule:Constant" := list(
+        "Schedule:Constant",
+        list(
             name = name,
             schedule_type_limits_name = NULL,
             hourly_value = 1
-        )
+        ),
+        compile = compile
     )
 }
