@@ -847,12 +847,17 @@ test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and 
     expect_lt(n_sched, 30L)
     expect_lt(nrow(idf$to_table(class = "Schedule:Compact")), 10000L)
 
-    # Unified audit exposes folded ventilation table with zero legacy attributes.
+    # Unified audit exposes typed S3 audit with curated ventilation projection.
     audit <- destep_audit(idf)
+    expect_s3_class(audit, c("destep_idf_audit", "destep_audit"))
     expect_null(attr(idf, "conversion"))
     expect_null(attr(idf, "ventilation"))
     expect_s3_class(audit$ventilation, "data.table")
     expect_gt(nrow(audit$ventilation), 0L)
+    expect_true(all(
+        c("relation_id", "room_name", "status") %in% names(audit$ventilation)
+    ))
+    expect_false("START_POINT_ID" %in% names(audit$ventilation))
 
     # Scoped .accdb ingest with zero-copy working copy emits identical structure.
     accdb_path <- destep_test_fixture_file(

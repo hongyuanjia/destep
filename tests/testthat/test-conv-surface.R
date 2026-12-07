@@ -1436,3 +1436,48 @@ test_that("surface__convert() emits destep_unequal_storey_multipliers inheriting
     expect_equal(nrow(seen$pairs), 1L)
     expect_equal(nrow(res$audit$boundary_diagnostics), 1L)
 })
+
+test_that("surface__geometry_audit() uses snake_case output_id across empty and populated inputs", {
+    expected_cols <- c(
+        "output_id",
+        "source_surface",
+        "source_plane",
+        "target_name",
+        "room",
+        "type",
+        "construction",
+        "boundary",
+        "peer",
+        "area",
+        "vertices"
+    )
+    empty_null <- surface__geometry_audit(NULL)
+    expect_s3_class(empty_null, "data.table")
+    expect_identical(names(empty_null), expected_cols)
+    expect_equal(nrow(empty_null), 0L)
+
+    surf <- data.table::data.table(
+        OUTPUT_ID = rep("10-1", 4L),
+        ID = rep(10L, 4L),
+        PLANE = rep(100L, 4L),
+        NAME = rep("Wall 10", 4L),
+        ROOM = rep("Room 1", 4L),
+        TYPE = rep("Wall", 4L),
+        CONSTRUCTION = rep("ExtWall", 4L),
+        BOUNDARY = rep("Outdoors", 4L),
+        BOUNDARY_OBJECT = rep(NA_character_, 4L),
+        POINT_X = c(0, 2, 2, 0),
+        POINT_Y = c(0, 0, 0, 0),
+        POINT_Z = c(0, 0, 3, 3)
+    )
+    empty_zero <- surface__geometry_audit(surf[0L])
+    expect_identical(names(empty_zero), expected_cols)
+    expect_equal(nrow(empty_zero), 0L)
+
+    pop <- surface__geometry_audit(surf)
+    expect_identical(names(pop), expected_cols)
+    expect_equal(nrow(pop), 1L)
+    expect_identical(pop$output_id, "10-1")
+    expect_equal(pop$area, 6)
+    expect_identical(pop$vertices, 4L)
+})

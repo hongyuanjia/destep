@@ -72,7 +72,7 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
         radiation_time
     )
     epw <- conv__read_epw_lines(lines)
-    attr(epw, "destep_audit") <- converted$audit
+    attr(epw, "destep_audit") <- epw__build_audit(converted$audit)
     epw
 }
 

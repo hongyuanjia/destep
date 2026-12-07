@@ -335,7 +335,7 @@ test_that("default options and explicit destep_opts() produce equivalent real co
         un_list(converted$Version$comment()),
         fixed = TRUE
     )))
-    expect_equal(audit$effective$surface_convection, "energyplus")
+    expect_equal(audit$options$surface_convection, "energyplus")
     expect_equal(audit$simulation, destep_audit(from_default)$simulation)
     expect_true(all(audit$simulation$selection == "retained_default"))
     expect_true(
@@ -546,7 +546,7 @@ test_that("target-state controls emit upfront fields and structured provenance",
         audit$state_controls$prediction_site_policy,
         "source_location_retained_including_elevation"
     )
-    expect_true(all(audit$ventilation$DENSITY_BASIS == "standard"))
+    expect_true(all(audit$ventilation$density_basis == "standard"))
     expect_null(attr(idf, "ventilation"))
     expect_null(attr(idf, "conversion"))
 })

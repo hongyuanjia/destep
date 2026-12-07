@@ -497,58 +497,42 @@ to_idf <- function(
             hvac_audit$ems_provenance
         }
     )
-    audit <- conv__mode_audit(
-        options,
-        ems_provenance = ems_provenance
-    )
-    audit$versions <- list(
-        generation = as.character(generation_version),
-        target = as.character(target_version),
-        transition = "none"
-    )
-    audit$options <- options
-    audit$state_controls <- state_control_audit
-    audit$window_bindings <- window_bindings
-    audit$surface_boundaries <- if (!is.null(conv$surface)) {
-        data.table::copy(conv$surface$audit$boundary_diagnostics)
-    }
-    audit$surface_geometry <- surface__geometry_audit(surface_table)
-    audit$hvac <- list(
-        requested = requested_hvac,
-        resolved = hvac,
-        source = hvac_inventory,
-        terminals = if (!is.null(hvac_audit)) hvac_audit$terminals,
-        water = if (!is.null(hvac_audit)) hvac_audit$water,
-        air_treatment = if (!is.null(hvac_audit)) hvac_audit$air_treatment,
-        effective_options = if (!is.null(hvac_audit)) {
-            hvac_audit$effective_options
-        }
-    )
-    audit$windows <- if (is.null(window_diagnostics)) {
-        data.table::data.table()
-    } else {
-        data.table::copy(window_diagnostics)
-    }
-    audit$opening_schedules <- if (!is.null(conv$const)) {
-        conv$const$audit$opening_schedules
-    }
-    audit$ventilation <- if (!is.null(conv$ventilation)) {
-        data.table::copy(conv$ventilation$facts$table)
-    }
-    audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
-        conv$ventilation$audit$mixing_records
-    }
-    audit$schedules <- list(
-        format = options$schedule_format,
-        files = if (!is.null(conv$schedule)) conv$schedule$audit$files,
-        temperature_conflicts = if (!is.null(conv$schedule)) {
-            data.table::copy(conv$schedule$audit$temperature_conflicts)
+    audit <- conv__build_idf_audit(
+        options = options,
+        versions = list(
+            generation = as.character(generation_version),
+            target = as.character(target_version),
+            transition = "none"
+        ),
+        ems_provenance = ems_provenance,
+        state_controls = state_control_audit,
+        window_bindings = window_bindings,
+        surface_boundaries = if (!is.null(conv$surface)) {
+            conv$surface$audit$boundary_diagnostics
         },
-        run_period = options$run_period,
-        calendar = "365 days; no daylight saving; date-based values"
+        surface_geometry = surface__geometry_audit(surface_table),
+        hvac = list(
+            requested = requested_hvac,
+            resolved = hvac,
+            source = hvac_inventory,
+            audit = hvac_audit
+        ),
+        windows = window_diagnostics,
+        opening_schedules = if (!is.null(conv$const)) {
+            conv$const$audit$opening_schedules
+        },
+        ventilation = if (!is.null(conv$ventilation)) {
+            conv$ventilation$facts$table
+        },
+        interzone_mixing = if (!is.null(conv$ventilation)) {
+            conv$ventilation$audit$mixing_records
+        },
+        schedules = if (!is.null(conv$schedule)) {
+            conv$schedule$audit
+        },
+        simulation = simulation__audit(ep),
+        solar = solar__source_audit(tmpdb)
     )
-    audit$simulation <- simulation__audit(ep)
-    audit$solar <- solar__source_audit(tmpdb)
     attr(ep, "destep_audit") <- audit
     ep$Version$comment(
         c(

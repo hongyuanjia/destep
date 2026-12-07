@@ -9,13 +9,22 @@
 #' @param dest A DBI connection, a path to a SQLite database produced by
 #'   [read_dest()], or a path to a DeST Access `.accdb`/`.mdb` file.
 #'
-#' @return A named list with two data frames:
+#' @param x A `destep_schema_coverage` object returned by
+#'   [destep_schema_coverage()].
+#' @param ... Additional arguments (currently unused).
+#'
+#' @return An object of class `"destep_schema_coverage"` (a named list with
+#'   two data frames):
 #' \describe{
-#'   \item{`tables`}{Table-level coverage, with one row for each table in the
-#'     database or `tables.tsv`.}
-#'   \item{`fields`}{Field-level coverage, with one row for each field in the
-#'     database or `fields.tsv`.}
+#'   \item{`tables`}{Table-level coverage (`table`, `in_database`, `rows`,
+#'     `is_non_empty`, `in_catalog`, `status`, `category`, `converter`,
+#'     `used_by`, `energyplus_classes`, `is_converted`, `notes`), with one row
+#'     for each table in the database or `tables.tsv`.}
+#'   \item{`fields`}{Field-level coverage (`table`, `field`, `ordinal`,
+#'     `in_database`, `in_catalog`, `role`, `semantics`, `notes`), with one row
+#'     for each field in the database or `fields.tsv`.}
 #' }
+#' @seealso [destep_audit()], [to_idf()], [to_epw()]
 #' @export
 destep_schema_coverage <- function(dest) {
     source <- db_open_source(dest)
@@ -24,9 +33,12 @@ destep_schema_coverage <- function(dest) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)
     }
 
-    list(
-        tables = schema__coverage_tables(con),
-        fields = schema__coverage_fields(con)
+    structure(
+        list(
+            tables = schema__coverage_tables(con),
+            fields = schema__coverage_fields(con)
+        ),
+        class = "destep_schema_coverage"
     )
 }
 
@@ -238,4 +250,63 @@ schema__database_fields <- function(con) {
 
 schema__field_key <- function(x) {
     paste(x$table, x$field, sep = "\r")
+}
+
+#' @rdname destep_schema_coverage
+#' @export
+print.destep_schema_coverage <- function(x, ...) {
+    tables <- x$tables
+    fields <- x$fields
+
+    in_db_t <- !is.na(tables$in_database) & tables$in_database
+    in_cat_t <- !is.na(tables$in_catalog) & tables$in_catalog
+    non_empty_t <- !is.na(tables$is_non_empty) & tables$is_non_empty
+    converted_t <- !is.na(tables$is_converted) & tables$is_converted
+    supporting_t <- !is.na(tables$status) & tables$status == "supporting"
+
+    n_db_tables <- sum(in_db_t)
+    n_non_empty <- sum(in_db_t & non_empty_t)
+    n_cat_db <- sum(in_db_t & in_cat_t)
+    n_converted <- sum(in_db_t & converted_t)
+    n_supporting <- sum(in_db_t & supporting_t)
+    n_unsupported <- sum(in_db_t & in_cat_t & !converted_t & !supporting_t)
+    n_uncat_tables <- sum(in_db_t & !in_cat_t)
+    n_uncat_non_empty <- sum(in_db_t & non_empty_t & !in_cat_t)
+    n_cat_only_tables <- sum(!in_db_t & in_cat_t)
+
+    in_db_f <- !is.na(fields$in_database) & fields$in_database
+    in_cat_f <- !is.na(fields$in_catalog) & fields$in_catalog
+    n_db_fields <- sum(in_db_f)
+    n_cat_fields <- sum(in_db_f & in_cat_f)
+    n_uncat_fields <- sum(in_db_f & !in_cat_f)
+    n_cat_only_fields <- sum(!in_db_f & in_cat_f)
+
+    lines <- c(
+        "<destep_schema_coverage>",
+        sprintf(
+            "  Tables:  %d in database (%d non-empty) | %d cataloged (%d converted, %d supporting, %d unsupported)",
+            n_db_tables,
+            n_non_empty,
+            n_cat_db,
+            n_converted,
+            n_supporting,
+            n_unsupported
+        ),
+        sprintf(
+            "           %d uncataloged tables (%d non-empty); %d catalog-only tables",
+            n_uncat_tables,
+            n_uncat_non_empty,
+            n_cat_only_tables
+        ),
+        sprintf(
+            "  Fields:  %d in database | %d cataloged, %d uncataloged, %d catalog-only",
+            n_db_fields,
+            n_cat_fields,
+            n_uncat_fields,
+            n_cat_only_fields
+        ),
+        "  Use `$tables` and `$fields` for full row-level coverage details."
+    )
+    cat(paste(lines, collapse = "\n"), "\n", sep = "")
+    invisible(x)
 }

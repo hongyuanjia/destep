@@ -70,6 +70,7 @@ test_that("to_epw() maps a complete CLIMATE_DATA year", {
     audit <- destep_audit(epw)
 
     expect_s3_class(epw, "Epw")
+    expect_s3_class(audit, c("destep_epw_audit", "destep_audit"))
     expect_equal(nrow(data), 8760L)
     expect_equal(period$start_day_of_week, "Monday")
     expect_equal(location$city, "Test City")
