@@ -248,7 +248,7 @@ conv__resolve_name_tables <- function(dest, tables, existing_tables = NULL) {
     }
 
     dependencies <- intersect(
-        c("OUTSIDE", "GROUND", "ROOM", "SURFACE"),
+        c("BUILDING", "OUTSIDE", "GROUND", "SHADING", "ROOM", "SURFACE"),
         names(tables)
     )
     c(tables[dependencies], tables[setdiff(names(tables), dependencies)])
@@ -598,9 +598,12 @@ conv__prefix_construction_names <- function(dest, table, input) {
     invisible(NULL)
 }
 
-# Check whether a DeST table contains more than one row without scanning past
-# the second record.
+# Check whether a DeST table exists and contains more than one row without
+# scanning past the second record.
 conv__has_multiple_rows <- function(dest, table) {
+    if (!db__table_exists(dest, table)) {
+        return(FALSE)
+    }
     q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
     nrow(DBI::dbGetQuery(
         dest,
@@ -714,6 +717,88 @@ conv__deduplicate_names <- function(dest, table, input) {
     )
 }
 
+# Return 1-based positions of elements containing any non-ASCII character
+# (outside 0x01-0x7F), ignoring NA values. EnergyPlus <= 9.0.1 rejects
+# non-ASCII object names even when an IDF passes schema validation.
+conv__which_non_ascii <- function(x) {
+    if (length(x) == 0L) {
+        return(integer())
+    }
+    non_na <- collapse::whichNA(x, invert = TRUE)
+    if (length(non_na) == 0L) {
+        return(integer())
+    }
+    vals <- x[non_na]
+    if (!is.character(vals)) {
+        vals <- as.character(vals)
+    }
+    non_na[grepl("[^\\x01-\\x7f]", vals, perl = TRUE)]
+}
+
+# Predicate checking whether any non-NA element contains a non-ASCII character.
+conv__has_non_ascii <- function(x) {
+    length(conv__which_non_ascii(x)) > 0L
+}
+
+# Replace non-ASCII names in one DeST table with deterministic pure-ASCII
+# identifiers (`DeST <prefix> <id>`) reserved against existing ASCII names.
+# Using a distinct "DeST " prefix avoids collisions with `<prefix> <k>` names
+# produced later by conv__fill_missing_names() and conv__deduplicate_names(),
+# and leaves pure-ASCII, NULL, and '.' rows untouched.
+conv__sanitize_non_ascii_names <- function(dest, table, input) {
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    rows <- DBI::dbGetQuery(
+        dest,
+        sprintf(
+            "SELECT rowid AS _ROWID, %s AS _ID, %s AS _NAME FROM %s",
+            q_id,
+            q_name,
+            q_table
+        )
+    )
+    bad <- conv__which_non_ascii(rows[["_NAME"]])
+    if (length(bad) == 0L) {
+        return(invisible(NULL))
+    }
+
+    ids_chr <- as.character(rows[["_ID"]][bad])
+    bad_id <- is.na(ids_chr) |
+        !nzchar(ids_chr) |
+        grepl("[^\\x01-\\x7f]", ids_chr, perl = TRUE)
+    if (any(bad_id)) {
+        ids_chr[bad_id] <- as.character(rows[["_ROWID"]][bad[bad_id]])
+    }
+    candidates <- sprintf("DeST %s %s", input[["prefix"]], ids_chr)
+    existing_ascii <- as.character(rows[["_NAME"]][-bad])
+    replacements <- reserve_unique_names(candidates, existing = existing_ascii)
+
+    DBI::dbExecute(
+        dest,
+        sprintf("UPDATE %s SET %s = ? WHERE rowid = ?", q_table, q_name),
+        params = list(replacements, rows[["_ROWID"]][bad])
+    )
+    invisible(NULL)
+}
+
+# Sanitize non-ASCII ROOM_RELATION.NAME values without filling NULL or '.'
+# placeholders, so unnamed relations continue deriving room-based ventilation
+# and mixing names from already-normalized ASCII ROOM.NAME values.
+conv__sanitize_room_relation_names <- function(dest) {
+    if (
+        !db__table_exists(dest, "ROOM_RELATION") ||
+            !db_has_fields(dest, "ROOM_RELATION", c("ID", "NAME"))
+    ) {
+        return(invisible(NULL))
+    }
+    conv__sanitize_non_ascii_names(
+        dest,
+        "ROOM_RELATION",
+        c(id = "ID", name = "NAME", prefix = "Room Relation")
+    )
+}
+
 #' Update NAME column in DeST tables
 #'
 #' @details
@@ -722,26 +807,50 @@ conv__deduplicate_names <- function(dest, table, input) {
 #' This function can be called before actual conversion starts to update the
 #' values in 'NAME' column and make sure they follow EnergyPlus requirements.
 #'
-#' The updating process consists of three steps:
+#' The updating process consists of three steps (plus optional ASCII
+#' sanitization for EnergyPlus <= 9.0.1 targets):
 #'
 #' 1. Fill empty name column with a prefix if the name is empty or '.'. The
 #'    prefix is based on the table name.
-#' 2. Add contextual parent prefixes for dependent tables (such as storey
-#'    prefixes on rooms and room prefixes on surfaces).
-#' 3. Add suffix to the names if there are duplicated names.
+#' 2. When `ascii_only = TRUE`, replace non-ASCII names with deterministic
+#'    pure-ASCII identifiers (`DeST <prefix> <id>`) so all downstream converters
+#'    and EMS references emit consistent ASCII names without post-commit
+#'    renaming.
+#' 3. Add contextual parent prefixes for dependent tables (such as building
+#'    prefixes on rooms/storeys and room prefixes on surfaces).
+#' 4. Add suffix to the names if there are duplicated names.
 #'
 #' @param dest \[DBIConnection\] A SQLite database connection to the DeST model.
 #'
 #' @param tables \[character\] Vector of table names to update. If `NULL`, which
 #'       is the default, all tables will be updated.
 #'
+#' @param ascii_only \[logical\] When `TRUE`, replace non-ASCII names in source
+#'       tables with deterministic pure-ASCII identifiers for EnergyPlus
+#'       <= 9.0.1 targets. Default is `FALSE`.
+#'
 #' @return \[DBIConnection\] The same database connection object.
 #'
 #' @keywords internal
-conv__update_names <- function(dest, tables = NULL) {
+conv__update_names <- function(dest, tables = NULL, ascii_only = FALSE) {
+    checkmate::assert_flag(ascii_only)
     existing_tables <- db_list_tables(dest)
-    tables <- conv__resolve_name_tables(dest, tables, existing_tables)
-    if (length(tables) == 0L) {
+    sanitize_room_relation <- FALSE
+    if (isTRUE(ascii_only)) {
+        if (is.null(tables)) {
+            sanitize_room_relation <- "ROOM_RELATION" %in% existing_tables
+        } else if (is_character(tables) && "ROOM_RELATION" %in% tables) {
+            sanitize_room_relation <- "ROOM_RELATION" %in% existing_tables
+            tables <- setdiff(tables, "ROOM_RELATION")
+        }
+    }
+
+    tables <- if (is.character(tables) && length(tables) == 0L) {
+        list()
+    } else {
+        conv__resolve_name_tables(dest, tables, existing_tables)
+    }
+    if (length(tables) == 0L && !sanitize_room_relation) {
         message("No matched table name found. Skip.")
         return(dest)
     }
@@ -754,7 +863,14 @@ conv__update_names <- function(dest, tables = NULL) {
             table <- names(tables)[[i]]
             input <- tables[[i]]
 
-            if (!table %in% existing_tables) {
+            if (
+                !table %in% existing_tables ||
+                    !db_has_fields(
+                        dest,
+                        table,
+                        c(input[["id"]], input[["name"]])
+                    )
+            ) {
                 next
             }
             quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
@@ -769,8 +885,14 @@ conv__update_names <- function(dest, tables = NULL) {
 
             conv__fill_missing_names(dest, table, input)
 
+            if (isTRUE(ascii_only)) {
+                conv__sanitize_non_ascii_names(dest, table, input)
+            }
+
             if (is.null(multi_building) && table %in% c("ROOM", "STOREY")) {
-                multi_building <- conv__has_multiple_rows(dest, "BUILDING")
+                multi_building <- "BUILDING" %in%
+                    existing_tables &&
+                    conv__has_multiple_rows(dest, "BUILDING")
             }
             conv__prefix_contextual_names(
                 dest,
@@ -779,7 +901,20 @@ conv__update_names <- function(dest, tables = NULL) {
                 multi_building = multi_building
             )
 
+            # Guard against isolated single-table updates where a parent table
+            # (BUILDING, ROOM, OUTSIDE, GROUND, or SHADING) was not included in
+            # `tables` and contributed a non-ASCII prefix during step 3.
+            if (
+                isTRUE(ascii_only) && table %in% c("ROOM", "STOREY", "SURFACE")
+            ) {
+                conv__sanitize_non_ascii_names(dest, table, input)
+            }
+
             conv__deduplicate_names(dest, table, input)
+        }
+
+        if (sanitize_room_relation) {
+            conv__sanitize_room_relation_names(dest)
         }
     })
 

@@ -310,7 +310,7 @@ test_that("modern physical targets retain source moisture and terminal reference
         }
         expect_equal(
             as.numeric(unlist(terminal$value("maximum_air_flow_rate"))),
-            source$supply_flow_m3_s[[1L]]
+            source$maximum_supply_flow_m3_s[[1L]]
         )
         gains <- target$to_table(class = "OtherEquipment", wide = TRUE)
         wet <- gains[gains$`End-Use Subcategory` == "DeST People Moisture", ]
@@ -528,10 +528,10 @@ test_that("return fan power overrides do not alter the supply fan", {
     )
 })
 
-# Unified canonical descriptor accessors and legacy <= 9.0.1 ASCII name
-# normalization must handle both single-zone CAV and multizone CAV/VAV uniformly
-# while keeping modern targets (> 9.0.1) free of object-rename overhead.
-test_that("descriptor accessors and legacy name normalization handle single-zone and multizone plans", {
+# Unified canonical descriptor accessors handle single-zone CAV and multizone
+# CAV/VAV uniformly, and hvac__convert() performs zero in-place mutations on
+# `model` across both legacy (9.0.1) and modern (> 9.0.1) targets.
+test_that("descriptor accessors and air-treatment guards handle single-zone and multizone plans", {
     single <- list(
         system_id = 1L,
         path = "single_zone_cav",
@@ -572,124 +572,17 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
 
     expect_identical(hvac__descriptor_system(single), single$system)
     expect_identical(hvac__descriptor_zones(single), single$zones)
-    expect_identical(hvac__descriptor_zone_names(single), "\u529e\u516c\u5ba41")
+    expect_identical(
+        hvac__descriptor_zones(single)$zone_name,
+        "\u529e\u516c\u5ba41"
+    )
 
     expect_identical(hvac__descriptor_system(multi), multi$system)
     expect_identical(hvac__descriptor_zones(multi), multi$zones)
     expect_identical(
-        hvac__descriptor_zone_names(multi),
+        hvac__descriptor_zones(multi)$zone_name,
         c("Room_A", "\u4f1a\u8bae\u5ba4B")
     )
-
-    # On > 9.0.1 targets, legacy ASCII normalization is skipped completely.
-    ep_modern <- eplusr::empty_idf("23.1.0")
-    water_modern <- data.table::data.table(
-        role = "cooling",
-        schedule_name = "\u51b7\u6c34"
-    )
-    modern_out <- hvac__normalize_legacy_names(
-        model = ep_modern,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(modern_out$name_map$zone, 0L)
-    expect_length(modern_out$name_map$schedule, 0L)
-    expect_identical(
-        hvac__descriptor_zone_names(modern_out$sources[[1L]]),
-        "\u529e\u516c\u5ba41"
-    )
-    expect_identical(modern_out$water$schedule_name, "\u51b7\u6c34")
-    expect_identical(
-        modern_out$sources[[1L]]$humidity_schedule_names,
-        c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP")
-    )
-    expect_identical(
-        modern_out$sources[[1L]]$supply_rh_schedule_name,
-        "\u6e7f\u5ea6\u4e0b\u9650"
-    )
-
-    # On <= 9.0.1 targets with ASCII-only names, no renames occur.
-    ep_legacy_ascii <- eplusr::empty_idf("9.0.1")
-    ep_legacy_ascii$add(
-        Zone = list(name = "Zone_1"),
-        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1)
-    )
-    ascii_out <- hvac__normalize_legacy_names(
-        model = ep_legacy_ascii,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(ascii_out$name_map$zone, 0L)
-    expect_length(ascii_out$name_map$schedule, 0L)
-
-    # On <= 9.0.1 targets with non-ASCII names, conv__normalize_object_names()
-    # rename table updates zones, system/zone/water/humidity schedules directly
-    # on canonical descriptors in one vectorized pass.
-    ep_legacy <- eplusr::empty_idf("9.0.1")
-    ep_legacy$add(
-        Zone = list(name = "\u529e\u516c\u5ba41"),
-        Zone = list(name = "Room_A"),
-        Zone = list(name = "\u4f1a\u8bae\u5ba4B"),
-        `Schedule:Constant` = list(
-            name = "\u7a7a\u8c03\u65f6\u95f4\u8868",
-            hourly_value = 1
-        ),
-        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1),
-        `Schedule:Constant` = list(
-            name = "\u9001\u98ce\u6e29\u5ea6",
-            hourly_value = 14
-        ),
-        `Schedule:Constant` = list(name = "\u51b7\u6c34", hourly_value = 7),
-        `Schedule:Constant` = list(
-            name = "\u6e7f\u5ea6\u4e0b\u9650",
-            hourly_value = 40
-        )
-    )
-    legacy_out <- hvac__normalize_legacy_names(
-        model = ep_legacy,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(legacy_out$name_map$zone, 2L)
-    expect_length(legacy_out$name_map$schedule, 4L)
-    expect_match(
-        hvac__descriptor_zone_names(legacy_out$sources[[1L]]),
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        hvac__descriptor_zone_names(legacy_out$sources[[2L]])[[1L]],
-        "Room_A"
-    )
-    expect_match(
-        hvac__descriptor_zone_names(legacy_out$sources[[2L]])[[2L]],
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(
-        legacy_out$sources[[1L]]$system$availability_schedule,
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(
-        legacy_out$sources[[2L]]$system$supply_temperature_schedule,
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(legacy_out$water$schedule_name, "^DeST Object [0-9]+$")
-    expect_match(
-        legacy_out$sources[[1L]]$humidity_schedule_names[[1L]],
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        legacy_out$sources[[1L]]$humidity_schedule_names[[2L]],
-        "Cool SP"
-    )
-    expect_match(
-        legacy_out$sources[[1L]]$supply_rh_schedule_name,
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        legacy_out$sources[[2L]]$humidity_schedule_names,
-        character()
-    )
-    expect_null(legacy_out$sources[[2L]]$supply_rh_schedule_name)
 
     expect_error(
         hvac__validate_air_treatment_path(
@@ -707,6 +600,28 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
         ),
         class = "destep_unsupported_hvac_heat_recovery"
     )
+
+    # hvac__convert() never mutates `model` in place on either 9.0.1 or 23.1.0.
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 2L,
+        humidifier = 2L,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    for (ver in c("9.0.1", "23.1.0")) {
+        base <- hvac_test__base_idf(con, ver)
+        before <- base$to_table()
+        res <- hvac__convert(con, base, compile = FALSE)
+        expect_identical(base$to_table(), before, info = ver)
+        expect_null(res$objects)
+        expect_false(is.null(res$records))
+    }
 })
 
 # Exercise hvac__convert() end-to-end via the pure-R native direct HVAC builder
@@ -1182,4 +1097,197 @@ test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VA
         ]),
         "user_override"
     )
+})
+
+test_that("airside descriptors share strictly symmetric system and zone schemas across all 3 paths", {
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 2L
+    )
+    con_mzcav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 6L,
+        water_type = 2L
+    )
+    con_mzvav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
+    on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
+
+    # Raw airside plans from hvac__plan_airside_systems() match column names and
+    # storage types identically across single_zone_cav, multizone_cav, and multizone_vav.
+    raw_sz <- hvac__plan_airside_systems(con_sz)[[1L]]
+    raw_cav <- hvac__plan_airside_systems(con_mzcav)[[1L]]
+    raw_vav <- hvac__plan_airside_systems(con_mzvav)[[1L]]
+
+    expect_identical(names(raw_sz$system), names(raw_cav$system))
+    expect_identical(names(raw_sz$system), names(raw_vav$system))
+    expect_identical(
+        vapply(raw_sz$system, typeof, character(1L)),
+        vapply(raw_cav$system, typeof, character(1L))
+    )
+    expect_identical(
+        vapply(raw_sz$system, typeof, character(1L)),
+        vapply(raw_vav$system, typeof, character(1L))
+    )
+    expect_identical(names(raw_sz$zones), names(raw_cav$zones))
+    expect_identical(names(raw_sz$zones), names(raw_vav$zones))
+    expect_identical(
+        vapply(raw_sz$zones, typeof, character(1L)),
+        vapply(raw_cav$zones, typeof, character(1L))
+    )
+    expect_identical(
+        vapply(raw_sz$zones, typeof, character(1L)),
+        vapply(raw_vav$zones, typeof, character(1L))
+    )
+
+    # Legacy asymmetric columns are removed; unified columns carry exact semantics.
+    expect_false("return_air_flow_m3_s" %in% names(raw_sz$system))
+    expect_false("supply_flow_m3_s" %in% names(raw_sz$system))
+    expect_false("supply_flow_m3_s" %in% names(raw_sz$zones))
+    expect_true(all(
+        c(
+            "return_air_capacity_m3_s",
+            "maximum_outdoor_air_flow_m3_s",
+            "cooling_design_supply_temperature_c",
+            "heating_design_supply_temperature_c",
+            "source_reheat_type"
+        ) %in%
+            names(raw_sz$system)
+    ))
+    expect_equal(
+        raw_sz$system$return_air_capacity_m3_s,
+        raw_sz$system$maximum_supply_flow_m3_s -
+            raw_sz$system$outdoor_air_flow_m3_s
+    )
+    # Economizer paths use outdoor_air_capacity_m3_s; NoEconomizer uses outdoor_air_flow_m3_s.
+    expect_equal(
+        raw_sz$system$maximum_outdoor_air_flow_m3_s,
+        raw_sz$system$outdoor_air_capacity_m3_s
+    )
+    expect_equal(
+        raw_vav$system$maximum_outdoor_air_flow_m3_s,
+        raw_vav$system$outdoor_air_flow_m3_s
+    )
+    expect_equal(raw_sz$system$cooling_design_supply_temperature_c, 14)
+    expect_equal(raw_sz$system$heating_design_supply_temperature_c, 32)
+    expect_true(is.na(raw_vav$system$heating_design_supply_temperature_c))
+
+    # Fully prepared descriptors from hvac__prepare_sources() preserve strict
+    # symmetry across mixed single-zone and multizone systems.
+    con_multi <- hvac_test__synthetic_multi_system_dest()
+    on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
+    prep <- hvac__prepare_sources(con_multi)
+    expect_length(prep$sources, 2L)
+    d1 <- prep$sources[[1L]]
+    d2 <- prep$sources[[2L]]
+    expect_identical(d1$path, "single_zone_cav")
+    expect_identical(d2$path, "multizone_vav")
+    expect_identical(names(d1$system), names(d2$system))
+    expect_identical(names(d1$zones), names(d2$zones))
+    expect_identical(
+        vapply(d1$system, typeof, character(1L)),
+        vapply(d2$system, typeof, character(1L))
+    )
+    expect_identical(
+        vapply(d1$zones, typeof, character(1L)),
+        vapply(d2$zones, typeof, character(1L))
+    )
+    expect_equal(
+        d1$zones$outdoor_air_flow_m3_s,
+        d1$system$outdoor_air_flow_m3_s
+    )
+    expect_identical(
+        d1$zones$outdoor_air_allocation_origin,
+        "source_single_zone_system_total"
+    )
+})
+
+test_that("cached hvac__prepare_sources executes zero bypassed SQL on AHU, AC_SYS, and SCHEDULE_YEAR", {
+    # Exercise single-zone CAV with two-pipe water, heat recovery, humidifier,
+    # dehumidification, and supply-RH EMS (hits water, treatment, and supply_rh paths).
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    conv__cache_init(con)
+    on.exit(conv__cache_clear(con), add = TRUE)
+
+    # Pre-warm table and schedule-index caches, then verify hvac__prepare_sources()
+    # never bypasses them with direct SQL queries against AHU, AC_SYS, or
+    # SCHEDULE_YEAR metadata.
+    sql_log <- character()
+    read_log <- character()
+    capture_sql <- function(sql) {
+        sql_log <<- c(sql_log, as.character(sql))
+    }
+    capture_read <- function(tbl) {
+        read_log <<- c(read_log, as.character(tbl))
+    }
+    suppressMessages(trace(
+        DBI::dbGetQuery,
+        tracer = bquote(.(capture_sql)(statement)),
+        print = FALSE
+    ))
+    suppressMessages(trace(
+        DBI::dbReadTable,
+        tracer = bquote(.(capture_read)(name)),
+        print = FALSE
+    ))
+    on.exit(suppressMessages(untrace(DBI::dbGetQuery)), add = TRUE)
+    on.exit(suppressMessages(untrace(DBI::dbReadTable)), add = TRUE)
+
+    prep_first <- hvac__prepare_sources(con)
+    expect_length(prep_first$sources, 1L)
+
+    # Zero bypassed peer SQL against AHU or AC_SYS (tables are read once via
+    # hvac__read_table -> DBI::dbReadTable, never via ad-hoc WHERE queries).
+    expect_false(any(grepl(
+        "SELECT\\s+COOLING_COIL|SELECT\\s+AHU_ID.*FROM\\s+AHU\\s+WHERE",
+        sql_log,
+        ignore.case = TRUE
+    )))
+    expect_false(any(grepl(
+        "SELECT\\s+SUPPLY_STATE_FLAG\\s+FROM\\s+AC_SYS",
+        sql_log,
+        ignore.case = TRUE
+    )))
+    # Zero bypassed SCHEDULE_YEAR metadata lookups (only schedule_store__index
+    # and schedule_store__read_values BLOB reads may touch SCHEDULE_YEAR).
+    expect_false(any(grepl(
+        "SELECT\\s+(SCHEDULE_ID,\\s*)?NAME\\s+FROM\\s+SCHEDULE_YEAR\\s+WHERE",
+        sql_log,
+        ignore.case = TRUE
+    )))
+    # Each cached source table is read at most once via dbReadTable.
+    expect_lte(sum(read_log == "AHU"), 1L)
+    expect_lte(sum(read_log == "AC_SYS"), 1L)
+    expect_lte(sum(read_log == "ROOM"), 1L)
+
+    # A second cached hvac__prepare_sources() pass hits every cache with zero SQL.
+    sql_log <- character()
+    read_log <- character()
+    prep_second <- hvac__prepare_sources(con)
+    expect_identical(prep_second, prep_first)
+    expect_length(sql_log, 0L)
+    expect_length(read_log, 0L)
 })

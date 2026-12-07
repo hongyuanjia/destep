@@ -103,47 +103,285 @@ test_that("conv__update_names prefixes storeys in multi-building models", {
     )
 })
 
-test_that("EnergyPlus 9.0.1 object names remain executable", {
-    ep <- eplusr::empty_idf("9.0.1")
-    ep$add(
-        Schedule_Constant = list(
-            name = "全天开启",
-            hourly_value = 1
-        ),
-        ThermostatSetpoint_SingleHeating = list(
-            name = "供暖设定点",
-            setpoint_temperature_schedule_name = "全天开启"
+test_that("to_idf() emits 100% pure-ASCII names and intact EMS on 9.0.1 while preserving UTF-8 on modern targets", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    # Disable windows and moisture so both 9.0.1 and 23.1.0 are eligible, and
+    # inject Chinese names across BUILDING, ENVIRONMENT, ROOM, SCHEDULE_YEAR,
+    # SYS_MATERIAL, SYS_OUTWALL, and ROOM_RELATION plus physical HVAC + supply-RH EMS.
+    DBI::dbExecute(src, "DELETE FROM WINDOW")
+    DBI::dbExecute(
+        src,
+        "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = 0, E_MAX_HUM = 0, E_MIN_HUM = 0"
+    )
+    DBI::dbExecute(src, "UPDATE BUILDING SET NAME = '\u529e\u516c\u697cA'")
+    DBI::dbExecute(
+        src,
+        "UPDATE ENVIRONMENT SET NAME = '\u91cd\u5e86\u6c14\u8c61'"
+    )
+    DBI::dbExecute(
+        src,
+        "UPDATE SYS_OUTWALL SET CNAME = '\u5916\u5899\u6784\u9020' || CAST(STRUCT_ID AS TEXT)"
+    )
+    DBI::dbExecute(
+        src,
+        "UPDATE SYS_MATERIAL SET CNAME = '\u6750\u6599' || CAST(MATERIAL_ID AS TEXT)"
+    )
+    if (db_has_rows(src, "ROOM_RELATION")) {
+        first_rr <- DBI::dbGetQuery(
+            src,
+            "SELECT ID FROM ROOM_RELATION ORDER BY ID LIMIT 1"
+        )$ID[[1L]]
+        DBI::dbExecute(
+            src,
+            sprintf(
+                "UPDATE ROOM_RELATION SET NAME = '\u5916\u7a97\u901a\u98ce' WHERE ID = %d",
+                first_rr
+            )
+        )
+    }
+
+    first_ac <- DBI::dbGetQuery(
+        src,
+        "SELECT R.ID AS ROOM_ID, R.OF_ROOM_GROUP, R.VOLUME FROM ROOM R JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID WHERE G.IS_AC_ROOM <> 0 ORDER BY R.ID LIMIT 1"
+    )
+    expect_equal(nrow(first_ac), 1L)
+    DBI::dbExecute(src, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0, OF_AC_SYS = 0")
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_GROUP SET IS_AC_ROOM = 1, OF_AC_SYS = 1 WHERE ROOM_GROUP_ID = %d",
+            first_ac$OF_ROOM_GROUP[[1L]]
+        )
+    )
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM SET NAME = '\u529e\u516c\u5ba41', SET_AIR_FLOWNUM_MAX = 6, SET_TERMINAL_MAX = 0 WHERE ID = %d",
+            first_ac$ROOM_ID[[1L]]
         )
     )
 
-    conv__normalize_object_names(ep)
+    max_sid <- DBI::dbGetQuery(
+        src,
+        "SELECT MAX(SCHEDULE_ID) AS M FROM SCHEDULE_YEAR"
+    )$M[[1L]]
+    new_sids <- as.integer(max_sid + 1:8)
+    sched_rows <- data.frame(
+        SCHEDULE_ID = new_sids,
+        NAME = c(
+            "\u9001\u98ce\u6e29\u5ea6\u4e0b\u9650",
+            "\u9001\u98ce\u6e29\u5ea6\u4e0a\u9650",
+            "\u51b7\u6c34\u65f6\u95f4\u8868",
+            "\u70ed\u6c34\u65f6\u95f4\u8868",
+            "\u623f\u95f4\u6e7f\u5ea6\u4e0b\u9650",
+            "\u623f\u95f4\u6e7f\u5ea6\u4e0a\u9650",
+            "\u9001\u98ce\u6e7f\u5ea6\u4e0b\u9650",
+            "\u9001\u98ce\u6e7f\u5ea6\u4e0a\u9650"
+        ),
+        TYPE = rep(4L, 8L),
+        DATA = I(list(
+            destep_test_schedule_blob(rep(14, 8760L)),
+            destep_test_schedule_blob(rep(32, 8760L)),
+            destep_test_schedule_blob(rep(7, 8760L)),
+            destep_test_schedule_blob(rep(60, 8760L)),
+            destep_test_schedule_blob(rep(0.4, 8760L)),
+            destep_test_schedule_blob(rep(0.6, 8760L)),
+            destep_test_schedule_blob(rep(0.25, 8760L)),
+            destep_test_schedule_blob(rep(1, 8760L))
+        ))
+    )
+    DBI::dbWriteTable(src, "SCHEDULE_YEAR", sched_rows, append = TRUE)
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_TYPE_DATA SET SET_RH_MIN_SCHEDULE = %d, SET_RH_MAX_SCHEDULE = %d",
+            new_sids[[5L]],
+            new_sids[[6L]]
+        )
+    )
 
-    objects <- unique(ep$to_table()[!is.na(name), .(id, name)])
-    expect_false(any(grepl("[^\\x01-\\x7f]", objects$name, perl = TRUE)))
-    setpoint <- ep$to_table(
-        class = "ThermostatSetpoint:SingleHeating",
-        wide = TRUE,
-        string_value = TRUE
+    max_pid <- DBI::dbGetQuery(
+        src,
+        "SELECT COALESCE(MAX(PROPERTY_ID), 0) AS M FROM EXT_PROPERTY"
+    )$M[[1L]]
+    p <- as.integer(max_pid + 1:5)
+    ext_rows <- data.frame(
+        PROPERTY_ID = p,
+        NEXT_PROPERTY = c(p[[2L]], p[[3L]], 0L, p[[5L]], 0L),
+        NAME = c(
+            "AHU_WATER_TYPE",
+            "AHU_FOUR_PIPE_COLD_WATER_SCH",
+            "AHU_FOUR_PIPE_HOT_WATER_SCH",
+            "AC_SYS_MINF_SCH",
+            "AC_SYS_MAXF_SCH"
+        ),
+        TYPE = rep(0L, 5L),
+        DATA_LONG = c(
+            2L,
+            new_sids[[3L]],
+            new_sids[[4L]],
+            new_sids[[7L]],
+            new_sids[[8L]]
+        ),
+        DATA_DOUBLE = rep(0, 5L),
+        DATA_STRING = rep(NA_character_, 5L),
+        DATA_BIN = I(vector("list", 5L))
     )
-    schedule <- ep$to_table(
-        class = "Schedule:Constant",
-        wide = TRUE,
-        string_value = TRUE
-    )
-    expect_equal(
-        setpoint[["Setpoint Temperature Schedule Name"]],
-        schedule$Name
-    )
+    DBI::dbWriteTable(src, "EXT_PROPERTY", ext_rows, append = TRUE)
 
-    # Targeting EnergyPlus > 9.0.1 preserves UTF-8 names even when generated
-    # from the 9.0.1 baseline.
-    ep2 <- eplusr::empty_idf("9.0.1")
-    ep2$add(Schedule_Constant = list(name = "全天开启", hourly_value = 1))
-    conv__normalize_object_names(ep2, target_version = "23.1")
+    DBI::dbExecute(src, "DELETE FROM AC_SYS")
+    DBI::dbExecute(src, "DELETE FROM AHU")
+    supply_m3_h <- first_ac$VOLUME[[1L]] * 6
+    ac_row <- data.frame(
+        AC_SYS_ID = 1L,
+        NAME = "\u5168\u7a7a\u6c14\u7cfb\u7edf",
+        OF_STOREY = 1L,
+        OF_BUILDING = 1L,
+        SUPPLY_T_MIN = new_sids[[1L]],
+        SUPPLY_T_MAX = new_sids[[2L]],
+        WATER_TYPE = 2L,
+        AC_SYS_TYPE = 0L,
+        FRESH_AIR_TYPE = 1L,
+        MIN_FRESH_AIR_RATIO = 0.2,
+        MAX_FRESH_AIR_RATIO = 0.5,
+        MIN_FRESH_AIR_VOLUME = supply_m3_h * 0.2,
+        MAX_FRESH_AIR_VOLUME = supply_m3_h * 0.5,
+        SUPPLY_STATE_FLAG = 0L,
+        USER_DEF_SUPPLY_T = 0L,
+        USER_DEF_SUPPLY_D = 0L,
+        FRESH_AIR_OUTSIDE = 0L,
+        VIEW_COOL_LOAD = 0L,
+        VIEW_HEAT_LOAD = 0L,
+        VIEW_HUMI_LOAD = 0L,
+        VIEW_FLOW = 0L,
+        VIEW_FRESH_AIR_RATIO = 0L,
+        X = 0,
+        Y = 0,
+        Z = 0,
+        EXT_PROPERTY = p[[4L]]
+    )
+    DBI::dbWriteTable(src, "AC_SYS", ac_row, append = TRUE)
+    ahu_row <- data.frame(
+        AHU_ID = 1L,
+        NAME = "\u7ec4\u5408\u5f0f\u7a7a\u8c03\u673a\u7ec4",
+        OF_AC_SYS = 1L,
+        TYPE = 0L,
+        COOLING_COIL = 1L,
+        COIL_TYPE = 0L,
+        COIL_NUM = 0L,
+        SPRAYER = 0L,
+        HEATER = 0L,
+        HUMIDIFIER = 2L,
+        REHEAT_TYPE = 0L,
+        HEAT_RECOVER = 0L,
+        MIN_T_EX_COEF = 0,
+        MAX_T_EX_COEF = 0,
+        MIN_D_EX_COEF = 0,
+        MAX_D_EX_COEF = 0,
+        SECOND_AIR = 0L,
+        MIN_SECOND_AIR_RATIO = 0,
+        MAX_SECOND_AIR_RATIO = 0,
+        FAN = 0L,
+        AHURES = 0L,
+        EXT_PROPERTY = p[[1L]]
+    )
+    DBI::dbWriteTable(src, "AHU", ahu_row, append = TRUE)
+
+    # Persist to an on-disk SQLite file so attach_temp materialization and disk
+    # immutability (MD5) are verified end-to-end on 9.0.1.
+    sql_file <- tempfile(fileext = ".sqlite")
+    on.exit(unlink(sql_file), add = TRUE)
+    disk_con <- DBI::dbConnect(RSQLite::SQLite(), sql_file)
+    RSQLite::sqliteCopyDatabase(src, disk_con)
+    DBI::dbDisconnect(disk_con)
+    md5_before <- unname(tools::md5sum(sql_file))
+
+    # Also create an unconditioned disk copy so hvac = "auto" resolves to "none".
+    sql_none <- tempfile(fileext = ".sqlite")
+    on.exit(unlink(sql_none), add = TRUE)
+    none_con <- DBI::dbConnect(RSQLite::SQLite(), sql_none)
+    RSQLite::sqliteCopyDatabase(src, none_con)
+    DBI::dbExecute(
+        none_con,
+        "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0, OF_AC_SYS = 0"
+    )
+    DBI::dbDisconnect(none_con)
+    md5_none_before <- unname(tools::md5sum(sql_none))
+
+    ep_none <- suppressWarnings(to_idf(
+        sql_none,
+        ver = "9.0.1",
+        options = destep_opts(hvac = "auto")
+    ))
+    expect_true(ep_none$is_valid(level = "final"))
+    expect_identical(destep_audit(ep_none)$hvac$resolved, "none")
+    expect_false(any(grepl(
+        "[^\\x01-\\x7f]",
+        unlist(ep_none$object_name(), use.names = FALSE),
+        perl = TRUE
+    )))
+    expect_identical(unname(tools::md5sum(sql_none)), md5_none_before)
+
+    for (hvac_mode in c("ideal_loads", "physical")) {
+        ep_901 <- suppressWarnings(to_idf(
+            sql_file,
+            ver = "9.0.1",
+            options = destep_opts(hvac = hvac_mode)
+        ))
+        expect_true(ep_901$is_valid(level = "final"), info = hvac_mode)
+        expect_identical(
+            destep_audit(ep_901)$hvac$resolved,
+            hvac_mode,
+            info = hvac_mode
+        )
+        all_names <- unlist(ep_901$object_name(), use.names = FALSE)
+        expect_false(
+            any(grepl("[^\\x01-\\x7f]", all_names, perl = TRUE)),
+            info = hvac_mode
+        )
+        if (hvac_mode == "physical") {
+            sensors <- ep_901$to_table(
+                class = "EnergyManagementSystem:Sensor",
+                wide = TRUE,
+                string_value = TRUE
+            )
+            rh_sensor <- sensors[sensors$Name == "DeST_Supply_RH_1_RH", ]
+            expect_equal(nrow(rh_sensor), 1L)
+            expected_sched <- sprintf("DeST Schedule Year %d", new_sids[[7L]])
+            expect_identical(
+                rh_sensor[["Output:Variable or Output:Meter Index Key Name"]],
+                expected_sched
+            )
+            expect_true(
+                expected_sched %in%
+                    ep_901$object_name(
+                        class = "Schedule:Compact",
+                        simplify = TRUE
+                    )
+            )
+        }
+    }
+    expect_identical(unname(tools::md5sum(sql_file)), md5_before)
+
+    # Modern (> 9.0.1) targets preserve UTF-8 source names intact.
+    ep_modern <- suppressWarnings(to_idf(
+        sql_file,
+        ver = "23.1.0",
+        options = destep_opts(hvac = "physical")
+    ))
+    expect_true(ep_modern$is_valid(level = "final"))
     expect_identical(
-        ep2$object_name(class = "Schedule:Constant")[[1L]],
-        "全天开启"
+        ep_modern$object_name(class = "Building", simplify = TRUE),
+        "\u529e\u516c\u697cA"
     )
+    expect_true(
+        "\u529e\u516c\u5ba41" %in%
+            ep_modern$object_name(class = "Zone", simplify = TRUE)
+    )
+    expect_identical(unname(tools::md5sum(sql_file)), md5_before)
 })
 
 test_that("to_idf() works", {
@@ -809,6 +1047,9 @@ test_that("conv__source_tables() and conv__mutable_tables() gate SCHEDULE_YEAR c
         data.frame(SCHEDULE_ID = 1:2, NAME = c("Sched A", "Sched B"))
     )
     expect_false("SCHEDULE_YEAR" %in% conv__mutable_tables(clean))
+    expect_false(
+        "SCHEDULE_YEAR" %in% conv__mutable_tables(clean, ascii_only = TRUE)
+    )
 
     # NULL, '.', or duplicate SCHEDULE_YEAR names keep SCHEDULE_YEAR mutable.
     for (bad_names in list(
@@ -825,6 +1066,35 @@ test_that("conv__source_tables() and conv__mutable_tables() gate SCHEDULE_YEAR c
         expect_true("SCHEDULE_YEAR" %in% conv__mutable_tables(dirty))
         DBI::dbDisconnect(dirty)
     }
+
+    # Non-ASCII SCHEDULE_YEAR and ROOM_RELATION names require materialization
+    # only when ascii_only = TRUE (<= 9.0.1 targets).
+    utf8_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(utf8_db), add = TRUE)
+    DBI::dbWriteTable(
+        utf8_db,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = 1:2,
+            NAME = c("Sched A", "\u7a7a\u8c03\u65f6\u95f4\u8868")
+        )
+    )
+    DBI::dbWriteTable(
+        utf8_db,
+        "ROOM_RELATION",
+        data.frame(ID = 1:2, NAME = c(".", "\u5916\u7a97\u901a\u98ce"))
+    )
+    expect_false("SCHEDULE_YEAR" %in% conv__mutable_tables(utf8_db))
+    expect_false("ROOM_RELATION" %in% conv__mutable_tables(utf8_db))
+    expect_true(
+        "SCHEDULE_YEAR" %in% conv__mutable_tables(utf8_db, ascii_only = TRUE)
+    )
+    expect_true(
+        "ROOM_RELATION" %in% conv__mutable_tables(utf8_db, ascii_only = TRUE)
+    )
+    expect_true(
+        "ROOM_RELATION" %in% conv__mutable_tables(ascii_only = TRUE)
+    )
 })
 
 test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and unified audit on real fixtures", {
