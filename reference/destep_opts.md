@@ -1,9 +1,10 @@
 # Configure DeST-to-EnergyPlus conversion
 
-Build a reusable options object for [`to_idf()`](to_idf.md). A preset
-supplies defaults; explicitly named settings override those defaults.
-The constructor checks option values and dependencies; conversion checks
-model and target version requirements. Windows use a documented
+Build a reusable options object for [`to_idf()`](to_idf.md). Explicitly
+named settings configure schedule formatting, run period, HVAC
+representation, and standalone target-state options. The constructor
+checks option values and static dependencies; conversion checks model
+and target version requirements. Windows use a documented
 equivalent-glazing or SimpleGlazing approximation and do not promise
 full DeST solver equivalence.
 
@@ -11,7 +12,6 @@ full DeST solver equivalence.
 
 ``` r
 destep_opts(
-  preset = "objects",
   ...,
   schedule_format = "compact",
   schedule_directory = NULL,
@@ -23,18 +23,17 @@ destep_opts(
   occupant_sensible = "nominal",
   ventilation_control = "outdoor_band"
 )
+
+# S3 method for class 'destep_options'
+print(x, ...)
 ```
 
 ## Arguments
 
-- preset:
-
-  \[string\] `"objects"` selects source input conversion. Necessary
-  moisture EMS remains available.
-
 - ...:
 
-  Must be empty. Supply custom settings by their full names.
+  Must be empty in `destep_opts()`; supply settings by their full names.
+  Unused in [`print()`](https://rdrr.io/r/base/print.html).
 
 - schedule_format:
 
@@ -116,17 +115,19 @@ destep_opts(
 
 - hvac_options:
 
-  \[list or NULL\] Optional target equipment overrides. Missing fan
-  inputs use EnergyPlus 9.0.1 template defaults: total efficiency 0.7,
-  motor efficiency 0.9, motor-in-air fraction 1; CAV supply/return
-  pressure 600/300 Pa, VAV pressure 1000/500 Pa, and native inlet-vane
-  power coefficients. These are target assumptions, not a conversion of
-  DeST AHU fan-power fields. Accepted names are
+  \[destep_hvac_options, list, or NULL\] Optional target equipment
+  overrides, created with [`destep_hvac_opts()`](destep_hvac_opts.md) or
+  supplied as a named list. Empty lists are normalized to `NULL`.
+  Missing fan inputs use EnergyPlus 9.0.1 template defaults: total
+  efficiency 0.7, motor efficiency 0.9, motor-in-air fraction 1; CAV
+  supply/return pressure 600/300 Pa, VAV pressure 1000/500 Pa, and
+  native inlet-vane power coefficients. These are target assumptions,
+  not a conversion of DeST AHU fan-power fields. Accepted names are
   `supply_fan_total_efficiency`, `supply_fan_delta_pressure_pa`,
   `supply_fan_motor_efficiency`, `supply_fan_motor_in_air_fraction`, the
-  corresponding four `return_fan_*` fields, five
-  `return_fan_power_coefficient_1` through `_5` fields,
-  `zone_exhaust_fan_total_efficiency`,
+  corresponding four `return_fan_*` fields, five VAV-only
+  `return_fan_power_coefficient_1` through `_5` fields (rejected on
+  CAV-only models), `zone_exhaust_fan_total_efficiency`,
   `zone_exhaust_fan_pressure_rise_pa`, and
   `heating_coil_rated_air_water_convection_ratio` (native default 0.5).
   Flow-balancing exhaust and water-loop pumps default to zero pressure
@@ -184,6 +185,10 @@ destep_opts(
   Site:Location (including elevation) when weather headers differ,
   keeping the predictor and standard-density flow on the same site
   reference. It does not read external simulation results.
+
+- x:
+
+  A `destep_options` object returned by `destep_opts()`.
 
 ## Value
 
@@ -272,82 +277,33 @@ nodes and glass heat capacity remain unrepresented. See
 
 ## See also
 
-[`to_idf()`](to_idf.md), [`destep_audit()`](destep_audit.md)
+[`to_idf()`](to_idf.md), [`destep_hvac_opts()`](destep_hvac_opts.md),
+[`destep_audit()`](destep_audit.md)
 
 ## Examples
 
 ``` r
 destep_opts()
-#> $preset
-#> [1] "objects"
-#> 
-#> $schedule_format
-#> [1] "compact"
-#> 
-#> $schedule_directory
-#> NULL
-#> 
-#> $run_period
-#> [1]   1 365
-#> 
-#> $hvac
-#> [1] "auto"
-#> 
-#> $hvac_options
-#> NULL
-#> 
-#> $surface_convection
-#> [1] "dest"
-#> 
-#> $ventilation_density
-#> [1] "outdoor"
-#> 
-#> $occupant_sensible
-#> [1] "nominal"
-#> 
-#> $ventilation_control
-#> [1] "outdoor_band"
-#> 
-#> attr(,"class")
-#> [1] "destep_options"
+#> <destep_options>
+#>   schedule: compact
+#>   run_period: day 1 to 365
+#>   hvac: auto
+#>   surface_convection: dest
+#>   ventilation: density=outdoor, control=outdoor_band
+#>   occupant_sensible: nominal
 # File schedules remain annual even when simulating days 59 through 61.
 destep_opts(schedule_format = "file", schedule_directory = "schedules",
     run_period = c(59L, 61L))
-#> $preset
-#> [1] "objects"
-#> 
-#> $schedule_format
-#> [1] "file"
-#> 
-#> $schedule_directory
-#> [1] "schedules"
-#> 
-#> $run_period
-#> [1] 59 61
-#> 
-#> $hvac
-#> [1] "auto"
-#> 
-#> $hvac_options
-#> NULL
-#> 
-#> $surface_convection
-#> [1] "dest"
-#> 
-#> $ventilation_density
-#> [1] "outdoor"
-#> 
-#> $occupant_sensible
-#> [1] "nominal"
-#> 
-#> $ventilation_control
-#> [1] "outdoor_band"
-#> 
-#> attr(,"class")
-#> [1] "destep_options"
+#> <destep_options>
+#>   schedule: file (directory: schedules)
+#>   run_period: day 59 to 61
+#>   hvac: auto
+#>   surface_convection: dest
+#>   ventilation: density=outdoor, control=outdoor_band
+#>   occupant_sensible: nominal
 opts <- destep_opts(
-    "objects",
-    surface_convection = "energyplus"
+    surface_convection = "energyplus",
+    hvac_options = destep_hvac_opts(supply_fan_delta_pressure_pa = 800)
 )
 # to_idf(dest, "23.1", options = opts)
 ```

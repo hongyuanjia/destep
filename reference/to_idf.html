@@ -38,7 +38,13 @@
 
     <div class="section level2">
     <h2 id="ref-usage">Usage<a class="anchor" aria-label="anchor" href="#ref-usage"></a></h2>
-    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">to_idf</span><span class="op">(</span><span class="va">dest</span>, ver <span class="op">=</span> <span class="st">"latest"</span>, copy <span class="op">=</span> <span class="cn">TRUE</span>, verbose <span class="op">=</span> <span class="cn">FALSE</span>, options <span class="op">=</span> <span class="st">"objects"</span><span class="op">)</span></span></code></pre></div>
+    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">to_idf</span><span class="op">(</span></span>
+<span>  <span class="va">dest</span>,</span>
+<span>  ver <span class="op">=</span> <span class="st">"latest"</span>,</span>
+<span>  copy <span class="op">=</span> <span class="cn">TRUE</span>,</span>
+<span>  verbose <span class="op">=</span> <span class="cn">FALSE</span>,</span>
+<span>  options <span class="op">=</span> <span class="fu"><a href="destep_opts.html">destep_opts</a></span><span class="op">(</span><span class="op">)</span></span>
+<span><span class="op">)</span></span></code></pre></div>
     </div>
 
     <div class="section level2">
@@ -46,8 +52,9 @@
 
 
 <dl><dt id="arg-dest">dest<a class="anchor" aria-label="anchor" href="#arg-dest"></a></dt>
-<dd><p>A [string or DBIConnection] path to a DeST model file or a
-DBIConnection object.</p></dd>
+<dd><p>[string or DBIConnection] A DBI connection, a path to a SQLite
+database produced by <code><a href="read_dest.html">read_dest()</a></code>, or a path to a DeST Access
+<code>.accdb</code>/<code>.mdb</code> file.</p></dd>
 
 
 <dt id="arg-ver">ver<a class="anchor" aria-label="anchor" href="#arg-ver"></a></dt>
@@ -81,9 +88,8 @@ will be modified during the conversion. Default is <code>TRUE</code>.</p></dd>
 
 
 <dt id="arg-options">options<a class="anchor" aria-label="anchor" href="#arg-options"></a></dt>
-<dd><p>[string or destep_options] Conversion configuration.
-Use <code>"objects"</code> (default) or <code><a href="destep_opts.html">destep_opts()</a></code> to configure source
-inputs, time tables and HVAC representation.</p></dd>
+<dd><p>[destep_options] Conversion configuration created by
+<code><a href="destep_opts.html">destep_opts()</a></code>. Defaults to <code><a href="destep_opts.html">destep_opts()</a></code>.</p></dd>
 
 </dl></div>
     <div class="section level2">
@@ -186,15 +192,15 @@ defaults. Edit the returned <a href="https://hongyuanjia.github.io/eplusr/refere
     </div>
     <div class="section level2">
     <h2 id="see-also">See also<a class="anchor" aria-label="anchor" href="#see-also"></a></h2>
-    <div class="dont-index"><p><code><a href="to_epw.html">to_epw()</a></code>, <code><a href="destep_opts.html">destep_opts()</a></code>, <code><a href="destep_audit.html">destep_audit()</a></code> for supported inputs,
+    <div class="dont-index"><p><code><a href="to_epw.html">to_epw()</a></code>, <code><a href="destep_opts.html">destep_opts()</a></code>, <code><a href="destep_hvac_opts.html">destep_hvac_opts()</a></code>, <code><a href="destep_audit.html">destep_audit()</a></code> for supported inputs,
 audit fields, and HVAC limitations.</p></div>
     </div>
 
     <div class="section level2">
     <h2 id="ref-examples">Examples<a class="anchor" aria-label="anchor" href="#ref-examples"></a></h2>
     <div class="sourceCode"><pre class="sourceCode r"><code><span class="r-in"><span><span class="kw">if</span> <span class="op">(</span><span class="cn">FALSE</span><span class="op">)</span> <span class="op">{</span> <span class="co"># \dontrun{</span></span></span>
-<span class="r-in"><span><span class="fu">to_idf</span><span class="op">(</span><span class="va">dest</span>, <span class="st">"23.1"</span>, options <span class="op">=</span> <span class="st">"objects"</span><span class="op">)</span></span></span>
-<span class="r-in"><span><span class="va">opts</span> <span class="op">&lt;-</span> <span class="fu"><a href="destep_opts.html">destep_opts</a></span><span class="op">(</span><span class="st">"objects"</span>, run_period <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">1L</span>, <span class="fl">31L</span><span class="op">)</span><span class="op">)</span></span></span>
+<span class="r-in"><span><span class="fu">to_idf</span><span class="op">(</span><span class="va">dest</span>, <span class="st">"23.1"</span><span class="op">)</span></span></span>
+<span class="r-in"><span><span class="va">opts</span> <span class="op">&lt;-</span> <span class="fu"><a href="destep_opts.html">destep_opts</a></span><span class="op">(</span>run_period <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">1L</span>, <span class="fl">31L</span><span class="op">)</span><span class="op">)</span></span></span>
 <span class="r-in"><span><span class="fu">to_idf</span><span class="op">(</span><span class="va">dest</span>, <span class="st">"23.1"</span>, options <span class="op">=</span> <span class="va">opts</span><span class="op">)</span></span></span>
 <span class="r-in"><span><span class="op">}</span> <span class="co"># }</span></span></span>
 <span class="r-in"><span></span></span>

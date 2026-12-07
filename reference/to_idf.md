@@ -5,15 +5,22 @@ Convert a DeST model to EnergyPlus model
 ## Usage
 
 ``` r
-to_idf(dest, ver = "latest", copy = TRUE, verbose = FALSE, options = "objects")
+to_idf(
+  dest,
+  ver = "latest",
+  copy = TRUE,
+  verbose = FALSE,
+  options = destep_opts()
+)
 ```
 
 ## Arguments
 
 - dest:
 
-  A \[string or DBIConnection\] path to a DeST model file or a
-  DBIConnection object.
+  \[string or DBIConnection\] A DBI connection, a path to a SQLite
+  database produced by [`read_dest()`](read_dest.md), or a path to a
+  DeST Access `.accdb`/`.mdb` file.
 
 - ver:
 
@@ -47,9 +54,9 @@ to_idf(dest, ver = "latest", copy = TRUE, verbose = FALSE, options = "objects")
 
 - options:
 
-  \[string or destep_options\] Conversion configuration. Use `"objects"`
-  (default) or [`destep_opts()`](destep_opts.md) to configure source
-  inputs, time tables and HVAC representation.
+  \[destep_options\] Conversion configuration created by
+  [`destep_opts()`](destep_opts.md). Defaults to
+  [`destep_opts()`](destep_opts.md).
 
 ## Value
 
@@ -155,6 +162,7 @@ to change target simulation settings.
 ## See also
 
 [`to_epw()`](to_epw.md), [`destep_opts()`](destep_opts.md),
+[`destep_hvac_opts()`](destep_hvac_opts.md),
 [`destep_audit()`](destep_audit.md) for supported inputs, audit fields,
 and HVAC limitations.
 
@@ -162,8 +170,8 @@ and HVAC limitations.
 
 ``` r
 if (FALSE) { # \dontrun{
-to_idf(dest, "23.1", options = "objects")
-opts <- destep_opts("objects", run_period = c(1L, 31L))
+to_idf(dest, "23.1")
+opts <- destep_opts(run_period = c(1L, 31L))
 to_idf(dest, "23.1", options = opts)
 } # }
 ```

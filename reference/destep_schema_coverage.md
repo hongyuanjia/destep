@@ -10,6 +10,9 @@ cataloged fields drift from real models.
 
 ``` r
 destep_schema_coverage(dest)
+
+# S3 method for class 'destep_schema_coverage'
+print(x, ...)
 ```
 
 ## Arguments
@@ -20,16 +23,34 @@ destep_schema_coverage(dest)
   [`read_dest()`](read_dest.md), or a path to a DeST Access
   `.accdb`/`.mdb` file.
 
+- x:
+
+  A `destep_schema_coverage` object returned by
+  `destep_schema_coverage()`.
+
+- ...:
+
+  Additional arguments (currently unused).
+
 ## Value
 
-A named list with two data frames:
+An object of class `"destep_schema_coverage"` (a named list with two
+data frames):
 
 - `tables`:
 
-  Table-level coverage, with one row for each table in the database or
-  `tables.tsv`.
+  Table-level coverage (`table`, `in_database`, `rows`, `is_non_empty`,
+  `in_catalog`, `status`, `category`, `converter`, `used_by`,
+  `energyplus_classes`, `is_converted`, `notes`), with one row for each
+  table in the database or `tables.tsv`.
 
 - `fields`:
 
-  Field-level coverage, with one row for each field in the database or
-  `fields.tsv`.
+  Field-level coverage (`table`, `field`, `ordinal`, `in_database`,
+  `in_catalog`, `role`, `semantics`, `notes`), with one row for each
+  field in the database or `fields.tsv`.
+
+## See also
+
+[`destep_audit()`](destep_audit.md), [`to_idf()`](to_idf.md),
+[`to_epw()`](to_epw.md)
