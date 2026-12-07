@@ -71,25 +71,23 @@ outdoor_air__occupant_table <- function(dest) {
                 return(empty)
             }
 
-            outdoor_air <- DBI::dbGetQuery(
-                dest,
-                "
-                SELECT
-                    R.ID AS ROOM_ID,
-                    R.NAME AS ROOM_NAME,
-                    R.TYPE AS ROOM_TYPE_ID,
-                    T.ID AS ROOM_TYPE_DATA_ID,
-                    T.O_MIN_REQUIRE_FRESH_AIR AS MIN_REQUIRE_FRESH_AIR
-                FROM ROOM R
-                LEFT JOIN ROOM_TYPE_DATA T
-                ON R.TYPE = T.ID
-                ORDER BY R.ID
-                "
-            )
-            data.table::setDT(outdoor_air)
-            if (nrow(outdoor_air) == 0L) {
+            room_dt <- db__read_table_cached(dest, "ROOM")
+            if (nrow(room_dt) == 0L) {
                 return(empty)
             }
+            rtd_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+            if (nrow(room_dt) > 1L) {
+                ord <- collapse::radixorderv(room_dt$ID, na.last = FALSE)
+                room_dt <- collapse::ss(room_dt, ord, check = FALSE)
+            }
+            t_idx <- db__match_key(room_dt$TYPE, rtd_dt$ID)
+            outdoor_air <- data.table::data.table(
+                ROOM_ID = room_dt$ID,
+                ROOM_NAME = room_dt$NAME,
+                ROOM_TYPE_ID = room_dt$TYPE,
+                ROOM_TYPE_DATA_ID = rtd_dt$ID[t_idx],
+                MIN_REQUIRE_FRESH_AIR = rtd_dt$O_MIN_REQUIRE_FRESH_AIR[t_idx]
+            )
 
             outdoor_air__assert_room_types(outdoor_air)
             outdoor_air <- outdoor_air[

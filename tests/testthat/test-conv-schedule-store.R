@@ -26,13 +26,16 @@ test_that("schedule_store__index caches metadata and handles optional TYPE colum
 
     cached <- schedule_store__index(dest)
     expect_identical(cached$TYPE, c(4L, 4L))
-    data.table::set(cached, 1L, "NAME", "Mutated")
     DBI::dbExecute(
         dest,
         "UPDATE SCHEDULE_YEAR SET NAME = 'Changed' WHERE SCHEDULE_ID = 1"
     )
     cached_again <- schedule_store__index(dest)
     expect_identical(cached_again$NAME, c("First", "Second"))
+    expect_identical(
+        data.table::address(cached),
+        data.table::address(cached_again)
+    )
 })
 
 test_that("schedule_store__clean_ids normalizes positive unique integer schedule IDs", {

@@ -6,10 +6,12 @@
 
 # Cache the lightweight SCHEDULE_YEAR metadata index (SCHEDULE_ID, NAME, and
 # TYPE when present) once per active conversion so schedule name lookups and
-# metadata checks avoid repeating SQLite scans of SCHEDULE_YEAR.
+# metadata checks avoid repeating SQLite scans of SCHEDULE_YEAR. Returns a
+# read-only cached data.table snapshot; callers must NOT mutate it in place
+# without calling data.table::copy() first.
 schedule_store__index <- function(dest) {
     checkmate::assert_class(dest, "DBIConnection")
-    data.table::copy(conv__cache_get(dest, "schedule_store_index", function() {
+    conv__cache_get(dest, "schedule_store_index", function() {
         if (
             !"SCHEDULE_YEAR" %in% db_list_tables(dest) ||
                 !db_has_fields(dest, "SCHEDULE_YEAR", c("SCHEDULE_ID", "NAME"))
@@ -28,7 +30,7 @@ schedule_store__index <- function(dest) {
         out <- data.table::setDT(DBI::dbGetQuery(dest, sql))
         data.table::set(out, NULL, "TYPE", as.integer(out$TYPE))
         out
-    }))
+    })
 }
 
 # Decode one DeST SCHEDULE_YEAR binary BLOB of 8,760 little-endian IEEE doubles.
@@ -228,13 +230,15 @@ schedule_store__reference_tables <- function() {
 }
 
 # Collect every schedule reference except the two room humidity-limit fields,
-# caching the table scan once per active conversion.
+# caching the table scan once per active conversion and reusing cached core
+# tables (ROOM_TYPE_DATA, ROOM_GROUP, ROOM_RELATION) in memory.
 schedule_store__nonhumidity_reference_ids <- function(dest) {
     conv__cache_get(dest, "schedule_nonhumidity_reference_ids", function() {
         tables <- intersect(
             db_list_tables(dest),
             schedule_store__reference_tables()
         )
+        cached_core <- c("ROOM_TYPE_DATA", "ROOM_GROUP", "ROOM_RELATION")
         ids <- un_list(
             recursive = TRUE,
             lapply(
@@ -245,7 +249,17 @@ schedule_store__nonhumidity_reference_ids <- function(dest) {
                         fields,
                         c("SET_RH_MIN_SCHEDULE", "SET_RH_MAX_SCHEDULE")
                     )
-                    if (length(fields) == 0L || !db_has_rows(dest, table)) {
+                    if (length(fields) == 0L) {
+                        return(NULL)
+                    }
+                    if (table %in% cached_core) {
+                        dt <- db__read_table_cached(dest, table)
+                        if (nrow(dt) == 0L) {
+                            return(NULL)
+                        }
+                        return(lapply(fields, function(col) dt[[col]]))
+                    }
+                    if (!db_has_rows(dest, table)) {
                         return(NULL)
                     }
                     quoted_table <- as.character(DBI::dbQuoteIdentifier(
@@ -269,12 +283,17 @@ schedule_store__nonhumidity_reference_ids <- function(dest) {
 }
 
 # Resolve humidity boundary pairs used by effective conditioned rooms directly
-# from ROOM, ROOM_GROUP, and ROOM_TYPE_DATA without calling into conv-control.R.
+# from cached ROOM, ROOM_GROUP, and ROOM_TYPE_DATA without calling into
+# conv-control.R or repeating a three-table SQL join.
 schedule_store__rh_pairs <- function(dest) {
     data.table::copy(conv__cache_get(
         dest,
         "schedule_store_rh_pairs",
         function() {
+            empty <- data.table::data.table(
+                MIN_ID = integer(),
+                MAX_ID = integer()
+            )
             required <- list(
                 ROOM = c("TYPE", "OF_ROOM_GROUP"),
                 ROOM_GROUP = c("ROOM_GROUP_ID", "IS_AC_ROOM"),
@@ -286,21 +305,66 @@ schedule_store__rh_pairs <- function(dest) {
                 )
             )
             if (!db_has_schema(dest, required)) {
-                return(data.table::data.table(
-                    MIN_ID = integer(),
-                    MAX_ID = integer()
-                ))
+                return(empty)
             }
-            data.table::setDT(DBI::dbGetQuery(
-                dest,
-                paste(
-                    "SELECT DISTINCT T.SET_RH_MIN_SCHEDULE AS MIN_ID,",
-                    "T.SET_RH_MAX_SCHEDULE AS MAX_ID FROM ROOM R",
-                    "INNER JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID",
-                    "INNER JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID",
-                    "WHERE G.IS_AC_ROOM <> 0 AND T.AC_SCHEDULE_ID <> 0"
-                )
-            ))
+            room_dt <- db__read_table_cached(dest, "ROOM")
+            group_dt <- db__read_table_cached(dest, "ROOM_GROUP")
+            type_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+            if (
+                nrow(room_dt) == 0L ||
+                    nrow(group_dt) == 0L ||
+                    nrow(type_dt) == 0L
+            ) {
+                return(empty)
+            }
+            dup_keys <- collapse::any_duplicated(collapse::na_rm(
+                group_dt$ROOM_GROUP_ID
+            )) ||
+                collapse::any_duplicated(collapse::na_rm(type_dt$ID))
+            if (dup_keys) {
+                return(data.table::setDT(DBI::dbGetQuery(
+                    dest,
+                    paste(
+                        "SELECT DISTINCT T.SET_RH_MIN_SCHEDULE AS MIN_ID,",
+                        "T.SET_RH_MAX_SCHEDULE AS MAX_ID FROM ROOM R",
+                        "INNER JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID",
+                        "INNER JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID",
+                        "WHERE G.IS_AC_ROOM <> 0 AND T.AC_SCHEDULE_ID <> 0"
+                    )
+                )))
+            }
+            g_idx <- db__match_key(
+                room_dt$OF_ROOM_GROUP,
+                group_dt$ROOM_GROUP_ID
+            )
+            t_idx <- db__match_key(room_dt$TYPE, type_dt$ID)
+            matched <- !is.na(g_idx) & !is.na(t_idx)
+            if (!any(matched)) {
+                return(empty)
+            }
+            is_ac <- group_dt$IS_AC_ROOM[g_idx]
+            ac_sched <- type_dt$AC_SCHEDULE_ID[t_idx]
+            keep <- which(
+                matched &
+                    !is.na(is_ac) &
+                    is_ac != 0L &
+                    !is.na(ac_sched) &
+                    ac_sched != 0L
+            )
+            if (length(keep) == 0L) {
+                return(empty)
+            }
+            collapse::funique(
+                data.table::data.table(
+                    MIN_ID = as.integer(
+                        type_dt$SET_RH_MIN_SCHEDULE[t_idx[keep]]
+                    ),
+                    MAX_ID = as.integer(
+                        type_dt$SET_RH_MAX_SCHEDULE[t_idx[keep]]
+                    )
+                ),
+                sort = FALSE
+            )
         }
     ))
 }
@@ -314,8 +378,12 @@ schedule_store__rh_ids <- function(dest) {
 # Return humidity schedule IDs that are also referenced by non-humidity fields
 # and therefore require a separate percent-scaled copy for EnergyPlus.
 schedule_store__shared_rh_ids <- function(dest) {
+    rh_ids <- schedule_store__rh_ids(dest)
+    if (length(rh_ids) == 0L) {
+        return(integer())
+    }
     intersect(
-        schedule_store__rh_ids(dest),
+        rh_ids,
         schedule_store__nonhumidity_reference_ids(dest)
     )
 }

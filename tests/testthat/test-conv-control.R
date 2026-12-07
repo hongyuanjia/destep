@@ -93,3 +93,77 @@ test_that("unused and disabled pairs do not emit temperature conflict warnings",
     )
     expect_equal(nrow(out$audit$temperature_conflicts), 0L)
 })
+
+test_that("control__room_table resolves schedules via cached index and ignores NA keys", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = c(2L, 1L),
+            NAME = c("Room B", "Room A"),
+            VOLUME = c(50.1234, 80.5),
+            TYPE = c(NA_integer_, 1L),
+            OF_ROOM_GROUP = c(NA_integer_, 10L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(
+            ROOM_GROUP_ID = c(NA_integer_, 10L),
+            NAME = c("NullGroup", "Group 10"),
+            OF_AC_SYS = c(99L, 0L),
+            IS_AC_ROOM = c(1L, 1L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = c(NA_integer_, 1L),
+            NAME = c("NullType", "Office"),
+            AC_SCHEDULE_ID = c(100L, 1L),
+            SET_T_MIN_SCHEDULE = c(100L, 2L),
+            SET_T_MAX_SCHEDULE = c(100L, 3L),
+            SET_RH_MIN_SCHEDULE = c(100L, 4L),
+            SET_RH_MAX_SCHEDULE = c(100L, 5L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(NA_integer_, 1:5),
+            NAME = c("NullSched", "AC", "Heat", "Cool", "RHMin", "RHMax"),
+            TYPE = 4L
+        )
+    )
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    # Pre-warm schedule_store__index, then mutate SCHEDULE_YEAR on disk;
+    # control__room_table() must resolve all 5 names from the cached index
+    # without SQL LEFT JOIN SCHEDULE_YEAR.
+    invisible(schedule_store__index(dest))
+    DBI::dbExecute(dest, "UPDATE SCHEDULE_YEAR SET NAME = 'Mutated'")
+
+    ctrl <- control__room_table(dest)
+    expect_identical(ctrl$ROOM_ID, c(1L, 2L))
+    expect_identical(ctrl$AC_SCHEDULE_NAME, c("AC", NA_character_))
+    expect_identical(ctrl$HEATING_SCHEDULE_NAME, c("Heat", NA_character_))
+    expect_identical(ctrl$COOLING_SCHEDULE_NAME, c("Cool", NA_character_))
+    expect_identical(ctrl$HUMIDIFYING_SCHEDULE_NAME, c("RHMin", NA_character_))
+    expect_identical(
+        ctrl$DEHUMIDIFYING_SCHEDULE_NAME,
+        c("RHMax", NA_character_)
+    )
+    # SQL LEFT JOIN semantics: NA keys in ROOM must never match NA keys in
+    # ROOM_GROUP or ROOM_TYPE_DATA.
+    expect_true(is.na(ctrl$ROOM_GROUP_ID[[2L]]))
+    expect_true(is.na(ctrl$ROOM_TYPE_DATA_ID[[2L]]))
+    expect_true(is.na(ctrl$IS_AC_ROOM[[2L]]))
+})

@@ -173,7 +173,7 @@ to_idf <- function(
 
     source <- db_open_source(
         dest,
-        tables = conv__source_tables(),
+        tables = conv__source_tables(hvac = requested_hvac),
         verbose = verbose
     )
     dest <- source$conn
@@ -462,9 +462,6 @@ to_idf <- function(
             internal_gains$facts$people_records
         },
         ventilation = vent_records,
-        range_controls = if (!is.null(ventilation)) {
-            ventilation$facts$range_controls
-        },
         thermostats = if (!is.null(thermostat)) {
             thermostat$facts$thermostat_records
         },
@@ -593,10 +590,16 @@ to_idf <- function(
 }
 
 # Declarative manifest of every DeST table queried (required or optional) during
-# to_idf() conversion. Passed to db_open_source(tables = ...) so Access
-# (.accdb/.mdb) exports skip ~85 unrelated catalog/solver tables.
-conv__source_tables <- function() {
-    c(
+# to_idf() conversion, scoped by `hvac` mode so Access (.accdb/.mdb) exports
+# skip unrelated catalog/solver tables and avoid exporting plant/equipment
+# tables when not needed ("ideal_loads" omits plant/fan/catalogue tables while
+# keeping AC_SYS/AHU for hvac__source_inventory(); "none" omits all 12 HVAC
+# tables).
+conv__source_tables <- function(
+    hvac = c("auto", "ideal_loads", "physical", "none")
+) {
+    hvac <- match.arg(hvac)
+    base_tables <- c(
         # Model, site, environment, and shared metadata
         "VERSION_CONTROL",
         "BUILDING",
@@ -644,10 +647,19 @@ conv__source_tables <- function() {
         "SYS_AIRFLOOR",
         "SYS_AIRFLOOR_MATERIAL",
         "SYS_WINDOW",
-        "SYS_DOOR",
-        # HVAC systems and model/library component inventory
-        "AC_SYS",
-        "AHU",
+        "SYS_DOOR"
+    )
+    if (hvac == "none") {
+        return(base_tables)
+    }
+    airside_tables <- c("AC_SYS", "AHU")
+    if (hvac == "ideal_loads") {
+        return(c(base_tables, airside_tables))
+    }
+    c(
+        base_tables,
+        airside_tables,
+        # HVAC plant, fan/duct, and equipment library component inventory
         "CHILLER",
         "BOILER",
         "COOLINGTOWER",
@@ -659,31 +671,6 @@ conv__source_tables <- function() {
         "LIB_BOILER",
         "LIB_COOLINGTOWER"
     )
-}
-
-# Check whether SCHEDULE_YEAR has NULL, '.', duplicate, or (when targeting
-# EnergyPlus <= 9.0.1) non-ASCII NAME values without reading its 8,760-double
-# DATA BLOBs, so attach_temp working copies skip copying ~20 MB of read-only
-# schedule BLOBs whenever names are already clean for the target version.
-conv__schedule_year_needs_name_update <- function(dest, ascii_only = FALSE) {
-    checkmate::assert_flag(ascii_only)
-    if (
-        !db__table_exists(dest, "SCHEDULE_YEAR") ||
-            !db_has_fields(dest, "SCHEDULE_YEAR", "NAME")
-    ) {
-        return(FALSE)
-    }
-    names_col <- DBI::dbGetQuery(
-        dest,
-        "SELECT NAME FROM SCHEDULE_YEAR"
-    )$NAME
-    if (length(names_col) == 0L) {
-        return(FALSE)
-    }
-    anyNA(names_col) ||
-        collapse::anyv(names_col, ".") ||
-        collapse::any_duplicated(names_col) ||
-        (ascii_only && conv__has_non_ascii(names_col))
 }
 
 # Check whether ROOM_RELATION contains non-ASCII NAME values requiring upfront
@@ -704,20 +691,31 @@ conv__room_relation_needs_ascii_update <- function(dest) {
 }
 
 # Return the exact set of DeST tables that to_idf() mutates during window-side
-# binding restoration (SURFACE) and name normalization. When `dest` is supplied
-# and SCHEDULE_YEAR already has clean unique names for the target version, omit
-# SCHEDULE_YEAR so attach_temp working copies keep its BLOBs read-only on disk.
+# binding restoration (SURFACE) and name normalization. When `dest` is supplied,
+# precheck SCHEDULE_YEAR and static SYS_* catalog tables by reading only their
+# name columns so clean unprefixed (or empty) tables stay read-only on disk in
+# attach_temp working copies without TEMP materialization or ROW_NUMBER() sorts.
 conv__mutable_tables <- function(dest = NULL, ascii_only = FALSE) {
     checkmate::assert_flag(ascii_only)
     tables <- union("SURFACE", conv__used_name_tables())
-    if (
-        !is.null(dest) &&
-            !conv__schedule_year_needs_name_update(
-                dest,
-                ascii_only = ascii_only
+    if (!is.null(dest)) {
+        precheck <- conv__precheck_name_tables()
+        skip <- precheck[
+            !vapply(
+                precheck,
+                function(tbl) {
+                    conv__table_needs_name_update(
+                        dest,
+                        tbl,
+                        ascii_only = ascii_only
+                    )
+                },
+                logical(1L)
             )
-    ) {
-        tables <- setdiff(tables, "SCHEDULE_YEAR")
+        ]
+        if (length(skip) > 0L) {
+            tables <- setdiff(tables, skip)
+        }
     }
     if (
         ascii_only &&
