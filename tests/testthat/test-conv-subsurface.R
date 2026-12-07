@@ -936,3 +936,107 @@ test_that("subsurface__split_by_surface fast path preserves parity with general 
         "not coplanar"
     )
 })
+
+test_that("subsurface__convert runs Newell once on fast-path rectangles and handles mixed fast/slow sets", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(dest, "BUILDING", data.frame(SOUTH_DIRECTION = 270.0))
+
+    host <- data.table::data.table(
+        ID = 10L,
+        PART = 1L,
+        NAME = "Wall",
+        POINT_NO = 0:3,
+        POINT_X = c(0, 6, 6, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 4, 4)
+    )
+    make_src <- function(id, name, x, z) {
+        data.table::data.table(
+            ID = id,
+            NAME = name,
+            CONSTRUCTION = "WinConst",
+            SIDE1_SURFACE_ID = 10L,
+            SIDE1_SURFACE_NAME = "Wall",
+            SIDE1_SURFACE_TYPE = 0L,
+            SIDE1_AZIMUTH = 0.0,
+            SIDE1_TILT = 90.0,
+            SIDE1_CONVECTION_COEFFICIENT = 3.0,
+            SIDE2_SURFACE_ID = 20L,
+            SIDE2_SURFACE_NAME = "OutWall",
+            SIDE2_SURFACE_TYPE = 1L,
+            SIDE2_AZIMUTH = 180.0,
+            SIDE2_TILT = 90.0,
+            SIDE2_CONVECTION_COEFFICIENT = 18.0,
+            POINT_NO = 0:3,
+            POINT_X = x,
+            POINT_Y = 0.0,
+            POINT_Z = z
+        )
+    }
+
+    # Pure fast-path batch: exactly 1 geom__newell_by_group call and 0 geom__coord_key calls.
+    fast_src <- data.table::rbindlist(list(
+        make_src(1L, "FastA", c(1, 2, 2, 1), c(1, 1, 3, 3)),
+        make_src(2L, "FastB", c(3, 4, 4, 3), c(1, 1, 3, 3))
+    ))
+    newell_group_calls <- 0L
+    coord_key_calls <- 0L
+    orig_ng <- geom__newell_by_group
+    orig_ck <- geom__coord_key
+    local_mocked_bindings(
+        geom__newell_by_group = function(x, y, z, g) {
+            newell_group_calls <<- newell_group_calls + 1L
+            orig_ng(x, y, z, g)
+        },
+        geom__coord_key = function(x, y, z) {
+            coord_key_calls <<- coord_key_calls + 1L
+            orig_ck(x, y, z)
+        }
+    )
+    fast_res <- subsurface__convert(
+        fast_src,
+        dest,
+        ep,
+        "Window",
+        surface = host,
+        compile = FALSE
+    )
+    expect_identical(newell_group_calls, 1L)
+    expect_identical(coord_key_calls, 0L)
+    expect_identical(names(fast_res$facts$table)[[1L]], "OUTPUT_PART_ID")
+    expect_equal(
+        fast_res$facts$table[ID == 1L]$POINT_X,
+        c(2, 2, 1, 1),
+        tolerance = 1e-12
+    )
+    expect_equal(
+        fast_res$facts$table[ID == 1L]$POINT_Z,
+        c(3, 1, 1, 3),
+        tolerance = 1e-12
+    )
+
+    # Mixed fast-path + slow-path (boundary-touching + trapezoid) preserves exact
+    # column order, row order, and outward normals on every emitted piece.
+    mixed_src <- data.table::rbindlist(list(
+        make_src(1L, "FastA", c(1, 2, 2, 1), c(1, 1, 3, 3)),
+        make_src(2L, "Touch", c(0, 1, 1, 0), c(1, 1, 2, 2)),
+        make_src(3L, "Trap", c(4, 5.5, 5, 4), c(1, 1, 3, 3))
+    ))
+    mixed_res <- subsurface__convert(
+        mixed_src,
+        dest,
+        ep,
+        "Window",
+        surface = host,
+        compile = FALSE
+    )
+    tab <- mixed_res$facts$table
+    expect_identical(names(tab)[[1L]], "OUTPUT_PART_ID")
+    expect_equal(data.table::uniqueN(tab[ID == 1L]$OUTPUT_PART_ID), 1L)
+    expect_equal(data.table::uniqueN(tab[ID == 2L]$OUTPUT_PART_ID), 1L)
+    expect_equal(data.table::uniqueN(tab[ID == 3L]$OUTPUT_PART_ID), 2L)
+    normals <- tab[, as.list(geom__unit_normal(.SD)), by = OUTPUT_PART_ID]
+    expect_true(all(abs(normals$V2 - 1.0) < 1e-12))
+})

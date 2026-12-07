@@ -225,7 +225,7 @@ shading__window_objects <- function(window, parameter, profile) {
     spreads <- collapse::fmax(xy, na.rm = FALSE) -
         collapse::fmin(xy, na.rm = FALSE)
     plane_axis <- which(spreads <= tolerance)
-    frame <- geom__polygon_frame(window, profile$normal_magnitude)
+    frame <- geom__polygon_frame(coordinates, profile$normal_magnitude)
     vertical <- frame$valid && abs(frame$normal[[3L]]) <= profile$angle
     if (length(plane_axis) != 1L || !vertical) {
         stop(
@@ -353,8 +353,25 @@ shading__load_polygons <- function(ep, class, panels, compile = TRUE) {
     n_header <- if (has_base) 4L else 3L
     field_counts <- n_header + 3L * n_verts
 
-    all_coords <- do.call(rbind, coords_list)
-    coord_str <- sprintf("%.17g", as.vector(t(all_coords)))
+    # Assemble directly into a 3 x total_verts matrix so column-major storage
+    # yields interleaved (x, y, z) coordinates without do.call(rbind) or t().
+    total_verts <- sum(n_verts)
+    all_coords <- matrix(0.0, nrow = 3L, ncol = total_verts)
+    if (total_verts > 0L) {
+        v_ends <- cumsum(n_verts)
+        v_starts <- v_ends - n_verts + 1L
+        for (i in seq_len(n_obj)) {
+            nv <- n_verts[[i]]
+            if (nv > 0L) {
+                rng <- seq.int(v_starts[[i]], v_ends[[i]])
+                mat <- coords_list[[i]]
+                all_coords[1L, rng] <- mat[, 1L]
+                all_coords[2L, rng] <- mat[, 2L]
+                all_coords[3L, rng] <- mat[, 3L]
+            }
+        }
+    }
+    coord_str <- sprintf("%.17g", as.vector(all_coords))
 
     total_fields <- sum(field_counts)
     offsets <- cumsum(c(0L, field_counts[-n_obj]))
@@ -685,26 +702,29 @@ shading__standalone_convert <- function(
 
     shading_names <- shading__standalone_names(meta, existing = existing_names)
     row_groups <- collapse::gsplit(seq_len(nrow(standalone)), g)
+    st_pno <- standalone$POINT_NO
+    st_x <- as.double(standalone$POINT_X)
+    st_y <- as.double(standalone$POINT_Y)
+    st_z <- as.double(standalone$POINT_Z)
     n_surfaces <- nrow(meta)
     panels <- vector("list", n_surfaces)
 
     for (i in seq_len(n_surfaces)) {
         idx <- row_groups[[i]]
-        pts <- collapse::ss(
-            standalone,
-            idx,
-            c("POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
-        )
+        pno <- st_pno[idx]
+        px <- st_x[idx]
+        py <- st_y[idx]
+        pz <- st_z[idx]
         surface_id <- meta$SURFACE_ID[[i]]
         label <- shading_names[[i]]
-        invalid_geom <- nrow(pts) < 3L ||
-            anyNA(pts) ||
-            collapse::any_duplicated(pts$POINT_NO)
+        invalid_geom <- length(idx) < 3L ||
+            anyNA(pno) ||
+            anyNA(px) ||
+            anyNA(py) ||
+            anyNA(pz) ||
+            collapse::any_duplicated(pno)
         coords <- if (!invalid_geom) {
-            collapse::qM(pts[,
-                c("POINT_X", "POINT_Y", "POINT_Z"),
-                with = FALSE
-            ])
+            cbind(px, py, pz)
         }
         if (!invalid_geom && !all(is.finite(coords))) {
             invalid_geom <- TRUE
@@ -853,28 +873,34 @@ shading__convert <- function(
         stored_geometry <- shading__index_stored_geometry(
             shading__stored_geometry(dest)
         )
-        built <- mapped[,
-            {
-                parameter <- collapse::ss(
-                    shading,
-                    collapse::fmatch(.SD$ID[[1L]], shading$WINDOW_ID)
-                )
-                built_window <- shading__window_objects(
-                    .SD,
-                    parameter,
-                    geometry_profile
-                )
-                shading__check_stored_geometry(
-                    .SD,
-                    parameter,
-                    built_window$panels,
-                    stored_geometry,
-                    geometry_profile
-                )
-                list(result = list(built_window))
-            },
-            by = "OUTPUT_PART_ID"
-        ]$result
+        # Pre-group by OUTPUT_PART_ID and pre-match shading parameter rows once
+        # instead of materializing full per-group .SD copies in data.table.
+        g_map <- collapse::GRP(mapped$OUTPUT_PART_ID, sort = FALSE)
+        map_groups <- collapse::gsplit(seq_len(nrow(mapped)), g_map)
+        n_map <- g_map$N.groups
+        win_cols <- c("NAME", "SURFACE_NAME", "POINT_X", "POINT_Y", "POINT_Z")
+        param_idx <- collapse::fmatch(
+            mapped$ID[g_map$group.starts],
+            shading$WINDOW_ID
+        )
+        built <- vector("list", n_map)
+        for (i in seq_len(n_map)) {
+            win_dt <- collapse::ss(mapped, map_groups[[i]], win_cols)
+            parameter <- collapse::ss(shading, param_idx[[i]])
+            built_window <- shading__window_objects(
+                win_dt,
+                parameter,
+                geometry_profile
+            )
+            shading__check_stored_geometry(
+                win_dt,
+                parameter,
+                built_window$panels,
+                stored_geometry,
+                geometry_profile
+            )
+            built[[i]] <- built_window
+        }
         panels <- unlist(lapply(built, .subset2, "panels"), recursive = FALSE)
         window_provenance <- data.table::rbindlist(
             lapply(built, .subset2, "provenance"),

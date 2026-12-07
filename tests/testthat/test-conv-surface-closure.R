@@ -598,3 +598,145 @@ test_that("vectorized surface__local_cuts matches 3-D shoelace and crossing chec
     data.table::set(degen, j = "POINT_Y", value = 0.0)
     expect_length(surface__local_cuts(degen, profile), 0L)
 })
+
+test_that("surface__repair_source_edges scopes trials to 1-2 touched rooms and updates by delta", {
+    # Build two independent failing 55-face rooms plus one already-closed box.
+    # Every trial cut must inspect only the 1-2 touched rooms (never dragging
+    # the other unrelated failing room or the untouched closed room), and after
+    # initial diagnosis the full building must never be re-checked on accepted
+    # iterations.
+    make_shifted <- function(room_name, id_off, x_off) {
+        s <- surface_test__cleanup_room()
+        data.table::set(s, NULL, "POINT_X", s$POINT_X + x_off)
+        data.table::set(s, NULL, "ID", s$ID + id_off)
+        data.table::set(s, NULL, "PLANE", s$PLANE + id_off)
+        data.table::set(s, NULL, "NAME", paste0(room_name, "_", s$FACE))
+        data.table::set(
+            s,
+            NULL,
+            "ORIGINAL_NAME",
+            paste0(room_name, "_", s$FACE)
+        )
+        data.table::set(s, NULL, "OUTPUT_ID", paste0(s$ID, "-1"))
+        data.table::set(s, NULL, "ROOM", room_name)
+        data.table::set(
+            s,
+            NULL,
+            "BOUNDARY_OBJECT",
+            paste0(room_name, "_", s$FACE)
+        )
+        s
+    }
+    closed_box <- data.table::rbindlist(lapply(
+        list(
+            list(
+                f = 1L,
+                t = "Floor",
+                x = c(0, 0, 2, 2),
+                y = c(0, 2, 2, 0),
+                z = c(0, 0, 0, 0)
+            ),
+            list(
+                f = 2L,
+                t = "Roof",
+                x = c(0, 2, 2, 0),
+                y = c(0, 0, 2, 2),
+                z = c(2, 2, 2, 2)
+            ),
+            list(
+                f = 3L,
+                t = "Wall",
+                x = c(0, 2, 2, 0),
+                y = c(0, 0, 0, 0),
+                z = c(0, 0, 2, 2)
+            ),
+            list(
+                f = 4L,
+                t = "Wall",
+                x = c(2, 0, 0, 2),
+                y = c(2, 2, 2, 2),
+                z = c(0, 0, 2, 2)
+            ),
+            list(
+                f = 5L,
+                t = "Wall",
+                x = c(0, 0, 0, 0),
+                y = c(2, 0, 0, 2),
+                z = c(0, 0, 2, 2)
+            ),
+            list(
+                f = 6L,
+                t = "Wall",
+                x = c(2, 2, 2, 2),
+                y = c(0, 2, 2, 0),
+                z = c(0, 0, 2, 2)
+            )
+        ),
+        function(fc) {
+            fid <- 5000L + fc$f
+            data.table::data.table(
+                FACE = fc$f,
+                TYPE = fc$t,
+                POINT_NO = 0:3,
+                POINT_X = fc$x + 500,
+                POINT_Y = fc$y,
+                POINT_Z = fc$z,
+                ID = fid,
+                PLANE = fid,
+                NAME = paste0("Closed_", fc$f),
+                OUTPUT_ID = paste0(fid, "-1"),
+                ORIGINAL_NAME = paste0("Closed_", fc$f),
+                ROOM = "ClosedRoom",
+                TYPE_SURFACE = 0L,
+                SIDE = 1L,
+                CONSTRUCTION = "Slab",
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                STOREY_ID = 1L,
+                STOREY_MULTIPLIER = 1L,
+                AZIMUTH = 0.0,
+                TILT = 90.0,
+                PART = 1L,
+                PART_COUNT = 1L
+            )
+        }
+    ))
+    bldg <- data.table::rbindlist(list(
+        make_shifted("FailA", 100L, 0),
+        make_shifted("FailB", 200L, 200),
+        closed_box
+    ))
+
+    profile <- eplus_geom__profile()
+    checked_room_counts <- integer()
+    orig_unclosed <- surface__energyplus_unclosed_rooms
+    local_mocked_bindings(
+        surface__energyplus_unclosed_rooms = function(
+            surface,
+            ...
+        ) {
+            checked_room_counts <<- c(
+                checked_room_counts,
+                data.table::uniqueN(surface$ROOM)
+            )
+            orig_unclosed(surface, ...)
+        }
+    )
+
+    repaired <- surface__repair_source_edges(
+        bldg,
+        data.table::data.table(),
+        profile
+    )
+    repair_checked_counts <- checked_room_counts
+    # Exactly one full-building check (3 rooms); every subsequent trial/restore
+    # check touches at most 1-2 rooms (never all 3 or both unrelated failing rooms).
+    expect_identical(sum(repair_checked_counts == 3L), 1L)
+    expect_true(all(repair_checked_counts[-1L] <= 2L))
+    expect_length(surface__energyplus_unclosed_rooms(repaired, profile), 0L)
+    # Untouched closed room rows remain identical.
+    expect_equal(
+        repaired[ROOM == "ClosedRoom"],
+        closed_box
+    )
+})

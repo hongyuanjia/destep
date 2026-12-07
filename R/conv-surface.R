@@ -54,23 +54,26 @@ surface__canonical_source_vertices <- function(
     profile = eplus_geom__profile()
 ) {
     value <- data.table::copy(surface)
-    if (!all(c("PLANE", "POINT_NO") %in% names(value))) {
+    if (!all(c("PLANE", "POINT_NO") %in% names(value)) || nrow(value) == 0L) {
         return(value)
     }
-    columns <- c("PLANE", "POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
-    canonical <- unique(
-        value[, columns, with = FALSE],
-        by = c("PLANE", "POINT_NO")
+    # Group directly on (PLANE, POINT_NO) in C without string concatenation so
+    # every vertex copy is checked against its first-appearance representative.
+    g <- collapse::GRP(
+        list(value$PLANE, value$POINT_NO),
+        sort = FALSE,
+        return.order = FALSE
     )
-    key <- paste(value$PLANE, value$POINT_NO, sep = "/")
-    reference <- collapse::fmatch(
-        key,
-        paste(canonical$PLANE, canonical$POINT_NO, sep = "/")
+    ref_row <- g$group.starts[g$group.id]
+    tol <- profile$zero_distance
+    px <- as.double(value$POINT_X)
+    py <- as.double(value$POINT_Y)
+    pz <- as.double(value$POINT_Z)
+    inconsistent <- which(
+        abs(px - px[ref_row]) > tol |
+            abs(py - py[ref_row]) > tol |
+            abs(pz - pz[ref_row]) > tol
     )
-    difference <- abs(
-        geom__coordinates(value) - geom__coordinates(canonical[reference])
-    )
-    inconsistent <- which(rowSums(difference > profile$zero_distance) > 0L)
     if (length(inconsistent)) {
         stop(
             sprintf(
@@ -698,7 +701,11 @@ surface__normalize_topology <- function(
             plane_id <- pt_planes[[i]]
             coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
             frame <- surface__validate_outline(coords, profile, plane_id)
-            keep <- surface__simplify_coordinates(coords, profile)
+            keep <- surface__simplify_coordinates(
+                coords,
+                profile,
+                input_valid = TRUE
+            )
             if (length(keep) < 3L) {
                 stop(
                     sprintf(
