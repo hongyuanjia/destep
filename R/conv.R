@@ -30,9 +30,8 @@
 #' @param verbose \[logical\] Whether to show verbose messages. Default is
 #'       `FALSE`.
 #'
-#' @param options \[string or destep_options\] Conversion configuration.
-#'       Use `"objects"` (default) or [destep_opts()] to configure source
-#'       inputs, time tables and HVAC representation.
+#' @param options \[destep_options\] Conversion configuration created by
+#'       [destep_opts()]. Defaults to `destep_opts()`.
 #'
 #' @details Outdoor ventilation retains the source minimum ACH time table.
 #'       A saved `OPTION.VARIANT_VENT = 0` disables the range supplement.
@@ -105,7 +104,7 @@
 #'       share their peak value or hour. These notes do not alter target solver
 #'       settings, shift the time axis or fit output loads.
 #'
-#' @seealso [to_epw()], [destep_opts()], [destep_audit()] for supported inputs,
+#' @seealso [to_epw()], [destep_opts()], [destep_hvac_opts()], [destep_audit()] for supported inputs,
 #'       audit fields, and HVAC limitations.
 #' @section Conversion scope:
 #' Source inputs are mapped to EnergyPlus objects with documented equivalent
@@ -131,8 +130,8 @@
 #'
 #' @examples
 #' \dontrun{
-#' to_idf(dest, "23.1", options = "objects")
-#' opts <- destep_opts("objects", run_period = c(1L, 31L))
+#' to_idf(dest, "23.1")
+#' opts <- destep_opts(run_period = c(1L, 31L))
 #' to_idf(dest, "23.1", options = opts)
 #' }
 #'
@@ -142,7 +141,7 @@ to_idf <- function(
     ver = "latest",
     copy = TRUE,
     verbose = FALSE,
-    options = "objects"
+    options = destep_opts()
 ) {
     # Resolve one configuration before reading or copying the source database.
     options <- conv__resolve_options(options)
@@ -222,6 +221,15 @@ to_idf <- function(
         hvac__assert_supported_system_types(tmpdb, hvac_inventory)
     }
     hvac <- hvac__resolve_representation(requested_hvac, hvac_inventory)
+    if (
+        options$ventilation_control == "target_prediction" &&
+            !identical(hvac, "ideal_loads")
+    ) {
+        abort(
+            "target_prediction currently requires hvac = 'ideal_loads'.",
+            class = "destep_unsupported_state_control"
+        )
+    }
     if (hvac != "physical" && !is.null(hvac_options)) {
         abort(
             "hvac_options were supplied but the source has no physical HVAC path.",

@@ -958,7 +958,8 @@ test_that("ventilation emits standard density and target-prediction metadata upf
     )
     expect_error(
         ventilation__convert(dest, ep, "target_prediction"),
-        "preset"
+        "destep_opts",
+        class = "destep_invalid_options"
     )
     expect_error(
         ventilation__convert(dest, ep, list()),

@@ -37,6 +37,7 @@ hvac__option_spec <- function() {
             "zone_exhaust_fan_pressure_rise_pa",
             "heating_coil_rated_air_water_convection_ratio"
         ),
+        vav_only_fields = paste0("return_fan_power_coefficient_", seq_len(5L)),
         allocation_field = "zone_outdoor_air_flow_m3_s",
         bounded_zero_one = c(
             "supply_fan_total_efficiency",
@@ -162,13 +163,175 @@ hvac__validate_option_overrides <- function(overrides) {
     invisible(overrides)
 }
 
-# List target representation fields used by the native fan graph. All receive
-# defaults internally; this list is not a required user-input contract.
-hvac__common_required_options <- function() {
-    setdiff(
-        hvac__option_spec()$scalar_fields,
-        "heating_coil_rated_air_water_convection_ratio"
+#' Configure physical HVAC equipment overrides
+#'
+#' Build a validated target-equipment override object for
+#' `destep_opts(hvac_options = ...)`. Only explicitly supplied (non-`NULL`)
+#' parameters override the disclosed EnergyPlus target representation defaults;
+#' omitted parameters remain at their path-specific defaults. Source HVAC
+#' topology, coil technologies, water schedules, and plant selections cannot be
+#' overridden here.
+#'
+#' @param ... Must be empty in [destep_hvac_opts()]; supply overrides by their
+#'       full names. Unused in [print()].
+#' @param supply_fan_total_efficiency \[number or NULL\] Supply fan total
+#'       efficiency in `(0, 1]` (default `0.7`).
+#' @param supply_fan_delta_pressure_pa \[number or NULL\] Supply fan pressure
+#'       rise in Pa, `>= 0` (default `600` for CAV, `1000` for VAV).
+#' @param supply_fan_motor_efficiency \[number or NULL\] Supply fan motor
+#'       efficiency in `(0, 1]` (default `0.9`).
+#' @param supply_fan_motor_in_air_fraction \[number or NULL\] Supply fan motor
+#'       heat fraction in airstream in `[0, 1]` (default `1`).
+#' @param return_fan_total_efficiency \[number or NULL\] Return fan total
+#'       efficiency in `(0, 1]` (default `0.7`).
+#' @param return_fan_delta_pressure_pa \[number or NULL\] Return fan pressure
+#'       rise in Pa, `>= 0` (default `300` for CAV, `500` for VAV).
+#' @param return_fan_motor_efficiency \[number or NULL\] Return fan motor
+#'       efficiency in `(0, 1]` (default `0.9`).
+#' @param return_fan_motor_in_air_fraction \[number or NULL\] Return fan motor
+#'       heat fraction in airstream in `[0, 1]` (default `1`).
+#' @param return_fan_power_coefficient_1 \[number or NULL\] Finite VAV return
+#'       fan part-load power coefficient 1 (default `0.35071223`). Applies only
+#'       to multizone VAV systems; rejected on CAV-only models.
+#' @param return_fan_power_coefficient_2 \[number or NULL\] Finite VAV return
+#'       fan part-load power coefficient 2 (default `0.30850535`). Applies only
+#'       to multizone VAV systems; rejected on CAV-only models.
+#' @param return_fan_power_coefficient_3 \[number or NULL\] Finite VAV return
+#'       fan part-load power coefficient 3 (default `-0.54137364`). Applies only
+#'       to multizone VAV systems; rejected on CAV-only models.
+#' @param return_fan_power_coefficient_4 \[number or NULL\] Finite VAV return
+#'       fan part-load power coefficient 4 (default `0.87198823`). Applies only
+#'       to multizone VAV systems; rejected on CAV-only models.
+#' @param return_fan_power_coefficient_5 \[number or NULL\] Finite VAV return
+#'       fan part-load power coefficient 5 (default `0`). Applies only to
+#'       multizone VAV systems; rejected on CAV-only models.
+#' @param zone_exhaust_fan_total_efficiency \[number or NULL\] Zone exhaust fan
+#'       total efficiency in `(0, 1]` (default `0.7`).
+#' @param zone_exhaust_fan_pressure_rise_pa \[number or NULL\] Zone exhaust fan
+#'       pressure rise in Pa, `>= 0` (default `0`).
+#' @param heating_coil_rated_air_water_convection_ratio \[number or NULL\]
+#'       Positive finite rated ratio for air and water convection on
+#'       `Coil:Heating:Water` (default `0.5`).
+#' @param zone_outdoor_air_flow_m3_s \[named numeric vector or NULL\] Optional
+#'       multizone outdoor-air design allocation in `m3/s`, named by conditioned
+#'       DeST `ROOM.ID` values (`>= 0`, finite). Rejected on single-zone-only
+#'       models.
+#'
+#' @return An object of class `destep_hvac_options`, accepted by
+#'       `destep_opts(hvac_options = )`.
+#' @seealso [destep_opts()], [to_idf()], [destep_audit()]
+#' @examples
+#' destep_hvac_opts()
+#' destep_hvac_opts(
+#'     supply_fan_delta_pressure_pa = 800,
+#'     return_fan_delta_pressure_pa = 400
+#' )
+#' @export
+destep_hvac_opts <- function(
+    ...,
+    supply_fan_total_efficiency = NULL,
+    supply_fan_delta_pressure_pa = NULL,
+    supply_fan_motor_efficiency = NULL,
+    supply_fan_motor_in_air_fraction = NULL,
+    return_fan_total_efficiency = NULL,
+    return_fan_delta_pressure_pa = NULL,
+    return_fan_motor_efficiency = NULL,
+    return_fan_motor_in_air_fraction = NULL,
+    return_fan_power_coefficient_1 = NULL,
+    return_fan_power_coefficient_2 = NULL,
+    return_fan_power_coefficient_3 = NULL,
+    return_fan_power_coefficient_4 = NULL,
+    return_fan_power_coefficient_5 = NULL,
+    zone_exhaust_fan_total_efficiency = NULL,
+    zone_exhaust_fan_pressure_rise_pa = NULL,
+    heating_coil_rated_air_water_convection_ratio = NULL,
+    zone_outdoor_air_flow_m3_s = NULL
+) {
+    dots <- list(...)
+    if (length(dots) > 0L) {
+        spec <- hvac__option_spec()
+        dot_names <- names(dots)
+        bad_forbidden <- if (!is.null(dot_names)) {
+            intersect(dot_names, spec$forbidden)
+        } else {
+            character()
+        }
+        if (length(bad_forbidden) > 0L) {
+            abort(
+                paste(
+                    "Source HVAC topology and water schedules cannot be overridden with:",
+                    paste(bad_forbidden, collapse = ", ")
+                ),
+                class = "destep_conflicting_hvac_equipment_option"
+            )
+        }
+        abort(
+            "Unknown or unnamed HVAC options. Use full argument names in destep_hvac_opts().",
+            class = "destep_invalid_options"
+        )
+    }
+
+    raw <- list(
+        supply_fan_total_efficiency = supply_fan_total_efficiency,
+        supply_fan_delta_pressure_pa = supply_fan_delta_pressure_pa,
+        supply_fan_motor_efficiency = supply_fan_motor_efficiency,
+        supply_fan_motor_in_air_fraction = supply_fan_motor_in_air_fraction,
+        return_fan_total_efficiency = return_fan_total_efficiency,
+        return_fan_delta_pressure_pa = return_fan_delta_pressure_pa,
+        return_fan_motor_efficiency = return_fan_motor_efficiency,
+        return_fan_motor_in_air_fraction = return_fan_motor_in_air_fraction,
+        return_fan_power_coefficient_1 = return_fan_power_coefficient_1,
+        return_fan_power_coefficient_2 = return_fan_power_coefficient_2,
+        return_fan_power_coefficient_3 = return_fan_power_coefficient_3,
+        return_fan_power_coefficient_4 = return_fan_power_coefficient_4,
+        return_fan_power_coefficient_5 = return_fan_power_coefficient_5,
+        zone_exhaust_fan_total_efficiency = zone_exhaust_fan_total_efficiency,
+        zone_exhaust_fan_pressure_rise_pa = zone_exhaust_fan_pressure_rise_pa,
+        heating_coil_rated_air_water_convection_ratio = heating_coil_rated_air_water_convection_ratio,
+        zone_outdoor_air_flow_m3_s = zone_outdoor_air_flow_m3_s
     )
+    overrides <- raw[!vapply(raw, is.null, logical(1L))]
+    if (length(overrides) == 0L) {
+        overrides <- list()
+    } else {
+        hvac__validate_option_overrides(overrides)
+    }
+    structure(overrides, class = "destep_hvac_options")
+}
+
+#' @rdname destep_hvac_opts
+#' @param x A `destep_hvac_options` object returned by [destep_hvac_opts()].
+#' @export
+print.destep_hvac_options <- function(x, ...) {
+    cat("<destep_hvac_options>\n")
+    if (length(x) == 0L) {
+        cat("  (no overrides; target representation defaults apply)\n")
+        return(invisible(x))
+    }
+    nms <- names(x)
+    for (i in seq_along(x)) {
+        val <- x[[i]]
+        formatted <- if (length(val) == 1L && is.null(names(val))) {
+            format(val)
+        } else if (!is.null(names(val))) {
+            paste(
+                sprintf("%s=%s", names(val), format(val)),
+                collapse = ", "
+            )
+        } else {
+            paste(format(val), collapse = ", ")
+        }
+        cat(sprintf("  %s: %s\n", nms[[i]], formatted))
+    }
+    invisible(x)
+}
+
+# List target representation fields common to all supported physical HVAC paths
+# (single-zone CAV, multizone CAV, and multizone VAV). All receive defaults
+# internally; this list is not a required user-input contract.
+hvac__common_required_options <- function() {
+    spec <- hvac__option_spec()
+    setdiff(spec$scalar_fields, spec$vav_only_fields)
 }
 
 # List numeric target-representation fields validated for each supported HVAC
@@ -179,18 +342,13 @@ hvac__required_options <- function(
 ) {
     path <- match.arg(path)
     required <- hvac__common_required_options()
-    if (path == "multizone_cav") {
-        required <- setdiff(
-            required,
-            paste0("return_fan_power_coefficient_", seq_len(5L))
-        )
-    }
-    if (path == "single_zone_cav") {
+    if (path == "multizone_vav") {
+        c(required, hvac__option_spec()$vav_only_fields)
+    } else if (path == "single_zone_cav") {
         c(
             required,
             "cooling_coil_design_setpoint_c",
-            "heating_coil_design_setpoint_c",
-            "heating_coil_rated_air_water_convection_ratio"
+            "heating_coil_design_setpoint_c"
         )
     } else {
         required
@@ -285,7 +443,8 @@ hvac__resolve_system_options <- function(
 
 # Supply target representation defaults only after checking that no selected
 # source plant would be lost. These are explicit EnergyPlus template defaults,
-# not inferred DeST fan powers or source equipment ratings.
+# not inferred DeST fan powers or source equipment ratings. Pre-validated
+# destep_hvac_options objects skip redundant mid-pipeline re-validation.
 hvac__boundary_options <- function(dest, overrides = NULL) {
     selected <- hvac__read_model_plant(dest)
     if (any(vapply(selected, nrow, integer(1L)) > 0L)) {
@@ -295,20 +454,24 @@ hvac__boundary_options <- function(dest, overrides = NULL) {
         )
     }
     if (is.null(overrides)) {
-        overrides <- list()
+        overrides <- structure(list(), class = "destep_hvac_options")
+    } else if (!inherits(overrides, "destep_hvac_options")) {
+        hvac__validate_option_overrides(overrides)
+        overrides <- structure(overrides, class = "destep_hvac_options")
     }
-    hvac__validate_option_overrides(overrides)
     list(overrides = overrides, water_boundary = TRUE)
 }
 
-# Resolve defaults per system: a CAV system must not inherit VAV fan pressure.
-# Zero-head balancing paths introduce no invented fan/pump electricity. Their
-# representation is retained separately from actual selected equipment.
+# Resolve defaults per system: a CAV system must not inherit VAV fan pressure
+# or VAV return-fan power coefficients. Zero-head balancing paths introduce no
+# invented fan/pump electricity. Pre-validated destep_hvac_options objects skip
+# redundant mid-pipeline re-validation.
 hvac__boundary_system_options <- function(source, path, overrides = list()) {
     if (is.null(overrides)) {
         overrides <- list()
+    } else if (!inherits(overrides, "destep_hvac_options")) {
+        hvac__validate_option_overrides(overrides)
     }
-    hvac__validate_option_overrides(overrides)
     variable <- path == "multizone_vav"
     defaults <- list(
         supply_fan_total_efficiency = 0.7,
@@ -319,16 +482,43 @@ hvac__boundary_system_options <- function(source, path, overrides = list()) {
         return_fan_delta_pressure_pa = if (variable) 500 else 300,
         return_fan_motor_efficiency = 0.9,
         return_fan_motor_in_air_fraction = 1,
-        return_fan_power_coefficient_1 = 0.35071223,
-        return_fan_power_coefficient_2 = 0.30850535,
-        return_fan_power_coefficient_3 = -0.54137364,
-        return_fan_power_coefficient_4 = 0.87198823,
-        return_fan_power_coefficient_5 = 0,
         zone_exhaust_fan_total_efficiency = 0.7,
         zone_exhaust_fan_pressure_rise_pa = 0,
         heating_coil_rated_air_water_convection_ratio = 0.5
     )
-    effective <- utils::modifyList(defaults, overrides)
+    if (variable) {
+        defaults <- c(
+            defaults,
+            list(
+                return_fan_power_coefficient_1 = 0.35071223,
+                return_fan_power_coefficient_2 = 0.30850535,
+                return_fan_power_coefficient_3 = -0.54137364,
+                return_fan_power_coefficient_4 = 0.87198823,
+                return_fan_power_coefficient_5 = 0
+            )
+        )
+    }
+    # Drop overrides that do not apply to this system's path so CAV systems
+    # never carry unused VAV return-fan coefficients (and single-zone CAV
+    # never carries multizone outdoor-air allocations) in effective options.
+    applied_overrides <- unclass(overrides)
+    if (length(applied_overrides) > 0L) {
+        spec <- hvac__option_spec()
+        drop_keys <- character()
+        if (!variable) {
+            drop_keys <- c(drop_keys, spec$vav_only_fields)
+        }
+        if (path == "single_zone_cav") {
+            drop_keys <- c(drop_keys, spec$allocation_field)
+        }
+        if (length(drop_keys) > 0L) {
+            applied_overrides <- applied_overrides[setdiff(
+                names(applied_overrides),
+                drop_keys
+            )]
+        }
+    }
+    effective <- utils::modifyList(defaults, applied_overrides)
     effective$water_boundary <- TRUE
     effective$heating_coil_type <- "HotWater"
     effective$cooling_coil_type <- "ChilledWater"

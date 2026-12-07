@@ -634,6 +634,27 @@ hvac__system_sources <- function(dest, options = NULL) {
         )
     }
 
+    # Reject VAV-only return-fan power coefficient overrides when no converted
+    # system uses a variable-volume return fan.
+    vav_sources <- sources[vapply(
+        sources,
+        function(descriptor) descriptor$path == "multizone_vav",
+        logical(1L)
+    )]
+    supplied_vav_keys <- intersect(
+        names(options$overrides),
+        hvac__option_spec()$vav_only_fields
+    )
+    if (!length(vav_sources) && length(supplied_vav_keys) > 0L) {
+        abort(
+            paste(
+                "Return-fan power coefficient overrides require a multizone VAV HVAC path:",
+                paste(supplied_vav_keys, collapse = ", ")
+            ),
+            class = "destep_unused_hvac_equipment_options"
+        )
+    }
+
     # Keep stable expansion order; both paths now use equivalent water stages
     # and prescribed water boundaries rather than a user-selected heating plant.
     priority <- vapply(

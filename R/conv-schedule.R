@@ -288,6 +288,36 @@ schedule__write_csv <- function(schedule, directory) {
         checkmate::check_string(directory, min.chars = 1L),
         "schedule_directory"
     )
+    # Validate IDF delimiters before creating any directory on disk, checking
+    # both the raw/expanded path and the resolved deepest existing ancestor so
+    # an invalid directory is never created as a side effect.
+    if (grepl("[,;!\\r\\n]", directory, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
+    expanded_dir <- path.expand(directory)
+    if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", expanded_dir)) {
+        expanded_dir <- file.path(getwd(), expanded_dir)
+    }
+    if (grepl("[,;!\\r\\n]", expanded_dir, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
+    probe <- expanded_dir
+    while (!file.exists(probe) && !identical(probe, dirname(probe))) {
+        probe <- dirname(probe)
+    }
+    probe_resolved <- normalizePath(probe, winslash = "/", mustWork = FALSE)
+    if (grepl("[,;!\\r\\n]", probe_resolved, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
     if (!dir.exists(directory) && !dir.create(directory, recursive = TRUE)) {
         abort(
             paste0("Cannot create schedule_directory: ", directory),

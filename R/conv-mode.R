@@ -1,14 +1,14 @@
 #' Configure DeST-to-EnergyPlus conversion
 #'
-#' Build a reusable options object for [to_idf()]. A preset supplies defaults;
-#' explicitly named settings override those defaults. The constructor checks
-#' option values and dependencies; conversion checks model and target version
+#' Build a reusable options object for [to_idf()]. Explicitly named settings
+#' configure schedule formatting, run period, HVAC representation, and
+#' standalone target-state options. The constructor checks option values and
+#' static dependencies; conversion checks model and target version
 #' requirements. Windows use a documented equivalent-glazing or SimpleGlazing
 #' approximation and do not promise full DeST solver equivalence.
 #'
-#' @param preset \[string\] `"objects"` selects source input conversion.
-#'       Necessary moisture EMS remains available.
-#' @param ... Must be empty. Supply custom settings by their full names.
+#' @param ... Must be empty in [destep_opts()]; supply settings by their full
+#'       names. Unused in [print()].
 #' @param schedule_format \[string\] `"compact"` (default) writes date-based
 #'       Schedule:Compact objects, losslessly merging consecutive identical
 #'       days and equal hourly values. `"file"` writes all 8760 hourly values
@@ -74,7 +74,9 @@
 #'       physical-system and moisture runs emit directly at 9.1.0 and newer
 #'       versions. 9.0.1 lacks that calling point and rejects nonzero sources.
 #'
-#' @param hvac_options \[list or NULL\] Optional target equipment overrides.
+#' @param hvac_options \[destep_hvac_options, list, or NULL\] Optional target
+#'       equipment overrides, created with [destep_hvac_opts()] or supplied as a
+#'       named list. Empty lists are normalized to `NULL`.
 #'       Missing fan inputs use EnergyPlus 9.0.1 template defaults: total
 #'       efficiency 0.7, motor efficiency 0.9, motor-in-air fraction 1;
 #'       CAV supply/return pressure 600/300 Pa, VAV pressure 1000/500 Pa, and
@@ -82,8 +84,9 @@
 #'       not a conversion of DeST AHU fan-power fields. Accepted names are
 #'       `supply_fan_total_efficiency`, `supply_fan_delta_pressure_pa`,
 #'       `supply_fan_motor_efficiency`, `supply_fan_motor_in_air_fraction`,
-#'       the corresponding four `return_fan_*` fields, five
-#'       `return_fan_power_coefficient_1` through `_5` fields,
+#'       the corresponding four `return_fan_*` fields, five VAV-only
+#'       `return_fan_power_coefficient_1` through `_5` fields (rejected on
+#'       CAV-only models),
 #'       `zone_exhaust_fan_total_efficiency`, `zone_exhaust_fan_pressure_rise_pa`,
 #'       and `heating_coil_rated_air_water_convection_ratio` (native default 0.5).
 #'       Flow-balancing exhaust and water-loop pumps default to zero pressure
@@ -190,7 +193,7 @@
 #'       the same site reference. It does not read external simulation results.
 #'
 #' @return An object of class `destep_options`, accepted by `to_idf(options = )`.
-#' @seealso [to_idf()], [destep_audit()]
+#' @seealso [to_idf()], [destep_hvac_opts()], [destep_audit()]
 #' @section People inputs and interzone surfaces:
 #' Conversion retains nominal `O_DAMP_PER_PERSON`. Sensible heat uses the
 #' selected nominal or target-temperature-feedback representation. Nonzero people moisture
@@ -218,13 +221,12 @@
 #' destep_opts(schedule_format = "file", schedule_directory = "schedules",
 #'     run_period = c(59L, 61L))
 #' opts <- destep_opts(
-#'     "objects",
-#'     surface_convection = "energyplus"
+#'     surface_convection = "energyplus",
+#'     hvac_options = destep_hvac_opts(supply_fan_delta_pressure_pa = 800)
 #' )
 #' # to_idf(dest, "23.1", options = opts)
 #' @export
 destep_opts <- function(
-    preset = "objects",
     ...,
     schedule_format = "compact",
     schedule_directory = NULL,
@@ -242,7 +244,6 @@ destep_opts <- function(
             class = "destep_invalid_options"
         )
     }
-    assert_option(checkmate::check_choice(preset, "objects"), "preset")
     assert_option(
         checkmate::check_choice(schedule_format, c("compact", "file")),
         "schedule_format"
@@ -259,6 +260,18 @@ destep_opts <- function(
         abort(
             "schedule_directory requires schedule_format = 'file'.",
             class = "destep_invalid_options"
+        )
+    }
+    if (
+        !is.null(schedule_directory) &&
+            grepl("[,;!\\r\\n]", schedule_directory, perl = TRUE)
+    ) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = c(
+                "destep_invalid_schedule_directory",
+                "destep_invalid_options"
+            )
         )
     }
     assert_option(
@@ -313,6 +326,24 @@ destep_opts <- function(
             class = "destep_invalid_options"
         )
     }
+    if (
+        ventilation_control == "target_prediction" &&
+            !hvac %in% c("auto", "ideal_loads")
+    ) {
+        abort(
+            "target_prediction requires hvac = 'ideal_loads' (or 'auto' resolving to 'ideal_loads').",
+            class = "destep_invalid_options"
+        )
+    }
+    # Normalize empty list() / empty destep_hvac_options() to NULL so non-physical
+    # models never treat empty override containers as unused HVAC options.
+    if (
+        is.list(hvac_options) &&
+            !is.data.frame(hvac_options) &&
+            length(hvac_options) == 0L
+    ) {
+        hvac_options <- NULL
+    }
     if (hvac == "ideal_loads" && !is.null(hvac_options)) {
         abort(
             "'hvac_options' can only be supplied when hvac = 'auto' or 'physical'.",
@@ -321,11 +352,14 @@ destep_opts <- function(
     }
     if (!is.null(hvac_options)) {
         hvac__validate_option_overrides(hvac_options)
+        hvac_options <- structure(
+            unclass(hvac_options),
+            class = "destep_hvac_options"
+        )
     }
 
     structure(
         list(
-            preset = preset,
             schedule_format = schedule_format,
             schedule_directory = schedule_directory,
             run_period = run_period,
@@ -340,15 +374,56 @@ destep_opts <- function(
     )
 }
 
+#' @rdname destep_opts
+#' @param x A `destep_options` object returned by [destep_opts()].
+#' @export
+print.destep_options <- function(x, ...) {
+    cat("<destep_options>\n")
+    cat(sprintf(
+        "  schedule: %s%s\n",
+        x$schedule_format,
+        if (!is.null(x$schedule_directory)) {
+            sprintf(" (directory: %s)", x$schedule_directory)
+        } else {
+            ""
+        }
+    ))
+    cat(sprintf(
+        "  run_period: day %d to %d\n",
+        x$run_period[[1L]],
+        x$run_period[[2L]]
+    ))
+    cat(sprintf(
+        "  hvac: %s%s\n",
+        x$hvac,
+        if (is.null(x$hvac_options) || length(x$hvac_options) == 0L) {
+            ""
+        } else {
+            sprintf(
+                " (%d %s: %s)",
+                length(x$hvac_options),
+                if (length(x$hvac_options) == 1L) "override" else "overrides",
+                paste(names(x$hvac_options), collapse = ", ")
+            )
+        }
+    ))
+    cat(sprintf("  surface_convection: %s\n", x$surface_convection))
+    cat(sprintf(
+        "  ventilation: density=%s, control=%s\n",
+        x$ventilation_density,
+        x$ventilation_control
+    ))
+    cat(sprintf("  occupant_sensible: %s\n", x$occupant_sensible))
+    invisible(x)
+}
+
 # Revalidate reusable objects at the conversion boundary, including objects edited
-# after construction. Arbitrary lists and partial/unknown fields are not accepted.
+# after construction. Arbitrary lists, bare strings, and partial/unknown fields
+# are not accepted.
 conv__resolve_options <- function(options) {
-    if (is.character(options)) {
-        return(destep_opts(options))
-    }
     if (!inherits(options, "destep_options") || !is.list(options)) {
         abort(
-            "'options' must be a preset string or an object created by destep_opts().",
+            "'options' must be an object created by destep_opts().",
             class = "destep_invalid_options"
         )
     }

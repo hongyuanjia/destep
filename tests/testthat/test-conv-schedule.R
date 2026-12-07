@@ -1023,6 +1023,21 @@ test_that("schedule conversion directory and lookup errors inherit destep_error"
     expect_s3_class(err_delim, "destep_invalid_schedule_directory")
     expect_s3_class(err_delim, "destep_error")
     expect_match(conditionMessage(err_delim), "IDF delimiters")
+    expect_false(dir.exists(delim_dir))
+
+    # Relative path inside a working directory containing IDF delimiters also
+    # fails before creating the subdirectory on disk.
+    comma_parent <- file.path(parent_dir, "parent;semi")
+    dir.create(comma_parent)
+    err_rel <- withr::with_dir(comma_parent, {
+        tryCatch(
+            schedule__convert(dest, ep, format = "file", directory = "nested"),
+            destep_error = identity
+        )
+    })
+    expect_s3_class(err_rel, "destep_invalid_schedule_directory")
+    expect_s3_class(err_rel, "destep_error")
+    expect_false(dir.exists(file.path(comma_parent, "nested")))
 
     blocker_file <- file.path(parent_dir, "not_a_dir")
     writeLines("x", blocker_file)
