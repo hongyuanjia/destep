@@ -909,19 +909,18 @@ hvac__source_inventory <- function(dest) {
         }
     }
 
-    rooms <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        "
-        SELECT R.ID AS ROOM_ID, R.NAME AS ROOM_NAME,
-            R.OF_ROOM_GROUP AS ROOM_GROUP_REFERENCE,
-            G.ROOM_GROUP_ID, G.IS_AC_ROOM, G.OF_AC_SYS,
-            T.AC_SCHEDULE_ID
-        FROM ROOM R
-        LEFT JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID
-        LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID
-        ORDER BY R.ID
-        "
-    ))
+    # Reuse the shared cached ROOM + ROOM_GROUP + ROOM_TYPE_DATA query so
+    # HVAC inventory and downstream room consumers avoid repeating the join.
+    ctrl <- control__room_table(dest)
+    rooms <- data.table::data.table(
+        ROOM_ID = ctrl$ROOM_ID,
+        ROOM_NAME = ctrl$ROOM_NAME,
+        ROOM_GROUP_REFERENCE = ctrl$OF_ROOM_GROUP,
+        ROOM_GROUP_ID = ctrl$ROOM_GROUP_ID,
+        IS_AC_ROOM = ctrl$IS_AC_ROOM,
+        OF_AC_SYS = ctrl$OF_AC_SYS,
+        AC_SCHEDULE_ID = ctrl$AC_SCHEDULE_ID
+    )
     hvac__assert_unique_key(rooms$ROOM_ID, "ROOM.ID after HVAC joins")
     data.table::set(
         rooms,
@@ -1252,56 +1251,4 @@ hvac__system_property <- function(dest, system_id, name) {
         )
     }
     value
-}
-
-# Extended properties store schedule IDs in DATA_LONG, outside the generic
-# schedule-column scan. Resolve only the selected systems' reachable bounds.
-hvac__supply_rh_schedule_ids <- function(dest, system_ids) {
-    unique(as.integer(unlist(
-        lapply(system_ids, function(id) {
-            vapply(
-                c("AC_SYS_MINF_SCH", "AC_SYS_MAXF_SCH"),
-                function(name) {
-                    hvac__system_property(dest, id, name)
-                },
-                integer(1L)
-            )
-        }),
-        use.names = FALSE
-    )))
-}
-
-# Collect all SCHEDULE_YEAR IDs stored inside AHU and AC_SYS EXT_PROPERTY
-# chains (water temperatures and supply-RH bounds) that the generic
-# schedule-column scan cannot observe directly.
-hvac__required_schedule_ids <- function(dest, system_ids = NULL) {
-    checkmate::assert_class(dest, "DBIConnection")
-    if (is.null(system_ids)) {
-        inventory <- hvac__source_inventory(dest)
-        system_ids <- inventory$systems$AC_SYS_ID
-    }
-    if (!length(system_ids)) {
-        return(integer())
-    }
-    checkmate::assert_integerish(
-        system_ids,
-        any.missing = FALSE,
-        unique = TRUE
-    )
-    system_ids <- as.integer(system_ids)
-    hvac__assert_source_table(
-        dest,
-        "AHU",
-        c("AHU_ID", "OF_AC_SYS"),
-        "The DeST model",
-        allow_empty = TRUE
-    )
-    handlers <- hvac__read_table(dest, "AHU")
-    ahu_ids <- as.integer(handlers$AHU_ID[handlers$OF_AC_SYS %in% system_ids])
-    properties <- hvac__read_ahu_properties(dest, ahu_ids)
-    water_ids <- collapse::na_rm(properties$schedule_id)
-    water_ids <- water_ids[water_ids > 0L]
-    supply_rh_ids <- hvac__supply_rh_schedule_ids(dest, system_ids)
-    supply_rh_ids <- supply_rh_ids[!is.na(supply_rh_ids) & supply_rh_ids > 0L]
-    unique(as.integer(c(water_ids, supply_rh_ids)))
 }

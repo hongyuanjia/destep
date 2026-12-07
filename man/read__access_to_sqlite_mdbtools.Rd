@@ -9,7 +9,8 @@ read__access_to_sqlite_mdbtools(
   sqlite = ":memory:",
   tables = NULL,
   drop = TRUE,
-  verbose = FALSE
+  verbose = FALSE,
+  allow_missing = FALSE
 )
 }
 \arguments{
@@ -27,6 +28,9 @@ they already exist. Default is \code{TRUE}.}
 
 \item{verbose}{[logical] Whether to print information about the conversion
 process. Default is \code{FALSE}.}
+
+\item{allow_missing}{If \code{TRUE}, silently omit requested \code{tables} that do not
+exist in the Access source rather than erroring.}
 }
 \description{
 Convert Microsoft Access database to SQLite using mdbtools

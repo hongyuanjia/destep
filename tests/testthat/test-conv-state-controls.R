@@ -48,7 +48,6 @@ test_that("state_controls__apply returns pure conv__result without mutating mode
 
     # Commit upfront-bound People together with state-control EMS in one batch.
     people_objs <- conv__add(
-        NULL,
         ep,
         "People" := list(
             name = c("A Minimum", "A Scheduled", "B People"),
@@ -87,7 +86,7 @@ test_that("state_controls__apply returns pure conv__result without mutating mode
     expect_true(any(grepl("IF TimeStepNum == 1", programs, fixed = TRUE)))
     expect_true(any(grepl("5.536", programs, fixed = TRUE)))
     ems <- conv__mode_audit(
-        conv__conversion_options(destep_opts()),
+        destep_opts(),
         ems_provenance = audit$ems_provenance
     )$ems
     expect_equal(nrow(ems), 6L)
@@ -107,4 +106,76 @@ test_that("state_controls__apply returns empty objects when no controls are acti
     expect_length(res$audit$people, 0L)
     expect_length(res$audit$ventilation, 0L)
     expect_equal(nrow(res$audit$ems_provenance), 0L)
+})
+
+test_that("state_controls__apply compiles people and ventilation prediction in one batch", {
+    ep <- suppressMessages(eplusr::empty_idf("26.2"))
+    facts <- list(
+        zones = data.table::data.table(
+            zone_name = c("A", "B"),
+            volume = c(100, 150)
+        ),
+        people = data.table::data.table(
+            zone_name = c("A", "A", "B"),
+            people_name = c("A Min", "A Sch", "B Ppl"),
+            activity_schedule_name = c(
+                "DeST_People_Feedback_1_Activity",
+                "DeST_People_Feedback_1_Activity",
+                "DeST_People_Feedback_2_Activity"
+            ),
+            activity_level = c(61, 61, 61),
+            sensible_heat_fraction = c(1, 1, 1),
+            temperature_feedback = c(TRUE, TRUE, TRUE)
+        ),
+        ventilation = data.table::data.table(
+            role = c("base", "range_supplement"),
+            zone_name = c("A", "A"),
+            object_name = c("A BaseVent", "A SuppVent"),
+            schedule_name = c("AlwaysOn", "VentBound"),
+            design_flow_rate_calculation_method = c(
+                "AirChanges/Hour",
+                "AirChanges/Hour"
+            ),
+            air_changes_per_hour = c(0.5, 2.5)
+        ),
+        ideal_loads = data.table::data.table(
+            zone_name = "A",
+            availability_schedule = "HvacAvail"
+        ),
+        thermostats = data.table::data.table(
+            zone_name = "A",
+            heating_schedule = "HeatSP",
+            cooling_schedule = "CoolSP"
+        ),
+        location = list(elevation = 50),
+        hvac = "ideal_loads"
+    )
+    opts <- destep_opts(
+        ventilation_density = "standard",
+        occupant_sensible = "temperature_feedback",
+        ventilation_control = "target_prediction"
+    )
+
+    expect_warning(
+        res <- state_controls__apply(ep, opts, facts),
+        class = "destep_approximate_ventilation_control"
+    )
+    expect_true(conv__is_result(res))
+    expect_length(res$audit$people, 2L)
+    expect_length(res$audit$ventilation, 1L)
+    expect_equal(nrow(res$audit$ems_provenance), 10L)
+
+    conv__commit_outputs(ep, res)
+    expect_true("EnergyManagementSystem:OutputVariable" %in% ep$class_name())
+    ov <- ep$to_table(
+        class = "EnergyManagementSystem:OutputVariable",
+        wide = TRUE,
+        string_value = TRUE
+    )
+    expect_identical(ov$Units, "m3/s")
+    expect_true(is.na(ov[["EMS Program or Subroutine Name"]]))
+    expect_equal(
+        length(ep$object_name("Schedule:Constant", simplify = TRUE)),
+        2L
+    )
 })

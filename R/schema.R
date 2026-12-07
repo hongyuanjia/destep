@@ -1,14 +1,13 @@
-#' Summarize DeST schema coverage for a SQLite model
+#' Summarize DeST schema coverage for a DeST model
 #'
-#' `destep_schema_coverage()` compares the tables and fields in a DeST SQLite
-#' database against the schema catalog shipped with destep. It is intended as a
+#' `destep_schema_coverage()` compares the tables and fields in a DeST database
+#' against the schema catalog shipped with destep. It is intended as a
 #' development diagnostic for tracking which DeST tables are cataloged, which
 #' non-empty tables are not cataloged yet, and whether cataloged fields drift
 #' from real models.
 #'
-#' @param dest A DBI connection or a path to a SQLite database produced from a
-#'   DeST model. Access `.accdb` and `.mdb` files are not read directly; convert
-#'   them first with [read_dest()].
+#' @param dest A DBI connection, a path to a SQLite database produced by
+#'   [read_dest()], or a path to a DeST Access `.accdb`/`.mdb` file.
 #'
 #' @return A named list with two data frames:
 #' \describe{
@@ -19,7 +18,7 @@
 #' }
 #' @export
 destep_schema_coverage <- function(dest) {
-    source <- db_open_source(dest, allow_access = FALSE, allow_sqlite = TRUE)
+    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
     con <- source$conn
     if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)
@@ -80,7 +79,7 @@ schema__read_tsv <- function(file) {
 
 schema__coverage_tables <- function(con) {
     catalog_tables <- schema__tables()
-    db_tables <- sort(DBI::dbListTables(con))
+    db_tables <- sort(db_list_tables(con))
     db_rows <- vapply(
         db_tables,
         function(table) schema__count_rows(con, table),
@@ -208,7 +207,7 @@ schema__count_rows <- function(con, table) {
 }
 
 schema__database_fields <- function(con) {
-    db_tables <- sort(DBI::dbListTables(con))
+    db_tables <- sort(db_list_tables(con))
     fields <- lapply(db_tables, function(table) {
         names <- DBI::dbListFields(con, table)
         if (!length(names)) {

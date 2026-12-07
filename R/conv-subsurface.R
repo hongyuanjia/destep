@@ -50,9 +50,6 @@ subsurface__split_by_surface <- function(
         )
     } else if (nrow(subsurface) > 0L) {
         coordinate_columns <- geom__coordinate_columns()
-        tolerance <- profile$intersection
-        distance_tolerance <- profile$coordinate_distance
-        angle_sin <- sin(profile$angle)
         # Pre-index host rows by surface ID once to avoid O(N_open * N_surf)
         # table scans inside the per-subsurface grouping loop.
         g_surf <- if (nrow(surface) > 0L) {
@@ -111,38 +108,7 @@ subsurface__split_by_surface <- function(
             }
             p_rows <- h_info$part_row_groups[[p_idx]]
             p_xyz <- cbind(surf_x[p_rows], surf_y[p_rows], surf_z[p_rows])
-            frame <- geom__polygon_frame(p_xyz, profile$normal_magnitude)
-            valid_convex <- frame$valid &&
-                frame$planarity_error <= profile$planarity_distance &&
-                geom__polygon_is_convex(p_xyz, profile$angle, frame = frame)
-            if (valid_convex) {
-                host_xy <- frame$xy
-                if (frame$signed_area < 0.0) {
-                    host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
-                }
-                hx <- host_xy[, 1L]
-                hy <- host_xy[, 2L]
-                h_next <- c(seq.int(2L, length(hx)), 1L)
-                hdx <- hx[h_next] - hx
-                hdy <- hy[h_next] - hy
-                hlen <- sqrt(hdx * hdx + hdy * hdy)
-                pg <- list(
-                    frame = frame,
-                    valid_convex = TRUE,
-                    normal = frame$normal,
-                    projection = frame$projection,
-                    origin_dot_normal = sum(
-                        frame$coordinates[1L, ] * frame$normal
-                    ),
-                    hx = hx,
-                    hy = hy,
-                    hdx = hdx,
-                    hdy = hdy,
-                    hlen = hlen
-                )
-            } else {
-                pg <- list(frame = frame, valid_convex = FALSE)
-            }
+            pg <- geom__prepare_convex_host(p_xyz, profile)
             host_cache[[host_idx]]$part_geom[[p_idx]] <<- pg
             pg
         }
@@ -172,100 +138,21 @@ subsurface__split_by_surface <- function(
             part_ids <- h_info$part_ids
 
             # Fast path: single convex planar host part and strictly interior
-            # coplanar 4-vertex rectangular opening. Sutherland-Hodgman clipping,
-            # boundary insetting, and short-edge collapse are provable no-ops.
+            # coplanar 4-vertex rectangular opening. Delegates all host-frame
+            # and interior-rectangle invariants to the polygon geometry module.
             if (length(part_ids) == 1L && length(s_rows) == 4L) {
                 pg <- get_part_geom(host_idx, h_info, 1L)
-                if (pg$valid_convex) {
-                    xyz <- cbind(sub_x[s_rows], sub_y[s_rows], sub_z[s_rows])
-                    plane_error <- abs(
-                        as.vector(xyz %*% pg$normal) - pg$origin_dot_normal
-                    )
-                    if (any(plane_error > profile$planarity_distance)) {
-                        stop(
-                            "A DeST subsurface polygon is not coplanar with its converted host."
-                        )
-                    }
-                    win_xy <- xyz[, pg$projection, drop = FALSE]
-                    wx <- win_xy[, 1L]
-                    wy <- win_xy[, 2L]
-                    strictly_inside <- TRUE
-                    for (e_idx in seq_along(pg$hx)) {
-                        cross <- pg$hdx[[e_idx]] *
-                            (wy - pg$hy[[e_idx]]) -
-                            pg$hdy[[e_idx]] * (wx - pg$hx[[e_idx]])
-                        if (
-                            any(cross <= tolerance) ||
-                                any(cross <= tolerance * pg$hlen[[e_idx]])
-                        ) {
-                            strictly_inside <- FALSE
-                            break
-                        }
-                    }
-                    if (strictly_inside) {
-                        nxt4 <- c(2L, 3L, 4L, 1L)
-                        d3_x <- xyz[nxt4, 1L] - xyz[, 1L]
-                        d3_y <- xyz[nxt4, 2L] - xyz[, 2L]
-                        d3_z <- xyz[nxt4, 3L] - xyz[, 3L]
-                        edge3_len <- sqrt(
-                            d3_x * d3_x + d3_y * d3_y + d3_z * d3_z
-                        )
-                        if (all(edge3_len >= distance_tolerance)) {
-                            src_frame <- geom__polygon_frame(
-                                xyz,
-                                profile$normal_magnitude
-                            )
-                            if (
-                                src_frame$valid &&
-                                    src_frame$area > profile$area &&
-                                    src_frame$planarity_error <=
-                                        profile$planarity_distance
-                            ) {
-                                sxy <- src_frame$xy
-                                ex <- sxy[nxt4, 1L] - sxy[, 1L]
-                                ey <- sxy[nxt4, 2L] - sxy[, 2L]
-                                elen <- sqrt(ex * ex + ey * ey)
-                                if (all(elen >= distance_tolerance)) {
-                                    ex_n <- ex[nxt4]
-                                    ey_n <- ey[nxt4]
-                                    elen_n <- elen[nxt4]
-                                    if (
-                                        all(
-                                            abs(ex * ex_n + ey * ey_n) <=
-                                                angle_sin * elen * elen_n
-                                        )
-                                    ) {
-                                        ord_v <- if (
-                                            src_frame$signed_area < 0.0
-                                        ) {
-                                            4:1
-                                        } else {
-                                            1:4
-                                        }
-                                        keys <- geom__coord_key(
-                                            xyz[ord_v, 1L],
-                                            xyz[ord_v, 2L],
-                                            xyz[ord_v, 3L]
-                                        )
-                                        first_v <- order(keys)[[1L]]
-                                        rot <- ord_v[c(
-                                            seq.int(first_v, 4L),
-                                            seq_len(first_v - 1L)
-                                        )]
-                                        fast_rows[[i]] <- s_rows[rot]
-                                        fast_part[[i]] <- part_ids[[1L]]
-                                        fast_surf_name[[
-                                            i
-                                        ]] <- h_info$part_names[[
-                                            1L
-                                        ]]
-                                        fast_hit[[i]] <- TRUE
-                                        next
-                                    }
-                                }
-                            }
-                        }
-                    }
+                rot <- geom__interior_rectangle_order(
+                    cbind(sub_x[s_rows], sub_y[s_rows], sub_z[s_rows]),
+                    pg,
+                    profile
+                )
+                if (!is.null(rot)) {
+                    fast_rows[[i]] <- s_rows[rot]
+                    fast_part[[i]] <- part_ids[[1L]]
+                    fast_surf_name[[i]] <- h_info$part_names[[1L]]
+                    fast_hit[[i]] <- TRUE
+                    next
                 }
             }
 
@@ -279,7 +166,7 @@ subsurface__split_by_surface <- function(
                     source,
                     host_part,
                     profile,
-                    host_frame = pg$frame
+                    prepared_host = pg
                 )
                 if (is.null(clipped)) {
                     return(NULL)
@@ -891,10 +778,12 @@ subsurface__convert <- function(
     surface_type,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     checkmate::assert_data_table(source, min.rows = 1L)
     checkmate::assert_choice(surface_type, c("Window", "Door"))
+    checkmate::assert_flag(compile)
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
 
     # One middle-plane polygon becomes one room-facing copy for an exterior
@@ -948,23 +837,29 @@ subsurface__convert <- function(
     )
 
     opening_records <- subsurface__object_records(subsurface, surface_type)
-    opening <- if (nrow(opening_records) > 0L) {
-        conv__load(dest, ep, opening_records)
-    }
     # Use the same explicit film policy for windows and opaque doors as for
     # their hosts; do not remove unrelated furniture exchange definitions.
-    convection <- if (surface_convection == "dest") {
-        convection_records <- surface_property__convection_records(
+    convection_records <- if (surface_convection == "dest") {
+        surface_property__convection_records(
             subsurface,
             kind = "subsurface"
         )
-        if (nrow(convection_records) > 0L) {
-            conv__load(dest, ep, convection_records)
-        }
     }
-    out <- conv__combine_outputs(
-        list(opening = opening, convection = convection)
+    record_list <- list(
+        opening = if (nrow(opening_records) > 0L) opening_records,
+        convection = if (
+            !is.null(convection_records) && nrow(convection_records) > 0L
+        ) {
+            convection_records
+        }
     )
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = subsurface)
+        ))
+    }
+    out <- conv__compile_records(ep, record_list)
     conv__result(
         objects = out,
         facts = list(table = subsurface)
@@ -985,7 +880,7 @@ window__warn_transmitted_solar_distribution <- function(dest) {
         return(invisible(FALSE))
     }
     warn(
-        "DeST window transmitted-solar distribution weights are audit-only; EnergyPlus determines the target receiving-surface distribution. See conversion$solar for saved bindings, weights, unresolved references and receiver metadata.",
+        "DeST window transmitted-solar distribution weights are audit-only; EnergyPlus determines the target receiving-surface distribution. See destep_audit(idf)$solar for saved bindings, weights, unresolved references and receiver metadata.",
         class = "destep_unsupported_solar_distribution",
         distributions = data.table::copy(audit$bindings)
     )
@@ -998,7 +893,8 @@ window__convert <- function(
     ep,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     if (!db_has_rows(dest, "WINDOW")) {
         return(NULL)
@@ -1015,7 +911,8 @@ window__convert <- function(
         "Window",
         surface,
         geometry_profile,
-        surface_convection
+        surface_convection,
+        compile = compile
     )
 }
 
@@ -1025,7 +922,8 @@ door__convert <- function(
     ep,
     surface = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    surface_convection = "dest"
+    surface_convection = "dest",
+    compile = TRUE
 ) {
     if (!db_has_rows(dest, "DOOR")) {
         return(NULL)
@@ -1039,6 +937,7 @@ door__convert <- function(
         "Door",
         surface,
         geometry_profile,
-        surface_convection
+        surface_convection,
+        compile = compile
     )
 }

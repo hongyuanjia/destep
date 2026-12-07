@@ -117,7 +117,7 @@ window__angle_generation_version <- function(dest, target) {
 # makes the last dimension vary fastest, so every angle repeats at .1 and 4 um.
 # The source is not spectral: the wavelength copies and reciprocal back curve
 # are declared approximations, independent of native fixed-60-degree diffuse.
-window__angle_objects <- function(dest, ep, name, sc) {
+window__angle_objects <- function(ep, name, sc) {
     n_sc <- length(sc)
     if (n_sc == 0L) {
         return(list(output = NULL, names = character()))
@@ -264,7 +264,7 @@ window__angle_objects <- function(dest, ep, name, sc) {
         index = sequence(field_counts),
         value = unlist(values_chunks, use.names = FALSE)
     )
-    output <- conv__load(dest, ep, records)
+    output <- conv__load(ep, records)
     list(
         output = output,
         names = if (n_sc == 1L) lookup_names[1L, ] else lookup_names
@@ -930,7 +930,7 @@ window__effective_performance <- function(dest, value, preloaded = NULL) {
 # Variants sharing the same SC share one deduplicated set of 91-point angular
 # tables while retaining distinct WindowMaterial:Glazing objects for distinct
 # conductivity or ordered emissivities.
-window__equivalent_objects <- function(dest, ep, windows) {
+window__equivalent_objects <- function(ep, windows) {
     n_win <- nrow(windows)
     if (!n_win) {
         return(NULL)
@@ -952,7 +952,6 @@ window__equivalent_objects <- function(dest, ep, windows) {
     first_idx <- collapse::fmatch(unique_keys, sc_keys)
     sc_group <- collapse::fmatch(sc_keys, unique_keys)
     optical <- window__angle_objects(
-        dest,
         ep,
         paste0(windows$SIMPLE_GLAZING_NAME[first_idx], " Source Optics"),
         windows$SC[first_idx]
@@ -978,7 +977,6 @@ window__equivalent_objects <- function(dest, ep, windows) {
         windows$GLASS_RESISTANCE[pair_idx]
 
     glazing_output <- conv__add(
-        dest,
         ep,
         "WindowMaterial:Glazing" := list(
             name = glazing_names,
@@ -1426,7 +1424,7 @@ window__warn_approximate <- function(windows) {
             "Grey symmetric visible reflection does not reproduce native daylighting room reflection.",
             "One-degree angular interpolation, grey spectra and EnergyPlus diffuse integration are approximations.",
             "Native absorption node placement and glass heat capacity are not reproduced.",
-            "See attr(idf, 'conversion')$windows and IDF glazing comments."
+            "See destep_audit(idf)$windows and IDF glazing comments."
         ),
         class = "destep_approximate_windows",
         windows = data.table::copy(windows)
@@ -1437,8 +1435,7 @@ window__warn_approximate <- function(windows) {
 # Convert all active DeST window types into EnergyPlus glazing material objects
 # (SimpleGlazingSystem or EquivalentGlazing + source-angle Lookup tables),
 # reciprocal construction definitions, per-window diagnostics, and IDF comments.
-window__convert_constructions <- function(dest, ep, options = destep_opts()) {
-    options <- conv__resolve_options(options)
+window__convert_constructions <- function(dest, ep) {
     if (!"WINDOW" %in% db_list_tables(dest)) {
         empty <- data.table::data.table()
         return(list(
@@ -1476,7 +1473,7 @@ window__convert_constructions <- function(dest, ep, options = destep_opts()) {
             if (include_vt) {
                 fields$visible_transmittance <- sg_vt[pos]
             }
-            conv__add(dest, ep, "WindowMaterial:SimpleGlazingSystem" := fields)
+            conv__add(ep, "WindowMaterial:SimpleGlazingSystem" := fields)
         }
         if (length(has_vt) > 0L && length(no_vt) > 0L) {
             order_idx <- c(has_vt, no_vt)
@@ -1502,7 +1499,6 @@ window__convert_constructions <- function(dest, ep, options = destep_opts()) {
     }
 
     equivalent_output <- window__equivalent_objects(
-        dest,
         ep,
         effective_glazing
     )

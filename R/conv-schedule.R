@@ -18,40 +18,64 @@ SCHEDULE_UNTIL_HOURS <- sprintf("Until: %02d:00", 1:24)
 
 # Convert referenced hourly inputs (plus optional derived schedule rows passed
 # in by the caller) to date-based EnergyPlus schedules in either format.
+# - Demand-driven mode (`required_ids` non-NULL, e.g. the union of active
+#   consumer `facts$schedule_ids`, possibly `integer()`): compile only those
+#   requested IDs unioned with `extra_ids` (plus effective room RH IDs only
+#   when `include_rh = TRUE`). Room-RH percent scaling (0-1 -> 0-100) is
+#   applied strictly to `rh_ids` when supplied, or to `schedule_store__rh_ids()`
+#   only when `include_rh = TRUE`; it is never inferred from raw room tables
+#   when `include_rh = FALSE` and `rh_ids = NULL`. Callers aggregating optional
+#   converters should use `schedule_store__clean_ids(...)` so empty demand stays
+#   `integer()` rather than collapsing to `NULL` fallback mode.
+# - Fallback mode (`required_ids` is NULL): scan consumed DeST tables plus
+#   `extra_ids` and effective room RH IDs for standalone tests/legacy callers.
+# - Compilation mode: `compile = TRUE` (default) compiles type limits and
+#   schedule records together in one batched `conv__compile_records()` pass and
+#   populates `$objects`; `compile = FALSE` returns unexpanded `$records` on
+#   `conv__result()` for deferred batched compilation in `conv__combine_outputs()`.
 schedule__convert <- function(
     dest,
     ep,
     format = "compact",
     directory = NULL,
     extra_ids = integer(),
-    derived = NULL
+    derived = NULL,
+    required_ids = NULL,
+    rh_ids = NULL,
+    include_rh = FALSE,
+    compile = TRUE
 ) {
     checkmate::assert_choice(format, c("compact", "file"))
+    checkmate::assert_flag(include_rh)
+    checkmate::assert_flag(compile)
 
-    extra_ids <- if (is.null(extra_ids)) {
-        integer()
-    } else {
-        extra_ids[!is.na(extra_ids) & extra_ids != 0L]
-    }
-    ids_ref <- union(
-        schedule_store__nonhumidity_reference_ids(dest),
-        extra_ids
+    demand_driven <- !is.null(required_ids)
+    ids_ref <- schedule_store__required_ids(
+        dest,
+        required_ids = required_ids,
+        extra_ids = extra_ids,
+        include_rh = include_rh
     )
-    ids_ref <- union(ids_ref, schedule_store__rh_ids(dest))
     if (length(ids_ref) > 0L) {
-        schedule <- data.table::setDT(DBI::dbGetQuery(
-            dest,
-            sprintf(
-                paste(
-                    "SELECT SCHEDULE_ID, NAME, TYPE FROM SCHEDULE_YEAR",
-                    "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
-                ),
-                paste(ids_ref, collapse = ", ")
-            )
-        ))
-        # This broad scan includes disabled controls and unused room types.
-        # Owning converters validate active references; an inactive unresolved
-        # reference must not prevent conversion of the schedules actually used.
+        index <- schedule_store__index(dest)
+        matched <- collapse::whichv(index$SCHEDULE_ID %in% ids_ref, TRUE)
+        schedule <- if (length(matched) > 0L) {
+            collapse::ss(index, matched, check = FALSE)
+        } else {
+            index[0L]
+        }
+        # In fallback mode, the broad table scan includes disabled controls and
+        # unused room types, so inactive unresolved IDs must not fail conversion.
+        # In demand-driven mode, every requested ID belongs to an active consumer.
+        if (demand_driven) {
+            unresolved <- setdiff(ids_ref, schedule$SCHEDULE_ID)
+            if (length(unresolved) > 0L) {
+                abort(sprintf(
+                    "Cannot resolve requested SCHEDULE_YEAR ID(s): [%s].",
+                    fmt_integer_sample(unresolved)
+                ))
+            }
+        }
         if (collapse::any_duplicated(schedule$SCHEDULE_ID)) {
             stop("Duplicate SCHEDULE_YEAR IDs.", call. = FALSE)
         }
@@ -75,14 +99,27 @@ schedule__convert <- function(
             fill = TRUE
         )
     }
-    schedule <- schedule__scale_relative_humidity(dest, schedule)
+    active_rh_ids <- if (!demand_driven) {
+        schedule_store__rh_ids(dest)
+    } else if (!is.null(rh_ids)) {
+        intersect(schedule_store__clean_ids(rh_ids), ids_ref)
+    } else if (isTRUE(include_rh) && length(ids_ref) > 0L) {
+        intersect(schedule_store__rh_ids(dest), ids_ref)
+    } else {
+        integer()
+    }
+    schedule <- schedule__scale_relative_humidity(
+        dest,
+        schedule,
+        humidity_ids = active_rh_ids
+    )
     if (nrow(schedule) == 0L) {
         return(NULL)
     }
 
     schedule__validate(schedule)
     temperature_conflicts <- control__assert_temperature_conflicts(dest)
-    type_limits <- schedule__convert_type_limits(dest, ep, schedule)
+    type_limits <- schedule__convert_type_limits(schedule)
     data.table::set(
         type_limits,
         NULL,
@@ -138,12 +175,18 @@ schedule__convert <- function(
         index = sequence(lengths(fields)),
         value = unlist(fields, use.names = FALSE)
     )
-    out <- conv__combine_outputs(
-        list(
-            conv__load(dest, ep, type_limits),
-            conv__load(dest, ep, records)
-        )
-    )
+    record_list <- list(type_limits = type_limits, schedules = records)
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = schedule),
+            audit = list(
+                files = files,
+                temperature_conflicts = temperature_conflicts
+            )
+        ))
+    }
+    out <- conv__compile_records(ep, record_list)
     conv__result(
         objects = out,
         facts = list(table = schedule),
@@ -290,19 +333,24 @@ schedule__run_period <- function(ep, days) {
         values$end_year <- ref_year
     }
     conv__result(
-        objects = conv__add(NULL, ep, "RunPeriod" := values)
+        objects = conv__add(ep, "RunPeriod" := values)
     )
 }
 
 # Convert DeST relative-humidity fractions to the percent values required by
 # EnergyPlus schedules while preserving all non-humidity schedules unchanged.
-schedule__scale_relative_humidity <- function(dest, schedule) {
-    humidity_ids <- schedule_store__rh_ids(dest)
+# Accepts an explicit `humidity_ids` subset so demand-driven compilation only
+# scales and validates RH schedules actually requested by active consumers.
+schedule__scale_relative_humidity <- function(
+    dest,
+    schedule,
+    humidity_ids = schedule_store__rh_ids(dest)
+) {
     if (length(humidity_ids) == 0L) {
         return(schedule)
     }
 
-    rows <- which(schedule$SCHEDULE_ID %in% humidity_ids)
+    rows <- collapse::whichv(schedule$SCHEDULE_ID %in% humidity_ids, TRUE)
     unresolved <- setdiff(humidity_ids, schedule$SCHEDULE_ID[rows])
     if (length(unresolved) > 0L) {
         stop(
@@ -337,65 +385,101 @@ schedule__scale_relative_humidity <- function(dest, schedule) {
         }
     }
 
-    control__assert_relative_humidity_bounds(dest, values = schedule)
+    all_rh_ids <- schedule_store__rh_ids(dest)
+    if (all(all_rh_ids %in% schedule$SCHEDULE_ID)) {
+        control__assert_relative_humidity_bounds(dest, values = schedule)
+    } else {
+        rh_pairs <- schedule_store__rh_pairs(dest)
+        pair_active <- !is.na(rh_pairs$MIN_ID) &
+            rh_pairs$MIN_ID > 0L &
+            !is.na(rh_pairs$MAX_ID) &
+            rh_pairs$MAX_ID > 0L &
+            rh_pairs$MIN_ID %in% humidity_ids &
+            rh_pairs$MAX_ID %in% humidity_ids
+        if (any(pair_active)) {
+            val_map <- stats::setNames(
+                schedule$DATA,
+                as.character(schedule$SCHEDULE_ID)
+            )
+            active_pairs <- rh_pairs[pair_active]
+            for (i in seq_len(nrow(active_pairs))) {
+                min_id <- active_pairs$MIN_ID[[i]]
+                max_id <- active_pairs$MAX_ID[[i]]
+                control__assert_rh_bounds(
+                    val_map[[as.character(min_id)]],
+                    val_map[[as.character(max_id)]],
+                    context_label = "Relative-humidity",
+                    min_id = min_id,
+                    max_id = max_id
+                )
+            }
+        }
+    }
     # Scaling changes target units; keep the caller's decoded source untouched.
     schedule <- data.table::copy(schedule)
-    shared_ids <- schedule_store__shared_rh_ids(dest)
-    direct_rows <- which(
-        schedule$SCHEDULE_ID %in% setdiff(humidity_ids, shared_ids)
+    shared_ids <- intersect(humidity_ids, schedule_store__shared_rh_ids(dest))
+    direct_rows <- collapse::whichv(
+        schedule$SCHEDULE_ID %in% setdiff(humidity_ids, shared_ids),
+        TRUE
     )
-    for (row in direct_rows) {
-        values <- schedule$DATA[[row]]
-        data.table::set(schedule, row, "DATA", list(list(values * 100)))
+    if (length(direct_rows) > 0L) {
+        for (row in direct_rows) {
+            values <- schedule$DATA[[row]]
+            data.table::set(schedule, row, "DATA", list(list(values * 100)))
+        }
+        # Percent RH must not retain Fraction or On/Off limits of 0--1. Values
+        # have already passed the physical 0--100 percent check above.
+        data.table::set(schedule, direct_rows, "TYPE", 4L)
     }
-
-    # Percent RH must not retain Fraction or On/Off limits of 0--1. Values
-    # have already passed the physical 0--100 percent check above.
-    data.table::set(schedule, direct_rows, "TYPE", 4L)
 
     # A shared DeST schedule has two physical roles with different units.
     # Preserve its original values and add a percent copy for Humidistat.
-    mapping <- schedule_store__rh_name_map(dest)
-    if (nrow(mapping) > 0L) {
-        duplicate_rows <- collapse::fmatch(
-            mapping$SCHEDULE_ID,
-            schedule$SCHEDULE_ID
-        )
-        duplicate <- data.table::copy(schedule[duplicate_rows])
-        first_id <- min(c(0L, schedule$SCHEDULE_ID), na.rm = TRUE) -
-            nrow(duplicate)
-        data.table::set(
-            duplicate,
-            NULL,
-            "SCHEDULE_ID",
-            seq.int(
-                first_id,
-                length.out = nrow(duplicate)
+    if (length(shared_ids) > 0L) {
+        mapping <- schedule_store__rh_name_map(dest)
+        if (nrow(mapping) > 0L) {
+            mapping <- mapping[mapping$SCHEDULE_ID %in% shared_ids]
+        }
+        if (nrow(mapping) > 0L) {
+            duplicate_rows <- collapse::fmatch(
+                mapping$SCHEDULE_ID,
+                schedule$SCHEDULE_ID
             )
-        )
-        data.table::set(duplicate, NULL, "NAME", mapping$NAME)
-        data.table::set(
-            duplicate,
-            NULL,
-            "DATA",
-            lapply(
-                duplicate$DATA,
-                function(values) values * 100
+            duplicate <- data.table::copy(schedule[duplicate_rows])
+            first_id <- min(c(0L, schedule$SCHEDULE_ID), na.rm = TRUE) -
+                nrow(duplicate)
+            data.table::set(
+                duplicate,
+                NULL,
+                "SCHEDULE_ID",
+                seq.int(
+                    first_id,
+                    length.out = nrow(duplicate)
+                )
             )
-        )
-        data.table::set(duplicate, NULL, "TYPE", 4L)
-        schedule <- data.table::rbindlist(
-            list(schedule, duplicate),
-            use.names = TRUE,
-            fill = TRUE
-        )
+            data.table::set(duplicate, NULL, "NAME", mapping$NAME)
+            data.table::set(
+                duplicate,
+                NULL,
+                "DATA",
+                lapply(
+                    duplicate$DATA,
+                    function(values) values * 100
+                )
+            )
+            data.table::set(duplicate, NULL, "TYPE", 4L)
+            schedule <- data.table::rbindlist(
+                list(schedule, duplicate),
+                use.names = TRUE,
+                fill = TRUE
+            )
+        }
     }
 
     schedule
 }
 
 # Retain the DeST schedule type checks in the target object references.
-schedule__convert_type_limits <- function(dest, ep, schedule) {
+schedule__convert_type_limits <- function(schedule) {
     types <- schedule$TYPE
     types[types == 5L] <- 4L
     types <- unique.default(types)

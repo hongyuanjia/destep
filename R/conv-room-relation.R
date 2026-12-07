@@ -13,30 +13,15 @@
 ventilation__convert <- function(
     dest,
     ep,
-    options = destep_opts(),
-    control = NULL
+    options = destep_opts()
 ) {
+    options <- conv__resolve_options(options)
     if (!db_has_rows(dest, "ROOM_RELATION")) {
         return(NULL)
     }
 
-    # Accept either a destep_options object or a direct control-mode string so
-    # both to_idf(options) and standalone unit calls share one entry point.
-    if (is_string(options)) {
-        ventilation_control <- options
-        ventilation_density <- if (ventilation_control == "target_prediction") {
-            "standard"
-        } else {
-            "outdoor"
-        }
-    } else {
-        ventilation_control <- if (!is.null(control)) {
-            control
-        } else {
-            options$ventilation_control
-        }
-        ventilation_density <- options$ventilation_density
-    }
+    ventilation_control <- options$ventilation_control
+    ventilation_density <- options$ventilation_density
 
     density_field <- if (ventilation_density == "standard") {
         "Standard"
@@ -59,8 +44,7 @@ ventilation__convert <- function(
 
     relation <- DBI::dbGetQuery(
         dest,
-        sprintf(
-            "
+        "
             SELECT
                 RR.ID,
                 RR.NAME,
@@ -71,9 +55,7 @@ ventilation__convert <- function(
                 O.NAME AS OUTSIDE_NAME,
                 R2.NAME AS RELA_ROOM_NAME,
                 RR.VENT_SCHEDULE_ID,
-                S.NAME AS SCHEDULE_NAME,
                 RR.VENT_SET_MAX,
-                SMAX.NAME AS MAX_SCHEDULE_NAME,
                 RR.VENT_TYPE,
                 RR.START_POINT_ID,
                 RR.END_POINT_ID,
@@ -85,16 +67,36 @@ ventilation__convert <- function(
             ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
             LEFT JOIN ROOM R2
             ON RR.RELA_ROOM_ID = R2.ID
-            LEFT JOIN SCHEDULE_YEAR S
-            ON RR.VENT_SCHEDULE_ID = S.SCHEDULE_ID
-            LEFT JOIN SCHEDULE_YEAR SMAX
-            ON RR.VENT_TYPE = %i AND RR.VENT_SET_MAX = SMAX.SCHEDULE_ID
             ORDER BY RR.ID
-            ",
-            DEST_VENT_TYPE_VARIABLE
-        )
+            "
     )
     data.table::setDT(relation)
+    # Resolve schedule names from the cached SCHEDULE_YEAR index instead of
+    # joining SCHEDULE_YEAR repeatedly per ROOM_RELATION query.
+    sched_index <- schedule_store__index(dest)
+    data.table::set(
+        relation,
+        NULL,
+        "SCHEDULE_NAME",
+        sched_index$NAME[collapse::fmatch(
+            relation$VENT_SCHEDULE_ID,
+            sched_index$SCHEDULE_ID
+        )]
+    )
+    data.table::set(
+        relation,
+        NULL,
+        "MAX_SCHEDULE_NAME",
+        data.table::fifelse(
+            !is.na(relation$VENT_TYPE) &
+                relation$VENT_TYPE == DEST_VENT_TYPE_VARIABLE,
+            sched_index$NAME[collapse::fmatch(
+                relation$VENT_SET_MAX,
+                sched_index$SCHEDULE_ID
+            )],
+            NA_character_
+        )
+    )
     data.table::set(
         relation,
         NULL,
@@ -403,7 +405,6 @@ ventilation__convert <- function(
         }
         base_fields[[zone_field_name]] <- ventilation$ROOM_NAME
         base_out <- conv__add(
-            dest,
             ep,
             "ZoneVentilation:DesignFlowRate" := base_fields
         )
@@ -440,7 +441,6 @@ ventilation__convert <- function(
             }
             range_fields[[zone_field_name]] <- supplement$ROOM_NAME
             range_out <- conv__add(
-                dest,
                 ep,
                 "ZoneVentilation:DesignFlowRate" := range_fields
             )
@@ -460,7 +460,7 @@ ventilation__convert <- function(
         )
         mix_spec[[mixing_fields$zone]] <- mixing$ROOM_NAME
         mix_spec[[mixing_fields$source_zone]] <- mixing$RELA_ROOM_NAME
-        mixing_out <- conv__add(dest, ep, "ZoneMixing" := mix_spec)
+        mixing_out <- conv__add(ep, "ZoneMixing" := mix_spec)
     }
 
     objects <- conv__combine_outputs(
@@ -561,12 +561,30 @@ ventilation__convert <- function(
         air_changes_per_hour = as.numeric(mixing$AIR_CHANGES_PER_HOUR)
     )
 
+    supp_heat_ids <- integer()
+    supp_cool_ids <- integer()
+    if (nrow(supplement) > 0L && nrow(range) > 0L) {
+        supp_idx <- collapse::fmatch(supplement$ID, range$RELATION_ID)
+        supp_heat_ids <- range$HEATING_SCHEDULE_ID[supp_idx]
+        supp_cool_ids <- range$COOLING_SCHEDULE_ID[supp_idx]
+    }
+    # Report exact source SCHEDULE_YEAR IDs consumed by emitted outdoor base
+    # ventilation, interzone mixing, and active outdoor-temperature gates.
+    # Derived increment schedules are supplied via ventilation__range_schedule_rows().
+    schedule_ids <- schedule_store__clean_ids(
+        ventilation$VENT_SCHEDULE_ID,
+        mixing$VENT_SCHEDULE_ID,
+        supp_heat_ids,
+        supp_cool_ids
+    )
+
     conv__result(
         objects = objects,
         facts = list(
             table = relation,
             ventilation_records = ventilation_records,
-            range_controls = range_controls
+            range_controls = range_controls,
+            schedule_ids = schedule_ids
         ),
         audit = list(
             mixing_records = mixing_records
@@ -638,9 +656,10 @@ ventilation__range_controls <- function(dest) {
                 return(data.table::data.table())
             }
 
-            # Query relation-level outdoor range references and join against
-            # control__room_table() so ROOM + ROOM_GROUP + ROOM_TYPE_DATA is
-            # resolved in one authoritative place.
+            # Query relation-level outdoor range references and resolve schedule
+            # names from the cached SCHEDULE_YEAR index plus control__room_table()
+            # so ROOM + ROOM_GROUP + ROOM_TYPE_DATA and SCHEDULE_YEAR are each
+            # read once per conversion.
             rel <- data.table::setDT(DBI::dbGetQuery(
                 dest,
                 sprintf(
@@ -650,16 +669,10 @@ ventilation__range_controls <- function(dest) {
                     RR.NAME AS RELATION_NAME,
                     RR.ROOM_ID,
                     RR.VENT_SCHEDULE_ID AS MIN_SCHEDULE_ID,
-                    VMIN.NAME AS MIN_SCHEDULE_NAME,
-                    RR.VENT_SET_MAX AS MAX_SCHEDULE_ID,
-                    VMAX.NAME AS MAX_SCHEDULE_NAME
+                    RR.VENT_SET_MAX AS MAX_SCHEDULE_ID
                 FROM ROOM_RELATION RR
                 INNER JOIN OUTSIDE O
                 ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
-                LEFT JOIN SCHEDULE_YEAR VMIN
-                ON RR.VENT_SCHEDULE_ID = VMIN.SCHEDULE_ID
-                LEFT JOIN SCHEDULE_YEAR VMAX
-                ON RR.VENT_SET_MAX = VMAX.SCHEDULE_ID
                 WHERE RR.VENT_TYPE = %i
                 ORDER BY RR.ID
             ",
@@ -669,6 +682,26 @@ ventilation__range_controls <- function(dest) {
             if (nrow(rel) == 0L) {
                 return(rel)
             }
+
+            sched_index <- schedule_store__index(dest)
+            data.table::set(
+                rel,
+                NULL,
+                "MIN_SCHEDULE_NAME",
+                sched_index$NAME[collapse::fmatch(
+                    rel$MIN_SCHEDULE_ID,
+                    sched_index$SCHEDULE_ID
+                )]
+            )
+            data.table::set(
+                rel,
+                NULL,
+                "MAX_SCHEDULE_NAME",
+                sched_index$NAME[collapse::fmatch(
+                    rel$MAX_SCHEDULE_ID,
+                    sched_index$SCHEDULE_ID
+                )]
+            )
 
             rooms <- control__room_table(dest)
             room_idx <- collapse::fmatch(rel$ROOM_ID, rooms$ROOM_ID)
@@ -785,10 +818,7 @@ ventilation__range_controls <- function(dest) {
                 increment_fraction[[i]] <- if (peak > 0) delta / peak else delta
             }
 
-            existing_names <- DBI::dbGetQuery(
-                dest,
-                "SELECT NAME FROM SCHEDULE_YEAR"
-            )$NAME
+            existing_names <- sched_index$NAME
             candidates <- sprintf(
                 "DeST Derived Ventilation Range %s Minus %s",
                 pairs$MAX_SCHEDULE_ID,
@@ -950,10 +980,7 @@ ventilation__range_schedule_rows <- function(dest) {
         return(data.table::data.table())
     }
 
-    source_ids <- DBI::dbGetQuery(
-        dest,
-        "SELECT SCHEDULE_ID FROM SCHEDULE_YEAR"
-    )$SCHEDULE_ID
+    source_ids <- schedule_store__index(dest)$SCHEDULE_ID
     first_id <- min(c(0, source_ids), na.rm = TRUE) - nrow(pairs)
     out <- data.table::data.table(
         SCHEDULE_ID = seq.int(first_id, length.out = nrow(pairs)),

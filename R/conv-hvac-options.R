@@ -1,18 +1,167 @@
+# Single authoritative catalog of HVAC target-representation override keys,
+# forbidden topology/water override keys, and static physical range groups.
+# Shared by destep_opts() (construction-time fail-fast validation) and
+# conversion-time option resolution so rules never drift across two places.
+hvac__option_spec <- function() {
+    list(
+        forbidden = c(
+            "chiller_type",
+            "chiller_nominal_cop",
+            "tower_type",
+            "boiler_type",
+            "boiler_efficiency",
+            "boiler_fuel_type",
+            "condenser_water_design_setpoint_c",
+            "chilled_water_design_setpoint_c",
+            "hot_water_design_setpoint_c",
+            "heating_coil_type",
+            "cooling_coil_type",
+            "preheat_coil_type",
+            "preheat_coil_design_setpoint_c",
+            "cooling_coil_design_setpoint_c",
+            "heating_coil_design_setpoint_c",
+            "reheat_coil_type",
+            "water_boundary"
+        ),
+        scalar_fields = c(
+            "supply_fan_total_efficiency",
+            "supply_fan_delta_pressure_pa",
+            "supply_fan_motor_efficiency",
+            "supply_fan_motor_in_air_fraction",
+            "return_fan_total_efficiency",
+            "return_fan_delta_pressure_pa",
+            "return_fan_motor_efficiency",
+            "return_fan_motor_in_air_fraction",
+            paste0("return_fan_power_coefficient_", seq_len(5L)),
+            "zone_exhaust_fan_total_efficiency",
+            "zone_exhaust_fan_pressure_rise_pa",
+            "heating_coil_rated_air_water_convection_ratio"
+        ),
+        allocation_field = "zone_outdoor_air_flow_m3_s",
+        bounded_zero_one = c(
+            "supply_fan_total_efficiency",
+            "supply_fan_motor_efficiency",
+            "supply_fan_motor_in_air_fraction",
+            "return_fan_total_efficiency",
+            "return_fan_motor_efficiency",
+            "return_fan_motor_in_air_fraction",
+            "zone_exhaust_fan_total_efficiency"
+        ),
+        positive = c(
+            "supply_fan_total_efficiency",
+            "supply_fan_motor_efficiency",
+            "return_fan_total_efficiency",
+            "return_fan_motor_efficiency",
+            "zone_exhaust_fan_total_efficiency",
+            "heating_coil_rated_air_water_convection_ratio"
+        ),
+        nonnegative = c(
+            "supply_fan_delta_pressure_pa",
+            "return_fan_delta_pressure_pa",
+            "zone_exhaust_fan_pressure_rise_pa"
+        )
+    )
+}
+
+# Validate scalar numeric types and physical bounds for a set of HVAC option
+# fields against the single authoritative specification catalog.
+hvac__validate_scalar_fields <- function(
+    options,
+    fields,
+    spec = hvac__option_spec()
+) {
+    for (field in fields) {
+        var_name <- paste0("hvac_options$", field)
+        value <- options[[field]]
+        if (field %in% spec$bounded_zero_one) {
+            checkmate::assert_number(
+                value,
+                lower = 0,
+                upper = 1,
+                finite = TRUE,
+                .var.name = var_name
+            )
+        } else if (field %in% spec$nonnegative) {
+            checkmate::assert_number(
+                value,
+                lower = 0,
+                finite = TRUE,
+                .var.name = var_name
+            )
+        } else {
+            checkmate::assert_number(
+                value,
+                finite = TRUE,
+                .var.name = var_name
+            )
+        }
+        if (field %in% spec$positive) {
+            checkmate::assert_true(
+                value > 0,
+                .var.name = paste0(var_name, " > 0")
+            )
+        }
+    }
+    invisible(options)
+}
+
+# Authoritative static validation seam for user-supplied hvac_options overrides.
+# Invoked eagerly by destep_opts() and defensively by HVAC boundary resolvers
+# so unknown keys, all 17 forbidden topology/water keys, wrong types, and
+# out-of-range physical values fail fast before touching a source model.
+hvac__validate_option_overrides <- function(overrides) {
+    if (is.null(overrides)) {
+        return(invisible(NULL))
+    }
+    checkmate::assert_list(
+        overrides,
+        names = "unique",
+        .var.name = "hvac_options"
+    )
+    if (length(overrides) == 0L) {
+        return(invisible(overrides))
+    }
+    spec <- hvac__option_spec()
+    # Check forbidden keys before unknown keys so topology/water overrides
+    # always report the structured conflicting-equipment condition.
+    bad_forbidden <- intersect(names(overrides), spec$forbidden)
+    if (length(bad_forbidden) > 0L) {
+        abort(
+            paste(
+                "Source HVAC topology and water schedules cannot be overridden with:",
+                paste(bad_forbidden, collapse = ", ")
+            ),
+            class = "destep_conflicting_hvac_equipment_option"
+        )
+    }
+    allowed <- c(spec$scalar_fields, spec$allocation_field)
+    checkmate::assert_names(
+        names(overrides),
+        subset.of = allowed,
+        .var.name = "names(hvac_options)"
+    )
+    scalar_present <- intersect(names(overrides), spec$scalar_fields)
+    hvac__validate_scalar_fields(overrides, scalar_present, spec)
+    if (spec$allocation_field %in% names(overrides)) {
+        checkmate::assert_numeric(
+            overrides[[spec$allocation_field]],
+            lower = 0,
+            finite = TRUE,
+            any.missing = FALSE,
+            min.len = 1L,
+            names = "unique",
+            .var.name = "hvac_options$zone_outdoor_air_flow_m3_s"
+        )
+    }
+    invisible(overrides)
+}
+
 # List target representation fields used by the native fan graph. All receive
 # defaults internally; this list is not a required user-input contract.
 hvac__common_required_options <- function() {
-    c(
-        "supply_fan_total_efficiency",
-        "supply_fan_delta_pressure_pa",
-        "supply_fan_motor_efficiency",
-        "supply_fan_motor_in_air_fraction",
-        "return_fan_total_efficiency",
-        "return_fan_delta_pressure_pa",
-        "return_fan_motor_efficiency",
-        "return_fan_motor_in_air_fraction",
-        paste0("return_fan_power_coefficient_", seq_len(5L)),
-        "zone_exhaust_fan_total_efficiency",
-        "zone_exhaust_fan_pressure_rise_pa"
+    setdiff(
+        hvac__option_spec()$scalar_fields,
+        "heating_coil_rated_air_water_convection_ratio"
     )
 }
 
@@ -42,7 +191,8 @@ hvac__required_options <- function(
     }
 }
 
-# Validate the external equipment parameters that DeST does not fully define.
+# Validate the resolved external equipment parameters for one HVAC path against
+# the shared physical bounds catalog.
 hvac__validate_options <- function(
     options,
     path = c("single_zone_cav", "multizone_cav", "multizone_vav")
@@ -54,57 +204,7 @@ hvac__validate_options <- function(
         names(options),
         must.include = required
     )
-
-    bounded_zero_one <- c(
-        "supply_fan_total_efficiency",
-        "supply_fan_motor_efficiency",
-        "supply_fan_motor_in_air_fraction",
-        "return_fan_total_efficiency",
-        "return_fan_motor_efficiency",
-        "return_fan_motor_in_air_fraction",
-        "zone_exhaust_fan_total_efficiency"
-    )
-    positive <- c(
-        "supply_fan_total_efficiency",
-        "supply_fan_motor_efficiency",
-        "return_fan_total_efficiency",
-        "return_fan_motor_efficiency",
-        "zone_exhaust_fan_total_efficiency"
-    )
-    nonnegative <- c(
-        "supply_fan_delta_pressure_pa",
-        "return_fan_delta_pressure_pa",
-        "zone_exhaust_fan_pressure_rise_pa"
-    )
-    for (field in required) {
-        checkmate::assert_number(
-            options[[field]],
-            finite = TRUE,
-            .var.name = paste0("hvac_options$", field)
-        )
-    }
-    for (field in intersect(bounded_zero_one, required)) {
-        checkmate::assert_number(
-            options[[field]],
-            lower = 0,
-            upper = 1,
-            finite = TRUE,
-            .var.name = paste0("hvac_options$", field)
-        )
-    }
-    for (field in intersect(positive, required)) {
-        checkmate::assert_true(
-            options[[field]] > 0,
-            .var.name = paste0("hvac_options$", field)
-        )
-    }
-    for (field in intersect(nonnegative, required)) {
-        checkmate::assert_true(
-            options[[field]] >= 0,
-            .var.name = paste0("hvac_options$", field)
-        )
-    }
-
+    hvac__validate_scalar_fields(options, required)
     invisible(options)
 }
 
@@ -125,11 +225,6 @@ hvac__resolve_system_options <- function(
     )
     checkmate::assert_data_table(source$system, nrows = 1L)
     checkmate::assert_data_table(source$zones, min.rows = 1L)
-    if (is.null(overrides)) {
-        overrides <- list()
-    }
-    checkmate::assert_list(overrides, names = "unique")
-
     effective <- hvac__boundary_system_options(source, path, overrides)
     if (path == "single_zone_cav" && !is.null(supply_bounds)) {
         checkmate::assert_numeric(
@@ -188,38 +283,10 @@ hvac__boundary_options <- function(dest, overrides = NULL) {
             class = "destep_unsupported_hvac_plant_mapping"
         )
     }
-    forbidden <- c(
-        "chiller_type",
-        "chiller_nominal_cop",
-        "tower_type",
-        "boiler_type",
-        "boiler_efficiency",
-        "boiler_fuel_type",
-        "condenser_water_design_setpoint_c",
-        "chilled_water_design_setpoint_c",
-        "hot_water_design_setpoint_c",
-        "heating_coil_type",
-        "cooling_coil_type",
-        "preheat_coil_type",
-        "preheat_coil_design_setpoint_c",
-        "cooling_coil_design_setpoint_c",
-        "heating_coil_design_setpoint_c",
-        "reheat_coil_type",
-        "water_boundary"
-    )
     if (is.null(overrides)) {
         overrides <- list()
     }
-    checkmate::assert_list(overrides, names = "unique")
-    if (any(names(overrides) %in% forbidden)) {
-        abort(
-            paste(
-                "Source HVAC topology and water schedules cannot be overridden with:",
-                paste(intersect(names(overrides), forbidden), collapse = ", ")
-            ),
-            class = "destep_conflicting_hvac_equipment_option"
-        )
-    }
+    hvac__validate_option_overrides(overrides)
     list(overrides = overrides, water_boundary = TRUE)
 }
 
@@ -230,6 +297,7 @@ hvac__boundary_system_options <- function(source, path, overrides = list()) {
     if (is.null(overrides)) {
         overrides <- list()
     }
+    hvac__validate_option_overrides(overrides)
     variable <- path == "multizone_vav"
     defaults <- list(
         supply_fan_total_efficiency = 0.7,
@@ -249,12 +317,6 @@ hvac__boundary_system_options <- function(source, path, overrides = list()) {
         zone_exhaust_fan_pressure_rise_pa = 0,
         heating_coil_rated_air_water_convection_ratio = 0.5
     )
-    if (length(overrides)) {
-        checkmate::assert_names(
-            names(overrides),
-            subset.of = c(names(defaults), "zone_outdoor_air_flow_m3_s")
-        )
-    }
     effective <- utils::modifyList(defaults, overrides)
     effective$water_boundary <- TRUE
     effective$heating_coil_type <- "HotWater"

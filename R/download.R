@@ -41,20 +41,26 @@ download__cors_headers <- function() {
 #' @export
 download_dest_model <- function(building_type, location, year, dir = ".") {
     if (!requireNamespace("httr2", quietly = TRUE)) {
-        stop(paste(
-            "'download_dest_model()' relies on the 'httr2' package to send HTTP",
-            "requests to the DeST website. Please add it to your library with",
-            "'install.packages(\"httr2\")' and try again."
-        ))
+        abort(
+            paste(
+                "'download_dest_model()' relies on the 'httr2' package to send HTTP",
+                "requests to the DeST website. Please add it to your library with",
+                "'install.packages(\"httr2\")' and try again."
+            ),
+            class = "destep_missing_dependency"
+        )
     }
 
     if (!requireNamespace("archive", quietly = TRUE)) {
-        stop(paste(
-            "'download_dest_model()' relies on the 'archive' package to extract",
-            "DeST model files from the downloaded 7z compression file. Please",
-            "add it to your library with 'install.packages(\"archive\")' and",
-            "try again."
-        ))
+        abort(
+            paste(
+                "'download_dest_model()' relies on the 'archive' package to extract",
+                "DeST model files from the downloaded 7z compression file. Please",
+                "add it to your library with 'install.packages(\"archive\")' and",
+                "try again."
+            ),
+            class = "destep_missing_dependency"
+        )
     }
 
     cors_headers <- download__cors_headers()
@@ -123,13 +129,16 @@ download_dest_model <- function(building_type, location, year, dir = ".") {
     filename <- grep("\\.accdb$", archive::archive(zippath)$path, value = TRUE)
     # just in case
     if (length(filename) == 0) {
-        stop(paste(
-            "No '.accdb' file found in the downloaded archive.",
-            sprintf(
-                "Please manually check the file at '%s'.",
-                normalizePath(zippath)
-            )
-        ))
+        abort(
+            paste(
+                "No '.accdb' file found in the downloaded archive.",
+                sprintf(
+                    "Please manually check the file at '%s'.",
+                    normalizePath(zippath)
+                )
+            ),
+            class = "destep_accdb_file_not_found"
+        )
     }
 
     # unarchive the file

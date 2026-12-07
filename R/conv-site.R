@@ -139,7 +139,6 @@ site__convert_location <- function(dest, ep, keep_site_location = FALSE) {
     }
 
     out <- conv__add(
-        dest,
         ep,
         "Site:Location" := fields
     )
@@ -186,7 +185,6 @@ site__convert_ground_reflectance <- function(dest, ep) {
 
     reflectance <- data.table::data.table(GROUND_REFLECTANCE = value)
     out <- conv__add(
-        dest,
         ep,
         "Site:GroundReflectance" := site__ground_reflectance_fields(value)
     )
@@ -222,7 +220,6 @@ site__convert_ground_temperature <- function(dest, ep) {
     monthly <- site__monthly_ground_temperature(ground)
 
     out <- conv__add(
-        dest,
         ep,
         "Site:GroundTemperature:BuildingSurface" := site__ground_temperature_fields(
             monthly

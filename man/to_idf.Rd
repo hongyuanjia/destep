@@ -39,10 +39,13 @@ Use \code{"objects"} (default) or \code{\link[=destep_opts]{destep_opts()}} to c
 inputs, time tables and HVAC representation.}
 }
 \value{
-[eplusr::Idf] The converted EnergyPlus model. The
-\code{conversion} attribute and Version comments record the selected
-options, resolved HVAC representation, source component record counts,
-and necessary EMS programs.
+[eplusr::Idf] The converted EnergyPlus model. Use \code{\link[=destep_audit]{destep_audit()}}
+to read the attached conversion audit; Version comments also record the
+selected options, resolved HVAC representation, source component record
+counts, and necessary EMS programs.
+Its \code{ventilation} table records the converted and skipped
+\code{ROOM_RELATION} rows, range-control selection, density basis, and
+mapped EnergyPlus ventilation or mixing object names.
 Its \code{window_bindings} table records the window, side, source surface,
 host enclosure/surface and original/restored ownership and type for
 each restored face. Restoration is also recorded in saved IDF comments.
@@ -78,7 +81,8 @@ Outdoor ventilation retains the source minimum ACH time table.
 A saved \code{OPTION.VARIANT_VENT = 0} disables the range supplement.
 When the saved switch is absent, conversion retains its legacy
 documented outdoor-temperature-band rule and warns about the assumed
-enabled setting. The \code{ventilation} attribute records this selection.
+enabled setting. The \code{ventilation} field of \code{\link[=destep_audit]{destep_audit()}} records
+this selection.
 A room group with \code{IS_AC_ROOM = 0} retains minimum ventilation only;
 unused maximum and temperature-range references are not consumed.
 In the default outdoor-band rule, the AC availability time table does
@@ -103,7 +107,7 @@ not missing geometry or DeST solver behavior.
 Storey multipliers are mapped to ZoneGroup independently of source
 surface boundaries. Outdoor, ground and interzone relationships are
 retained. Interzone pairs with unequal multipliers produce a warning
-and are listed in \code{conversion$surface_boundaries}: weighted outputs
+and are listed in \code{destep_audit(idf)$surface_boundaries}: weighted outputs
 must not be interpreted as a physically balanced whole-building model.
 Successful conversion does not establish DeST thermal equivalence.
 Missing enclosure-side or middle-plane references produce a
@@ -127,7 +131,7 @@ Heating setpoints above cooling setpoints are diagnosed only during hours
 when the effective room-type AC availability schedule is greater than zero.
 A \code{destep_thermostat_conflict} warning identifies the heating, cooling and
 availability schedule IDs, rooms and conflicting hours. The same table is
-retained in \code{conversion$schedules$temperature_conflicts}. Original schedules
+retained in \code{destep_audit(idf)$schedules$temperature_conflicts}. Original schedules
 are preserved, including inactive inverted values; this diagnostic does not
 guarantee that EnergyPlus accepts the controls during a simulation.
 Terrain, solar distribution and shading-update settings retain EnergyPlus
@@ -143,5 +147,6 @@ to_idf(dest, "23.1", options = opts)
 
 }
 \seealso{
-\code{\link[=to_epw]{to_epw()}}, \code{\link[=destep_opts]{destep_opts()}} for supported inputs and HVAC limitations.
+\code{\link[=to_epw]{to_epw()}}, \code{\link[=destep_opts]{destep_opts()}}, \code{\link[=destep_audit]{destep_audit()}} for supported inputs,
+audit fields, and HVAC limitations.
 }

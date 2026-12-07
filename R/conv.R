@@ -37,7 +37,8 @@
 #'       A saved `OPTION.VARIANT_VENT = 0` disables the range supplement.
 #'       When the saved switch is absent, conversion retains its legacy
 #'       documented outdoor-temperature-band rule and warns about the assumed
-#'       enabled setting. The `ventilation` attribute records this selection.
+#'       enabled setting. The `ventilation` field of [destep_audit()] records
+#'       this selection.
 #'       A room group with `IS_AC_ROOM = 0` retains minimum ventilation only;
 #'       unused maximum and temperature-range references are not consumed.
 #'       In the default outdoor-band rule, the AC availability time table does
@@ -62,17 +63,20 @@
 #' Storey multipliers are mapped to ZoneGroup independently of source
 #' surface boundaries. Outdoor, ground and interzone relationships are
 #' retained. Interzone pairs with unequal multipliers produce a warning
-#' and are listed in `conversion$surface_boundaries`: weighted outputs
+#' and are listed in `destep_audit(idf)$surface_boundaries`: weighted outputs
 #' must not be interpreted as a physically balanced whole-building model.
 #' Successful conversion does not establish DeST thermal equivalence.
 #' Missing enclosure-side or middle-plane references produce a
 #' `destep_invalid_surface_references` error whose `references` table identifies
 #' the source enclosure, field and saved reference.
 #'
-#' @return \[eplusr::Idf\] The converted EnergyPlus model. The
-#'       `conversion` attribute and Version comments record the selected
-#'       options, resolved HVAC representation, source component record counts,
-#'       and necessary EMS programs.
+#' @return \[eplusr::Idf\] The converted EnergyPlus model. Use [destep_audit()]
+#'       to read the attached conversion audit; Version comments also record the
+#'       selected options, resolved HVAC representation, source component record
+#'       counts, and necessary EMS programs.
+#'       Its `ventilation` table records the converted and skipped
+#'       `ROOM_RELATION` rows, range-control selection, density basis, and
+#'       mapped EnergyPlus ventilation or mixing object names.
 #'       Its `window_bindings` table records the window, side, source surface,
 #'       host enclosure/surface and original/restored ownership and type for
 #'       each restored face. Restoration is also recorded in saved IDF comments.
@@ -100,7 +104,8 @@
 #'       share their peak value or hour. These notes do not alter target solver
 #'       settings, shift the time axis or fit output loads.
 #'
-#' @seealso [to_epw()], [destep_opts()] for supported inputs and HVAC limitations.
+#' @seealso [to_epw()], [destep_opts()], [destep_audit()] for supported inputs,
+#'       audit fields, and HVAC limitations.
 #' @section Conversion scope:
 #' Source inputs are mapped to EnergyPlus objects with documented equivalent
 #' representations where needed. Conversion does not reproduce DeST solver
@@ -117,7 +122,7 @@
 #' when the effective room-type AC availability schedule is greater than zero.
 #' A `destep_thermostat_conflict` warning identifies the heating, cooling and
 #' availability schedule IDs, rooms and conflicting hours. The same table is
-#' retained in `conversion$schedules$temperature_conflicts`. Original schedules
+#' retained in `destep_audit(idf)$schedules$temperature_conflicts`. Original schedules
 #' are preserved, including inactive inverted values; this diagnostic does not
 #' guarantee that EnergyPlus accepts the controls during a simulation.
 #' Terrain, solar distribution and shading-update settings retain EnergyPlus
@@ -140,29 +145,81 @@ to_idf <- function(
 ) {
     # Resolve one configuration before reading or copying the source database.
     options <- conv__resolve_options(options)
-    conversion <- conv__conversion_options(options)
     requested_hvac <- options$hvac
     hvac_options <- options$hvac_options
-    surface_convection <- conversion$surface_convection
+    surface_convection <- options$surface_convection
 
     if (!is_flag(copy)) {
-        stop("'copy' should be a single logical value of 'TRUE' or 'FALSE'")
+        abort(
+            "'copy' should be a single logical value of 'TRUE' or 'FALSE'",
+            class = "destep_invalid_argument"
+        )
     }
     if (!is_flag(verbose)) {
-        stop("'verbose' should be a single logical value of 'TRUE' or 'FALSE'")
+        abort(
+            "'verbose' should be a single logical value of 'TRUE' or 'FALSE'",
+            class = "destep_invalid_argument"
+        )
     }
 
-    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
+    # Create the single target IDF upfront so invalid versions fail before
+    # opening or exporting the database, and reuse it directly throughout.
+    ep <- if (verbose) {
+        eplusr::with_verbose(eplusr::empty_idf(ver))
+    } else {
+        eplusr::empty_idf(ver)
+    }
+    target_version <- ep$version()
+
+    source <- db_open_source(
+        dest,
+        allow_access = TRUE,
+        allow_sqlite = TRUE,
+        tables = conv__source_tables()
+    )
     dest <- source$conn
     if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(dest), add = TRUE)
     }
 
-    # Resolve HVAC from effective room ownership before copying or generating
-    # objects. Only an explicit load-analysis request may omit a source system.
-    hvac_inventory <- hvac__source_inventory(dest)
+    # Prepare an isolated working copy for window-binding restoration and name
+    # normalization: Access sources reuse their ephemeral :memory: DB with zero
+    # copy, while file-backed SQLite sources use read-only ATTACH + TEMP tables
+    # only for mutated tables (omitting SCHEDULE_YEAR BLOBs when already clean).
+    mutable_tables <- conv__mutable_tables(dest)
+    work <- db__prepare_working_copy(
+        source,
+        copy = copy,
+        mutable_tables = mutable_tables
+    )
+    tmpdb <- work$conn
+    if (isTRUE(work$own)) {
+        on.exit(DBI::dbDisconnect(tmpdb), add = TRUE)
+    }
+
+    # Restore only explicit, uniquely hosted window-side ownership before names
+    # or surface geometry are derived. The input connection is copied by default.
+    window_bindings <- window__restore_bindings(tmpdb)
+
+    # Normalize only the DeST tables consumed by to_idf() (and already
+    # materialized as mutable) so read-only attached tables stay untouched.
+    conv__update_names(
+        tmpdb,
+        tables = intersect(conv__used_name_tables(), mutable_tables)
+    )
+
+    # tmpdb is read-only after window binding restoration and name updates.
+    # Initialize the per-conversion cache BEFORE hvac__source_inventory() so
+    # HVAC inventory, version checks, and all downstream converters share one
+    # set of cached table/schema/room-control queries.
+    conv__cache_init(tmpdb)
+    on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
+
+    # Resolve HVAC from effective room ownership before generating objects.
+    # Only an explicit load-analysis request may omit a source system.
+    hvac_inventory <- hvac__source_inventory(tmpdb)
     if (requested_hvac != "ideal_loads") {
-        hvac__assert_supported_system_types(dest, hvac_inventory)
+        hvac__assert_supported_system_types(tmpdb, hvac_inventory)
     }
     hvac <- hvac__resolve_representation(requested_hvac, hvac_inventory)
     if (hvac != "physical" && !is.null(hvac_options)) {
@@ -171,39 +228,6 @@ to_idf <- function(
             class = "destep_unused_hvac_equipment_options"
         )
     }
-
-    # Create the single target IDF upfront so invalid versions fail before
-    # copying the database, and reuse it directly after feature-gate checks.
-    ep <- if (verbose) {
-        eplusr::with_verbose(eplusr::empty_idf(ver))
-    } else {
-        eplusr::empty_idf(ver)
-    }
-    target_version <- ep$version()
-
-    # Copy the DeST database into an in-memory SQLite connection because
-    # binding restoration and name normalization mutate the working copy.
-    if (!copy) {
-        tmpdb <- dest
-    } else {
-        tmpdb <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
-        RSQLite::sqliteCopyDatabase(dest, tmpdb)
-        on.exit(DBI::dbDisconnect(tmpdb), add = TRUE)
-    }
-
-    # Restore only explicit, uniquely hosted window-side ownership before names
-    # or surface geometry are derived. The input connection is copied by default.
-    window_bindings <- window__restore_bindings(tmpdb)
-
-    # Normalize only the DeST tables consumed by to_idf() so unused tables in
-    # full project databases do not add unnecessary SQLite write overhead.
-    conv__update_names(tmpdb, tables = conv__used_name_tables())
-
-    # tmpdb is read-only after window binding restoration and name updates.
-    # Initialize the per-conversion cache BEFORE conv__generation_version() so
-    # repeated queries such as window__type_performance() execute only once.
-    conv__cache_init(tmpdb)
-    on.exit(conv__cache_clear(tmpdb), add = TRUE, after = FALSE)
 
     # Emit directly at the requested target version for all HVAC modes after
     # validating feature minimum-version gates.
@@ -219,7 +243,6 @@ to_idf <- function(
     # within the converted hourly DeST control bounds. This is explicit for
     # reproducibility instead of relying on EnergyPlus's four-step default.
     simulation_control <- conv__add(
-        tmpdb,
         ep,
         "GlobalGeometryRules" := list(
             starting_vertex_position = "UpperLeftCorner",
@@ -245,15 +268,24 @@ to_idf <- function(
 
     # Surface part geometry must be available when an opening crosses a topology
     # split, because each clipped piece references exactly one host part.
+    # Defer long-table record compilation so geometry, schedules, state
+    # controls, and HVAC EMS expand in a single batched conv__load() pass.
     geometry_profile <- eplus_geom__profile(target_version)
-    surface <- surface__convert(tmpdb, ep, geometry_profile, surface_convection)
+    surface <- surface__convert(
+        tmpdb,
+        ep,
+        geometry_profile,
+        surface_convection,
+        compile = FALSE
+    )
     surface_table <- if (!is.null(surface)) surface$facts$table
     window <- window__convert(
         tmpdb,
         ep,
         surface_table,
         geometry_profile,
-        surface_convection = surface_convection
+        surface_convection = surface_convection,
+        compile = FALSE
     )
     window_table <- if (!is.null(window)) window$facts$table
     door <- door__convert(
@@ -261,7 +293,8 @@ to_idf <- function(
         ep,
         surface_table,
         geometry_profile,
-        surface_convection = surface_convection
+        surface_convection = surface_convection,
+        compile = FALSE
     )
     door_table <- if (!is.null(door)) door$facts$table
     shading <- shading__convert(
@@ -276,9 +309,8 @@ to_idf <- function(
         ))
     )
 
-    # Convert ventilation before Site:Location so target_prediction with active
-    # range supplements sets Keep Site Location Information = "Yes" upfront
-    # without mutating the committed IDF, while preserving IDF object order.
+    # Run all schedule consumers before schedule__convert() so schedule
+    # compilation is strictly demand-driven from active consumer references.
     ventilation <- ventilation__convert(tmpdb, ep, options = options)
     vent_records <- if (!is.null(ventilation)) {
         ventilation$facts$ventilation_records
@@ -290,95 +322,140 @@ to_idf <- function(
         !is.null(vent_records) &&
         any(vent_records$role == "range_supplement")
 
-    conv <- list(
-        simulation_control = simulation_control,
-        run_period = run_period,
-        location = site__convert_location(
-            tmpdb,
-            ep,
-            keep_site_location = keep_site_location
-        ),
-        ground_reflectance = site__convert_ground_reflectance(tmpdb, ep),
-        ground_temperature = site__convert_ground_temperature(tmpdb, ep),
-        building = building__convert(tmpdb, ep),
-        zone = zone__convert(tmpdb, ep),
-        furniture = furniture__convert(tmpdb, ep),
-        surface = surface,
-        window = window,
-        door = door,
-        shading = shading,
-        const = const__convert(
-            tmpdb,
-            ep,
-            surface_properties = surface_property__extract_specs(
-                surface_table,
-                door_table
-            )
-        ),
-        schedule = schedule__convert(
-            tmpdb,
-            ep,
-            options$schedule_format,
-            options$schedule_directory,
-            # Linked water/RH properties store references in DATA_LONG rather
-            # than schedule-named columns, so the generic scan cannot see them.
-            extra_ids = if (hvac == "physical") {
-                hvac__required_schedule_ids(
-                    tmpdb,
-                    hvac_inventory$systems$AC_SYS_ID
-                )
-            } else {
-                integer()
-            },
-            derived = ventilation__range_schedule_rows(tmpdb)
-        ),
-        thermostat = if (hvac == "ideal_loads") {
-            thermostat__convert(tmpdb, ep)
-        },
-        outdoor_air = outdoor_air__convert(tmpdb, ep),
-        ideal_loads = if (hvac == "ideal_loads") {
-            ideal_loads__convert(tmpdb, ep)
-        },
-        ventilation = ventilation
+    location <- site__convert_location(
+        tmpdb,
+        ep,
+        keep_site_location = keep_site_location
     )
-
-    if (internal_gains__has_room_type_data(tmpdb)) {
-        conv$internal_gains <- internal_gains__convert(
-            tmpdb,
-            ep,
-            options = options
+    ground_reflectance <- site__convert_ground_reflectance(tmpdb, ep)
+    ground_temperature <- site__convert_ground_temperature(tmpdb, ep)
+    building <- building__convert(tmpdb, ep)
+    zone <- zone__convert(tmpdb, ep)
+    furniture <- furniture__convert(tmpdb, ep)
+    const <- const__convert(
+        tmpdb,
+        ep,
+        surface_properties = surface_property__extract_specs(
+            surface_table,
+            door_table
         )
+    )
+    thermostat <- if (hvac == "ideal_loads") {
+        thermostat__convert(tmpdb, ep)
     }
+    outdoor_air <- outdoor_air__convert(tmpdb, ep)
+    ideal_loads <- if (hvac == "ideal_loads") {
+        ideal_loads__convert(tmpdb, ep)
+    }
+    internal_gains <- if (internal_gains__has_room_type_data(tmpdb)) {
+        internal_gains__convert(tmpdb, ep, options = options)
+    }
+
+    # On targets > 9.0.1, build physical HVAC upfront so its objects and EMS
+    # records join the single unified model commit. On legacy <= 9.0.1 targets,
+    # prepare HVAC sources upfront to supply exact schedule IDs while deferring
+    # object emission until after base non-ASCII zone/schedule normalization.
+    is_legacy_target <- as.numeric_version(target_version) <=
+        as.numeric_version(EP_VERSIONS$legacy_base)
+    hvac_prep <- NULL
+    hvac_conv <- NULL
+    hvac_schedule_ids <- integer()
+    hvac_rh_schedule_ids <- integer()
+    if (hvac == "physical") {
+        if (!is_legacy_target) {
+            hvac_conv <- hvac__convert(tmpdb, ep, hvac_options)
+            hvac_schedule_ids <- hvac_conv$facts$schedule_ids
+            hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
+        } else {
+            hvac_prep <- hvac__prepare_sources(tmpdb, hvac_options)
+            hvac_schedule_ids <- hvac_prep$schedule_ids
+            hvac_rh_schedule_ids <- hvac_prep$rh_schedule_ids
+        }
+    }
+
+    # Compile only the exact union of SCHEDULE_YEAR IDs consumed by active
+    # converters (plus any derived variable-ventilation increment schedules),
+    # scaling to 0-100 percent only IDs explicitly consumed as room RH limits.
+    required_schedule_ids <- schedule_store__clean_ids(
+        if (!is.null(thermostat)) thermostat$facts$schedule_ids,
+        if (!is.null(ideal_loads)) ideal_loads$facts$schedule_ids,
+        if (!is.null(ventilation)) ventilation$facts$schedule_ids,
+        if (!is.null(internal_gains)) internal_gains$facts$schedule_ids,
+        hvac_schedule_ids
+    )
+    required_rh_ids <- schedule_store__clean_ids(
+        if (!is.null(ideal_loads)) ideal_loads$facts$rh_schedule_ids,
+        hvac_rh_schedule_ids
+    )
+    schedule <- schedule__convert(
+        tmpdb,
+        ep,
+        options$schedule_format,
+        options$schedule_directory,
+        derived = ventilation__range_schedule_rows(tmpdb),
+        required_ids = required_schedule_ids,
+        rh_ids = required_rh_ids,
+        include_rh = FALSE,
+        compile = FALSE
+    )
 
     # Assemble standalone state-control EMS objects from structured conversion
     # facts and commit all sections together in one unified batch.
     state_facts <- list(
-        zones = if (!is.null(conv$zone)) conv$zone$facts$table,
-        people = if (!is.null(conv$internal_gains)) {
-            conv$internal_gains$facts$people_records
+        zones = if (!is.null(zone)) zone$facts$table,
+        people = if (!is.null(internal_gains)) {
+            internal_gains$facts$people_records
         },
         ventilation = vent_records,
         range_controls = if (!is.null(ventilation)) {
             ventilation$facts$range_controls
         },
-        thermostats = if (!is.null(conv$thermostat)) {
-            conv$thermostat$facts$thermostat_records
+        thermostats = if (!is.null(thermostat)) {
+            thermostat$facts$thermostat_records
         },
-        ideal_loads = if (!is.null(conv$ideal_loads)) {
-            conv$ideal_loads$facts$ideal_loads_records
+        ideal_loads = if (!is.null(ideal_loads)) {
+            ideal_loads$facts$ideal_loads_records
         },
-        location = if (!is.null(conv$location)) conv$location$facts$location,
+        location = if (!is.null(location)) location$facts$location,
         hvac = list(
             requested = requested_hvac,
             resolved = hvac,
             source = hvac_inventory
         )
     )
-    state_controls <- state_controls__apply(ep, options, state_facts)
+    state_controls <- state_controls__apply(
+        ep,
+        options,
+        state_facts,
+        compile = FALSE
+    )
     state_control_audit <- state_controls$audit
-    conv$state_controls <- state_controls
 
-    combined <- conv__combine_outputs(conv)
+    conv <- list(
+        simulation_control = simulation_control,
+        run_period = run_period,
+        location = location,
+        ground_reflectance = ground_reflectance,
+        ground_temperature = ground_temperature,
+        building = building,
+        zone = zone,
+        furniture = furniture,
+        surface = surface,
+        window = window,
+        door = door,
+        shading = shading,
+        const = const,
+        schedule = schedule,
+        thermostat = thermostat,
+        outdoor_air = outdoor_air,
+        ideal_loads = ideal_loads,
+        ventilation = ventilation,
+        internal_gains = internal_gains,
+        state_controls = state_controls,
+        hvac = hvac_conv
+    )
+
+    combined <- conv__combine_outputs(conv, ep = ep)
     conv__commit_outputs(ep, combined)
 
     # Ordinary target windows preserve selected effective inputs, while their
@@ -386,34 +463,34 @@ to_idf <- function(
     window_diagnostics <- if (!is.null(conv$const)) conv$const$audit$windows
     window__warn_approximate(window_diagnostics)
 
-    hvac_result <- NULL
-    if (hvac == "physical") {
-        hvac_out <- hvac__convert(tmpdb, ep, hvac_options)
-        ep <- hvac_out$model
-        hvac_result <- hvac_out$result
-    } else {
+    if (hvac == "physical" && is_legacy_target) {
+        hvac_conv <- hvac__convert(
+            tmpdb,
+            ep,
+            hvac_options,
+            prepared = hvac_prep
+        )
+        conv__commit_outputs(ep, hvac_conv)
+    } else if (hvac != "physical") {
         # EnergyPlus 9.0.1 rejects non-ASCII object names even when the IDF
         # passes schema validation. Normalize only when the target version
         # requires ASCII, so newer targets consistently preserve UTF-8 names.
         conv__normalize_object_names(ep, target_version = target_version)
     }
+    hvac_audit <- if (!is.null(hvac_conv)) hvac_conv$audit
 
-    # Keep the selected saved/fallback ventilation state visible.
-    if (!is.null(conv$ventilation)) {
-        attr(ep, "ventilation") <- conv$ventilation$facts$table
-    }
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
     ems_provenance <- ems__combine_provenance(
         if (!is.null(conv$internal_gains)) {
             conv$internal_gains$audit$ems_provenance
         },
         state_control_audit$ems_provenance,
-        if (!is.null(hvac_result)) {
-            hvac_result$ems_provenance
+        if (!is.null(hvac_audit)) {
+            hvac_audit$ems_provenance
         }
     )
     audit <- conv__mode_audit(
-        conversion,
+        options,
         ems_provenance = ems_provenance
     )
     audit$versions <- list(
@@ -432,11 +509,11 @@ to_idf <- function(
         requested = requested_hvac,
         resolved = hvac,
         source = hvac_inventory,
-        terminals = if (!is.null(hvac_result)) hvac_result$terminals,
-        water = if (!is.null(hvac_result)) hvac_result$water,
-        air_treatment = if (!is.null(hvac_result)) hvac_result$air_treatment,
-        effective_options = if (!is.null(hvac_result)) {
-            hvac_result$effective_options
+        terminals = if (!is.null(hvac_audit)) hvac_audit$terminals,
+        water = if (!is.null(hvac_audit)) hvac_audit$water,
+        air_treatment = if (!is.null(hvac_audit)) hvac_audit$air_treatment,
+        effective_options = if (!is.null(hvac_audit)) {
+            hvac_audit$effective_options
         }
     )
     audit$windows <- if (is.null(window_diagnostics)) {
@@ -446,6 +523,9 @@ to_idf <- function(
     }
     audit$opening_schedules <- if (!is.null(conv$const)) {
         conv$const$audit$opening_schedules
+    }
+    audit$ventilation <- if (!is.null(conv$ventilation)) {
+        data.table::copy(conv$ventilation$facts$table)
     }
     audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
         conv$ventilation$audit$mixing_records
@@ -461,7 +541,7 @@ to_idf <- function(
     )
     audit$simulation <- simulation__audit(ep)
     audit$solar <- solar__source_audit(tmpdb)
-    attr(ep, "conversion") <- audit
+    attr(ep, "destep_audit") <- audit
     ep$Version$comment(
         c(
             un_list(ver$object$comment),
@@ -485,6 +565,109 @@ to_idf <- function(
         append = NULL
     )
     ep
+}
+
+# Declarative manifest of every DeST table queried (required or optional) during
+# to_idf() conversion. Passed to db_open_source(tables = ...) so Access
+# (.accdb/.mdb) exports skip ~85 unrelated catalog/solver tables.
+conv__source_tables <- function() {
+    c(
+        # Model, site, environment, and shared metadata
+        "VERSION_CONTROL",
+        "BUILDING",
+        "ENVIRONMENT",
+        "SYS_CITY",
+        "GROUND_DATA",
+        "OPTION",
+        "DEFAULT_SETTING",
+        "EXT_PROPERTY",
+        # Zones, room controls, internal gains, ventilation, and schedules
+        "STOREY",
+        "ROOM",
+        "ROOM_GROUP",
+        "ROOM_TYPE_DATA",
+        "ROOM_RELATION",
+        "DIST_MODE",
+        "SCHEDULE_YEAR",
+        # Geometry, surfaces, openings, and shading
+        "OUTSIDE",
+        "GROUND",
+        "MAIN_ENCLOSURE",
+        "SURFACE",
+        "WINDOW",
+        "WINDOW_TYPE_DATA",
+        "DOOR",
+        "SHADING",
+        "LIB_SHADING",
+        "PLANE",
+        "GEOMETRY",
+        "LOOP_POINT",
+        "POINT",
+        # Materials and constructions
+        "SYS_MATERIAL",
+        "SYS_APP_MATERIAL",
+        "SYS_OUTWALL",
+        "SYS_OUTWALL_MATERIAL",
+        "SYS_INWALL",
+        "SYS_INWALL_MATERIAL",
+        "SYS_ROOF",
+        "SYS_ROOF_MATERIAL",
+        "SYS_GROUNDFLOOR",
+        "SYS_GROUNDFLOOR_MATERIAL",
+        "SYS_MIDDLEFLOOR",
+        "SYS_MIDDLEFLOOR_MATERIAL",
+        "SYS_AIRFLOOR",
+        "SYS_AIRFLOOR_MATERIAL",
+        "SYS_WINDOW",
+        "SYS_DOOR",
+        # HVAC systems and model/library component inventory
+        "AC_SYS",
+        "AHU",
+        "CHILLER",
+        "BOILER",
+        "COOLINGTOWER",
+        "CPS",
+        "WATER_SYSTEM",
+        "FAN",
+        "DUCTNET",
+        "LIB_CHILLER",
+        "LIB_BOILER",
+        "LIB_COOLINGTOWER"
+    )
+}
+
+# Check whether SCHEDULE_YEAR has NULL, '.', or duplicate NAME values without
+# reading its 8,760-double DATA BLOBs, so attach_temp working copies skip
+# copying ~20 MB of read-only schedule BLOBs whenever names are already clean.
+conv__schedule_year_needs_name_update <- function(dest) {
+    if (
+        !db__table_exists(dest, "SCHEDULE_YEAR") ||
+            !db_has_fields(dest, "SCHEDULE_YEAR", "NAME")
+    ) {
+        return(FALSE)
+    }
+    names_col <- DBI::dbGetQuery(
+        dest,
+        "SELECT NAME FROM SCHEDULE_YEAR"
+    )$NAME
+    if (length(names_col) == 0L) {
+        return(FALSE)
+    }
+    anyNA(names_col) ||
+        collapse::anyv(names_col, ".") ||
+        collapse::any_duplicated(names_col)
+}
+
+# Return the exact set of DeST tables that to_idf() mutates during window-side
+# binding restoration (SURFACE) and name normalization. When `dest` is supplied
+# and SCHEDULE_YEAR already has clean unique non-placeholder names, omit
+# SCHEDULE_YEAR so attach_temp working copies keep its BLOBs read-only on disk.
+conv__mutable_tables <- function(dest = NULL) {
+    tables <- union("SURFACE", conv__used_name_tables())
+    if (!is.null(dest) && !conv__schedule_year_needs_name_update(dest)) {
+        tables <- setdiff(tables, "SCHEDULE_YEAR")
+    }
+    tables
 }
 
 # Select the EnergyPlus IDD version used to build objects. Validates all

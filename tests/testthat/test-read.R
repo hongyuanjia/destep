@@ -1,11 +1,11 @@
 test_that("Access backends reject empty table selections consistently", {
     expect_error(
         read__normalize_tables(character()),
-        class = "error_no_tables_to_convert"
+        class = "destep_no_tables_to_convert"
     )
     expect_error(
         read__normalize_tables(c("ROOM", NA_character_)),
-        class = "error_invalid_table_names"
+        class = "destep_invalid_table_names"
     )
     expect_equal(
         read__normalize_tables(c("ROOM", "ROOM", "MSysObjects")),
@@ -37,10 +37,32 @@ test_that("read_dest()", {
     path <- ensure_dest_test_file()
 
     # can stop if invalid file input
-    expect_error(dest <- read_dest(1), "single file path")
+    expect_error(
+        dest <- read_dest(1),
+        "single file path",
+        class = "destep_invalid_accdb_path"
+    )
 
     # can stop if file does not exist
-    expect_error(dest <- read_dest(tempfile()), "did not exist")
+    expect_error(
+        dest <- read_dest(tempfile()),
+        "did not exist",
+        class = "destep_accdb_file_not_found"
+    )
+
+    # invalid flags and table arguments use destep_invalid_argument
+    expect_error(
+        read_dest(path, tables = 1L),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        read_dest(path, drop = NA),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        read_dest(path, verbose = "yes"),
+        class = "destep_invalid_argument"
+    )
 
     # can read specific tables
     expect_s4_class(dest <- read_dest(path, "WINDOW"), "SQLiteConnection")
@@ -71,7 +93,7 @@ test_that("read_dest()", {
     )
     DBI::dbDisconnect(dest)
 
-    # requesting a missing table fails with error_mdb_schema_failed when
+    # requesting a missing table fails with destep_mdb_schema_failed when
     # mdbtools CLI utilities are available (macOS/Linux)
     if (all(nzchar(Sys.which(c("mdb-tables", "mdb-schema", "mdb-export"))))) {
         expect_error(
@@ -79,9 +101,45 @@ test_that("read_dest()", {
                 path,
                 tables = "NO_SUCH_DEST_TABLE"
             ),
-            class = "error_mdb_schema_failed"
+            class = "destep_mdb_schema_failed"
+        )
+        expect_error(
+            read__access_to_sqlite_mdbtools(
+                path,
+                tables = "NO_SUCH_DEST_TABLE",
+                allow_missing = TRUE
+            ),
+            class = "destep_no_tables_to_convert"
         )
     }
+
+    # allow_missing = TRUE intersects requested tables with existing Access tables
+    scoped <- read__dest_tables(
+        path,
+        tables = c("WINDOW", "NO_SUCH_OPTIONAL_TABLE"),
+        allow_missing = TRUE
+    )
+    on.exit(
+        if (DBI::dbIsValid(scoped)) {
+            DBI::dbDisconnect(scoped)
+        },
+        add = TRUE
+    )
+    expect_equal(DBI::dbListTables(scoped), "WINDOW")
+    expect_equal(
+        DBI::dbGetQuery(scoped, "SELECT COUNT(*) AS N FROM WINDOW")$N,
+        45L
+    )
+    DBI::dbDisconnect(scoped)
+
+    expect_error(
+        read__dest_tables(
+            path,
+            tables = "NO_SUCH_OPTIONAL_TABLE",
+            allow_missing = TRUE
+        ),
+        class = "destep_no_tables_to_convert"
+    )
 })
 
 test_that("read__parse_mdb_schemas splits multi-table schema output cleanly", {
@@ -182,4 +240,24 @@ test_that("read__split_mdb_inserts preserves newlines, BLOBs, and batches single
     )
     out_multi <- read__split_mdb_inserts(multi, batch_size = 10L)
     expect_length(out_multi, 2L)
+
+    # Single-pass delimiter detection handles CRLF and compact ';' separators
+    multi_crlf <- paste(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (1,\"a\",NULL);",
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (2,\"b\",NULL);",
+        sep = "\r\n"
+    )
+    out_crlf <- read__split_mdb_inserts(multi_crlf, batch_size = 1L)
+    expect_length(out_crlf, 2L)
+    expect_true(all(startsWith(out_crlf, "INSERT INTO `T`")))
+    expect_true(all(endsWith(out_crlf, ";")))
+
+    multi_compact <- paste0(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (1,\"a\",NULL);",
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (2,\"b\",NULL);"
+    )
+    out_compact <- read__split_mdb_inserts(multi_compact, batch_size = 1L)
+    expect_length(out_compact, 2L)
+    expect_true(all(startsWith(out_compact, "INSERT INTO `T`")))
+    expect_true(all(endsWith(out_compact, ";")))
 })

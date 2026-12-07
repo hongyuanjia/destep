@@ -138,6 +138,63 @@ schedule_store__read_values <- function(dest, ids, context = NULL) {
     out
 }
 
+# Extract unique positive integer SCHEDULE_YEAR IDs from one or more inputs,
+# dropping NA, zero, and synthetic negative IDs without extra SQL queries.
+# Always returns an integer vector (never NULL) in sorted deterministic order.
+schedule_store__clean_ids <- function(...) {
+    raw <- unlist(list(...), recursive = TRUE, use.names = FALSE)
+    if (length(raw) == 0L) {
+        return(integer())
+    }
+    ids <- as.integer(collapse::na_rm(raw))
+    pos <- ids[ids > 0L]
+    if (length(pos) == 0L) {
+        return(integer())
+    }
+    collapse::funique(pos, sort = TRUE)
+}
+
+# Resolve the positive SCHEDULE_YEAR IDs to compile for a conversion:
+# - Demand-driven mode (`required_ids` non-NULL, possibly empty `integer()`):
+#   return only the requested consumer IDs unioned with `extra_ids` (plus
+#   effective room RH IDs only when `include_rh = TRUE`), avoiding broad scans
+#   of unused ROOM_TYPE_DATA template rows. Callers assembling IDs from optional
+#   converters should wrap them with `schedule_store__clean_ids(...)` (or
+#   `c(integer(), ...)`) so an all-NULL consumer set passes `integer()`, not
+#   `NULL`.
+# - Fallback mode (`required_ids` is NULL, used by standalone schedule tests and
+#   legacy callers): union the consumed-table scan with `extra_ids` and
+#   effective room RH IDs.
+schedule_store__required_ids <- function(
+    dest,
+    required_ids = NULL,
+    extra_ids = integer(),
+    include_rh = FALSE
+) {
+    checkmate::assert_class(dest, "DBIConnection")
+    if (!is.null(required_ids)) {
+        checkmate::assert_integerish(required_ids)
+    }
+    if (!is.null(extra_ids)) {
+        checkmate::assert_integerish(extra_ids)
+    }
+    checkmate::assert_flag(include_rh)
+
+    if (!is.null(required_ids)) {
+        return(schedule_store__clean_ids(
+            required_ids,
+            extra_ids,
+            if (isTRUE(include_rh)) schedule_store__rh_ids(dest)
+        ))
+    }
+
+    schedule_store__clean_ids(
+        schedule_store__nonhumidity_reference_ids(dest),
+        extra_ids,
+        schedule_store__rh_ids(dest)
+    )
+}
+
 # List every source field that references SCHEDULE_YEAR, including AC_SYS
 # supply-temperature fields whose legacy names omit the word SCHEDULE.
 schedule_store__reference_fields <- function(dest, table) {

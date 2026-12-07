@@ -317,3 +317,284 @@ test_that("closure cleanup cache and exact-then-tolerance dedup preserve parity"
         "Box"
     )
 })
+
+test_that("surface__cluster_vertices matches O(V^2) first-appearance clustering", {
+    # Reference brute-force first-appearance clusterer.
+    brute_cluster <- function(ex_x, ex_y, ex_z, tol) {
+        n <- length(ex_x)
+        ux <- numeric(n)
+        uy <- numeric(n)
+        uz <- numeric(n)
+        out <- integer(n)
+        nu <- 0L
+        for (k in seq_len(n)) {
+            if (nu > 0L) {
+                idx <- seq_len(nu)
+                hit <- which(
+                    abs(ux[idx] - ex_x[[k]]) < tol &
+                        abs(uy[idx] - ex_y[[k]]) < tol &
+                        abs(uz[idx] - ex_z[[k]]) < tol
+                )
+                if (length(hit) > 0L) {
+                    out[[k]] <- hit[[1L]]
+                    next
+                }
+            }
+            nu <- nu + 1L
+            ux[[nu]] <- ex_x[[k]]
+            uy[[nu]] <- ex_y[[k]]
+            uz[[nu]] <- ex_z[[k]]
+            out[[k]] <- nu
+        }
+        list(
+            exact_to_cluster = out,
+            ux = ux[seq_len(nu)],
+            uy = uy[seq_len(nu)],
+            uz = uz[seq_len(nu)],
+            n_unique = nu
+        )
+    }
+
+    # Chained points A-B-C: B joins A, C is >= tol from A so starts cluster 2.
+    res_chain <- surface__cluster_vertices(
+        c(0.0, 0.006, 0.012),
+        c(0.0, 0.0, 0.0),
+        c(0.0, 0.0, 0.0),
+        0.01
+    )
+    expect_identical(res_chain$exact_to_cluster, c(1L, 1L, 2L))
+    expect_identical(res_chain$n_unique, 2L)
+
+    # Point within tol of two earlier representatives joins the earliest one.
+    res_multi <- surface__cluster_vertices(
+        c(0.0, 0.015, 0.008),
+        c(0.0, 0.0, 0.0),
+        c(0.0, 0.0, 0.0),
+        0.01
+    )
+    expect_identical(res_multi$exact_to_cluster, c(1L, 2L, 1L))
+
+    # Non-1mm coordinates within 1e-8 still merge at micro-tolerance.
+    res_micro <- surface__cluster_vertices(
+        c(1.0, 1.0 + 1e-9),
+        c(2.0, 2.0),
+        c(3.0, 3.0),
+        1e-8
+    )
+    expect_identical(res_micro$exact_to_cluster, c(1L, 1L))
+
+    # Exact 1mm-rounded coordinates short-circuit cleanly at 1e-8.
+    res_1mm <- surface__cluster_vertices(
+        c(0.000, 0.001, 0.002),
+        c(0.000, 0.000, 0.000),
+        c(0.000, 0.000, 0.000),
+        1e-8
+    )
+    expect_identical(res_1mm$exact_to_cluster, 1:3)
+
+    # Randomized stress parity across duplicate X planes and near-tol jitter.
+    set.seed(42L)
+    n <- 120L
+    ex_x <- sample(c(0, 0.004, 0.009, 1, 1.005, 2), n, replace = TRUE) +
+        stats::runif(n, -0.002, 0.002)
+    ex_y <- sample(c(0, 0.005, 1), n, replace = TRUE) +
+        stats::runif(n, -0.003, 0.003)
+    ex_z <- sample(c(0, 0.006, 3), n, replace = TRUE) +
+        stats::runif(n, -0.003, 0.003)
+    expect_identical(
+        surface__cluster_vertices(ex_x, ex_y, ex_z, 0.01),
+        brute_cluster(ex_x, ex_y, ex_z, 0.01)
+    )
+    expect_identical(
+        surface__cluster_vertices(
+            numeric(),
+            numeric(),
+            numeric(),
+            0.01
+        )$n_unique,
+        0L
+    )
+})
+
+test_that("Pass 2 skip certification respects L_inf separation and T-junctions", {
+    # L_2 > 0.01 m but L_inf = 0.008 <= 0.01 m must report close vertices.
+    expect_true(surface__has_close_vertices(
+        c(0, 0.008),
+        c(0, 0.008),
+        c(0, 0),
+        0.01
+    ))
+    expect_false(surface__has_close_vertices(
+        c(0, 0.02),
+        c(0, 0),
+        c(0, 0),
+        0.01
+    ))
+    expect_false(surface__has_close_vertices(1.0, 2.0, 3.0, 0.01))
+
+    # Build a closed unit cube (min separation 1 m > 0.01 m) and a T-junction
+    # cube (closed only on Pass 1's second pass).
+    cube_face <- function(room, id, x, y, z, type = "Wall") {
+        data.table::data.table(
+            OUTPUT_ID = id,
+            ROOM = room,
+            TYPE = type,
+            POINT_X = x,
+            POINT_Y = y,
+            POINT_Z = z
+        )
+    }
+    clean_box <- data.table::rbindlist(list(
+        cube_face(
+            "c1",
+            "c1",
+            c(0, 1, 1, 0),
+            c(0, 0, 1, 1),
+            c(0, 0, 0, 0),
+            "Floor"
+        ),
+        cube_face(
+            "c1",
+            "c2",
+            c(0, 1, 1, 0),
+            c(0, 0, 1, 1),
+            c(1, 1, 1, 1),
+            "Roof"
+        ),
+        cube_face("c1", "c3", c(0, 1, 1, 0), c(0, 0, 0, 0), c(0, 0, 1, 1)),
+        cube_face("c1", "c4", c(0, 1, 1, 0), c(1, 1, 1, 1), c(0, 0, 1, 1)),
+        cube_face("c1", "c5", c(0, 0, 0, 0), c(0, 1, 1, 0), c(0, 0, 1, 1)),
+        cube_face("c1", "c6", c(1, 1, 1, 1), c(0, 1, 1, 0), c(0, 0, 1, 1))
+    ))
+    t_box <- data.table::rbindlist(list(
+        cube_face(
+            "t1",
+            "t1",
+            c(0, 0, 2, 2),
+            c(0, 1, 1, 0),
+            c(0, 0, 0, 0),
+            "Floor"
+        ),
+        cube_face(
+            "t1",
+            "t2",
+            c(0, 2, 2, 0),
+            c(0, 0, 1, 1),
+            c(1, 1, 1, 1),
+            "Roof"
+        ),
+        cube_face("t1", "t3", c(0, 1, 1, 0), c(0, 0, 0, 0), c(0, 0, 1, 1)),
+        cube_face("t1", "t4", c(1, 2, 2, 1), c(0, 0, 0, 0), c(0, 0, 1, 1)),
+        cube_face("t1", "t5", c(2, 0, 0, 2), c(1, 1, 1, 1), c(0, 0, 1, 1)),
+        cube_face("t1", "t6", c(0, 0, 0, 0), c(1, 0, 0, 1), c(0, 0, 1, 1)),
+        cube_face("t1", "t7", c(2, 2, 2, 2), c(0, 1, 1, 0), c(0, 0, 1, 1))
+    ))
+    profile <- eplus_geom__profile()
+    source_profile <- profile
+    source_profile$closure_vertex_distance <- profile$plane_distance
+
+    diag <- surface__energyplus_unclosed_rooms(
+        rbind(clean_box, t_box),
+        source_profile,
+        details = TRUE,
+        check_engine_tolerance = profile$closure_vertex_distance
+    )
+    expect_length(diag$rooms, 0L)
+    # Clean box is certified to skip Pass 2; T-junction box is NOT certified.
+    expect_identical(diag$strict_closed_rooms, "c1")
+})
+
+test_that("vectorized surface__local_cuts matches 3-D shoelace and crossing checks", {
+    profile <- eplus_geom__profile()
+    # Reference unvectorized diagonal enumeration using 3-D Newell areas.
+    ref_local_cuts <- function(face) {
+        n <- nrow(face)
+        frame <- geom__polygon_frame(face)
+        xy <- frame$xy
+        out <- list()
+        for (i in seq_len(n - 2L)) {
+            for (j in seq.int(i + 2L, n)) {
+                if (i == 1L && j == n) {
+                    next
+                }
+                first <- face[seq.int(i, j)]
+                second <- face[c(seq.int(j, n), seq_len(i))]
+                a1 <- geom__polygon_area(first)
+                a2 <- geom__polygon_area(second)
+                if (a1 <= profile$area || a2 <= profile$area) {
+                    next
+                }
+                mid <- (xy[i, ] + xy[j, ]) / 2
+                inside <- FALSE
+                crosses <- FALSE
+                for (k in seq_len(n)) {
+                    nxt <- k %% n + 1L
+                    a <- xy[k, ]
+                    b <- xy[nxt, ]
+                    if (
+                        (a[[2L]] > mid[[2L]]) != (b[[2L]] > mid[[2L]]) &&
+                            mid[[1L]] <
+                                a[[1L]] +
+                                    (mid[[2L]] - a[[2L]]) *
+                                        (b[[1L]] - a[[1L]]) /
+                                        (b[[2L]] - a[[2L]])
+                    ) {
+                        inside <- !inside
+                    }
+                    if (
+                        !k %in% c(i, j) &&
+                            !nxt %in% c(i, j) &&
+                            geom__segments_properly_cross(
+                                xy[i, ],
+                                xy[j, ],
+                                a,
+                                b,
+                                profile$intersection
+                            )
+                    ) {
+                        crosses <- TRUE
+                    }
+                }
+                if (
+                    inside &&
+                        !crosses &&
+                        abs(a1 + a2 - frame$area) <= profile$area
+                ) {
+                    out[[length(out) + 1L]] <- list(first, second)
+                }
+            }
+        }
+        out
+    }
+
+    # Concave L-shape tilted in 3-D (z = x plane): 5 valid interior diagonals.
+    l_shape <- data.table::data.table(
+        POINT_NO = 0:5,
+        POINT_X = c(0, 4, 4, 2, 2, 0),
+        POINT_Y = c(0, 0, 1, 1, 3, 3),
+        POINT_Z = c(0, 4, 4, 2, 2, 0)
+    )
+    cuts <- surface__local_cuts(l_shape, profile)
+    expected_cuts <- ref_local_cuts(l_shape)
+    expect_length(cuts, 5L)
+    expect_equal(cuts, expected_cuts)
+    expect_equal(
+        lapply(cuts, function(x) x[[1L]]$POINT_NO),
+        list(0:2, 0:3, 0:4, 1:3, 3:5)
+    )
+
+    # Notched U-shape exercises diagonals rejected by crossing and exterior midpoints.
+    u_shape <- data.table::data.table(
+        POINT_NO = 0:7,
+        POINT_X = c(0, 4, 4, 3, 3, 1, 1, 0),
+        POINT_Y = c(0, 0, 4, 4, 1, 1, 4, 4),
+        POINT_Z = 0.0
+    )
+    expect_equal(surface__local_cuts(u_shape, profile), ref_local_cuts(u_shape))
+
+    # Triangle and empty/degenerate inputs yield no cuts.
+    expect_length(surface__local_cuts(l_shape[1:3], profile), 0L)
+    degen <- data.table::copy(l_shape[1:4])
+    data.table::set(degen, j = "POINT_Y", value = 0.0)
+    expect_length(surface__local_cuts(degen, profile), 0L)
+})
