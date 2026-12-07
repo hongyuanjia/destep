@@ -237,3 +237,65 @@ test_that("public restoration warning promoted to error rolls back input", {
     expect_identical(DBI::dbListTables(dest), tables)
     expect_identical(lapply(tables, DBI::dbReadTable, conn = dest), before)
 })
+
+test_that("window__restore_bindings updates multiple unbound faces in one pass without touching bound rows", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbExecute(
+        dest,
+        "CREATE TABLE SURFACE (SURFACE_ID INTEGER, OF_ROOM INTEGER, TYPE INTEGER)"
+    )
+    DBI::dbExecute(
+        dest,
+        "CREATE TRIGGER trg_forbid_bound_upd BEFORE UPDATE ON SURFACE
+         WHEN OLD.OF_ROOM != -1
+         BEGIN SELECT RAISE(ABORT, 'bound row must not be updated'); END"
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = c(10L, 20L, 30L, 40L, 101L, 102L, 103L, 104L),
+            OF_ROOM = c(1L, 2L, 10L, 20L, -1L, 2L, -1L, -1L),
+            TYPE = c(0L, 0L, 1L, 2L, 0L, 0L, 0L, 0L)
+        ),
+        append = TRUE
+    )
+    DBI::dbWriteTable(
+        dest,
+        "MAIN_ENCLOSURE",
+        data.frame(ID = c(500L, 600L), SIDE1 = c(10L, 30L), SIDE2 = c(20L, 40L))
+    )
+    DBI::dbWriteTable(
+        dest,
+        "WINDOW",
+        data.frame(
+            ID = c(701L, 702L),
+            OF_ENCLOSURE = c(500L, 600L),
+            SIDE1 = c(101L, 103L),
+            SIDE2 = c(102L, 104L)
+        )
+    )
+    DBI::dbWriteTable(dest, "ROOM", data.frame(ID = c(1L, 2L)))
+    DBI::dbWriteTable(dest, "OUTSIDE", data.frame(OUTSIDE_ID = 10L))
+    DBI::dbWriteTable(dest, "GROUND", data.frame(GROUND_ID = 20L))
+
+    expect_warning(
+        audit <- window__restore_bindings(dest),
+        class = "destep_restored_window_bindings"
+    )
+    expect_equal(audit$surface_id, c(101L, 103L, 104L))
+    expect_equal(audit$restored_of_room, c(1L, 10L, 20L))
+    expect_equal(audit$restored_type, c(0L, 1L, 2L))
+
+    surf <- DBI::dbReadTable(dest, "SURFACE")
+    expect_equal(
+        surf$OF_ROOM[match(c(101L, 102L, 103L, 104L), surf$SURFACE_ID)],
+        c(1L, 2L, 10L, 20L)
+    )
+    expect_equal(
+        surf$TYPE[match(c(101L, 102L, 103L, 104L), surf$SURFACE_ID)],
+        c(0L, 0L, 1L, 2L)
+    )
+})

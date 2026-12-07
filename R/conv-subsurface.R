@@ -4,28 +4,52 @@
 subsurface__split_by_surface <- function(
     subsurface,
     surface = NULL,
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    source_geometry = NULL,
+    preserve_orientation = FALSE,
+    return_fast_ids = FALSE
 ) {
     # Keep a per-source-side invariant before clipping. Checking only whether
     # one piece survives allows a valid window to lose a thin strip silently.
+    src_ux <- NULL
+    src_uy <- NULL
+    src_uz <- NULL
+    src_area <- NULL
     if (nrow(subsurface) > 0L) {
         g_exp <- collapse::GRP(subsurface$OUTPUT_ID, sort = FALSE)
+        exp_ids <- g_exp$groups[[1L]]
         exp_starts <- g_exp$group.starts
-        exp_newell <- geom__newell_by_group(
-            subsurface$POINT_X,
-            subsurface$POINT_Y,
-            subsurface$POINT_Z,
-            g_exp
-        )
+        if (!is.null(source_geometry)) {
+            src_match <- if (identical(exp_ids, source_geometry$ids)) {
+                seq_along(exp_ids)
+            } else {
+                collapse::fmatch(exp_ids, source_geometry$ids)
+            }
+            if (!anyNA(src_match)) {
+                src_ux <- source_geometry$ux[src_match]
+                src_uy <- source_geometry$uy[src_match]
+                src_uz <- source_geometry$uz[src_match]
+                src_area <- source_geometry$area[src_match]
+            }
+        }
+        if (is.null(src_area)) {
+            exp_newell <- geom__newell_by_group(
+                subsurface$POINT_X,
+                subsurface$POINT_Y,
+                subsurface$POINT_Z,
+                g_exp
+            )
+            src_area <- exp_newell$area
+        }
         expected <- data.table::data.table(
-            OUTPUT_ID = g_exp$groups[[1L]],
+            OUTPUT_ID = exp_ids,
             ORIGINAL_NAME = subsurface$ORIGINAL_NAME[exp_starts],
             SOURCE_ID = if ("ID" %in% names(subsurface)) {
                 subsurface$ID[exp_starts]
             } else {
-                g_exp$groups[[1L]]
+                exp_ids
             },
-            SOURCE_AREA = exp_newell$area
+            SOURCE_AREA = src_area
         )
     } else {
         g_exp <- NULL
@@ -40,6 +64,8 @@ subsurface__split_by_surface <- function(
             SOURCE_AREA = numeric()
         )
     }
+    fast_output_ids <- expected$OUTPUT_ID[0L]
+    all_fast_unchanged <- FALSE
     if (is.null(surface)) {
         data.table::setalloccol(subsurface)
         data.table::set(
@@ -48,6 +74,8 @@ subsurface__split_by_surface <- function(
             "PART",
             if (nrow(subsurface) > 0L) 1L else integer()
         )
+        fast_output_ids <- expected$OUTPUT_ID
+        all_fast_unchanged <- TRUE
     } else if (nrow(subsurface) > 0L) {
         coordinate_columns <- geom__coordinate_columns()
         # Pre-index host rows by surface ID once to avoid O(N_open * N_surf)
@@ -138,14 +166,22 @@ subsurface__split_by_surface <- function(
             part_ids <- h_info$part_ids
 
             # Fast path: single convex planar host part and strictly interior
-            # coplanar 4-vertex rectangular opening. Delegates all host-frame
-            # and interior-rectangle invariants to the polygon geometry module.
+            # coplanar 4-vertex rectangular opening. Reuses precomputed Newell
+            # normal/area when supplied and preserves already-oriented vertex
+            # order instead of running a discarded sprintf canonicalization.
             if (length(part_ids) == 1L && length(s_rows) == 4L) {
                 pg <- get_part_geom(host_idx, h_info, 1L)
                 rot <- geom__interior_rectangle_order(
                     cbind(sub_x[s_rows], sub_y[s_rows], sub_z[s_rows]),
                     pg,
-                    profile
+                    profile,
+                    unit_normal = if (!is.null(src_ux)) {
+                        c(src_ux[[i]], src_uy[[i]], src_uz[[i]])
+                    } else {
+                        NULL
+                    },
+                    area = if (!is.null(src_area)) src_area[[i]] else NULL,
+                    canonical = !isTRUE(preserve_orientation)
                 )
                 if (!is.null(rot)) {
                     fast_rows[[i]] <- s_rows[rot]
@@ -249,6 +285,9 @@ subsurface__split_by_surface <- function(
 
         combined <- list()
         fast_idx <- which(fast_hit)
+        slow_idx <- which(!fast_hit)
+        fast_output_ids <- expected$OUTPUT_ID[fast_idx]
+        all_fast_unchanged <- length(slow_idx) == 0L
         if (length(fast_idx) > 0L) {
             fast_dt <- collapse::ss(
                 subsurface,
@@ -290,7 +329,6 @@ subsurface__split_by_surface <- function(
             )
             combined[[length(combined) + 1L]] <- fast_dt
         }
-        slow_idx <- which(!fast_hit)
         if (length(slow_idx) > 0L) {
             slow_non_null <- Filter(
                 function(x) !is.null(x) && nrow(x) > 0L,
@@ -310,12 +348,14 @@ subsurface__split_by_surface <- function(
     # A subsurface completely outside its converted host indicates inconsistent
     # source geometry or an incorrect host mapping. Failing here prevents a
     # valid DeST opening from disappearing silently during clipping.
-    missing <- expected[!subsurface, on = "OUTPUT_ID"]
-    if (nrow(missing) > 0L) {
-        stop(sprintf(
-            "Could not place DeST subsurface '%s' on any converted host surface.",
-            missing$ORIGINAL_NAME[[1L]]
-        ))
+    if (!all_fast_unchanged) {
+        missing <- expected[!subsurface, on = "OUTPUT_ID"]
+        if (nrow(missing) > 0L) {
+            stop(sprintf(
+                "Could not place DeST subsurface '%s' on any converted host surface.",
+                missing$ORIGINAL_NAME[[1L]]
+            ))
+        }
     }
 
     if (!"SUBPART" %in% names(subsurface)) {
@@ -329,28 +369,47 @@ subsurface__split_by_surface <- function(
     # Hosts are nonoverlapping source-preserving partitions. Consequently the
     # sum of clipped piece areas must equal the original opening; an outside
     # source portion or discarded sub-centimetre strip is an error, not a repair.
+    # Fast-path interior rectangles keep their exact 4 source vertices without
+    # clipping, so only slow-path pieces need post-clip Newell area checks.
     if (nrow(subsurface) > 0L) {
-        g_piece <- collapse::GRP(
-            list(subsurface$OUTPUT_ID, subsurface$PART, subsurface$SUBPART),
-            sort = FALSE
-        )
-        piece_area <- geom__newell_by_group(
-            subsurface$POINT_X,
-            subsurface$POINT_Y,
-            subsurface$POINT_Z,
-            g_piece
-        )$area
-        g_pieces <- collapse::GRP(g_piece$groups[[1L]], sort = FALSE)
-        total_area <- collapse::fsum(
-            piece_area,
-            g = g_pieces,
-            na.rm = FALSE,
-            use.g.names = FALSE
-        )
-        output_area <- total_area[collapse::fmatch(
-            expected$OUTPUT_ID,
-            g_pieces$groups[[1L]]
-        )]
+        if (all_fast_unchanged) {
+            output_area <- expected$SOURCE_AREA
+        } else {
+            output_area <- expected$SOURCE_AREA
+            slow_mask <- is.na(collapse::fmatch(
+                subsurface$OUTPUT_ID,
+                fast_output_ids
+            ))
+            slow_rows <- collapse::whichv(slow_mask, TRUE)
+            if (length(slow_rows) > 0L) {
+                g_piece <- collapse::GRP(
+                    list(
+                        subsurface$OUTPUT_ID[slow_rows],
+                        subsurface$PART[slow_rows],
+                        subsurface$SUBPART[slow_rows]
+                    ),
+                    sort = FALSE
+                )
+                piece_area <- geom__newell_by_group(
+                    subsurface$POINT_X[slow_rows],
+                    subsurface$POINT_Y[slow_rows],
+                    subsurface$POINT_Z[slow_rows],
+                    g_piece
+                )$area
+                g_pieces <- collapse::GRP(g_piece$groups[[1L]], sort = FALSE)
+                total_area <- collapse::fsum(
+                    piece_area,
+                    g = g_pieces,
+                    na.rm = FALSE,
+                    use.g.names = FALSE
+                )
+                slow_exp_idx <- collapse::fmatch(
+                    g_pieces$groups[[1L]],
+                    expected$OUTPUT_ID
+                )
+                output_area[slow_exp_idx] <- total_area
+            }
+        }
     } else {
         output_area <- numeric()
     }
@@ -442,6 +501,9 @@ subsurface__split_by_surface <- function(
         sprintf("%s-%d", subsurface$OUTPUT_ID, subsurface$PIECE)
     )
     data.table::setorderv(subsurface, c("OUTPUT_ID", "PIECE", "POINT_NO"))
+    if (isTRUE(return_fast_ids)) {
+        return(list(table = subsurface, fast_output_ids = fast_output_ids))
+    }
     subsurface
 }
 
@@ -530,69 +592,15 @@ subsurface__expand_side <- function(subsurface, side) {
 }
 
 # Read DeST window geometry and resolve the same detailed or aggregate
-# aggregate construction used by the construction converter.
+# construction used by the construction converter, reusing the cached 6-table
+# opening join shared with surface__opening_table().
 window__source_table <- function(dest) {
-    window <- DBI::dbGetQuery(
-        dest,
-        sprintf(
-            "
-        WITH WIN_CONST AS (
-            SELECT
-                W.ID,
-                CASE
-                    WHEN W.WINDOW_CONSTRUCTION != 0 THEN W.WINDOW_CONSTRUCTION
-                    ELSE D.LONG
-                END AS WINDOW_CONSTRUCTION
-            FROM WINDOW W
-            LEFT JOIN DEFAULT_SETTING D
-            ON W.WINDOW_CONSTRUCTION = 0 AND
-               %s
-        )
-        SELECT
-            W.ID           AS ID,
-            W.NAME         AS NAME,
-            W.TYPE         AS TYPE,
-            SW.CNAME       AS CONSTRUCTION,
-            E.SIDE1        AS SIDE1_SURFACE_ID,
-            H1.NAME        AS SIDE1_SURFACE_NAME,
-            S1.TYPE        AS SIDE1_SURFACE_TYPE,
-            S1.AZIMUTH     AS SIDE1_AZIMUTH,
-            S1.TILT        AS SIDE1_TILT,
-            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
-            E.SIDE2        AS SIDE2_SURFACE_ID,
-            H2.NAME        AS SIDE2_SURFACE_NAME,
-            S2.TYPE        AS SIDE2_SURFACE_TYPE,
-            S2.AZIMUTH     AS SIDE2_AZIMUTH,
-            S2.TILT        AS SIDE2_TILT,
-            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
-            L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z
-        FROM WINDOW W
-        LEFT JOIN MAIN_ENCLOSURE E
-        ON W.OF_ENCLOSURE = E.ID
-        LEFT JOIN SURFACE H1
-        ON E.SIDE1 = H1.SURFACE_ID
-        LEFT JOIN SURFACE H2
-        ON E.SIDE2 = H2.SURFACE_ID
-        LEFT JOIN SURFACE S1
-        ON W.SIDE1 = S1.SURFACE_ID
-        LEFT JOIN SURFACE S2
-        ON W.SIDE2 = S2.SURFACE_ID
-        LEFT JOIN WIN_CONST WC
-        ON W.ID = WC.ID
-        LEFT JOIN SYS_WINDOW SW
-        ON WC.WINDOW_CONSTRUCTION = SW.WINDOW_ID
-        %s
-        ORDER BY W.ID, L.POINT_NO
-        ",
-            sql__default_setting_on("WINDOW", "WINDOW_CONSTRUCTION", "D"),
-            sql__plane_loop_points_joins("W.MIDDLE_PLANE", join = "LEFT")
-        )
+    src <- surface__opening_source_table(dest, "WINDOW")
+    cols <- setdiff(
+        names(src),
+        c("ENCLOSURE_ID", "ENCLOSURE_PLANE", "POINT_ID")
     )
-
-    data.table::setDT(window)
+    window <- data.table::copy(collapse::get_vars(src, cols))
 
     # The referenced active type must be valid. A SYS_WINDOW reference is not
     # a verified replacement for missing or invalid WINDOW_TYPE_DATA inputs.
@@ -613,86 +621,17 @@ window__source_table <- function(dest) {
     window
 }
 
-# Read DeST door geometry and resolve default construction references.
+# Read DeST door geometry and resolve default construction references, reusing
+# the cached 6-table opening join shared with surface__opening_table().
 # Keep host references for placement, but read heat-transfer properties from
 # the door's own faces. Native DeST uses these independently of the host wall.
 door__source_table <- function(dest) {
-    has_glazing_fields <- db_has_fields(
-        dest,
-        "SYS_DOOR",
-        c("APP_FLAG", "APP_ID")
+    src <- surface__opening_source_table(dest, "DOOR")
+    cols <- setdiff(
+        names(src),
+        c("ENCLOSURE_ID", "ENCLOSURE_PLANE", "POINT_ID")
     )
-    surface_type_expr <- if (has_glazing_fields) {
-        "CASE WHEN COALESCE(SD.APP_FLAG, 0) = 1 AND COALESCE(SD.APP_ID, 0) != 0 THEN 'GlassDoor' ELSE 'Door' END"
-    } else {
-        "'Door'"
-    }
-    door <- DBI::dbGetQuery(
-        dest,
-        sprintf(
-            "
-        WITH DOOR_CONST AS (
-            SELECT
-                DR.ID,
-                CASE
-                    WHEN DR.DOOR_CONSTRUCTION != 0 THEN DR.DOOR_CONSTRUCTION
-                    ELSE D.LONG
-                END AS DOOR_CONSTRUCTION
-            FROM DOOR DR
-            LEFT JOIN DEFAULT_SETTING D
-            ON DR.DOOR_CONSTRUCTION = 0 AND
-               %s
-        )
-        SELECT
-            DR.ID          AS ID,
-            DR.NAME        AS NAME,
-            SD.CNAME       AS CONSTRUCTION,
-            %s             AS SURFACE_TYPE,
-            E.SIDE1        AS SIDE1_SURFACE_ID,
-            H1.NAME        AS SIDE1_SURFACE_NAME,
-            H1.TYPE        AS SIDE1_SURFACE_TYPE,
-            H1.AZIMUTH     AS SIDE1_AZIMUTH,
-            H1.TILT        AS SIDE1_TILT,
-            S1.ABSORB_COEF AS SIDE1_SOLAR_ABSORPTANCE,
-            S1.BLACKNESS   AS SIDE1_THERMAL_ABSORPTANCE,
-            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
-            E.SIDE2        AS SIDE2_SURFACE_ID,
-            H2.NAME        AS SIDE2_SURFACE_NAME,
-            H2.TYPE        AS SIDE2_SURFACE_TYPE,
-            H2.AZIMUTH     AS SIDE2_AZIMUTH,
-            H2.TILT        AS SIDE2_TILT,
-            S2.ABSORB_COEF AS SIDE2_SOLAR_ABSORPTANCE,
-            S2.BLACKNESS   AS SIDE2_THERMAL_ABSORPTANCE,
-            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
-            L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z
-        FROM DOOR DR
-        LEFT JOIN MAIN_ENCLOSURE E
-        ON DR.OF_ENCLOSURE = E.ID
-        LEFT JOIN SURFACE S1
-        ON DR.SIDE1 = S1.SURFACE_ID
-        LEFT JOIN SURFACE S2
-        ON DR.SIDE2 = S2.SURFACE_ID
-        LEFT JOIN SURFACE H1
-        ON E.SIDE1 = H1.SURFACE_ID
-        LEFT JOIN SURFACE H2
-        ON E.SIDE2 = H2.SURFACE_ID
-        LEFT JOIN DOOR_CONST DC
-        ON DR.ID = DC.ID
-        LEFT JOIN SYS_DOOR SD
-        ON DC.DOOR_CONSTRUCTION = SD.DOOR_ID
-        %s
-        ORDER BY DR.ID, L.POINT_NO
-        ",
-            sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
-            surface_type_expr,
-            sql__plane_loop_points_joins("DR.MIDDLE_PLANE", join = "LEFT")
-        )
-    )
-    data.table::setDT(door)
-    door
+    data.table::copy(collapse::get_vars(src, cols))
 }
 
 # Build the long field table expected by conv__load() for all final
@@ -811,26 +750,80 @@ subsurface__convert <- function(
     subsurface <- surface_property__assign_subsurface_constructions(subsurface)
     data.table::setorderv(subsurface, c("OUTPUT_ID", "POINT_NO"))
 
-    # Apply the parent-surface direction metadata before and after clipping so
-    # every emitted piece faces away from its owning EnergyPlus zone.
+    # Apply the parent-surface direction metadata once before clipping and
+    # preserve that exact orientation on fast-path strictly interior rectangles,
+    # re-orienting only clipped/triangulated slow-path pieces afterwards.
     south_direction <- building__south_direction(dest)
-    subsurface <- geom__orient_polygons_by_group(
+    oriented <- geom__orient_polygons_by_group(
         subsurface,
         "OUTPUT_ID",
         south_direction,
-        geometry_profile
+        geometry_profile,
+        return_geometry = TRUE
     )
-    subsurface <- subsurface__split_by_surface(
-        subsurface,
+    split_res <- subsurface__split_by_surface(
+        oriented$table,
         surface,
-        geometry_profile
+        geometry_profile,
+        source_geometry = oriented$geometry,
+        preserve_orientation = TRUE,
+        return_fast_ids = TRUE
     )
-    subsurface <- geom__orient_polygons_by_group(
-        subsurface,
-        "OUTPUT_PART_ID",
-        south_direction,
-        geometry_profile
-    )
+    subsurface <- split_res$table
+    fast_output_ids <- split_res$fast_output_ids
+    if (nrow(subsurface) > 0L) {
+        is_fast <- !is.na(collapse::fmatch(
+            subsurface$OUTPUT_ID,
+            fast_output_ids
+        ))
+        if (all(is_fast)) {
+            data.table::setcolorder(
+                subsurface,
+                c(
+                    "OUTPUT_PART_ID",
+                    setdiff(names(subsurface), "OUTPUT_PART_ID")
+                )
+            )
+        } else if (!any(is_fast)) {
+            subsurface <- geom__orient_polygons_by_group(
+                subsurface,
+                "OUTPUT_PART_ID",
+                south_direction,
+                geometry_profile
+            )
+        } else {
+            fast_part <- collapse::ss(
+                subsurface,
+                collapse::whichv(is_fast, TRUE)
+            )
+            data.table::setcolorder(
+                fast_part,
+                c(
+                    "OUTPUT_PART_ID",
+                    setdiff(names(fast_part), "OUTPUT_PART_ID")
+                )
+            )
+            slow_part <- geom__orient_polygons_by_group(
+                collapse::ss(subsurface, collapse::whichv(is_fast, FALSE)),
+                "OUTPUT_PART_ID",
+                south_direction,
+                geometry_profile
+            )
+            subsurface <- data.table::rbindlist(
+                list(fast_part, slow_part),
+                use.names = TRUE
+            )
+            data.table::setorderv(
+                subsurface,
+                c("OUTPUT_ID", "PIECE", "POINT_NO")
+            )
+        }
+    } else {
+        data.table::setcolorder(
+            subsurface,
+            c("OUTPUT_PART_ID", setdiff(names(subsurface), "OUTPUT_PART_ID"))
+        )
+    }
     assert_unique_name(
         subsurface$NAME[subsurface$POINT_NO == 0L],
         tolower(surface_type)

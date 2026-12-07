@@ -288,14 +288,6 @@ geom__polygon_area <- function(value) {
     sqrt(sum(geom__newell_vector(value)^2)) / 2.0
 }
 
-# Create a deterministic undirected key for each edge endpoint pair.
-geom__edge_key <- function(start, end) {
-    if (!length(start)) {
-        return(character())
-    }
-    paste(pmin(start, end), pmax(start, end), sep = "/")
-}
-
 # Return the standard coordinate columns copied between geometry and metadata.
 geom__coordinate_columns <- function() {
     c("POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
@@ -445,7 +437,8 @@ geom__orient_polygons_by_group <- function(
     surface,
     group_col,
     south_direction,
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    return_geometry = FALSE
 ) {
     n <- nrow(surface)
     if (n == 0L) {
@@ -455,6 +448,24 @@ geom__orient_polygons_by_group <- function(
                 out,
                 c(group_col, setdiff(names(out), group_col))
             )
+        }
+        if (isTRUE(return_geometry)) {
+            return(list(
+                table = out,
+                geometry = list(
+                    ids = if (group_col %in% names(out)) {
+                        out[[group_col]][0L]
+                    } else {
+                        character()
+                    },
+                    ux = numeric(),
+                    uy = numeric(),
+                    uz = numeric(),
+                    magnitude = numeric(),
+                    area = numeric(),
+                    n_vertices = integer()
+                )
+            ))
         }
         return(out)
     }
@@ -591,6 +602,20 @@ geom__orient_polygons_by_group <- function(
     out <- collapse::ss(surface, final_ord)
     data.table::set(out, NULL, "POINT_NO", pos_in_grp - 1L)
     data.table::setcolorder(out, c(group_col, setdiff(names(out), group_col)))
+    if (isTRUE(return_geometry)) {
+        return(list(
+            table = out,
+            geometry = list(
+                ids = g$groups[[1L]],
+                ux = ux,
+                uy = uy,
+                uz = uz,
+                magnitude = newell$magnitude,
+                area = newell$area,
+                n_vertices = sizes
+            )
+        ))
+    }
     out
 }
 
@@ -641,14 +666,20 @@ geom__prepare_convex_host <- function(
 }
 
 # Fast-path predicate for a strictly interior, coplanar 4-vertex rectangular
-# subsurface on a prepared convex host. Returns the canonical 1:4 vertex index
-# permutation when Sutherland-Hodgman clipping, boundary insetting, and
-# short-edge collapse are provable no-ops; returns NULL to fall through to
-# general clipping. Rejects non-coplanar subsurfaces with the same error contract.
+# subsurface on a prepared convex host. Returns the 1:4 vertex index permutation
+# when Sutherland-Hodgman clipping, boundary insetting, and short-edge collapse
+# are provable no-ops; returns NULL to fall through to general clipping.
+# Accepts optional precomputed `unit_normal` and `area` to skip redundant
+# Newell calculations, and `canonical = FALSE` (with optional `target_normal`)
+# to orient directly without discarded sprintf canonicalization sorts.
 geom__interior_rectangle_order <- function(
     subsurface,
     prepared_host,
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    unit_normal = NULL,
+    area = NULL,
+    canonical = TRUE,
+    target_normal = NULL
 ) {
     if (!isTRUE(prepared_host$valid_convex)) {
         return(NULL)
@@ -695,6 +726,57 @@ geom__interior_rectangle_order <- function(
         return(NULL)
     }
 
+    if (!is.null(unit_normal) && !is.null(area)) {
+        if (!is.finite(area) || area <= profile$area) {
+            return(NULL)
+        }
+        own_plane_err <- max(abs(
+            as.vector(xyz %*% unit_normal) - sum(xyz[1L, ] * unit_normal)
+        ))
+        if (
+            !is.finite(own_plane_err) ||
+                own_plane_err > profile$planarity_distance
+        ) {
+            return(NULL)
+        }
+        proj <- setdiff(1:3, which.max(abs(unit_normal)))
+        xy <- if (identical(proj, prepared_host$projection)) {
+            win_xy
+        } else {
+            xyz[, proj, drop = FALSE]
+        }
+        nnxt4 <- c(3L, 4L, 1L, 2L)
+        e1x <- xy[nxt4, 1L] - xy[, 1L]
+        e1y <- xy[nxt4, 2L] - xy[, 2L]
+        e2x <- xy[nnxt4, 1L] - xy[nxt4, 1L]
+        e2y <- xy[nnxt4, 2L] - xy[nxt4, 2L]
+        len1 <- sqrt(e1x * e1x + e1y * e1y)
+        len2 <- sqrt(e2x * e2x + e2y * e2y)
+        if (
+            any(len1 < distance_tolerance) ||
+                any(len2 < distance_tolerance) ||
+                any(
+                    abs(e1x * e2x + e1y * e2y) >
+                        sin(profile$angle) * len1 * len2
+                )
+        ) {
+            return(NULL)
+        }
+        if (!isTRUE(canonical)) {
+            if (
+                !is.null(target_normal) &&
+                    sum(unit_normal * target_normal) < 0.0
+            ) {
+                return(4:1)
+            }
+            return(1:4)
+        }
+        return(geom__canonical_vertex_order(
+            xyz,
+            list(signed_area = geom__signed_area_2d(xy))
+        ))
+    }
+
     src_frame <- geom__polygon_frame(xyz, profile$normal_magnitude)
     if (
         !src_frame$valid ||
@@ -710,6 +792,15 @@ geom__interior_rectangle_order <- function(
         return(NULL)
     }
 
+    if (!isTRUE(canonical)) {
+        if (
+            !is.null(target_normal) &&
+                sum(src_frame$normal * target_normal) < 0.0
+        ) {
+            return(4:1)
+        }
+        return(1:4)
+    }
     geom__canonical_vertex_order(xyz, src_frame)
 }
 

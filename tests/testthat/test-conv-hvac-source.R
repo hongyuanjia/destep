@@ -399,3 +399,34 @@ test_that("hvac__plan_airside_systems returns symmetric plans through the source
     expect_false("outdoor_air_flow_m3_s" %in% names(plans[[1L]]$zones))
     expect_false("outdoor_air_flow_m3_s" %in% names(plans[[2L]]$zones))
 })
+
+test_that("hvac__source_component_counts batches present tables and handles missing tables", {
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    # Zero tables present returns typed NAs with zero queries.
+    empty <- hvac__source_component_counts(con)
+    expect_equal(nrow(empty), 10L)
+    expect_true(all(!empty$PRESENT))
+    expect_true(all(is.na(empty$ROW_COUNT)))
+
+    DBI::dbWriteTable(con, "CHILLER", data.frame(ID = 1:2))
+    DBI::dbWriteTable(con, "FAN", data.frame(ID = integer()))
+    DBI::dbWriteTable(con, "LIB_CHILLER", data.frame(ID = 1:5))
+
+    conv__cache_init(con)
+    on.exit(conv__cache_clear(con), add = TRUE)
+
+    counts <- hvac__source_component_counts(con)
+    expect_identical(counts[TABLE == "CHILLER", ROW_COUNT], 2L)
+    expect_identical(counts[TABLE == "FAN", ROW_COUNT], 0L)
+    expect_identical(counts[TABLE == "LIB_CHILLER", ROW_COUNT], 5L)
+    expect_true(is.na(counts[TABLE == "BOILER", ROW_COUNT]))
+    expect_identical(counts[TABLE == "BOILER", PRESENT], FALSE)
+
+    # Cached snapshot ignores post-cache mutations and protects against caller edits.
+    data.table::set(counts, 1L, "ROW_COUNT", 999L)
+    DBI::dbExecute(con, "DELETE FROM CHILLER")
+    again <- hvac__source_component_counts(con)
+    expect_identical(again[TABLE == "CHILLER", ROW_COUNT], 2L)
+})

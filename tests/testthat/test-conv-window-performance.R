@@ -520,11 +520,24 @@ test_that("window__type_performance maps multiple N2 types via fmatch and window
     )
     expect_true(all(is.na(perf$NORMAL_SOLAR_TAU[3:4])))
 
-    # Dropping SURFACE proves window__diagnostics reuses preloaded face emissivities.
+    # Dropping SURFACE proves window__diagnostics operates purely on preloaded columns.
     DBI::dbExecute(db, "DROP TABLE SURFACE")
-    diag <- window__diagnostics(db, perf)
+    diag <- window__diagnostics(perf)
     expect_equal(diag$SIDE1_BLACKNESS, c(0.84, 0.84, 0.0, 0.84))
     expect_equal(diag$SIDE2_BLACKNESS, c(0.84, 0.20, 0.84, 0.84))
+
+    # Rejects tables lacking preloaded blackness columns or with duplicate WINDOW_ID.
+    no_blackness <- data.table::copy(perf)
+    data.table::set(no_blackness, NULL, "SIDE1_BLACKNESS", NULL)
+    expect_error(
+        window__diagnostics(no_blackness),
+        "Could not resolve one source face pair per WINDOW.ID"
+    )
+    dup_perf <- rbind(perf, perf[1L])
+    expect_error(
+        window__diagnostics(dup_perf),
+        "Could not resolve one source face pair per WINDOW.ID"
+    )
 })
 
 test_that("window__equivalent_objects deduplicates angular tables by SC across variants", {

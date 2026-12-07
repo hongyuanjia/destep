@@ -1095,6 +1095,78 @@ test_that("conv__source_tables() and conv__mutable_tables() gate SCHEDULE_YEAR c
     expect_true(
         "ROOM_RELATION" %in% conv__mutable_tables(ascii_only = TRUE)
     )
+
+    # conv__source_tables() scopes HVAC/plant/catalog tables by hvac mode.
+    plant_catalog_tables <- c(
+        "CHILLER",
+        "BOILER",
+        "COOLINGTOWER",
+        "CPS",
+        "WATER_SYSTEM",
+        "FAN",
+        "DUCTNET",
+        "LIB_CHILLER",
+        "LIB_BOILER",
+        "LIB_COOLINGTOWER"
+    )
+    expect_true(all(
+        c("AC_SYS", "AHU", plant_catalog_tables) %in%
+            conv__source_tables("auto")
+    ))
+    expect_identical(
+        conv__source_tables("auto"),
+        conv__source_tables("physical")
+    )
+    ideal_tables <- conv__source_tables("ideal_loads")
+    expect_true(all(c("AC_SYS", "AHU") %in% ideal_tables))
+    expect_false(any(plant_catalog_tables %in% ideal_tables))
+    none_tables <- conv__source_tables("none")
+    expect_false(any(c("AC_SYS", "AHU", plant_catalog_tables) %in% none_tables))
+
+    # Static SYS_* catalog tables follow the same clean-table precheck:
+    # clean unprefixed SYS_* tables omit TEMP materialization, while dirty,
+    # ascii_only non-ASCII, or non-empty prefixed SYS_* tables stay mutable.
+    sys_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(sys_db), add = TRUE)
+    DBI::dbWriteTable(
+        sys_db,
+        "SYS_MATERIAL",
+        data.frame(
+            MATERIAL_ID = 1:2,
+            CNAME = c("Concrete", "\u6df7\u51dd\u571f")
+        )
+    )
+    DBI::dbWriteTable(
+        sys_db,
+        "SYS_APP_MATERIAL",
+        data.frame(APP_MATERIAL_ID = 1L, CNAME = "Paint")
+    )
+    DBI::dbWriteTable(
+        sys_db,
+        "SYS_DOOR",
+        data.frame(DOOR_ID = 1:2, CNAME = c("Door", "Door"))
+    )
+    DBI::dbWriteTable(
+        sys_db,
+        "SYS_OUTWALL",
+        data.frame(STRUCT_ID = 1L, CNAME = "Wall 1")
+    )
+    DBI::dbWriteTable(
+        sys_db,
+        "SYS_INWALL",
+        data.frame(STRUCT_ID = integer(), CNAME = character())
+    )
+    mut_default <- conv__mutable_tables(sys_db, ascii_only = FALSE)
+    expect_false("SYS_MATERIAL" %in% mut_default)
+    expect_false("SYS_APP_MATERIAL" %in% mut_default)
+    expect_true("SYS_DOOR" %in% mut_default)
+    expect_true("SYS_OUTWALL" %in% mut_default)
+    expect_false("SYS_INWALL" %in% mut_default)
+
+    mut_ascii <- conv__mutable_tables(sys_db, ascii_only = TRUE)
+    expect_true("SYS_MATERIAL" %in% mut_ascii)
+    expect_false("SYS_APP_MATERIAL" %in% mut_ascii)
+    expect_true("SYS_OUTWALL" %in% mut_ascii)
 })
 
 test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and unified audit on real fixtures", {
@@ -1148,6 +1220,21 @@ test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and 
         expect_null(attr(idf_accdb, "conversion"))
         expect_null(attr(idf_accdb, "ventilation"))
         expect_s3_class(destep_audit(idf_accdb)$ventilation, "data.table")
+
+        # Explicit hvac = "ideal_loads" skips exporting plant/catalogue tables
+        # from Access while producing an identical valid IDF.
+        idf_accdb_ideal <- suppressWarnings(to_idf(
+            accdb_path,
+            "23.1",
+            options = destep_opts(hvac = "ideal_loads")
+        ))
+        expect_true(idf_accdb_ideal$is_valid(level = "final"))
+        expect_identical(
+            nrow(idf_accdb_ideal$to_table()),
+            nrow(idf$to_table())
+        )
+        ideal_comp <- destep_audit(idf_accdb_ideal)$hvac$source$components
+        expect_false(any(ideal_comp$PRESENT))
     }
 })
 

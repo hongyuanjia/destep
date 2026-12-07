@@ -88,10 +88,12 @@ state_controls__apply <- function(model, options, facts, compile = TRUE) {
     conv__result(objects = objects, facts = list(), audit = audit)
 }
 
-# Build actuated activity schedules and EMS feedback loops per (zone, level)
-# from structured people_records, sharing a single loop between minimum and
-# scheduled People objects in the same physical room. People objects already
-# bind to these schedule names upfront during internal_gains__convert().
+# Build actuated activity schedules and EMS feedback loops from structured
+# people_records, consuming `people_records$activity_schedule_name` as the
+# authoritative schedule contract emitted upfront by internal_gains__convert().
+# Multiple People records sharing the same schedule name (e.g. minimum and
+# scheduled slots in one room) share one feedback loop after validating they
+# agree on zone_name and activity_level.
 state_controls__people <- function(people_records) {
     if (is.null(people_records) || nrow(people_records) == 0L) {
         return(list(
@@ -104,32 +106,77 @@ state_controls__people <- function(people_records) {
     zone_names <- as.character(people_records$zone_name)
     sensible_fractions <- as.numeric(people_records$sensible_heat_fraction)
     levels <- as.numeric(people_records$activity_level)
+    sched_names <- if ("activity_schedule_name" %in% names(people_records)) {
+        as.character(people_records$activity_schedule_name)
+    } else {
+        rep.int(NA_character_, nrow(people_records))
+    }
     if (
         any(
             !is.finite(sensible_fractions) |
                 sensible_fractions != 1 |
-                !is.finite(levels)
+                !is.finite(levels) |
+                is.na(zone_names) |
+                !nzchar(zone_names) |
+                is.na(sched_names) |
+                !nzchar(sched_names)
         )
     ) {
         abort(
-            "Temperature feedback requires generated sensible-only People with constant nominal activity.",
+            "Temperature feedback requires generated sensible-only People with constant nominal activity and valid activity schedule names.",
             class = "destep_unsupported_state_control"
         )
     }
 
-    keys <- paste(zone_names, format(levels, digits = 17), sep = "\r")
-    keep <- collapse::whichv(collapse::fduplicated(keys), FALSE)
+    # Deduplicate by the authoritative emitted schedule name in first-appearance
+    # order, verifying that every slot bound to the same schedule agrees on its
+    # zone and nominal activity level.
+    keep <- collapse::whichv(collapse::fduplicated(sched_names), FALSE)
+    first_match <- collapse::fmatch(sched_names, sched_names[keep])
+    ref_idx <- keep[first_match]
+    if (
+        any(zone_names != zone_names[ref_idx]) ||
+            any(levels != levels[ref_idx])
+    ) {
+        abort(
+            "Temperature feedback activity schedule names must map consistently to one zone and nominal activity level.",
+            class = "destep_unsupported_state_control"
+        )
+    }
+
     n_unique <- length(keep)
     registers <- vector("list", n_unique)
     spec_chunks <- vector("list", n_unique)
     prov_chunks <- vector("list", n_unique)
+    default_pattern <- paste0(
+        "^",
+        EP_EMS_PREFIXES$people_feedback,
+        "[0-9]+_Activity$"
+    )
+    used_prefixes <- character(n_unique)
+    next_fallback <- 1L
 
     for (k in seq_len(n_unique)) {
         idx <- keep[[k]]
         zone_name <- zone_names[[idx]]
         level <- levels[[idx]]
-        prefix <- paste0(EP_EMS_PREFIXES$people_feedback, k)
-        activity <- paste0(prefix, "_Activity")
+        activity <- sched_names[[idx]]
+        if (grepl(default_pattern, activity)) {
+            prefix <- base::sub("_Activity$", "", activity)
+        } else {
+            repeat {
+                candidate <- paste0(
+                    EP_EMS_PREFIXES$people_feedback,
+                    next_fallback
+                )
+                next_fallback <- next_fallback + 1L
+                if (!candidate %in% used_prefixes) {
+                    prefix <- candidate
+                    break
+                }
+            }
+        }
+        used_prefixes[[k]] <- prefix
         sub <- function(text) ems__substitute_prefix(prefix, text)
         prog_names <- sub(c("P_Init", "P_Begin", "P_End"))
         spec_chunks[[k]] <- list(

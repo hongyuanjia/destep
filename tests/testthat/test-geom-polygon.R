@@ -470,3 +470,92 @@ test_that("eplus_geom__profile() emits destep_unvalidated_geometry_version inher
     expect_s3_class(seen, "destep_warning")
     expect_match(conditionMessage(seen), "geometry compatibility profile")
 })
+
+test_that("geom__interior_rectangle_order fast path reuses precomputed normal/area without Newell or coord_key", {
+    profile <- eplus_geom__profile()
+    host <- data.table::data.table(
+        POINT_NO = 0:3,
+        POINT_X = c(0, 6, 6, 0),
+        POINT_Y = 0.0,
+        POINT_Z = c(0, 0, 4, 4)
+    )
+    prepared <- geom__prepare_convex_host(host, profile)
+    rect_ccw <- matrix(
+        c(1, 0, 1, 3, 0, 1, 3, 0, 3, 1, 0, 3),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    frame <- geom__polygon_frame(rect_ccw, profile$normal_magnitude)
+
+    newell_calls <- 0L
+    coord_key_calls <- 0L
+    orig_newell <- geom__newell_vector
+    orig_key <- geom__coord_key
+    local_mocked_bindings(
+        geom__newell_vector = function(value) {
+            newell_calls <<- newell_calls + 1L
+            orig_newell(value)
+        },
+        geom__coord_key = function(x, y, z) {
+            coord_key_calls <<- coord_key_calls + 1L
+            orig_key(x, y, z)
+        }
+    )
+
+    ord_same <- geom__interior_rectangle_order(
+        rect_ccw,
+        prepared,
+        profile,
+        unit_normal = frame$normal,
+        area = frame$area,
+        canonical = FALSE,
+        target_normal = frame$normal
+    )
+    ord_flip <- geom__interior_rectangle_order(
+        rect_ccw,
+        prepared,
+        profile,
+        unit_normal = frame$normal,
+        area = frame$area,
+        canonical = FALSE,
+        target_normal = -frame$normal
+    )
+    expect_identical(ord_same, 1:4)
+    expect_identical(ord_flip, 4:1)
+    expect_identical(newell_calls, 0L)
+    expect_identical(coord_key_calls, 0L)
+
+    # return_geometry = TRUE on geom__orient_polygons_by_group matches scalar helpers.
+    face_dt <- data.table::data.table(
+        OUTPUT_ID = rep("w1", 4L),
+        NAME = rep("W1", 4L),
+        AZIMUTH = rep(0.0, 4L),
+        TILT = rep(90.0, 4L),
+        POINT_NO = 0:3,
+        POINT_X = rect_ccw[, 1L],
+        POINT_Y = rect_ccw[, 2L],
+        POINT_Z = rect_ccw[, 3L]
+    )
+    res <- geom__orient_polygons_by_group(
+        face_dt,
+        "OUTPUT_ID",
+        270.0,
+        profile,
+        return_geometry = TRUE
+    )
+    expect_equal(res$geometry$area, frame$area, tolerance = 1e-12)
+    expect_equal(
+        c(res$geometry$ux, res$geometry$uy, res$geometry$uz),
+        geom__unit_normal(res$table),
+        tolerance = 1e-12
+    )
+    empty_res <- geom__orient_polygons_by_group(
+        face_dt[0L],
+        "OUTPUT_ID",
+        270.0,
+        profile,
+        return_geometry = TRUE
+    )
+    expect_equal(nrow(empty_res$table), 0L)
+    expect_length(empty_res$geometry$area, 0L)
+})

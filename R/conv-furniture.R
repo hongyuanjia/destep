@@ -31,18 +31,22 @@ furniture__convert <- function(dest, ep, compile = TRUE) {
     ) {
         return(NULL)
     }
-    room <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        "
-        SELECT R.ID, R.NAME AS ROOM_NAME, R.AREA,
-            T.FURNITURE_COEF AS COEFFICIENT
-        FROM ROOM R LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID
-        ORDER BY R.ID
-    "
-    ))
-    if (!nrow(room)) {
+    room_dt <- db__read_table_cached(dest, "ROOM")
+    if (!nrow(room_dt)) {
         return(NULL)
     }
+    rtd_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+    if (nrow(room_dt) > 1L) {
+        ord <- collapse::radixorderv(room_dt$ID, na.last = FALSE)
+        room_dt <- collapse::ss(room_dt, ord, check = FALSE)
+    }
+    t_idx <- db__match_key(room_dt$TYPE, rtd_dt$ID)
+    room <- data.table::data.table(
+        ID = room_dt$ID,
+        ROOM_NAME = room_dt$NAME,
+        AREA = room_dt$AREA,
+        COEFFICIENT = rtd_dt$FURNITURE_COEF[t_idx]
+    )
     data.table::set(
         room,
         NULL,

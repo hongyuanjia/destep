@@ -213,28 +213,47 @@ internal_gains__has_moisture <- function(dest, family = NULL) {
         unique(family)
     }
 
-    clauses <- character(length(selected))
-    for (i in seq_along(selected)) {
-        spec <- moisture_specs[[selected[[i]]]]
-        if (db_has_fields(dest, "ROOM_TYPE_DATA", spec$moisture_fields)) {
-            clauses[[i]] <- paste0("(", spec$moisture_where, ")")
-        }
-    }
-    clauses <- clauses[nzchar(clauses)]
-    if (length(clauses) == 0L) {
+    room_dt <- db__read_table_cached(dest, "ROOM")
+    rtd_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+    if (nrow(room_dt) == 0L || nrow(rtd_dt) == 0L) {
         return(FALSE)
     }
-
-    nrow(DBI::dbGetQuery(
-        dest,
-        paste(
-            "SELECT 1 FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
-            "WHERE",
-            paste(clauses, collapse = " OR "),
-            "LIMIT 1"
-        )
-    )) >
-        0L
+    matched_t <- collapse::funique(
+        collapse::na_rm(db__match_key(room_dt$TYPE, rtd_dt$ID)),
+        sort = FALSE
+    )
+    if (length(matched_t) == 0L) {
+        return(FALSE)
+    }
+    for (fam in selected) {
+        spec <- moisture_specs[[fam]]
+        if (!db_has_fields(dest, "ROOM_TYPE_DATA", spec$moisture_fields)) {
+            next
+        }
+        if (identical(fam, "people")) {
+            o_max <- rtd_dt$O_MAXNUMBER[matched_t]
+            o_min <- rtd_dt$O_MINNUMBER[matched_t]
+            o_damp <- rtd_dt$O_DAMP_PER_PERSON[matched_t]
+            if (
+                any(
+                    ((!is.na(o_max) & o_max > 0) |
+                        (!is.na(o_min) & o_min > 0)) &
+                        (!is.na(o_damp) & o_damp > 0)
+                )
+            ) {
+                return(TRUE)
+            }
+        } else if (identical(fam, "equipment")) {
+            e_max <- rtd_dt$E_MAX_HUM[matched_t]
+            e_min <- rtd_dt$E_MIN_HUM[matched_t]
+            if (
+                any((!is.na(e_max) & e_max > 0) | (!is.na(e_min) & e_min > 0))
+            ) {
+                return(TRUE)
+            }
+        }
+    }
+    FALSE
 }
 
 # Internal gains used by Calload exist only when rooms can select a room-type
@@ -263,9 +282,34 @@ internal_gains__warn_surface_distribution <- function(dest) {
         return(invisible(FALSE))
     }
 
-    # These three fixed schema branches allow reduced input schemas without
-    # querying absent gain-family columns. The UNION removes repeated room types.
-    branches <- character(length(INTERNAL_GAINS_FAMILIES))
+    # Evaluate the three fixed schema branches in memory over cached ROOM,
+    # ROOM_TYPE_DATA, and DIST_MODE snapshots so reduced schemas skip absent
+    # gain-family columns without repeating multi-table SQL UNIONs.
+    room_dt <- db__read_table_cached(dest, "ROOM")
+    rtd_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+    dm_dt <- db__read_table_cached(dest, "DIST_MODE")
+    matched_t <- collapse::funique(
+        collapse::na_rm(db__match_key(room_dt$TYPE, rtd_dt$ID)),
+        sort = FALSE
+    )
+    if (length(matched_t) == 0L || nrow(dm_dt) == 0L) {
+        return(invisible(FALSE))
+    }
+
+    dm_air <- as.numeric(dm_dt$DIST_AIR)
+    dm_around <- as.numeric(dm_dt$DIST_AROUND)
+    dm_floor <- as.numeric(dm_dt$DIST_FLOOR)
+    dm_roof <- as.numeric(dm_dt$DIST_ROOF)
+    dm_qualifies <- !is.na(dm_air) &
+        dm_air < 1 &
+        ((!is.na(dm_around) & dm_around > 0) |
+            (!is.na(dm_floor) & dm_floor > 0) |
+            (!is.na(dm_roof) & dm_roof > 0))
+    if (!any(dm_qualifies)) {
+        return(invisible(FALSE))
+    }
+
+    chunks <- vector("list", length(INTERNAL_GAINS_FAMILIES))
     for (i in seq_along(INTERNAL_GAINS_FAMILIES)) {
         spec <- INTERNAL_GAINS_FAMILIES[[i]]
         dist_col <- paste0(spec$prefix, "_DIST_MODE")
@@ -280,39 +324,41 @@ internal_gains__warn_surface_distribution <- function(dest) {
         ) {
             next
         }
-        sensible <- if (nzchar(factor)) {
-            paste0(" AND T.", factor, " > 0")
-        } else {
-            ""
+        min_v <- as.numeric(rtd_dt[[spec$min_col]][matched_t])
+        max_v <- as.numeric(rtd_dt[[spec$max_col]][matched_t])
+        ok <- (!is.na(min_v) & min_v > 0) | (!is.na(max_v) & max_v > 0)
+        if (nzchar(factor)) {
+            fac_v <- as.numeric(rtd_dt[[factor]][matched_t])
+            ok <- ok & !is.na(fac_v) & fac_v > 0
         }
-        branches[[i]] <- sprintf(
-            paste(
-                "SELECT '%s' AS GAIN_TYPE, D.DIST_MODE_ID, D.DIST_AIR,",
-                "D.DIST_AROUND, D.DIST_FLOOR, D.DIST_ROOF",
-                "FROM ROOM R JOIN ROOM_TYPE_DATA T ON R.TYPE=T.ID",
-                "JOIN DIST_MODE D ON T.%s=D.DIST_MODE_ID",
-                "WHERE (T.%s > 0 OR T.%s > 0)%s",
-                "AND D.DIST_AIR < 1",
-                "AND (D.DIST_AROUND > 0 OR D.DIST_FLOOR > 0 OR D.DIST_ROOF > 0)"
-            ),
-            spec$prefix,
-            dist_col,
-            spec$min_col,
-            spec$max_col,
-            sensible
+        if (!any(ok)) {
+            next
+        }
+        dm_idx <- db__match_key(
+            rtd_dt[[dist_col]][matched_t[ok]],
+            dm_dt$DIST_MODE_ID
+        )
+        dm_idx <- collapse::funique(collapse::na_rm(dm_idx), sort = FALSE)
+        dm_idx <- dm_idx[dm_qualifies[dm_idx]]
+        if (length(dm_idx) == 0L) {
+            next
+        }
+        chunks[[i]] <- data.table::data.table(
+            GAIN_TYPE = rep.int(spec$prefix, length(dm_idx)),
+            DIST_MODE_ID = dm_dt$DIST_MODE_ID[dm_idx],
+            DIST_AIR = dm_dt$DIST_AIR[dm_idx],
+            DIST_AROUND = dm_dt$DIST_AROUND[dm_idx],
+            DIST_FLOOR = dm_dt$DIST_FLOOR[dm_idx],
+            DIST_ROOF = dm_dt$DIST_ROOF[dm_idx]
         )
     }
-    branches <- branches[nzchar(branches)]
-    if (!length(branches)) {
+    chunks <- Filter(Negate(is.null), chunks)
+    if (!length(chunks)) {
         return(invisible(FALSE))
     }
-    modes <- DBI::dbGetQuery(
-        dest,
-        paste0(
-            paste(branches, collapse = " UNION "),
-            " ORDER BY GAIN_TYPE, DIST_MODE_ID"
-        )
-    )
+    modes_dt <- collapse::funique(data.table::rbindlist(chunks), sort = FALSE)
+    data.table::setorderv(modes_dt, c("GAIN_TYPE", "DIST_MODE_ID"))
+    modes <- as.data.frame(modes_dt)
     if (!nrow(modes)) {
         return(invisible(FALSE))
     }
@@ -380,7 +426,10 @@ internal_gains__convert_people <- function(
             format(slot_activity, digits = 17),
             sep = "\r"
         )
-        fb_group <- collapse::fmatch(fb_key, collapse::funique(fb_key))
+        fb_group <- collapse::fmatch(
+            fb_key,
+            collapse::funique(fb_key, sort = FALSE)
+        )
         slot_activity_sched <- paste0(
             EP_EMS_PREFIXES$people_feedback,
             fb_group,
@@ -872,8 +921,10 @@ internal_gains__lights_ratio_objects <- function(
 }
 
 # Query, validate references, filter active rows, and coerce numeric columns for
-# one ROOM_TYPE_DATA internal-gain family (occupants, lighting, or equipment).
-# Reduced schemas that omit a family's min/max columns are skipped cleanly.
+# one ROOM_TYPE_DATA internal-gain family (occupants, lighting, or equipment)
+# using shared cached ROOM, ROOM_TYPE_DATA, and DIST_MODE snapshots so all
+# three gain families avoid repeating SQLite joins. Reduced schemas that omit a
+# family's min/max columns are skipped cleanly.
 internal_gains__query_family <- function(dest, spec) {
     if (
         !internal_gains__has_room_type_data(dest) ||
@@ -886,69 +937,109 @@ internal_gains__query_family <- function(dest, spec) {
         return(NULL)
     }
 
-    active_expr <- sprintf("T.%s != 0 OR T.%s != 0", spec$max_col, spec$min_col)
-    if (!is.null(spec$active_extra) && nzchar(spec$active_extra)) {
-        active_expr <- paste(active_expr, "OR", spec$active_extra)
+    room_dt <- db__read_table_cached(dest, "ROOM")
+    if (nrow(room_dt) == 0L) {
+        return(NULL)
+    }
+    rtd_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+    if (nrow(room_dt) > 1L) {
+        ord <- collapse::radixorderv(room_dt$ID, na.last = FALSE)
+        room_dt <- collapse::ss(room_dt, ord, check = FALSE)
     }
 
-    select_cols <- c(
-        "R.ID AS ID",
-        sprintf("R.NAME || ' %s' AS NAME", spec$suffix),
-        "R.ID AS ROOM_ID",
-        "R.NAME AS ROOM_NAME",
-        "R.TYPE AS ROOM_TYPE_ID",
-        "T.ID AS ROOM_TYPE_DATA_ID",
-        sprintf("T.%s_SCHEDULE AS SCHEDULE_ID", spec$prefix),
-        sprintf("T.%s_DIST_MODE AS DIST_MODE_ID", spec$prefix),
-        sprintf("T.%s_PER_AREA AS CALCULATION_BASIS", spec$prefix),
-        sprintf("CASE WHEN %s THEN 1 ELSE 0 END AS ACTIVE", active_expr),
-        sprintf(
-            "CASE WHEN T.%s_PER_AREA = 1 THEN '%s' ELSE '%s' END AS METHOD",
-            spec$prefix,
+    n <- nrow(room_dt)
+    t_idx <- db__match_key(room_dt$TYPE, rtd_dt$ID)
+    sched_col <- paste0(spec$prefix, "_SCHEDULE")
+    dist_col <- paste0(spec$prefix, "_DIST_MODE")
+    basis_col <- paste0(spec$prefix, "_PER_AREA")
+
+    max_v <- as.numeric(rtd_dt[[spec$max_col]][t_idx])
+    min_v <- as.numeric(rtd_dt[[spec$min_col]][t_idx])
+    basis <- rtd_dt[[basis_col]][t_idx]
+    dist_id <- rtd_dt[[dist_col]][t_idx]
+
+    active <- (!is.na(max_v) & max_v != 0) | (!is.na(min_v) & min_v != 0)
+    if (identical(spec$key, "EQUIPMENT")) {
+        max_hum <- as.numeric(rtd_dt$E_MAX_HUM[t_idx])
+        min_hum <- as.numeric(rtd_dt$E_MIN_HUM[t_idx])
+        active <- active |
+            (!is.na(max_hum) & max_hum != 0) |
+            (!is.na(min_hum) & min_hum != 0)
+    }
+
+    dm_dt <- db__read_table_cached(dest, "DIST_MODE")
+    fraction_radiant <- if (
+        nrow(dm_dt) > 0L && all(c("DIST_MODE_ID", "DIST_AIR") %in% names(dm_dt))
+    ) {
+        dm_idx <- db__match_key(dist_id, dm_dt$DIST_MODE_ID)
+        1.0 - as.numeric(dm_dt$DIST_AIR[dm_idx])
+    } else {
+        rep(NA_real_, n)
+    }
+
+    is_per_area <- !is.na(basis) & basis == 1L
+    is_total <- !is.na(basis) & basis != 1L
+    r_name <- as.character(room_dt$NAME)
+    gain_cols <- list(
+        ID = room_dt$ID,
+        NAME = data.table::fifelse(
+            is.na(r_name),
+            NA_character_,
+            paste(r_name, spec$suffix)
+        ),
+        ROOM_ID = room_dt$ID,
+        ROOM_NAME = r_name,
+        ROOM_TYPE_ID = room_dt$TYPE,
+        ROOM_TYPE_DATA_ID = rtd_dt$ID[t_idx],
+        SCHEDULE_ID = rtd_dt[[sched_col]][t_idx],
+        DIST_MODE_ID = dist_id,
+        CALCULATION_BASIS = basis,
+        ACTIVE = as.integer(active),
+        METHOD = data.table::fifelse(
+            is_per_area,
             spec$per_area_method,
             spec$total_method
-        ),
-        sprintf(
-            "CASE WHEN T.%s_PER_AREA != 1 THEN T.%s ELSE NULL END AS %s",
-            spec$prefix,
-            spec$max_col,
-            spec$total_col
-        ),
-        sprintf(
-            "CASE WHEN T.%s_PER_AREA = 1 THEN T.%s ELSE NULL END AS %s",
-            spec$prefix,
-            spec$max_col,
-            spec$area_col
-        ),
-        sprintf(
-            "CASE WHEN T.%s_PER_AREA != 1 THEN T.%s ELSE NULL END AS %s",
-            spec$prefix,
-            spec$min_col,
-            spec$min_total_col
-        ),
-        sprintf(
-            "CASE WHEN T.%s_PER_AREA = 1 THEN T.%s ELSE NULL END AS %s",
-            spec$prefix,
-            spec$min_col,
-            spec$min_area_col
-        ),
-        "1.0 - DM.DIST_AIR AS FRACTION_RADIANT",
-        spec$extra_select
+        )
     )
-
-    sql <- sprintf(
-        paste(
-            "SELECT %s",
-            "FROM ROOM R",
-            "LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID",
-            "LEFT JOIN DIST_MODE DM ON T.%s_DIST_MODE = DM.DIST_MODE_ID",
-            "ORDER BY R.ID"
-        ),
-        paste(select_cols, collapse = ", "),
-        spec$prefix
+    gain_cols[[spec$total_col]] <- data.table::fifelse(
+        is_total,
+        max_v,
+        NA_real_
     )
+    gain_cols[[spec$area_col]] <- data.table::fifelse(
+        is_per_area,
+        max_v,
+        NA_real_
+    )
+    gain_cols[[spec$min_total_col]] <- data.table::fifelse(
+        is_total,
+        min_v,
+        NA_real_
+    )
+    gain_cols[[spec$min_area_col]] <- data.table::fifelse(
+        is_per_area,
+        min_v,
+        NA_real_
+    )
+    gain_cols$FRACTION_RADIANT <- fraction_radiant
 
-    gain <- data.table::setDT(DBI::dbGetQuery(dest, sql))
+    if (identical(spec$key, "PEOPLE")) {
+        gain_cols$ACTIVITY_LEVEL <- as.numeric(rtd_dt$O_HEAT_PER_PERSON[t_idx])
+        gain_cols$MOISTURE_GRAMS_PER_HOUR <- as.numeric(
+            rtd_dt$O_DAMP_PER_PERSON[t_idx]
+        )
+        gain_cols$SENSIBLE_HEAT_FRACTION <- rep.int(1.0, n)
+    } else if (identical(spec$key, "LIGHTS")) {
+        gain_cols$ROOM_AREA <- as.numeric(room_dt$AREA)
+        gain_cols$HEAT_TO_ELECTRIC_RATIO <- as.numeric(
+            rtd_dt$L_HEAT_RATE[t_idx]
+        )
+    } else if (identical(spec$key, "EQUIPMENT")) {
+        gain_cols$MAX_HUM <- max_hum
+        gain_cols$MIN_HUM <- min_hum
+    }
+
+    gain <- data.table::as.data.table(gain_cols)
     # Resolve schedule names from the cached SCHEDULE_YEAR index instead of
     # re-joining SCHEDULE_YEAR across all three internal-gain families.
     sched_index <- schedule_store__index(dest)
@@ -956,7 +1047,7 @@ internal_gains__query_family <- function(dest, spec) {
         gain,
         NULL,
         "SCHEDULE_NAME",
-        sched_index$NAME[collapse::fmatch(
+        sched_index$NAME[db__match_key(
             gain$SCHEDULE_ID,
             sched_index$SCHEDULE_ID
         )]
@@ -966,7 +1057,7 @@ internal_gains__query_family <- function(dest, spec) {
     if (length(active_rows) == 0L) {
         return(NULL)
     }
-    gain <- gain[active_rows]
+    gain <- collapse::ss(gain, active_rows, check = FALSE)
 
     dt_force_numeric(
         gain,

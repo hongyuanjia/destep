@@ -396,3 +396,42 @@ test_that("surface__decompose_planes leaves input intact and splits only concave
     )
     expect_equal(with_frames, decomposed)
 })
+
+test_that("surface__simplify_coordinates skips Newell only when input_valid = TRUE and no vertex is dropped", {
+    clean_rect <- matrix(
+        c(0, 0, 0, 4, 0, 0, 4, 3, 0, 0, 3, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    collinear_rect <- matrix(
+        c(0, 0, 0, 2, 0, 0, 4, 0, 0, 4, 3, 0, 0, 3, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    newell_calls <- 0L
+    orig_newell <- geom__newell_vector
+    local_mocked_bindings(
+        geom__newell_vector = function(value) {
+            newell_calls <<- newell_calls + 1L
+            orig_newell(value)
+        }
+    )
+
+    expect_identical(
+        surface__simplify_coordinates(clean_rect, input_valid = TRUE),
+        1:4
+    )
+    expect_identical(newell_calls, 0L)
+
+    expect_identical(
+        surface__simplify_coordinates(collinear_rect, input_valid = TRUE),
+        c(1L, 3L, 4L, 5L)
+    )
+    expect_identical(newell_calls, 1L)
+
+    expect_identical(
+        surface__simplify_coordinates(clean_rect, input_valid = FALSE),
+        1:4
+    )
+    expect_identical(newell_calls, 2L)
+})

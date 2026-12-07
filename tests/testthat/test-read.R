@@ -260,4 +260,133 @@ test_that("read__split_mdb_inserts preserves newlines, BLOBs, and batches single
     expect_length(out_compact, 2L)
     expect_true(all(startsWith(out_compact, "INSERT INTO `T`")))
     expect_true(all(endsWith(out_compact, ";")))
+
+    # Empty string, mixed delimiters, UTF-8 table names, and large hex BLOBs
+    expect_equal(read__split_mdb_inserts(""), character())
+    blob_hex <- paste0(
+        "X'",
+        paste(rep("0123456789abcdef", 1095L), collapse = ""),
+        "'"
+    )
+    utf8_rows <- paste0(
+        "INSERT INTO `\u8868T` (`ID`, `NAME`, `DATA`) VALUES (",
+        1:3,
+        ",\"",
+        c("semi;colon;\nnewline", "\u7a7a\u8c03\u65f6\u95f4\u8868", "plain"),
+        "\",",
+        c(blob_hex, "NULL", blob_hex),
+        ");"
+    )
+    mixed_sql <- paste0(
+        utf8_rows[[1L]],
+        "\r\n",
+        utf8_rows[[2L]],
+        "\n",
+        utf8_rows[[3L]],
+        "\n"
+    )
+    mixed_batched <- read__split_mdb_inserts(mixed_sql, batch_size = 2L)
+    expect_length(mixed_batched, 2L)
+
+    conn2 <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(conn2), add = TRUE)
+    DBI::dbExecute(
+        conn2,
+        "CREATE TABLE `\u8868T` (`ID` INTEGER, `NAME` varchar, `DATA` BLOB)"
+    )
+    for (stmt in mixed_batched) {
+        DBI::dbExecute(conn2, stmt)
+    }
+    res2 <- DBI::dbReadTable(conn2, "\u8868T")
+    expect_equal(res2$ID, 1:3)
+    expect_equal(
+        res2$NAME,
+        c("semi;colon;\nnewline", "\u7a7a\u8c03\u65f6\u95f4\u8868", "plain")
+    )
+    expect_equal(length(res2$DATA[[1L]]), 8760L)
+    expect_null(res2$DATA[[2L]])
+    expect_identical(res2$DATA[[1L]], res2$DATA[[3L]])
+})
+
+test_that("read__execute_mdb_sql_file streams chunks across UTF-8, delimiter, and BLOB boundaries", {
+    conn <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(conn), add = TRUE)
+    DBI::dbExecute(
+        conn,
+        "CREATE TABLE `T` (`ID` INTEGER, `NAME` varchar, `DATA` BLOB)"
+    )
+
+    # Empty and whitespace-only files execute zero statements cleanly.
+    empty_file <- tempfile("destep-empty-", fileext = ".sql")
+    ws_file <- tempfile("destep-ws-", fileext = ".sql")
+    on.exit(unlink(c(empty_file, ws_file)), add = TRUE)
+    file.create(empty_file)
+    writeBin(charToRaw(paste(rep(" \n", 40L), collapse = "")), ws_file)
+    expect_identical(read__execute_mdb_sql_file(conn, empty_file), 0L)
+    expect_identical(
+        read__execute_mdb_sql_file(conn, ws_file, chunk_bytes = 23L),
+        0L
+    )
+
+    # Tiny chunk_bytes = 37 forces splits inside multi-byte UTF-8 chars, inside
+    # ";\nINSERT INTO " delimiters, and across multi-chunk hex BLOB rows.
+    blob_hex <- paste0("X'", paste(rep("deadbeef", 64L), collapse = ""), "'")
+    rows <- paste0(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES (",
+        1:5,
+        ",\"",
+        c(
+            "\u7532",
+            "\u4e59\n\u4e19;semi",
+            "\u7a7a\u8c03\u623f\u95f4",
+            "",
+            "\u4e01"
+        ),
+        "\",",
+        c("X'0a0b'", "NULL", blob_hex, "NULL", "X'ff'"),
+        ");"
+    )
+    sql_file <- tempfile("destep-chunked-", fileext = ".sql")
+    on.exit(unlink(sql_file), add = TRUE)
+    writeBin(charToRaw(paste0(paste(rows, collapse = "\n"), "\n")), sql_file)
+
+    read__execute_mdb_sql_file(
+        conn,
+        sql_file,
+        batch_size = 2L,
+        chunk_bytes = 37L
+    )
+    res <- DBI::dbReadTable(conn, "T")
+    expect_equal(res$ID, 1:5)
+    expect_equal(
+        res$NAME,
+        c(
+            "\u7532",
+            "\u4e59\n\u4e19;semi",
+            "\u7a7a\u8c03\u623f\u95f4",
+            "",
+            "\u4e01"
+        )
+    )
+    expect_identical(res$DATA[[1L]], as.raw(c(0x0a, 0x0b)))
+    expect_null(res$DATA[[2L]])
+    expect_equal(length(res$DATA[[3L]]), 256L)
+    expect_identical(res$DATA[[5L]], as.raw(0xff))
+
+    # Single large statement spanning multiple chunks (modern mdbtools style).
+    DBI::dbExecute(conn, "DELETE FROM `T`")
+    single_file <- tempfile("destep-single-chunked-", fileext = ".sql")
+    on.exit(unlink(single_file), add = TRUE)
+    single_sql <- paste0(
+        "INSERT INTO `T` (`ID`, `NAME`, `DATA`) VALUES ",
+        "(10,\"\u5355\u884c\n\u6d4b\u8bd5\",",
+        blob_hex,
+        "), (11,\"semi;ok\",NULL);\n"
+    )
+    writeBin(charToRaw(single_sql), single_file)
+    read__execute_mdb_sql_file(conn, single_file, chunk_bytes = 37L)
+    res_single <- DBI::dbReadTable(conn, "T")
+    expect_equal(res_single$ID, c(10L, 11L))
+    expect_equal(res_single$NAME, c("\u5355\u884c\n\u6d4b\u8bd5", "semi;ok"))
+    expect_equal(length(res_single$DATA[[1L]]), 256L)
 })

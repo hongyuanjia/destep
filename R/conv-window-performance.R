@@ -332,7 +332,6 @@ window__type_performance <- function(dest) {
                     data.table::set(window, NULL, col, empty_cols[[col]])
                 }
                 return(window__effective_performance(
-                    dest,
                     window,
                     preloaded = list(
                         row_k = has_row_k,
@@ -597,7 +596,6 @@ window__type_performance <- function(dest) {
                 )
             }
             window__effective_performance(
-                dest,
                 window,
                 preloaded = list(
                     row_k = has_row_k,
@@ -609,10 +607,10 @@ window__type_performance <- function(dest) {
     ))
 }
 
-# Resolve per-window inputs before both construction and geometry conversion.
-# Missing optional schema remains an explicit aggregate approximation; invalid
-# saved K values are never silently replaced by a default.
-window__effective_performance <- function(dest, value, preloaded = NULL) {
+# Resolve per-window effective properties from columns preloaded by
+# window__type_performance(). Missing optional schema remains an explicit
+# aggregate approximation; invalid saved K or N2 emissivity values abort.
+window__effective_performance <- function(value, preloaded) {
     value <- data.table::copy(value)
     count <- nrow(value)
     has_preloaded_row_k <- isTRUE(preloaded$row_k)
@@ -654,24 +652,14 @@ window__effective_performance <- function(dest, value, preloaded = NULL) {
     }
 
     if (count) {
-        if (has_preloaded_row_k) {
-            if (collapse::any_duplicated(value$WINDOW_ID)) {
-                abort(
-                    if (has_preloaded_face) {
-                        "Ambiguous window face emissivity references."
-                    } else {
-                        "Ambiguous WINDOW.ID while resolving window K."
-                    }
-                )
-            }
-        } else if (is.null(preloaded) && db_has_fields(dest, "WINDOW", "K")) {
-            rows <- DBI::dbGetQuery(dest, "SELECT ID, K FROM WINDOW")
-            index <- collapse::fmatch(value$WINDOW_ID, rows$ID)
-            if (collapse::any_duplicated(rows$ID) || anyNA(index)) {
-                abort("Ambiguous WINDOW.ID while resolving window K.")
-            }
-            data.table::set(value, NULL, "ROW_K", as.double(rows$K[index]))
-            data.table::set(value, NULL, "SOURCE_ROW_K_PRESENT", TRUE)
+        if (has_preloaded_row_k && collapse::any_duplicated(value$WINDOW_ID)) {
+            abort(
+                if (has_preloaded_face) {
+                    "Ambiguous window face emissivity references."
+                } else {
+                    "Ambiguous WINDOW.ID while resolving window K."
+                }
+            )
         }
         invalid <- which(!is.finite(value$ROW_K) | value$ROW_K <= 0)
         if (length(invalid)) {
@@ -683,65 +671,7 @@ window__effective_performance <- function(dest, value, preloaded = NULL) {
                 class = "destep_invalid_window_factor"
             )
         }
-        if (!has_preloaded_type && is.null(preloaded)) {
-            available <- intersect(
-                c("LAYER_NUM", "LIGHT_REFLECT_RATIO"),
-                db_list_fields(dest, "WINDOW_TYPE_DATA")
-            )
-            if (length(available)) {
-                rows <- DBI::dbGetQuery(
-                    dest,
-                    paste0(
-                        "SELECT ID, ",
-                        paste(available, collapse = ", "),
-                        " FROM WINDOW_TYPE_DATA"
-                    )
-                )
-                index <- collapse::fmatch(value$TYPE_ID, rows$ID)
-                for (name in available) {
-                    data.table::set(
-                        value,
-                        NULL,
-                        name,
-                        as.double(rows[[name]][index])
-                    )
-                }
-            }
-        }
-        check_face_emissivity <- has_preloaded_face
-        if (
-            !has_preloaded_face &&
-                is.null(preloaded) &&
-                db_has_schema(
-                    dest,
-                    list(
-                        SURFACE = c("SURFACE_ID", "BLACKNESS"),
-                        WINDOW = c("SIDE1", "SIDE2")
-                    )
-                )
-        ) {
-            rows <- DBI::dbGetQuery(
-                dest,
-                "SELECT W.ID,
-                S1.BLACKNESS AS SIDE1_BLACKNESS, S2.BLACKNESS AS SIDE2_BLACKNESS
-                FROM WINDOW W LEFT JOIN SURFACE S1 ON W.SIDE1=S1.SURFACE_ID
-                LEFT JOIN SURFACE S2 ON W.SIDE2=S2.SURFACE_ID"
-            )
-            index <- collapse::fmatch(value$WINDOW_ID, rows$ID)
-            if (collapse::any_duplicated(rows$ID) || anyNA(index)) {
-                abort("Ambiguous window face emissivity references.")
-            }
-            for (name in c("SIDE1_BLACKNESS", "SIDE2_BLACKNESS")) {
-                data.table::set(
-                    value,
-                    NULL,
-                    name,
-                    as.double(rows[[name]][index])
-                )
-            }
-            check_face_emissivity <- TRUE
-        }
-        if (check_face_emissivity) {
+        if (has_preloaded_face) {
             if (collapse::any_duplicated(value$WINDOW_ID)) {
                 abort("Ambiguous window face emissivity references.")
             }
@@ -1260,40 +1190,24 @@ window__type_objects <- function(window_type) {
 }
 
 # Preserve the physical window-face inputs that SimpleGlazing cannot express,
-# alongside the aggregate K/SC values used to create each target material.
-window__diagnostics <- function(dest, window_type) {
+# alongside the aggregate K/SC values preloaded by window__type_performance().
+window__diagnostics <- function(window_type) {
     if (nrow(window_type) == 0L) {
         return(data.table::data.table())
     }
-    if (all(c("SIDE1_BLACKNESS", "SIDE2_BLACKNESS") %in% names(window_type))) {
-        if (collapse::any_duplicated(window_type$WINDOW_ID)) {
-            stop(
-                "Could not resolve one source face pair per WINDOW.ID.",
-                call. = FALSE
-            )
-        }
-        side1_blackness <- as.double(window_type$SIDE1_BLACKNESS)
-        side2_blackness <- as.double(window_type$SIDE2_BLACKNESS)
-    } else {
-        face <- data.table::setDT(DBI::dbGetQuery(
-            dest,
-            "SELECT W.ID AS WINDOW_ID,
-                    S1.BLACKNESS AS SIDE1_BLACKNESS,
-                    S2.BLACKNESS AS SIDE2_BLACKNESS
-             FROM WINDOW W
-             LEFT JOIN SURFACE S1 ON W.SIDE1 = S1.SURFACE_ID
-             LEFT JOIN SURFACE S2 ON W.SIDE2 = S2.SURFACE_ID"
-        ))
-        index <- collapse::fmatch(window_type$WINDOW_ID, face$WINDOW_ID)
-        if (anyNA(index) || collapse::any_duplicated(face$WINDOW_ID)) {
-            stop(
-                "Could not resolve one source face pair per WINDOW.ID.",
-                call. = FALSE
-            )
-        }
-        side1_blackness <- as.double(face$SIDE1_BLACKNESS[index])
-        side2_blackness <- as.double(face$SIDE2_BLACKNESS[index])
+    if (
+        !all(
+            c("SIDE1_BLACKNESS", "SIDE2_BLACKNESS") %in% names(window_type)
+        ) ||
+            collapse::any_duplicated(window_type$WINDOW_ID)
+    ) {
+        stop(
+            "Could not resolve one source face pair per WINDOW.ID.",
+            call. = FALSE
+        )
     }
+    side1_blackness <- as.double(window_type$SIDE1_BLACKNESS)
+    side2_blackness <- as.double(window_type$SIDE2_BLACKNESS)
     output <- data.table::data.table(
         WINDOW_ID = window_type$WINDOW_ID,
         TYPE_ID = window_type$TYPE_ID,
@@ -1466,7 +1380,7 @@ window__convert_constructions <- function(dest, ep, compile = TRUE) {
     effective_glazing <- glazing[glazing$DETAILED_EQUIVALENT]
 
     window__warn_simple_glazing_version(ep, nrow(simple_glazing))
-    diagnostics <- window__diagnostics(dest, window_type)
+    diagnostics <- window__diagnostics(window_type)
     comments <- window__glazing_comments(simple_glazing, diagnostics)
 
     # WINDOW_TYPE_DATA describes whole-window performance rather than
