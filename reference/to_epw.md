@@ -33,8 +33,8 @@ to_epw(dest, radiation_time = c("centered", "hour_start", "auto"))
 
 An
 [`eplusr::Epw`](https://hongyuanjia.github.io/eplusr/reference/Epw.html)
-object. The `destep_audit` attribute records input repairs and radiation
-diagnostics.
+object. Use [`destep_audit()`](destep_audit.md) to read the attached
+input repairs and radiation diagnostics.
 
 ## Details
 
@@ -56,3 +56,7 @@ choice is needed. The audit records the requested and selected
 conventions, selection reason, and candidate diagnostics.
 Automatic-selection errors inherit from `destep_radiation_time_error`
 and expose these diagnostics as `$candidates`.
+
+## See also
+
+[`destep_audit()`](destep_audit.md), [`to_idf()`](to_idf.md)

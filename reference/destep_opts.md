@@ -145,7 +145,7 @@ destep_opts(
   `zone_outdoor_air_flow_m3_s` is an optional named ROOM.ID override,
   subject to the same total and terminal flow bounds. Effective values
   and origins are recorded per system in
-  `attr(model, "conversion")$hvac$effective_options` and IDF comments.
+  `destep_audit(model)$hvac$effective_options` and IDF comments.
 
 - surface_convection:
 
@@ -272,7 +272,7 @@ nodes and glass heat capacity remain unrepresented. See
 
 ## See also
 
-[`to_idf()`](to_idf.md)
+[`to_idf()`](to_idf.md), [`destep_audit()`](destep_audit.md)
 
 ## Examples
 

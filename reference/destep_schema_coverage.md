@@ -1,8 +1,8 @@
-# Summarize DeST schema coverage for a SQLite model
+# Summarize DeST schema coverage for a DeST model
 
 `destep_schema_coverage()` compares the tables and fields in a DeST
-SQLite database against the schema catalog shipped with destep. It is
-intended as a development diagnostic for tracking which DeST tables are
+database against the schema catalog shipped with destep. It is intended
+as a development diagnostic for tracking which DeST tables are
 cataloged, which non-empty tables are not cataloged yet, and whether
 cataloged fields drift from real models.
 
@@ -16,9 +16,9 @@ destep_schema_coverage(dest)
 
 - dest:
 
-  A DBI connection or a path to a SQLite database produced from a DeST
-  model. Access `.accdb` and `.mdb` files are not read directly; convert
-  them first with [`read_dest()`](read_dest.md).
+  A DBI connection, a path to a SQLite database produced by
+  [`read_dest()`](read_dest.md), or a path to a DeST Access
+  `.accdb`/`.mdb` file.
 
 ## Value
 

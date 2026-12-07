@@ -43,7 +43,8 @@
 <span>  sqlite <span class="op">=</span> <span class="st">":memory:"</span>,</span>
 <span>  tables <span class="op">=</span> <span class="cn">NULL</span>,</span>
 <span>  drop <span class="op">=</span> <span class="cn">TRUE</span>,</span>
-<span>  verbose <span class="op">=</span> <span class="cn">FALSE</span></span>
+<span>  verbose <span class="op">=</span> <span class="cn">FALSE</span>,</span>
+<span>  allow_missing <span class="op">=</span> <span class="cn">FALSE</span></span>
 <span><span class="op">)</span></span></code></pre></div>
     </div>
 
@@ -74,6 +75,11 @@ they already exist. Default is <code>TRUE</code>.</p></dd>
 <dt id="arg-verbose">verbose<a class="anchor" aria-label="anchor" href="#arg-verbose"></a></dt>
 <dd><p>[logical] Whether to print information about the conversion
 process. Default is <code>FALSE</code>.</p></dd>
+
+
+<dt id="arg-allow-missing">allow_missing<a class="anchor" aria-label="anchor" href="#arg-allow-missing"></a></dt>
+<dd><p>If <code>TRUE</code>, silently omit requested <code>tables</code> that do not
+exist in the Access source rather than erroring.</p></dd>
 
 </dl></div>
 

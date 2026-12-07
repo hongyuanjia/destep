@@ -69,8 +69,8 @@ Explicit choices should follow source provenance.</p></dd>
 </dl></div>
     <div class="section level2">
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
-    <p>An <code><a href="https://hongyuanjia.github.io/eplusr/reference/Epw.html" class="external-link">eplusr::Epw</a></code> object. The <code>destep_audit</code> attribute records input
-repairs and radiation diagnostics.</p>
+    <p>An <code><a href="https://hongyuanjia.github.io/eplusr/reference/Epw.html" class="external-link">eplusr::Epw</a></code> object. Use <code><a href="destep_audit.html">destep_audit()</a></code> to read the attached
+input repairs and radiation diagnostics.</p>
     </div>
     <div class="section level2">
     <h2 id="details">Details<a class="anchor" aria-label="anchor" href="#details"></a></h2>
@@ -90,6 +90,10 @@ an all-zero year), both candidates can pass and an explicit choice is needed.
 The audit records the requested and selected conventions, selection reason,
 and candidate diagnostics. Automatic-selection errors inherit from
 <code>destep_radiation_time_error</code> and expose these diagnostics as <code>$candidates</code>.</p>
+    </div>
+    <div class="section level2">
+    <h2 id="see-also">See also<a class="anchor" aria-label="anchor" href="#see-also"></a></h2>
+    <div class="dont-index"><p><code><a href="destep_audit.html">destep_audit()</a></code>, <code><a href="to_idf.html">to_idf()</a></code></p></div>
     </div>
 
   </main><aside class="col-md-3"><nav id="toc" aria-label="Table of contents"><h2>On this page</h2>

@@ -53,24 +53,28 @@ to_idf(dest, ver = "latest", copy = TRUE, verbose = FALSE, options = "objects")
 
 ## Value
 
-\[eplusr::Idf\] The converted EnergyPlus model. The `conversion`
-attribute and Version comments record the selected options, resolved
-HVAC representation, source component record counts, and necessary EMS
-programs. Its `window_bindings` table records the window, side, source
-surface, host enclosure/surface and original/restored ownership and type
-for each restored face. Restoration is also recorded in saved IDF
-comments. Its `windows` table records the type K/SC, row K, effective
-glass resistance, face blackness, chosen target representation and
-unresolved properties for each window. Supported positive-type two-layer
-windows use equivalent ordinary glazing with SC-derived source angle
-solar/grey-visible tables and ordered emissivities. Visible reflectance
-uses the recovered optical stack as a grey symmetric equivalent. Saved
-visible fields are audit metadata on this verified source branch; they
-do not control qualification. Other windows retain the nominal
-SimpleGlazing approximation. Angular interpolation and target diffuse
-integration remain approximations; native absorption node placement and
-glass heat capacity are not reproduced. Conversion does not run an
-optical preparation simulation. Its `solar` list records saved mode
+\[eplusr::Idf\] The converted EnergyPlus model. Use
+[`destep_audit()`](destep_audit.md) to read the attached conversion
+audit; Version comments also record the selected options, resolved HVAC
+representation, source component record counts, and necessary EMS
+programs. Its `ventilation` table records the converted and skipped
+`ROOM_RELATION` rows, range-control selection, density basis, and mapped
+EnergyPlus ventilation or mixing object names. Its `window_bindings`
+table records the window, side, source surface, host enclosure/surface
+and original/restored ownership and type for each restored face.
+Restoration is also recorded in saved IDF comments. Its `windows` table
+records the type K/SC, row K, effective glass resistance, face
+blackness, chosen target representation and unresolved properties for
+each window. Supported positive-type two-layer windows use equivalent
+ordinary glazing with SC-derived source angle solar/grey-visible tables
+and ordered emissivities. Visible reflectance uses the recovered optical
+stack as a grey symmetric equivalent. Saved visible fields are audit
+metadata on this verified source branch; they do not control
+qualification. Other windows retain the nominal SimpleGlazing
+approximation. Angular interpolation and target diffuse integration
+remain approximations; native absorption node placement and glass heat
+capacity are not reproduced. Conversion does not run an optical
+preparation simulation. Its `solar` list records saved mode
 bindings/weights, unresolved references and raw receiver metadata. Saved
 source surface-family weights are audit information, not applied target
 distributions. EnergyPlus retains its own indoor solar and radiant-gain
@@ -88,17 +92,17 @@ Outdoor ventilation retains the source minimum ACH time table. A saved
 `OPTION.VARIANT_VENT = 0` disables the range supplement. When the saved
 switch is absent, conversion retains its legacy documented
 outdoor-temperature-band rule and warns about the assumed enabled
-setting. The `ventilation` attribute records this selection. A room
-group with `IS_AC_ROOM = 0` retains minimum ventilation only; unused
-maximum and temperature-range references are not consumed. In the
-default outdoor-band rule, the AC availability time table does not gate
-the range increment. Explicit target prediction uses that schedule in
-its own-state selection and supports intermediate flow. The rule
-preserves the remaining range inputs but does not reproduce DeST's
-internal ventilation control algorithm. See
-[`destep_opts()`](destep_opts.md) for standalone target-state controls,
-their version requirements and approximations; none consumes source
-simulation results.
+setting. The `ventilation` field of [`destep_audit()`](destep_audit.md)
+records this selection. A room group with `IS_AC_ROOM = 0` retains
+minimum ventilation only; unused maximum and temperature-range
+references are not consumed. In the default outdoor-band rule, the AC
+availability time table does not gate the range increment. Explicit
+target prediction uses that schedule in its own-state selection and
+supports intermediate flow. The rule preserves the remaining range
+inputs but does not reproduce DeST's internal ventilation control
+algorithm. See [`destep_opts()`](destep_opts.md) for standalone
+target-state controls, their version requirements and approximations;
+none consumes source simulation results.
 
 Window-side surfaces stored with `OF_ROOM = -1` are restored from the
 same side of their explicit `WINDOW.OF_ENCLOSURE` host. Restoration
@@ -114,10 +118,10 @@ solver behavior.
 Storey multipliers are mapped to ZoneGroup independently of source
 surface boundaries. Outdoor, ground and interzone relationships are
 retained. Interzone pairs with unequal multipliers produce a warning and
-are listed in `conversion$surface_boundaries`: weighted outputs must not
-be interpreted as a physically balanced whole-building model. Successful
-conversion does not establish DeST thermal equivalence. Missing
-enclosure-side or middle-plane references produce a
+are listed in `destep_audit(idf)$surface_boundaries`: weighted outputs
+must not be interpreted as a physically balanced whole-building model.
+Successful conversion does not establish DeST thermal equivalence.
+Missing enclosure-side or middle-plane references produce a
 `destep_invalid_surface_references` error whose `references` table
 identifies the source enclosure, field and saved reference.
 
@@ -140,9 +144,9 @@ diagnosed only during hours when the effective room-type AC availability
 schedule is greater than zero. A `destep_thermostat_conflict` warning
 identifies the heating, cooling and availability schedule IDs, rooms and
 conflicting hours. The same table is retained in
-`conversion$schedules$temperature_conflicts`. Original schedules are
-preserved, including inactive inverted values; this diagnostic does not
-guarantee that EnergyPlus accepts the controls during a simulation.
+`destep_audit(idf)$schedules$temperature_conflicts`. Original schedules
+are preserved, including inactive inverted values; this diagnostic does
+not guarantee that EnergyPlus accepts the controls during a simulation.
 Terrain, solar distribution and shading-update settings retain
 EnergyPlus defaults. Edit the returned
 [eplusr::Idf](https://hongyuanjia.github.io/eplusr/reference/Idf.html)
@@ -150,8 +154,9 @@ to change target simulation settings.
 
 ## See also
 
-[`to_epw()`](to_epw.md), [`destep_opts()`](destep_opts.md) for supported
-inputs and HVAC limitations.
+[`to_epw()`](to_epw.md), [`destep_opts()`](destep_opts.md),
+[`destep_audit()`](destep_audit.md) for supported inputs, audit fields,
+and HVAC limitations.
 
 ## Examples
 

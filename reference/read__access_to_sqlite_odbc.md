@@ -10,7 +10,8 @@ read__access_to_sqlite_odbc(
   sqlite = ":memory:",
   tables = NULL,
   drop = TRUE,
-  verbose = FALSE
+  verbose = FALSE,
+  allow_missing = FALSE
 )
 ```
 
@@ -40,3 +41,8 @@ read__access_to_sqlite_odbc(
 
   \[logical\] Whether to print information about the conversion process.
   Default is `FALSE`.
+
+- allow_missing:
+
+  If `TRUE`, silently omit requested `tables` that do not exist in the
+  Access source rather than erroring.
