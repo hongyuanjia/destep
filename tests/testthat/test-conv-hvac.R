@@ -528,10 +528,10 @@ test_that("return fan power overrides do not alter the supply fan", {
     )
 })
 
-# Unified canonical descriptor accessors and legacy <= 9.0.1 ASCII name
-# normalization must handle both single-zone CAV and multizone CAV/VAV uniformly
-# while keeping modern targets (> 9.0.1) free of object-rename overhead.
-test_that("descriptor accessors and legacy name normalization handle single-zone and multizone plans", {
+# Unified canonical descriptor accessors handle single-zone CAV and multizone
+# CAV/VAV uniformly, and hvac__convert() performs zero in-place mutations on
+# `model` across both legacy (9.0.1) and modern (> 9.0.1) targets.
+test_that("descriptor accessors and air-treatment guards handle single-zone and multizone plans", {
     single <- list(
         system_id = 1L,
         path = "single_zone_cav",
@@ -584,116 +584,6 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
         c("Room_A", "\u4f1a\u8bae\u5ba4B")
     )
 
-    # On > 9.0.1 targets, legacy ASCII normalization is skipped completely.
-    ep_modern <- eplusr::empty_idf("23.1.0")
-    water_modern <- data.table::data.table(
-        role = "cooling",
-        schedule_name = "\u51b7\u6c34"
-    )
-    modern_out <- hvac__normalize_legacy_names(
-        model = ep_modern,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(modern_out$name_map$zone, 0L)
-    expect_length(modern_out$name_map$schedule, 0L)
-    expect_identical(
-        hvac__descriptor_zones(modern_out$sources[[1L]])$zone_name,
-        "\u529e\u516c\u5ba41"
-    )
-    expect_identical(modern_out$water$schedule_name, "\u51b7\u6c34")
-    expect_identical(
-        modern_out$sources[[1L]]$humidity_schedule_names,
-        c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP")
-    )
-    expect_identical(
-        modern_out$sources[[1L]]$supply_rh_schedule_name,
-        "\u6e7f\u5ea6\u4e0b\u9650"
-    )
-
-    # On <= 9.0.1 targets with ASCII-only names, no renames occur.
-    ep_legacy_ascii <- eplusr::empty_idf("9.0.1")
-    ep_legacy_ascii$add(
-        Zone = list(name = "Zone_1"),
-        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1)
-    )
-    ascii_out <- hvac__normalize_legacy_names(
-        model = ep_legacy_ascii,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(ascii_out$name_map$zone, 0L)
-    expect_length(ascii_out$name_map$schedule, 0L)
-
-    # On <= 9.0.1 targets with non-ASCII names, conv__normalize_object_names()
-    # rename table updates zones, system/zone/water/humidity schedules directly
-    # on canonical descriptors in one vectorized pass.
-    ep_legacy <- eplusr::empty_idf("9.0.1")
-    ep_legacy$add(
-        Zone = list(name = "\u529e\u516c\u5ba41"),
-        Zone = list(name = "Room_A"),
-        Zone = list(name = "\u4f1a\u8bae\u5ba4B"),
-        `Schedule:Constant` = list(
-            name = "\u7a7a\u8c03\u65f6\u95f4\u8868",
-            hourly_value = 1
-        ),
-        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1),
-        `Schedule:Constant` = list(
-            name = "\u9001\u98ce\u6e29\u5ea6",
-            hourly_value = 14
-        ),
-        `Schedule:Constant` = list(name = "\u51b7\u6c34", hourly_value = 7),
-        `Schedule:Constant` = list(
-            name = "\u6e7f\u5ea6\u4e0b\u9650",
-            hourly_value = 40
-        )
-    )
-    legacy_out <- hvac__normalize_legacy_names(
-        model = ep_legacy,
-        sources = list(single, multi),
-        water = data.table::copy(water_modern)
-    )
-    expect_length(legacy_out$name_map$zone, 2L)
-    expect_length(legacy_out$name_map$schedule, 4L)
-    expect_match(
-        hvac__descriptor_zones(legacy_out$sources[[1L]])$zone_name,
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        hvac__descriptor_zones(legacy_out$sources[[2L]])$zone_name[[1L]],
-        "Room_A"
-    )
-    expect_match(
-        hvac__descriptor_zones(legacy_out$sources[[2L]])$zone_name[[2L]],
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(
-        legacy_out$sources[[1L]]$system$availability_schedule,
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(
-        legacy_out$sources[[2L]]$system$supply_temperature_schedule,
-        "^DeST Object [0-9]+$"
-    )
-    expect_match(legacy_out$water$schedule_name, "^DeST Object [0-9]+$")
-    expect_match(
-        legacy_out$sources[[1L]]$humidity_schedule_names[[1L]],
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        legacy_out$sources[[1L]]$humidity_schedule_names[[2L]],
-        "Cool SP"
-    )
-    expect_match(
-        legacy_out$sources[[1L]]$supply_rh_schedule_name,
-        "^DeST Object [0-9]+$"
-    )
-    expect_identical(
-        legacy_out$sources[[2L]]$humidity_schedule_names,
-        character()
-    )
-    expect_null(legacy_out$sources[[2L]]$supply_rh_schedule_name)
-
     expect_error(
         hvac__validate_air_treatment_path(
             list(
@@ -710,6 +600,28 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
         ),
         class = "destep_unsupported_hvac_heat_recovery"
     )
+
+    # hvac__convert() never mutates `model` in place on either 9.0.1 or 23.1.0.
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 2L,
+        humidifier = 2L,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    for (ver in c("9.0.1", "23.1.0")) {
+        base <- hvac_test__base_idf(con, ver)
+        before <- base$to_table()
+        res <- hvac__convert(con, base, compile = FALSE)
+        expect_identical(base$to_table(), before, info = ver)
+        expect_null(res$objects)
+        expect_false(is.null(res$records))
+    }
 })
 
 # Exercise hvac__convert() end-to-end via the pure-R native direct HVAC builder

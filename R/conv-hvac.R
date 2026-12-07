@@ -177,150 +177,6 @@ hvac__system_sources <- function(dest, options = NULL) {
     sources[order(priority, ids)]
 }
 
-# Apply a lowercase old -> new rename dictionary to a character vector. Trim
-# surrounding whitespace before lookup because eplusr trims committed IDF object
-# names while DeST NAME fields can carry leading/trailing spaces.
-hvac__remap_names <- function(values, dictionary) {
-    if (is.null(values) || length(values) == 0L || length(dictionary) == 0L) {
-        return(values)
-    }
-    hit <- collapse::fmatch(tolower(trimws(values)), names(dictionary))
-    found <- collapse::whichNA(hit, invert = TRUE)
-    if (length(found) > 0L) {
-        values[found] <- unname(dictionary[hit[found]])
-    }
-    values
-}
-
-# Normalize non-ASCII object names only when targeting EnergyPlus <= 9.0.1 by
-# directly consuming the structured (class_name, object_id, old_name, new_name)
-# table returned by conv__normalize_object_names(). Targets > 9.0.1 return an
-# empty map immediately with zero object-snapshot overhead.
-hvac__normalize_legacy_names <- function(model, sources, water) {
-    renamed <- conv__normalize_object_names(model)
-    if (nrow(renamed) == 0L) {
-        return(list(
-            sources = sources,
-            water = water,
-            name_map = list(zone = character(), schedule = character())
-        ))
-    }
-
-    sched_classes <- c(
-        "Schedule:Compact",
-        "Schedule:Constant",
-        "Schedule:File",
-        "Schedule:Year"
-    )
-    zone_rows <- collapse::whichv(renamed$class_name, "Zone")
-    sched_rows <- collapse::whichNA(
-        collapse::fmatch(renamed$class_name, sched_classes),
-        invert = TRUE
-    )
-    zone_map <- if (length(zone_rows) > 0L) {
-        stats::setNames(
-            renamed$new_name[zone_rows],
-            tolower(renamed$old_name[zone_rows])
-        )
-    } else {
-        character()
-    }
-    sched_map <- if (length(sched_rows) > 0L) {
-        stats::setNames(
-            renamed$new_name[sched_rows],
-            tolower(renamed$old_name[sched_rows])
-        )
-    } else {
-        character()
-    }
-
-    has_zone_map <- length(zone_map) > 0L
-    has_sched_map <- length(sched_map) > 0L
-    if (has_zone_map || has_sched_map) {
-        for (index in seq_along(sources)) {
-            descriptor <- sources[[index]]
-            system <- hvac__descriptor_system(descriptor)
-            zones <- hvac__descriptor_zones(descriptor)
-            if (has_zone_map) {
-                data.table::set(
-                    zones,
-                    NULL,
-                    "zone_name",
-                    hvac__remap_names(zones$zone_name, zone_map)
-                )
-            }
-            if (has_sched_map) {
-                data.table::set(
-                    system,
-                    NULL,
-                    "availability_schedule",
-                    hvac__remap_names(system$availability_schedule, sched_map)
-                )
-                if ("supply_temperature_schedule" %in% names(system)) {
-                    data.table::set(
-                        system,
-                        NULL,
-                        "supply_temperature_schedule",
-                        hvac__remap_names(
-                            system$supply_temperature_schedule,
-                            sched_map
-                        )
-                    )
-                }
-                data.table::set(
-                    zones,
-                    NULL,
-                    "availability_schedule",
-                    hvac__remap_names(zones$availability_schedule, sched_map)
-                )
-                data.table::set(
-                    zones,
-                    NULL,
-                    "heating_schedule",
-                    hvac__remap_names(zones$heating_schedule, sched_map)
-                )
-                data.table::set(
-                    zones,
-                    NULL,
-                    "cooling_schedule",
-                    hvac__remap_names(zones$cooling_schedule, sched_map)
-                )
-                if (length(descriptor$humidity_schedule_names) > 0L) {
-                    sources[[
-                        index
-                    ]]$humidity_schedule_names <- hvac__remap_names(
-                        descriptor$humidity_schedule_names,
-                        sched_map
-                    )
-                }
-                if (!is.null(descriptor$supply_rh_schedule_name)) {
-                    sources[[
-                        index
-                    ]]$supply_rh_schedule_name <- hvac__remap_names(
-                        descriptor$supply_rh_schedule_name,
-                        sched_map
-                    )
-                }
-            }
-        }
-    }
-
-    if (has_sched_map) {
-        data.table::set(
-            water,
-            NULL,
-            "schedule_name",
-            hvac__remap_names(water$schedule_name, sched_map)
-        )
-    }
-
-    list(
-        sources = sources,
-        water = water,
-        name_map = list(zone = zone_map, schedule = sched_map)
-    )
-}
-
 # Collect the exact SCHEDULE_YEAR IDs referenced by converted physical HVAC
 # systems: active AHU water schedules, active EMS supply minimum-RH schedules
 # (omitting inactive AC_SYS_MINF_SCH and unmapped AC_SYS_MAXF_SCH), multizone
@@ -388,9 +244,7 @@ hvac__referenced_schedule_ids <- function(sources, water) {
 
 # Resolve and validate physical HVAC system descriptors, shared water-loop
 # boundaries, and the exact union of referenced SCHEDULE_YEAR IDs independently
-# of any committed target IDF. Used by to_idf() on legacy <= 9.0.1 targets to
-# drive demand-driven schedule compilation before base-model commit and reused
-# by hvac__convert() without repeating source queries.
+# of any target IDF.
 hvac__prepare_sources <- function(dest, options = NULL) {
     # Source schedules control operation; missing target-only inputs receive
     # per-system defaults instead of requiring a fictitious plant selection.
@@ -431,37 +285,23 @@ hvac__prepare_sources <- function(dest, options = NULL) {
 # a unified conv__result() bundle (compiled objects when compile = TRUE, or
 # unified deferred records when compile = FALSE, plus facts including
 # schedule_ids and ems_provenance and audit metadata) with zero in-place
-# mutations on `model` on modern targets (> 9.0.1).
+# mutations on `model` across all EnergyPlus target versions.
 hvac__convert <- function(
     dest,
     model,
     options = NULL,
-    prepared = NULL,
     include_simulation_control = TRUE,
     compile = TRUE
 ) {
     checkmate::assert_flag(include_simulation_control)
     checkmate::assert_flag(compile)
-    if (is.null(prepared)) {
-        prepared <- hvac__prepare_sources(dest, options)
-    }
+    prepared <- hvac__prepare_sources(dest, options)
     boundary <- prepared$boundary
     sources <- prepared$sources
     water <- prepared$water
     schedule_ids <- prepared$schedule_ids
     rh_schedule_ids <- prepared$rh_schedule_ids
     target_profile <- hvac_direct__target_profile(model, sources)
-
-    # Guard <= 9.0.1 ASCII normalization behind the legacy version gate so
-    # modern targets (>= 9.1.0) incur zero object-capture/refresh overhead.
-    # All newly emitted HVAC names are ASCII templates + normalized zone names.
-    normalized <- hvac__normalize_legacy_names(
-        model = model,
-        sources = sources,
-        water = water
-    )
-    sources <- normalized$sources
-    water <- normalized$water
 
     built <- hvac_direct__build(
         model = model,

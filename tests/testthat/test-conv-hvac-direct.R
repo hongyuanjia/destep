@@ -229,7 +229,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
     }
 })
 
-test_that("native direct HVAC normalizes non-ASCII zone and schedule names cleanly on 9.0.1", {
+test_that("native direct HVAC emits pure-ASCII objects and intact EMS sensors on 9.0.1 with upfront normalization", {
     con <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
         n_rooms = 1L,
@@ -238,7 +238,9 @@ test_that("native direct HVAC normalizes non-ASCII zone and schedule names clean
         terminal_max = 1200,
         humidifier = 2L,
         room_rh_min = 0.4,
-        room_rh_max = 0.6
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
     )
     on.exit(DBI::dbDisconnect(con), add = TRUE)
     DBI::dbExecute(
@@ -249,13 +251,45 @@ test_that("native direct HVAC normalizes non-ASCII zone and schedule names clean
         con,
         "UPDATE SCHEDULE_YEAR SET NAME = '\u7a7a\u8c03\u65f6\u95f4\u8868' WHERE SCHEDULE_ID = 1"
     )
+    DBI::dbExecute(
+        con,
+        "UPDATE SCHEDULE_YEAR SET NAME = '\u623f\u95f4\u6e7f\u5ea6\u4e0b\u9650' WHERE SCHEDULE_ID = 4"
+    )
+    DBI::dbExecute(
+        con,
+        "UPDATE SCHEDULE_YEAR SET NAME = '\u9001\u98ce\u6e7f\u5ea6\u4e0b\u9650' WHERE SCHEDULE_ID = 11"
+    )
 
+    # Upfront tmpdb normalization converts all non-ASCII source names to pure
+    # ASCII before base IDF assembly and HVAC conversion.
+    conv__update_names(con, ascii_only = TRUE)
     base <- hvac_test__base_idf(con, "9.0.1")
-    out <- suppressWarnings(hvac_test__commit(con, base))
-    ep <- out$model
-    expect_true(ep$is_valid("final"))
-    all_names <- unlist(ep$object_name(), use.names = FALSE)
+    before <- base$to_table()
+    res <- suppressWarnings(hvac__convert(con, base, compile = FALSE))
+    # hvac__convert() performs zero in-place mutations on `base` even on 9.0.1.
+    expect_identical(base$to_table(), before)
+
+    conv__commit_outputs(base, res)
+    expect_true(base$is_valid("final"))
+    all_names <- unlist(base$object_name(), use.names = FALSE)
     expect_false(any(grepl("[^\\x01-\\x7f]", all_names, perl = TRUE)))
+
+    # Supply-RH EMS sensor references the exact upfront-normalized ASCII schedule.
+    sensors <- base$to_table(
+        class = "EnergyManagementSystem:Sensor",
+        wide = TRUE,
+        string_value = TRUE
+    )
+    rh_sensor <- sensors[sensors$Name == "DeST_Supply_RH_1_RH", ]
+    expect_equal(nrow(rh_sensor), 1L)
+    expect_identical(
+        rh_sensor[["Output:Variable or Output:Meter Index Key Name"]],
+        "DeST Schedule Year 11"
+    )
+    expect_true(
+        "DeST Schedule Year 11" %in%
+            base$object_name(class = "Schedule:Constant", simplify = TRUE)
+    )
 })
 
 test_that("native direct HVAC preserves Main Branch topology, controller order, and plant wiring", {
