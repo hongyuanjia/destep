@@ -23,7 +23,8 @@ furniture__slab_area <- function(area, coefficient) {
 
 # Resolve the effective room-type coefficient, rather than the unused drawing
 # ROOM.FURNITURE_COEF field, and generate a purely convective storage slab.
-furniture__convert <- function(dest, ep) {
+furniture__convert <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (
         !db_has_fields(dest, "ROOM", c("ID", "NAME", "AREA", "TYPE")) ||
             !db_has_fields(dest, "ROOM_TYPE_DATA", c("ID", "FURNITURE_COEF"))
@@ -72,31 +73,6 @@ furniture__convert <- function(dest, ep) {
     # therefore preserves the native two-sided slab capacity and conductance.
     # The IDD requires strictly positive absorptance for this storage slab.
     absorptance <- EP_SURFACE_PROP$thermal_abs_min
-    out <- conv__add(
-        ep,
-        "Material" := list(
-            name = "DeST Furniture Material",
-            roughness = "MediumSmooth",
-            thickness = 0.05,
-            conductivity = 0.11,
-            density = 377,
-            specific_heat = 1930,
-            thermal_absorptance = absorptance,
-            solar_absorptance = 0,
-            visible_absorptance = 0
-        ),
-        "Construction" := list(
-            name = "DeST Furniture Construction",
-            outside_layer = "DeST Furniture Material"
-        ),
-        "InternalMass" := mass,
-        "SurfaceProperty:ConvectionCoefficients" := list(
-            surface_name = room$NAME,
-            convection_coefficient_1_location = "Inside",
-            convection_coefficient_1_type = "Value",
-            convection_coefficient_1 = 8.7
-        )
-    )
     # These identify the tested solver rule, not an inferred database version.
     # Density and specific heat are an equivalent factorization of rho*cp.
     assumptions <- c(
@@ -106,14 +82,49 @@ furniture__convert <- function(dest, ep) {
         "Density 377 kg/m3 and specific heat 1930 J/(kg K) are equivalent factors, not identified furniture materials.",
         "Cross-version applicability and radiant furniture coupling are not established by the capacity/free-float tests."
     )
-    data.table::set(
-        out$object,
-        NULL,
-        "comment",
-        rep(list(assumptions), nrow(out$object))
+    n_room <- nrow(room)
+    records <- conv__records_from_specs(
+        ep,
+        list(
+            Material = list(
+                name = "DeST Furniture Material",
+                roughness = "MediumSmooth",
+                thickness = 0.05,
+                conductivity = 0.11,
+                density = 377,
+                specific_heat = 1930,
+                thermal_absorptance = absorptance,
+                solar_absorptance = 0,
+                visible_absorptance = 0
+            ),
+            Construction = list(
+                name = "DeST Furniture Construction",
+                outside_layer = "DeST Furniture Material"
+            ),
+            InternalMass = mass,
+            "SurfaceProperty:ConvectionCoefficients" = list(
+                surface_name = room$NAME,
+                convection_coefficient_1_location = "Inside",
+                convection_coefficient_1_type = "Value",
+                convection_coefficient_1 = 8.7
+            )
+        ),
+        comments = list(
+            list(assumptions),
+            list(assumptions),
+            rep(list(assumptions), n_room),
+            rep(list(assumptions), n_room)
+        )
     )
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = list(table = room),
+            audit = list(assumptions = assumptions)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, records),
         facts = list(table = room),
         audit = list(assumptions = assumptions)
     )

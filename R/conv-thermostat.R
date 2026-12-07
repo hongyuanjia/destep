@@ -1,7 +1,8 @@
 # ROOM_TYPE_DATA temperature setpoint schedules -> ZoneControl:Thermostat.
 # Each EnergyPlus zone needs its own control object, but rooms with identical
 # heating/cooling schedule IDs can share the same DualSetpoint object.
-thermostat__convert <- function(dest, ep) {
+thermostat__convert <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (
         !db_has_rows(dest, "ROOM") ||
             !db_has_rows(dest, "ROOM_GROUP") ||
@@ -62,12 +63,10 @@ thermostat__convert <- function(dest, ep) {
         with = FALSE
     ])
 
-    out <- conv__combine_outputs(
-        list(
-            control_type = thermostat__control_type_schedule(ep),
-            setpoint = thermostat__setpoint_objects(ep, setpoint),
-            control = thermostat__control_objects(ep, converted)
-        )
+    record_list <- list(
+        control_type = thermostat__control_type_schedule(ep, compile = FALSE),
+        setpoint = thermostat__setpoint_objects(ep, setpoint, compile = FALSE),
+        control = thermostat__control_objects(ep, converted, compile = FALSE)
     )
     thermostat_records <- data.table::data.table(
         zone_name = converted$ROOM_NAME,
@@ -85,14 +84,21 @@ thermostat__convert <- function(dest, ep) {
         setpoint$SET_T_MIN_SCHEDULE,
         setpoint$SET_T_MAX_SCHEDULE
     )
+    facts <- list(
+        table = thermostat,
+        thermostat_records = thermostat_records,
+        schedule_ids = schedule_ids
+    )
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = facts
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = thermostat,
-            thermostat_records = thermostat_records,
-            schedule_ids = schedule_ids
-        )
+        objects = conv__compile_records(ep, record_list),
+        facts = facts
     )
 }
 
@@ -155,37 +161,44 @@ thermostat__setpoint_names <- function(thermostat) {
 
 # EnergyPlus uses control type 4 to select ThermostatSetpoint:DualSetpoint. A
 # single constant schedule can be shared by every ZoneControl:Thermostat.
-thermostat__control_type_schedule <- function(ep) {
-    conv__add(
+thermostat__control_type_schedule <- function(ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
+    conv__spec_records(
         ep,
-        "Schedule:Constant" := list(
+        "Schedule:Constant",
+        list(
             name = "DeST Dual Setpoint Control Type",
             schedule_type_limits_name = NULL,
             hourly_value = 4
-        )
+        ),
+        compile = compile
     )
 }
 
 # Create one shared DualSetpoint object for each distinct DeST lower/upper
 # temperature schedule pair.
-thermostat__setpoint_objects <- function(ep, setpoint) {
+thermostat__setpoint_objects <- function(ep, setpoint, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(setpoint) == 0L) {
         return(NULL)
     }
 
-    conv__add(
+    conv__spec_records(
         ep,
-        "ThermostatSetpoint:DualSetpoint" := list(
+        "ThermostatSetpoint:DualSetpoint",
+        list(
             name = setpoint$ENERGYPLUS_SETPOINT_NAME,
             heating_setpoint_temperature_schedule_name = setpoint$HEATING_SCHEDULE_NAME,
             cooling_setpoint_temperature_schedule_name = setpoint$COOLING_SCHEDULE_NAME
-        )
+        ),
+        compile = compile
     )
 }
 
 # Create one ZoneControl:Thermostat per room while reusing the shared dual
 # setpoint object selected by the room type's schedule pair.
-thermostat__control_objects <- function(ep, thermostat) {
+thermostat__control_objects <- function(ep, thermostat, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(thermostat) == 0L) {
         return(NULL)
     }
@@ -198,5 +211,10 @@ thermostat__control_objects <- function(ep, thermostat) {
         control_1_name = thermostat$ENERGYPLUS_SETPOINT_NAME
     )
     values[[zone_field]] <- thermostat$ROOM_NAME
-    conv__add(ep, "ZoneControl:Thermostat" := values)
+    conv__spec_records(
+        ep,
+        "ZoneControl:Thermostat",
+        values,
+        compile = compile
+    )
 }

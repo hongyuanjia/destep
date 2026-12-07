@@ -11,8 +11,10 @@ moisture__objects <- function(
     source,
     prefix_base,
     label,
-    purpose = paste0(tolower(label), "_moisture")
+    purpose = paste0(tolower(label), "_moisture"),
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     max_hum <- collapse::copyv(as.numeric(source$MAX_HUM), NA_real_, 0)
     min_hum <- collapse::copyv(as.numeric(source$MIN_HUM), NA_real_, 0)
     rows <- which(max_hum > 0)
@@ -51,9 +53,9 @@ moisture__objects <- function(
         "EnergyManagementSystem:ProgramCallingManager"
     )
 
-    # Collect per-room specs once and let ems__build_objects() compile all
-    # classes directly into one flat long table loaded in a single conv__load()
-    # pass in deterministic class and row order.
+    # Collect per-room specs once and compile into one flat long table via
+    # ems__compile_records() in deterministic class and row order, deferring
+    # conv__load() until compile = TRUE or final batched model assembly.
     bundles <- lapply(rows, function(i) {
         prefix <- paste0(prefix_base, i)
         name <- paste(source$NAME[[i]], "Moisture")
@@ -137,8 +139,8 @@ moisture__objects <- function(
     })
 
     specs <- unlist(bundles, recursive = FALSE)
-    out <- ems__build_objects(ep, specs, class_order = classes)
-    if (is.null(out)) {
+    records <- ems__compile_records(specs, class_order = classes)
+    if (nrow(records) == 0L) {
         return(NULL)
     }
     # Return emitted moisture EMS provenance explicitly so callers and audits
@@ -150,8 +152,14 @@ moisture__objects <- function(
         zone_name = as.character(source$ROOM_NAME[rows]),
         object_name = paste(source$NAME[rows], "Moisture")
     )
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            audit = list(ems_provenance = ems_provenance)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__load(ep, records),
         audit = list(ems_provenance = ems_provenance)
     )
 }

@@ -2,7 +2,8 @@
 # This converter currently implements the load-system path. A separate physical
 # air-system converter can use AC_SYS, AHU, and related equipment records without
 # changing the established IdealLoads representation.
-ideal_loads__convert <- function(dest, ep) {
+ideal_loads__convert <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (
         !db_has_rows(dest, "ROOM") ||
             !db_has_rows(dest, "ROOM_GROUP") ||
@@ -61,26 +62,28 @@ ideal_loads__convert <- function(dest, ep) {
         ideal_loads__supports_sequential_fraction(ep)
 
     humidistat_rows <- converted[converted$HUMIDITY_CONTROL]
-    out <- conv__combine_outputs(
-        list(
-            humidistat = ideal_loads__humidistat_objects(
-                ep,
-                humidistat_rows
-            ),
-            ideal_loads = ideal_loads__objects(ep, converted),
-            sequential_fraction = ideal_loads__sequential_fraction_schedule(
-                ep,
-                use_sequential_fraction
-            ),
-            equipment_list = ideal_loads__equipment_lists(
-                ep,
-                converted,
-                use_sequential_fraction
-            ),
-            equipment_connections = ideal_loads__equipment_connections(
-                ep,
-                converted
-            )
+    record_list <- list(
+        humidistat = ideal_loads__humidistat_objects(
+            ep,
+            humidistat_rows,
+            compile = FALSE
+        ),
+        ideal_loads = ideal_loads__objects(ep, converted, compile = FALSE),
+        sequential_fraction = ideal_loads__sequential_fraction_schedule(
+            ep,
+            use_sequential_fraction,
+            compile = FALSE
+        ),
+        equipment_list = ideal_loads__equipment_lists(
+            ep,
+            converted,
+            use_sequential_fraction,
+            compile = FALSE
+        ),
+        equipment_connections = ideal_loads__equipment_connections(
+            ep,
+            converted,
+            compile = FALSE
         )
     )
     ideal_loads_records <- data.table::data.table(
@@ -96,15 +99,22 @@ ideal_loads__convert <- function(dest, ep) {
         converted$AC_SCHEDULE_ID,
         rh_schedule_ids
     )
+    facts <- list(
+        table = ideal,
+        ideal_loads_records = ideal_loads_records,
+        schedule_ids = schedule_ids,
+        rh_schedule_ids = rh_schedule_ids
+    )
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = facts
+        ))
+    }
     conv__result(
-        objects = out,
-        facts = list(
-            table = ideal,
-            ideal_loads_records = ideal_loads_records,
-            schedule_ids = schedule_ids,
-            rh_schedule_ids = rh_schedule_ids
-        )
+        objects = conv__compile_records(ep, record_list),
+        facts = facts
     )
 }
 
@@ -259,7 +269,8 @@ ideal_loads__add_names <- function(ideal) {
 
 # Create one ZoneControl:Humidistat for every supported room with a complete
 # DeST room-type lower/upper relative-humidity schedule pair.
-ideal_loads__humidistat_objects <- function(ep, ideal) {
+ideal_loads__humidistat_objects <- function(ep, ideal, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(ideal) == 0L) {
         return(NULL)
     }
@@ -278,9 +289,11 @@ ideal_loads__humidistat_objects <- function(ep, ideal) {
     values[[rh_fields[[1L]]]] <- ideal$HUMIDIFYING_SCHEDULE_NAME
     values[[rh_fields[[2L]]]] <- ideal$DEHUMIDIFYING_SCHEDULE_NAME
 
-    conv__add(
+    conv__spec_records(
         ep,
-        "ZoneControl:Humidistat" := values
+        "ZoneControl:Humidistat",
+        values,
+        compile = compile
     )
 }
 
@@ -288,13 +301,14 @@ ideal_loads__humidistat_objects <- function(ep, ideal) {
 # on load-only Calload models. The low cooling supply humidity ratio lets the
 # humidistat hold its lower-temperature RH bound; it is not inferred from DeST
 # AC_T_* tolerance schedules, whose role is not a supply-air state definition.
-ideal_loads__objects <- function(ep, ideal) {
+ideal_loads__objects <- function(ep, ideal, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(ideal) == 0L) {
         return(NULL)
     }
 
-    # Normalize missing outdoor-air names to empty strings because vectorized
-    # conv__add() rejects NA while emitting identical blank fields for ""/NULL.
+    # Normalize missing outdoor-air names to empty strings so absent references
+    # emit blank fields matching EnergyPlus defaults.
     outdoor_air_name <- data.table::fcoalesce(
         ideal$ENERGYPLUS_OUTDOOR_AIR_NAME,
         ""
@@ -305,9 +319,10 @@ ideal_loads__objects <- function(ep, ideal) {
         "None"
     )
 
-    conv__add(
+    conv__spec_records(
         ep,
-        "ZoneHVAC:IdealLoadsAirSystem" := list(
+        "ZoneHVAC:IdealLoadsAirSystem",
+        list(
             name = ideal$ENERGYPLUS_IDEAL_LOADS_NAME,
             availability_schedule_name = ideal$AC_SCHEDULE_NAME,
             zone_supply_air_node_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME,
@@ -335,7 +350,8 @@ ideal_loads__objects <- function(ep, ideal) {
             heat_recovery_type = "None",
             sensible_heat_recovery_effectiveness = 0,
             latent_heat_recovery_effectiveness = 0
-        )
+        ),
+        compile = compile
     )
 }
 
@@ -344,19 +360,23 @@ ideal_loads__objects <- function(ep, ideal) {
 # shared by every generated IdealLoads equipment list.
 ideal_loads__sequential_fraction_schedule <- function(
     ep,
-    use_sequential_fraction
+    use_sequential_fraction,
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     if (!use_sequential_fraction) {
         return(NULL)
     }
 
-    conv__add(
+    conv__spec_records(
         ep,
-        "Schedule:Constant" := list(
+        "Schedule:Constant",
+        list(
             name = "DeST Ideal Loads Sequential Fraction",
             schedule_type_limits_name = NULL,
             hourly_value = 1
-        )
+        ),
+        compile = compile
     )
 }
 
@@ -365,8 +385,10 @@ ideal_loads__sequential_fraction_schedule <- function(
 ideal_loads__equipment_lists <- function(
     ep,
     ideal,
-    use_sequential_fraction
+    use_sequential_fraction,
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     if (nrow(ideal) == 0L) {
         return(NULL)
     }
@@ -389,25 +411,33 @@ ideal_loads__equipment_lists <- function(
             "DeST Ideal Loads Sequential Fraction"
     }
 
-    conv__add(ep, "ZoneHVAC:EquipmentList" := value)
+    conv__spec_records(
+        ep,
+        "ZoneHVAC:EquipmentList",
+        value,
+        compile = compile
+    )
 }
 
 # ZoneHVAC:EquipmentConnections closes the loop between a Zone, its equipment
 # list, and the air nodes used by the IdealLoads system.
-ideal_loads__equipment_connections <- function(ep, ideal) {
+ideal_loads__equipment_connections <- function(ep, ideal, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(ideal) == 0L) {
         return(NULL)
     }
 
-    conv__add(
+    conv__spec_records(
         ep,
-        "ZoneHVAC:EquipmentConnections" := list(
+        "ZoneHVAC:EquipmentConnections",
+        list(
             zone_name = ideal$ROOM_NAME,
             zone_conditioning_equipment_list_name = ideal$ENERGYPLUS_EQUIPMENT_LIST_NAME,
             zone_air_inlet_node_or_nodelist_name = ideal$ZONE_SUPPLY_AIR_NODE_NAME,
             zone_air_exhaust_node_or_nodelist_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME,
             zone_air_node_name = ideal$ZONE_AIR_NODE_NAME,
             zone_return_air_node_or_nodelist_name = ideal$ZONE_RETURN_AIR_NODE_NAME
-        )
+        ),
+        compile = compile
     )
 }
