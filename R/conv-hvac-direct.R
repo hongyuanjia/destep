@@ -62,11 +62,6 @@ hvac__descriptor_zones <- function(descriptor) {
     descriptor$zones
 }
 
-# Extract the character vector of EnergyPlus zone names owned by a descriptor.
-hvac__descriptor_zone_names <- function(descriptor) {
-    hvac__descriptor_zones(descriptor)$zone_name
-}
-
 # Constant schedule names shared by native direct HVAC objects.
 hvac_direct__schedule_names <- function() {
     list(
@@ -500,13 +495,9 @@ hvac_direct__zone_records <- function(model, sources, target_profile) {
         vapply(
             sources,
             function(d) {
-                if (d$path == "single_zone_cav") {
-                    d$options$cooling_coil_design_setpoint_c
-                } else {
-                    hvac__descriptor_system(
-                        d
-                    )$cooling_design_supply_temperature_c[[1L]]
-                }
+                hvac__descriptor_system(d)$cooling_design_supply_temperature_c[[
+                    1L
+                ]]
             },
             numeric(1L)
         ),
@@ -529,10 +520,7 @@ hvac_direct__zone_records <- function(model, sources, target_profile) {
         zone_counts
     )
 
-    all_zones <- data.table::rbindlist(
-        lapply(sources, hvac__descriptor_zones),
-        fill = TRUE
-    )
+    all_zones <- data.table::rbindlist(lapply(sources, hvac__descriptor_zones))
     zone_name <- all_zones$zone_name
     room_id <- all_zones$room_id
     max_flow <- all_zones$maximum_supply_flow_m3_s
@@ -989,11 +977,7 @@ hvac_direct__air_system_context <- function(descriptor, zone_nodes) {
         availability = system$availability_schedule[[1L]],
         max_supply_flow = system$maximum_supply_flow_m3_s[[1L]],
         min_supply_flow = system$minimum_supply_flow_m3_s[[1L]],
-        return_flow = if (is_single_cav) {
-            system$return_air_flow_m3_s[[1L]]
-        } else {
-            system$return_air_capacity_m3_s[[1L]]
-        },
+        return_flow = system$return_air_capacity_m3_s[[1L]],
         nodes = list(
             air_loop_inlet = hvac__component_name(
                 system_name,
@@ -1229,9 +1213,9 @@ hvac_direct__oa_recovery_specs <- function(ctx, target_profile) {
             mixed_air_node_name = nodes$mixed_out,
             actuator_node_name = nodes$oa_inlet,
             minimum_outdoor_air_flow_rate = system$outdoor_air_flow_m3_s[[1L]],
-            maximum_outdoor_air_flow_rate = hvac__maximum_outdoor_air_flow(
-                system
-            ),
+            maximum_outdoor_air_flow_rate = system$maximum_outdoor_air_flow_m3_s[[
+                1L
+            ]],
             economizer_control_type = system$economizer_type[[1L]],
             economizer_control_action_type = "ModulateFlow",
             lockout_type = "NoLockout",
@@ -1640,11 +1624,7 @@ hvac_direct__temp_setpoint_specs <- function(ctx) {
     } else {
         1
     }
-    cool_design_t <- if (ctx$is_single_cav) {
-        options$cooling_coil_design_setpoint_c
-    } else {
-        system$cooling_design_supply_temperature_c[[1L]]
-    }
+    cool_design_t <- system$cooling_design_supply_temperature_c[[1L]]
     heat_design_t <- if (ctx$is_single_cav) {
         options$heating_coil_design_setpoint_c
     } else {

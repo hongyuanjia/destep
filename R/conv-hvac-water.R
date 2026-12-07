@@ -1,22 +1,27 @@
 # Resolve operational water temperatures from linked AHU properties, not from
 # catalogue design temperatures or the legacy AC_SYS.WATER_TYPE column.
 hvac__water_boundary_source <- function(dest, ahu_id) {
-    handler <- DBI::dbGetQuery(
-        dest,
-        "SELECT COOLING_COIL, REHEAT_TYPE FROM AHU WHERE AHU_ID=?",
-        params = list(ahu_id)
+    handlers <- hvac__read_table(dest, "AHU")
+    checkmate::assert_names(
+        names(handlers),
+        must.include = c("AHU_ID", "COOLING_COIL", "REHEAT_TYPE")
     )
+    handler_rows <- if (length(ahu_id) == 1L && !is.na(ahu_id)) {
+        collapse::whichv(handlers$AHU_ID, ahu_id)
+    } else {
+        integer()
+    }
     if (
-        nrow(handler) != 1L ||
-            is.na(handler$COOLING_COIL) ||
-            handler$COOLING_COIL <= 0L
+        length(handler_rows) != 1L ||
+            is.na(handlers$COOLING_COIL[[handler_rows]]) ||
+            handlers$COOLING_COIL[[handler_rows]] <= 0L
     ) {
         abort(
             "A selected source water coil is required; an absent coil cannot be synthesized.",
             class = "destep_unsupported_hvac_water_coil"
         )
     }
-    hvac__assert_no_central_reheat(handler$REHEAT_TYPE[[1L]])
+    hvac__assert_no_central_reheat(handlers$REHEAT_TYPE[[handler_rows]])
     properties <- hvac__read_ahu_properties(dest, ahu_id)
     water_type <- properties$data_long[properties$name == "AHU_WATER_TYPE"]
     valid_water_types <- unlist(DEST_AHU_WATER_TYPE, use.names = FALSE)
@@ -47,16 +52,8 @@ hvac__water_boundary_source <- function(dest, ahu_id) {
         USE.NAMES = FALSE
     )
     unique_ids <- unique(schedule_ids)
-    schedules <- data.table::setDT(DBI::dbGetQuery(
-        dest,
-        sprintf(
-            paste(
-                "SELECT SCHEDULE_ID, NAME FROM SCHEDULE_YEAR",
-                "WHERE SCHEDULE_ID IN (%s) ORDER BY SCHEDULE_ID"
-            ),
-            paste(unique_ids, collapse = ", ")
-        )
-    ))
+    schedule_index <- schedule_store__index(dest)
+    schedules <- schedule_index[schedule_index$SCHEDULE_ID %in% unique_ids]
     if (
         collapse::any_duplicated(schedules$SCHEDULE_ID) ||
             length(setdiff(unique_ids, schedules$SCHEDULE_ID)) > 0L

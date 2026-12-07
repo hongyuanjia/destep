@@ -185,7 +185,12 @@ to_idf <- function(
     # normalization: Access sources reuse their ephemeral :memory: DB with zero
     # copy, while file-backed SQLite sources use read-only ATTACH + TEMP tables
     # only for mutated tables (omitting SCHEDULE_YEAR BLOBs when already clean).
-    mutable_tables <- conv__mutable_tables(dest)
+    # On EnergyPlus <= 9.0.1 targets, sanitize non-ASCII source names upfront in
+    # tmpdb so all downstream converters and EMS sensors emit deterministic
+    # pure-ASCII names from birth without post-commit renaming or remapping.
+    ascii_only <- as.numeric_version(target_version) <=
+        as.numeric_version(EP_VERSIONS$legacy_base)
+    mutable_tables <- conv__mutable_tables(dest, ascii_only = ascii_only)
     work <- db__prepare_working_copy(
         source,
         copy = copy,
@@ -202,9 +207,17 @@ to_idf <- function(
 
     # Normalize only the DeST tables consumed by to_idf() (and already
     # materialized as mutable) so read-only attached tables stay untouched.
+    name_tables <- intersect(
+        c(
+            conv__used_name_tables(),
+            if (ascii_only) "ROOM_RELATION"
+        ),
+        mutable_tables
+    )
     conv__update_names(
         tmpdb,
-        tables = intersect(conv__used_name_tables(), mutable_tables)
+        tables = name_tables,
+        ascii_only = ascii_only
     )
 
     # tmpdb is read-only after window binding restoration and name updates.
@@ -382,14 +395,10 @@ to_idf <- function(
         )
     }
 
-    # On targets > 9.0.1, build physical HVAC upfront as deferred records so
-    # all HVAC objects and EMS records join the single unified model commit
-    # with zero in-place mutation of `ep`. On legacy <= 9.0.1 targets, prepare
-    # HVAC sources upfront to supply exact schedule IDs while deferring object
-    # emission until after base non-ASCII zone/schedule normalization.
-    is_legacy_target <- as.numeric_version(target_version) <=
-        as.numeric_version(EP_VERSIONS$legacy_base)
-    hvac_prep <- NULL
+    # Build physical HVAC upfront as deferred records on every target version
+    # (including <= 9.0.1, whose source names were already normalized to pure
+    # ASCII in tmpdb) so all HVAC objects and EMS records join the single
+    # unified batch commit with zero in-place mutation of `ep`.
     hvac_conv <- NULL
     hvac_simulation_control <- NULL
     hvac_schedule_ids <- integer()
@@ -408,21 +417,15 @@ to_idf <- function(
                 run_simulation_for_weather_file_run_periods = "Yes"
             )
         )
-        if (!is_legacy_target) {
-            hvac_conv <- hvac__convert(
-                tmpdb,
-                ep,
-                hvac_options,
-                include_simulation_control = FALSE,
-                compile = FALSE
-            )
-            hvac_schedule_ids <- hvac_conv$facts$schedule_ids
-            hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
-        } else {
-            hvac_prep <- hvac__prepare_sources(tmpdb, hvac_options)
-            hvac_schedule_ids <- hvac_prep$schedule_ids
-            hvac_rh_schedule_ids <- hvac_prep$rh_schedule_ids
-        }
+        hvac_conv <- hvac__convert(
+            tmpdb,
+            ep,
+            hvac_options,
+            include_simulation_control = FALSE,
+            compile = FALSE
+        )
+        hvac_schedule_ids <- hvac_conv$facts$schedule_ids
+        hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
     }
 
     # Compile only the exact union of SCHEDULE_YEAR IDs consumed by active
@@ -515,23 +518,6 @@ to_idf <- function(
     # diffuse integration, absorption placement and glass dynamics differ.
     window_diagnostics <- if (!is.null(conv$const)) conv$const$audit$windows
     window__warn_approximate(window_diagnostics)
-
-    if (hvac == "physical" && is_legacy_target) {
-        hvac_conv <- hvac__convert(
-            tmpdb,
-            ep,
-            hvac_options,
-            prepared = hvac_prep,
-            include_simulation_control = FALSE,
-            compile = FALSE
-        )
-        conv__commit_outputs(ep, hvac_conv)
-    } else if (hvac != "physical") {
-        # EnergyPlus 9.0.1 rejects non-ASCII object names even when the IDF
-        # passes schema validation. Normalize only when the target version
-        # requires ASCII, so newer targets consistently preserve UTF-8 names.
-        conv__normalize_object_names(ep, target_version = target_version)
-    }
     hvac_audit <- if (!is.null(hvac_conv)) hvac_conv$audit
 
     # Combine typed EMS provenance from internal gains, state controls, and HVAC.
@@ -675,10 +661,12 @@ conv__source_tables <- function() {
     )
 }
 
-# Check whether SCHEDULE_YEAR has NULL, '.', or duplicate NAME values without
-# reading its 8,760-double DATA BLOBs, so attach_temp working copies skip
-# copying ~20 MB of read-only schedule BLOBs whenever names are already clean.
-conv__schedule_year_needs_name_update <- function(dest) {
+# Check whether SCHEDULE_YEAR has NULL, '.', duplicate, or (when targeting
+# EnergyPlus <= 9.0.1) non-ASCII NAME values without reading its 8,760-double
+# DATA BLOBs, so attach_temp working copies skip copying ~20 MB of read-only
+# schedule BLOBs whenever names are already clean for the target version.
+conv__schedule_year_needs_name_update <- function(dest, ascii_only = FALSE) {
+    checkmate::assert_flag(ascii_only)
     if (
         !db__table_exists(dest, "SCHEDULE_YEAR") ||
             !db_has_fields(dest, "SCHEDULE_YEAR", "NAME")
@@ -694,17 +682,48 @@ conv__schedule_year_needs_name_update <- function(dest) {
     }
     anyNA(names_col) ||
         collapse::anyv(names_col, ".") ||
-        collapse::any_duplicated(names_col)
+        collapse::any_duplicated(names_col) ||
+        (ascii_only && conv__has_non_ascii(names_col))
+}
+
+# Check whether ROOM_RELATION contains non-ASCII NAME values requiring upfront
+# ASCII sanitization on <= 9.0.1 targets. NULL and '.' rows are intentionally
+# ignored because ventilation__names() derives ASCII names from ROOM.NAME.
+conv__room_relation_needs_ascii_update <- function(dest) {
+    if (
+        !db__table_exists(dest, "ROOM_RELATION") ||
+            !db_has_fields(dest, "ROOM_RELATION", c("ID", "NAME"))
+    ) {
+        return(FALSE)
+    }
+    names_col <- DBI::dbGetQuery(
+        dest,
+        "SELECT NAME FROM ROOM_RELATION"
+    )$NAME
+    conv__has_non_ascii(names_col)
 }
 
 # Return the exact set of DeST tables that to_idf() mutates during window-side
 # binding restoration (SURFACE) and name normalization. When `dest` is supplied
-# and SCHEDULE_YEAR already has clean unique non-placeholder names, omit
+# and SCHEDULE_YEAR already has clean unique names for the target version, omit
 # SCHEDULE_YEAR so attach_temp working copies keep its BLOBs read-only on disk.
-conv__mutable_tables <- function(dest = NULL) {
+conv__mutable_tables <- function(dest = NULL, ascii_only = FALSE) {
+    checkmate::assert_flag(ascii_only)
     tables <- union("SURFACE", conv__used_name_tables())
-    if (!is.null(dest) && !conv__schedule_year_needs_name_update(dest)) {
+    if (
+        !is.null(dest) &&
+            !conv__schedule_year_needs_name_update(
+                dest,
+                ascii_only = ascii_only
+            )
+    ) {
         tables <- setdiff(tables, "SCHEDULE_YEAR")
+    }
+    if (
+        ascii_only &&
+            (is.null(dest) || conv__room_relation_needs_ascii_update(dest))
+    ) {
+        tables <- union(tables, "ROOM_RELATION")
     }
     tables
 }

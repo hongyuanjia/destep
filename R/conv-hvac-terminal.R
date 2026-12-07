@@ -3,37 +3,15 @@
 # converter electric default, informed by the audited installation, without
 # claiming that every DeST version or runtime shares this default.
 hvac__room_terminal_source <- function(dest, room_ids) {
-    checkmate::assert_integerish(room_ids, any.missing = FALSE, unique = TRUE)
-    hvac__assert_source_table(
-        dest,
-        "ROOM",
-        c("ID", "SET_TERMINAL_MAX"),
-        "The DeST model",
-        TRUE
-    )
-    rooms <- hvac__read_table(dest, "ROOM")
-    hvac__assert_unique_key(rooms$ID, "ROOM.ID")
-    rows <- collapse::fmatch(room_ids, rooms$ID)
-    if (anyNA(rows)) {
-        abort(
-            "Unresolved ROOM terminal references.",
-            class = "destep_unresolved_hvac_terminal"
-        )
-    }
-    rooms <- collapse::ss(rooms, rows)
-    capacity <- as.numeric(rooms$SET_TERMINAL_MAX)
+    raw <- hvac__read_room_terminal_inputs(dest, room_ids)
+    capacity <- raw$capacity
     if (anyNA(capacity) || any(!is.finite(capacity)) || any(capacity < 0)) {
         abort(
             "ROOM.SET_TERMINAL_MAX must be finite nonnegative total watts per room.",
             class = "destep_invalid_hvac_terminal_capacity"
         )
     }
-    roots <- if ("EXT_PROPERTY" %in% names(rooms)) {
-        rooms$EXT_PROPERTY
-    } else {
-        rep(0L, nrow(rooms))
-    }
-    type <- hvac__linked_integer_property(dest, roots, "ROOM_REHEATER_TYPE")
+    type <- raw$property_type
     explicit <- !is.na(type)
     valid_types <- unlist(DEST_ROOM_REHEATER_TYPE, use.names = FALSE)
     if (any(explicit & !type %in% valid_types)) {
@@ -44,34 +22,11 @@ hvac__room_terminal_source <- function(dest, room_ids) {
     }
     # The GUI key alone does not establish ROOM_GROUP property ownership.
     # Detect such records rather than silently ignoring a possibly active type.
-    if (
-        all(c("OF_ROOM_GROUP") %in% names(rooms)) &&
-            db_has_fields(
-                dest,
-                "ROOM_GROUP",
-                c("ROOM_GROUP_ID", "EXT_PROPERTY")
-            )
-    ) {
-        groups <- hvac__read_table(dest, "ROOM_GROUP")
-        hvac__assert_unique_key(
-            groups$ROOM_GROUP_ID,
-            "ROOM_GROUP.ROOM_GROUP_ID"
+    if (!collapse::allNA(raw$group_property_type)) {
+        abort(
+            "ROOM_GROUP contains ROOM_REHEATER_TYPE; its ownership/inheritance is not yet verified.",
+            class = "destep_unresolved_hvac_terminal"
         )
-        group_roots <- groups$EXT_PROPERTY[collapse::fmatch(
-            rooms$OF_ROOM_GROUP,
-            groups$ROOM_GROUP_ID
-        )]
-        group_type <- hvac__linked_integer_property(
-            dest,
-            group_roots,
-            "ROOM_REHEATER_TYPE"
-        )
-        if (!collapse::allNA(group_type)) {
-            abort(
-                "ROOM_GROUP contains ROOM_REHEATER_TYPE; its ownership/inheritance is not yet verified.",
-                class = "destep_unresolved_hvac_terminal"
-            )
-        }
     }
     missing <- !explicit & capacity > 0
     type[!explicit] <- data.table::fifelse(
@@ -80,7 +35,7 @@ hvac__room_terminal_source <- function(dest, room_ids) {
         DEST_ROOM_REHEATER_TYPE$none
     )
     data.table::data.table(
-        room_id = as.integer(room_ids),
+        room_id = raw$room_ids,
         terminal_capacity_w = capacity,
         terminal_type = as.integer(type),
         terminal_type_origin = data.table::fcase(

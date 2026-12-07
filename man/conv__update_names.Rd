@@ -4,13 +4,17 @@
 \alias{conv__update_names}
 \title{Update NAME column in DeST tables}
 \usage{
-conv__update_names(dest, tables = NULL)
+conv__update_names(dest, tables = NULL, ascii_only = FALSE)
 }
 \arguments{
 \item{dest}{[DBIConnection] A SQLite database connection to the DeST model.}
 
 \item{tables}{[character] Vector of table names to update. If \code{NULL}, which
 is the default, all tables will be updated.}
+
+\item{ascii_only}{[logical] When \code{TRUE}, replace non-ASCII names in source
+tables with deterministic pure-ASCII identifiers for EnergyPlus
+<= 9.0.1 targets. Default is \code{FALSE}.}
 }
 \value{
 [DBIConnection] The same database connection object.
@@ -24,12 +28,17 @@ class. However, in DeST, 'NAME' column is likely empty or '.' for most table.
 This function can be called before actual conversion starts to update the
 values in 'NAME' column and make sure they follow EnergyPlus requirements.
 
-The updating process consists of three steps:
+The updating process consists of three steps (plus optional ASCII
+sanitization for EnergyPlus <= 9.0.1 targets):
 \enumerate{
 \item Fill empty name column with a prefix if the name is empty or '.'. The
 prefix is based on the table name.
-\item Add contextual parent prefixes for dependent tables (such as storey
-prefixes on rooms and room prefixes on surfaces).
+\item When \code{ascii_only = TRUE}, replace non-ASCII names with deterministic
+pure-ASCII identifiers (\verb{DeST <prefix> <id>}) so all downstream converters
+and EMS references emit consistent ASCII names without post-commit
+renaming.
+\item Add contextual parent prefixes for dependent tables (such as building
+prefixes on rooms/storeys and room prefixes on surfaces).
 \item Add suffix to the names if there are duplicated names.
 }
 }
