@@ -713,7 +713,8 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
     # Multipliers must not change source boundaries or require synthetic peers.
     expect_warning(
         multiplied <- surface__convert(dest, eplusr::empty_idf(23.1)),
-        "joining unequal storey multipliers"
+        "joining unequal storey multipliers",
+        class = "destep_unequal_storey_multipliers"
     )
     original_table <- multiplied$facts$table
     expect_identical(original_table$BOUNDARY, original_table$SOURCE_BOUNDARY)
@@ -1399,4 +1400,39 @@ test_that("surface__normalize_topology seeds cleanup cache for unsplit planes on
     )
     expect_equal(nrow(empty_out), 0L)
     expect_null(empty_cache$plane_cleaned)
+})
+
+test_that("surface__convert() emits destep_unequal_storey_multipliers inheriting destep_warning", {
+    pair <- surface_test__matching_pair()
+    local_mocked_bindings(
+        surface__source_table = function(dest, profile) data.table::copy(pair),
+        surface__opening_table = function(dest) data.table::data.table(),
+        surface__normalize_topology = function(surface, ...) surface,
+        surface__preserve_boundaries = function(surface, ...) surface,
+        surface_property__assign_constructions = function(surface) surface,
+        building__south_direction = function(dest) 0,
+        geom__orient_polygons_by_group = function(surface, ...) surface,
+        surface__object_records = function(surface, ep) {
+            data.table::data.table()
+        },
+        surface_property__convection_records = function(surface) NULL
+    )
+
+    seen <- NULL
+    res <- withCallingHandlers(
+        surface__convert(
+            dest = NULL,
+            ep = eplusr::empty_idf(23.1),
+            compile = FALSE
+        ),
+        destep_warning = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(seen, "destep_unequal_storey_multipliers")
+    expect_s3_class(seen, "destep_warning")
+    expect_match(conditionMessage(seen), "joining unequal storey multipliers")
+    expect_equal(nrow(seen$pairs), 1L)
+    expect_equal(nrow(res$audit$boundary_diagnostics), 1L)
 })

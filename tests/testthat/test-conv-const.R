@@ -221,19 +221,28 @@ test_that("maps ordinary SYS_WINDOW glass from refraction inputs", {
 })
 
 test_that("warns about SimpleGlazingSystem in EnergyPlus 9.0 through 9.3", {
-    expect_warning(
+    w901 <- NULL
+    withCallingHandlers(
         window__warn_simple_glazing_version(
             eplusr::empty_idf("9.0.1"),
             1L
         ),
-        "corrected in EnergyPlus 9.4"
+        destep_warning = function(w) {
+            w901 <<- w
+            invokeRestart("muffleWarning")
+        }
     )
+    expect_s3_class(w901, "destep_legacy_simple_glazing_defect")
+    expect_s3_class(w901, "destep_warning")
+    expect_match(conditionMessage(w901), "corrected in EnergyPlus 9.4")
+
     expect_warning(
         window__warn_simple_glazing_version(
             eplusr::empty_idf("9.3.0"),
             1L
         ),
-        "corrected in EnergyPlus 9.4"
+        "corrected in EnergyPlus 9.4",
+        class = "destep_legacy_simple_glazing_defect"
     )
     expect_no_warning(window__warn_simple_glazing_version(
         eplusr::empty_idf("9.4.0"),
@@ -796,8 +805,18 @@ test_that("automatic soil is idempotent per construction and leaves physical soi
         MATERIAL_SPECIFIC_HEAT = 1010
     )
     before <- data.table::copy(layers)
-    expect_warning(
-        result <- const__append_dest_ground_soil(layers),
+    seen <- NULL
+    result <- withCallingHandlers(
+        const__append_dest_ground_soil(layers),
+        destep_warning = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(seen, "destep_explicit_ground_soil")
+    expect_s3_class(seen, "destep_warning")
+    expect_match(
+        conditionMessage(seen),
         "explicit layer matching DeST automatic soil"
     )
     expect_identical(layers, before)

@@ -40,14 +40,14 @@ hvac__read_airside_base <- function(
             !db_has_rows(dest, table) ||
                 !db_has_fields(dest, table, required[[table]])
         ) {
-            stop(
+            abort(
                 sprintf(
                     "%s requires DeST table %s with fields: %s.",
                     schema_context,
                     table,
                     paste(required[[table]], collapse = ", ")
                 ),
-                call. = FALSE
+                class = "destep_invalid_hvac_source_schema"
             )
         }
     }
@@ -625,10 +625,9 @@ hvac__system_sources <- function(dest, options = NULL) {
             ),
             use.names = FALSE
         )
-        checkmate::assert_set_equal(
-            names(allocation),
-            room_ids,
-            .var.name = paste0(
+        assert_option(
+            checkmate::check_set_equal(names(allocation), room_ids),
+            paste0(
                 "names(hvac_options$zone_outdoor_air_flow_m3_s); ",
                 "use conditioned DeST ROOM.ID values"
             )

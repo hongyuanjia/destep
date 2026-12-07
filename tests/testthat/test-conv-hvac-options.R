@@ -26,11 +26,12 @@ test_that("hvac__validate_option_overrides rejects forbidden keys, unknown keys,
 
     spec <- hvac__option_spec()
     for (key in spec$forbidden) {
-        expect_error(
+        err <- tryCatch(
             hvac__validate_option_overrides(stats::setNames(list(1), key)),
-            class = "destep_conflicting_hvac_equipment_option",
-            info = key
+            destep_error = identity
         )
+        expect_s3_class(err, "destep_conflicting_hvac_equipment_option")
+        expect_s3_class(err, "destep_error")
     }
 
     # Forbidden key precedence over unknown keys ensures conflicting equipment
@@ -43,42 +44,31 @@ test_that("hvac__validate_option_overrides rejects forbidden keys, unknown keys,
         class = "destep_conflicting_hvac_equipment_option"
     )
 
-    expect_error(hvac__validate_option_overrides(list(typo = 1)))
-    expect_error(hvac__validate_option_overrides(list(0.7)))
-    expect_error(hvac__validate_option_overrides(c(
-        supply_fan_total_efficiency = 0.7
-    )))
-
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_total_efficiency = 0
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_total_efficiency = 1.05
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_motor_in_air_fraction = -0.01
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_delta_pressure_pa = -1
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        heating_coil_rated_air_water_convection_ratio = 0
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        heating_coil_rated_air_water_convection_ratio = -0.2
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        return_fan_power_coefficient_2 = NA_real_
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = c(0.1)
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = c("1" = -0.1)
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
-    )))
+    invalid_overrides <- list(
+        list(typo = 1),
+        list(0.7),
+        c(supply_fan_total_efficiency = 0.7),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_total_efficiency = 1.05),
+        list(supply_fan_motor_in_air_fraction = -0.01),
+        list(supply_fan_delta_pressure_pa = -1),
+        list(heating_coil_rated_air_water_convection_ratio = 0),
+        list(heating_coil_rated_air_water_convection_ratio = -0.2),
+        list(return_fan_power_coefficient_2 = NA_real_),
+        list(zone_outdoor_air_flow_m3_s = c(0.1)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = -0.1)),
+        list(
+            zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
+        )
+    )
+    for (bad in invalid_overrides) {
+        err <- tryCatch(
+            hvac__validate_option_overrides(bad),
+            destep_error = identity
+        )
+        expect_s3_class(err, "destep_invalid_options")
+        expect_s3_class(err, "destep_error")
+    }
 
     valid <- list(
         supply_fan_total_efficiency = 0.75,

@@ -813,6 +813,7 @@ test_that("direct emission handles hvac = none and 9.0.1/9.1.0 targets", {
 
 test_that("destep_audit() validates targets and reads unified to_idf()/to_epw() audits", {
     expect_error(destep_audit(NULL), class = "destep_invalid_audit_target")
+    expect_error(destep_audit(NULL), class = "destep_error")
     expect_error(destep_audit(list()), class = "destep_invalid_audit_target")
     expect_error(destep_audit(42L), class = "destep_invalid_audit_target")
     fake <- structure(list(), destep_audit = list(preset = "objects"))
@@ -826,6 +827,35 @@ test_that("destep_audit() validates targets and reads unified to_idf()/to_epw() 
         envir = asNamespace("destep"),
         inherits = FALSE
     ))
+
+    # All destep_opts() validation errors inherit both destep_invalid_options
+    # and the package-wide destep_error base class.
+    bad_opt_calls <- list(
+        function() destep_opts("dest"),
+        function() destep_opts(schedule_format = "invalid"),
+        function() destep_opts(schedule_format = "file"),
+        function() destep_opts(run_period = c(0L, 365L)),
+        function() destep_opts(hvac = "invalid"),
+        function() destep_opts(surface_convection = "invalid"),
+        function() destep_opts(ventilation_density = "invalid"),
+        function() destep_opts(occupant_sensible = "invalid"),
+        function() destep_opts(ventilation_control = "invalid"),
+        function() destep_opts(hvac_options = list(unknown_knob = 1))
+    )
+    for (fn in bad_opt_calls) {
+        err <- tryCatch(fn(), destep_error = identity)
+        expect_s3_class(err, "destep_invalid_options")
+        expect_s3_class(err, "destep_error")
+    }
+    conflicting <- tryCatch(
+        destep_opts(
+            hvac = "physical",
+            hvac_options = list(chiller_type = "Electric")
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(conflicting, "destep_conflicting_hvac_equipment_option")
+    expect_s3_class(conflicting, "destep_error")
 
     # Synthetic EPW output carries the unified destep_audit attribute readable via destep_audit().
     epw_con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")

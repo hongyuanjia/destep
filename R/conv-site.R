@@ -111,7 +111,8 @@ site__convert_location <- function(dest, ep, keep_site_location = FALSE) {
             sprintf(
                 "Site:Location conversion: ENVIRONMENT is missing required field(s): %s",
                 paste(missing_cols, collapse = ", ")
-            )
+            ),
+            class = "destep_invalid_environment_data"
         )
     }
 
@@ -179,7 +180,8 @@ site__convert_ground_reflectance <- function(dest, ep) {
             sprintf(
                 "ENVIRONMENT.GROUND_REFLECT_COEF must be within [0, 1], but found %s.",
                 format(value)
-            )
+            ),
+            class = "destep_invalid_environment_data"
         )
     }
 
@@ -288,7 +290,8 @@ site__select_ground_data_id <- function(dest) {
             sprintf(
                 "Multiple GROUND_DATA IDs are referenced by ENVIRONMENT/SYS_CITY: %s",
                 paste(resolved, collapse = ", ")
-            )
+            ),
+            class = "destep_ambiguous_ground_data_id"
         )
     }
 
@@ -311,7 +314,8 @@ site__select_ground_data_id <- function(dest) {
                 "multiple IDs are present and ENVIRONMENT/SYS_CITY did not select one: %s"
             ),
             paste(ids, collapse = ", ")
-        )
+        ),
+        class = "destep_ambiguous_ground_data_id"
     )
 }
 
@@ -423,7 +427,8 @@ site__validate_ground_temperature <- function(ground, ground_id) {
                 "Invalid GROUND_DATA series for ID %s: %s",
                 ground_id,
                 paste(issues, collapse = "; ")
-            )
+            ),
+            class = "destep_invalid_ground_data"
         )
     }
 

@@ -156,10 +156,16 @@ test_that("state_controls__apply compiles people and ventilation prediction in o
         ventilation_control = "target_prediction"
     )
 
-    expect_warning(
-        res <- state_controls__apply(ep, opts, facts),
-        class = "destep_approximate_ventilation_control"
+    seen_warn <- NULL
+    res <- withCallingHandlers(
+        state_controls__apply(ep, opts, facts),
+        destep_warning = function(w) {
+            seen_warn <<- w
+            invokeRestart("muffleWarning")
+        }
     )
+    expect_s3_class(seen_warn, "destep_approximate_ventilation_control")
+    expect_s3_class(seen_warn, "destep_warning")
     expect_true(conv__is_result(res))
     expect_length(res$audit$people, 2L)
     expect_length(res$audit$ventilation, 1L)
@@ -178,4 +184,27 @@ test_that("state_controls__apply compiles people and ventilation prediction in o
         length(ep$object_name("Schedule:Constant", simplify = TRUE)),
         2L
     )
+})
+
+test_that("state_controls__apply() emits structured destep_error classes for invalid facts and prerequisites", {
+    ep <- eplusr::empty_idf(26.1)
+    opts <- destep_opts(
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction"
+    )
+
+    err_facts <- tryCatch(
+        state_controls__apply(ep, opts, facts = NULL),
+        destep_error = identity
+    )
+    expect_s3_class(err_facts, "destep_invalid_argument")
+    expect_s3_class(err_facts, "destep_error")
+
+    err_hvac <- tryCatch(
+        state_controls__apply(ep, opts, facts = list(hvac = "physical")),
+        destep_error = identity
+    )
+    expect_s3_class(err_hvac, "destep_unsupported_state_control")
+    expect_s3_class(err_hvac, "destep_error")
+    expect_match(conditionMessage(err_hvac), "ideal_loads")
 })

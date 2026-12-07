@@ -242,12 +242,18 @@ destep_opts <- function(
             class = "destep_invalid_options"
         )
     }
-    checkmate::assert_choice(preset, "objects")
-    checkmate::assert_choice(schedule_format, c("compact", "file"))
-    checkmate::assert_string(
-        schedule_directory,
-        min.chars = 1L,
-        null.ok = schedule_format == "compact"
+    assert_option(checkmate::check_choice(preset, "objects"), "preset")
+    assert_option(
+        checkmate::check_choice(schedule_format, c("compact", "file")),
+        "schedule_format"
+    )
+    assert_option(
+        checkmate::check_string(
+            schedule_directory,
+            min.chars = 1L,
+            null.ok = schedule_format == "compact"
+        ),
+        "schedule_directory"
     )
     if (schedule_format == "compact" && !is.null(schedule_directory)) {
         abort(
@@ -255,12 +261,15 @@ destep_opts <- function(
             class = "destep_invalid_options"
         )
     }
-    checkmate::assert_integerish(
-        run_period,
-        len = 2L,
-        lower = 1L,
-        upper = 365L,
-        any.missing = FALSE
+    assert_option(
+        checkmate::check_integerish(
+            run_period,
+            len = 2L,
+            lower = 1L,
+            upper = 365L,
+            any.missing = FALSE
+        ),
+        "run_period"
     )
     if (run_period[[1L]] > run_period[[2L]]) {
         abort(
@@ -269,16 +278,31 @@ destep_opts <- function(
         )
     }
     run_period <- as.integer(run_period)
-    checkmate::assert_choice(hvac, c("auto", "ideal_loads", "physical"))
-    checkmate::assert_choice(surface_convection, c("dest", "energyplus"))
-    checkmate::assert_choice(ventilation_density, c("outdoor", "standard"))
-    checkmate::assert_choice(
-        occupant_sensible,
-        c("nominal", "temperature_feedback")
+    assert_option(
+        checkmate::check_choice(hvac, c("auto", "ideal_loads", "physical")),
+        "hvac"
     )
-    checkmate::assert_choice(
-        ventilation_control,
-        c("outdoor_band", "target_prediction")
+    assert_option(
+        checkmate::check_choice(surface_convection, c("dest", "energyplus")),
+        "surface_convection"
+    )
+    assert_option(
+        checkmate::check_choice(ventilation_density, c("outdoor", "standard")),
+        "ventilation_density"
+    )
+    assert_option(
+        checkmate::check_choice(
+            occupant_sensible,
+            c("nominal", "temperature_feedback")
+        ),
+        "occupant_sensible"
+    )
+    assert_option(
+        checkmate::check_choice(
+            ventilation_control,
+            c("outdoor_band", "target_prediction")
+        ),
+        "ventilation_control"
     )
     if (
         ventilation_control == "target_prediction" &&

@@ -78,8 +78,18 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         ep,
         derived = ventilation__range_schedule_rows(dest)
     )
-    expect_warning(
-        ventilation <- ventilation__convert(dest, ep),
+    seen_band <- NULL
+    ventilation <- withCallingHandlers(
+        ventilation__convert(dest, ep),
+        destep_warning = function(w) {
+            seen_band <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(seen_band, "destep_outdoor_band_ventilation")
+    expect_s3_class(seen_band, "destep_warning")
+    expect_match(
+        conditionMessage(seen_band),
         "documented outdoor-temperature-band rule"
     )
 
@@ -554,10 +564,18 @@ test_that("skips unresolved ROOM_RELATION rows and rejects unsupported interzone
         )
     )
 
-    expect_warning(
-        expect_null(ventilation__convert(dest, ep)),
-        "Skipped 1 ROOM_RELATION row"
+    seen_skip <- NULL
+    skip_res <- withCallingHandlers(
+        ventilation__convert(dest, ep),
+        destep_warning = function(w) {
+            seen_skip <<- w
+            invokeRestart("muffleWarning")
+        }
     )
+    expect_null(skip_res)
+    expect_s3_class(seen_skip, "destep_skipped_source_rows")
+    expect_s3_class(seen_skip, "destep_warning")
+    expect_match(conditionMessage(seen_skip), "Skipped 1 ROOM_RELATION row")
 
     # Interzone relation (RELA_ROOM_ID = 2 in ROOM) with VENT_TYPE = 1 is
     # rejected explicitly rather than silently dropped.
@@ -801,8 +819,22 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
     RSQLite::sqliteCopyDatabase(src, dest)
     conv__update_names(dest)
 
-    expect_warning(
-        ventilation <- ventilation__convert(dest, ep),
+    seen_warnings <- list()
+    ventilation <- withCallingHandlers(
+        ventilation__convert(dest, ep),
+        destep_warning = function(w) {
+            seen_warnings[[length(seen_warnings) + 1L]] <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    band_warnings <- Filter(
+        function(w) inherits(w, "destep_outdoor_band_ventilation"),
+        seen_warnings
+    )
+    expect_length(band_warnings, 1L)
+    expect_s3_class(band_warnings[[1L]], "destep_warning")
+    expect_match(
+        conditionMessage(band_warnings[[1L]]),
         "documented outdoor-temperature-band rule"
     )
     tab <- ventilation$facts$table

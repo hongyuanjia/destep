@@ -223,7 +223,21 @@ test_that("to_epw() records an explicit interval without moving source rows", {
     ))
     expect_equal(destep_audit(following)$radiation_time, "hour_start")
     expect_match(following$comment2(), "hour_start")
-    expect_error(to_epw(dest, radiation_time = "automatic"), "arg.*should be")
+    bad_rt <- tryCatch(
+        to_epw(dest, radiation_time = "automatic"),
+        destep_error = identity
+    )
+    expect_s3_class(bad_rt, "destep_invalid_argument")
+    expect_s3_class(bad_rt, "destep_error")
+    expect_match(conditionMessage(bad_rt), "radiation_time")
+    expect_error(
+        to_epw(dest, radiation_time = c("centered", "auto")),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        to_epw(dest, radiation_time = 1L),
+        class = "destep_invalid_argument"
+    )
 })
 
 test_that("hour-start radiation keeps physical guards at night and noon", {

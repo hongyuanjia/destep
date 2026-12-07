@@ -1015,3 +1015,32 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
             res_mz$facts$schedule_ids
     )
 })
+
+test_that("hvac__read_airside_base() and hvac__system_sources() emit structured destep_error classes", {
+    empty_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(empty_db), add = TRUE)
+
+    err_schema <- tryCatch(
+        hvac__read_airside_base(empty_db, 1L),
+        destep_error = identity
+    )
+    expect_s3_class(err_schema, "destep_invalid_hvac_source_schema")
+    expect_s3_class(err_schema, "destep_error")
+
+    con_mz <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_mz), add = TRUE)
+    err_alloc <- tryCatch(
+        hvac__system_sources(
+            con_mz,
+            options = list(zone_outdoor_air_flow_m3_s = c("999" = 0.1))
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(err_alloc, "destep_invalid_options")
+    expect_s3_class(err_alloc, "destep_error")
+})

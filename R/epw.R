@@ -40,7 +40,11 @@
 #' @seealso [destep_audit()], [to_idf()]
 #' @export
 to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
-    radiation_time <- match.arg(radiation_time)
+    radiation_time <- match_choice(
+        radiation_time,
+        c("centered", "hour_start", "auto"),
+        name = "radiation_time"
+    )
     source <- db_open_source(
         dest,
         allow_access = TRUE,

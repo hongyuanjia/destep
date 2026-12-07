@@ -74,31 +74,37 @@ hvac__validate_scalar_fields <- function(
         var_name <- paste0("hvac_options$", field)
         value <- options[[field]]
         if (field %in% spec$bounded_zero_one) {
-            checkmate::assert_number(
-                value,
-                lower = 0,
-                upper = 1,
-                finite = TRUE,
-                .var.name = var_name
+            assert_option(
+                checkmate::check_number(
+                    value,
+                    lower = 0,
+                    upper = 1,
+                    finite = TRUE
+                ),
+                var_name
             )
         } else if (field %in% spec$nonnegative) {
-            checkmate::assert_number(
-                value,
-                lower = 0,
-                finite = TRUE,
-                .var.name = var_name
+            assert_option(
+                checkmate::check_number(
+                    value,
+                    lower = 0,
+                    finite = TRUE
+                ),
+                var_name
             )
         } else {
-            checkmate::assert_number(
-                value,
-                finite = TRUE,
-                .var.name = var_name
+            assert_option(
+                checkmate::check_number(
+                    value,
+                    finite = TRUE
+                ),
+                var_name
             )
         }
         if (field %in% spec$positive) {
-            checkmate::assert_true(
-                value > 0,
-                .var.name = paste0(var_name, " > 0")
+            assert_option(
+                checkmate::check_true(value > 0),
+                paste0(var_name, " > 0")
             )
         }
     }
@@ -113,10 +119,9 @@ hvac__validate_option_overrides <- function(overrides) {
     if (is.null(overrides)) {
         return(invisible(NULL))
     }
-    checkmate::assert_list(
-        overrides,
-        names = "unique",
-        .var.name = "hvac_options"
+    assert_option(
+        checkmate::check_list(overrides, names = "unique"),
+        "hvac_options"
     )
     if (length(overrides) == 0L) {
         return(invisible(overrides))
@@ -135,22 +140,23 @@ hvac__validate_option_overrides <- function(overrides) {
         )
     }
     allowed <- c(spec$scalar_fields, spec$allocation_field)
-    checkmate::assert_names(
-        names(overrides),
-        subset.of = allowed,
-        .var.name = "names(hvac_options)"
+    assert_option(
+        checkmate::check_names(names(overrides), subset.of = allowed),
+        "names(hvac_options)"
     )
     scalar_present <- intersect(names(overrides), spec$scalar_fields)
     hvac__validate_scalar_fields(overrides, scalar_present, spec)
     if (spec$allocation_field %in% names(overrides)) {
-        checkmate::assert_numeric(
-            overrides[[spec$allocation_field]],
-            lower = 0,
-            finite = TRUE,
-            any.missing = FALSE,
-            min.len = 1L,
-            names = "unique",
-            .var.name = "hvac_options$zone_outdoor_air_flow_m3_s"
+        assert_option(
+            checkmate::check_numeric(
+                overrides[[spec$allocation_field]],
+                lower = 0,
+                finite = TRUE,
+                any.missing = FALSE,
+                min.len = 1L,
+                names = "unique"
+            ),
+            "hvac_options$zone_outdoor_air_flow_m3_s"
         )
     }
     invisible(overrides)
@@ -197,12 +203,17 @@ hvac__validate_options <- function(
     options,
     path = c("single_zone_cav", "multizone_cav", "multizone_vav")
 ) {
-    path <- match.arg(path)
-    checkmate::assert_list(options, names = "unique")
+    path <- match_choice(
+        path,
+        c("single_zone_cav", "multizone_cav", "multizone_vav"),
+        name = "path",
+        class = "destep_invalid_options"
+    )
+    assert_option(checkmate::check_list(options, names = "unique"), "options")
     required <- hvac__required_options(path)
-    checkmate::assert_names(
-        names(options),
-        must.include = required
+    assert_option(
+        checkmate::check_names(names(options), must.include = required),
+        "names(options)"
     )
     hvac__validate_scalar_fields(options, required)
     invisible(options)

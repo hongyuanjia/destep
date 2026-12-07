@@ -454,3 +454,19 @@ test_that("prepared convex host and interior-rectangle seam preserve clipping pa
         "host must be planar and convex"
     )
 })
+
+test_that("eplus_geom__profile() emits destep_unvalidated_geometry_version inheriting destep_warning", {
+    expect_no_warning(eplus_geom__profile("23.1.0"))
+    seen <- NULL
+    prof <- withCallingHandlers(
+        eplus_geom__profile("24.1.0"),
+        destep_warning = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_false(prof$validated)
+    expect_s3_class(seen, "destep_unvalidated_geometry_version")
+    expect_s3_class(seen, "destep_warning")
+    expect_match(conditionMessage(seen), "geometry compatibility profile")
+})

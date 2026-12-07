@@ -136,20 +136,93 @@ un_list <- function(lst, recursive = FALSE, use.names = FALSE) {
     unlist(lst, recursive = recursive, use.names = use.names)
 }
 
+# Signal a structured package error that always inherits from "destep_error"
+# while keeping any caller-specified leaf class(es) most specific.
 abort <- function(message, class = NULL, call = NULL, ...) {
     ori <- getOption("warning.length")
     options(warning.length = 8170L)
     on.exit(options(warning.length = ori), add = TRUE)
 
+    class <- unique(c(class, "destep_error"))
     stop(errorCondition(message, ..., class = class, call = call))
 }
 
+# Signal a structured package warning that always inherits from
+# "destep_warning" while keeping any caller-specified leaf class(es) most
+# specific.
 warn <- function(message, class = NULL, call = NULL, ...) {
     ori <- getOption("warning.length")
     options(warning.length = 8170L)
     on.exit(options(warning.length = ori), add = TRUE)
 
+    class <- unique(c(class, "destep_warning"))
     warning(warningCondition(message, ..., class = class, call = call))
+}
+
+# Convert a checkmate::check_* result into a structured destep_error condition
+# so public option and argument validation seams never leak raw checkmate
+# simpleError conditions.
+assert_check <- function(
+    res,
+    name,
+    class = "destep_invalid_argument",
+    call = NULL
+) {
+    if (!isTRUE(res)) {
+        abort(
+            sprintf(
+                "Assertion on '%s' failed: %s.",
+                name,
+                sub("\\.$", "", res)
+            ),
+            class = class,
+            call = call
+        )
+    }
+    invisible(TRUE)
+}
+
+# Validate a public option value via a checkmate::check_* predicate, raising
+# destep_invalid_options (inheriting destep_error) on failure.
+assert_option <- function(res, name, call = NULL) {
+    assert_check(
+        res,
+        name = name,
+        class = "destep_invalid_options",
+        call = call
+    )
+}
+
+# Validate a public function argument via a checkmate::check_* predicate,
+# raising destep_invalid_argument (inheriting destep_error) on failure.
+assert_arg <- function(res, name, call = NULL) {
+    assert_check(
+        res,
+        name = name,
+        class = "destep_invalid_argument",
+        call = call
+    )
+}
+
+# Match a scalar string choice (accepting the full choices vector as default,
+# like match.arg()) and emit a structured destep_error on invalid input.
+match_choice <- function(
+    x,
+    choices,
+    name = deparse(substitute(x)),
+    class = "destep_invalid_argument",
+    call = NULL
+) {
+    if (length(choices) > 0L && identical(x, choices)) {
+        return(choices[[1L]])
+    }
+    assert_check(
+        checkmate::check_choice(x, choices),
+        name = name,
+        class = class,
+        call = call
+    )
+    x
 }
 
 # Register minimal data.table and eplusr NSE symbols used across converter modules.

@@ -619,7 +619,7 @@ surface__convert <- function(
 
     pairs <- surface__multiplier_pairs(surface)
     if (nrow(pairs) > 0L) {
-        warning(
+        warn(
             sprintf(
                 paste(
                     "Preserved %d source interzone surface pair(s) joining unequal",
@@ -629,7 +629,8 @@ surface__convert <- function(
                 ),
                 nrow(pairs)
             ),
-            call. = FALSE
+            class = "destep_unequal_storey_multipliers",
+            pairs = data.table::copy(pairs)
         )
     }
 
