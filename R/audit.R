@@ -1,0 +1,1008 @@
+#' Inspect conversion audit metadata
+#'
+#' Read the structured audit metadata attached by [to_idf()] or [to_epw()].
+#' Always returns a defensive deep copy of nested `data.table` objects so
+#' external in-place modifications (`data.table::set()` or `:=`) never corrupt
+#' the metadata stored on `x`.
+#'
+#' @param x An [eplusr::Idf] returned by [to_idf()], an [eplusr::Epw] returned
+#'   by [to_epw()], or (for `print()` methods) an audit or summary object.
+#' @param object A `destep_audit` object returned by [destep_audit()].
+#' @param ... Additional arguments (currently unused).
+#'
+#' @return A classed list inheriting from `"destep_audit"`:
+#'   - For [to_idf()] models, an object of class
+#'     `c("destep_idf_audit", "destep_audit")` with invariant table slots
+#'     (typed 0-row `data.table`s when empty) and the following top-level fields:
+#'     \describe{
+#'       \item{`versions`}{Named list with `generation`, `target`, and
+#'         `transition` strings.}
+#'       \item{`options`}{Validated `destep_options` object recording all
+#'         effective conversion options.}
+#'       \item{`ems`}{Typed `data.table` (`program`, `purpose`, `requirement`,
+#'         `zone_name`, `object_name`) of all converter-owned EMS programs.}
+#'       \item{`equipment_moisture_policy`}{Character scalar describing how
+#'         source equipment moisture inputs are handled.}
+#'       \item{`state_controls`}{Named list with `people` and `ventilation`
+#'         register lists, `source_results_consumed`, `prediction_site_policy`,
+#'         and `limitations`.}
+#'       \item{`window_bindings`}{Typed `data.table` of restored unbound
+#'         window-side surface bindings (`window_id`, `side`, `surface_id`,
+#'         `enclosure_id`, `host_surface_id`, `original_of_room`,
+#'         `original_type`, `restored_of_room`, `restored_type`).}
+#'       \item{`surface_boundaries`}{Typed `data.table` of unequal-multiplier
+#'         interzone surface pairs (`source_surface`, `peer_source_surface`,
+#'         `room`, `peer_room`, `storey`, `peer_storey`, `multiplier`,
+#'         `peer_multiplier`).}
+#'       \item{`surface_geometry`}{Typed `data.table` of exported surface
+#'         geometry (`output_id`, `source_surface`, `source_plane`,
+#'         `target_name`, `room`, `type`, `construction`, `boundary`, `peer`,
+#'         `area`, `vertices`).}
+#'       \item{`hvac`}{Named list with `requested`, `resolved`, `source`
+#'         (source inventory), `terminals` (typed `data.table`), `water`
+#'         (typed `data.table`), `air_treatment` (list), and
+#'         `effective_options` (list).}
+#'       \item{`windows`}{Typed `data.table` of per-window glazing performance
+#'         diagnostics and unrepresented physical features.}
+#'       \item{`opening_schedules`}{Typed `data.table` (`OBJECT_TYPE`,
+#'         `OBJECT_ID`, `OBJECT_NAME`, `SCHEDULE_ID`, `SCHEDULE_NAME`) of
+#'         unconverted non-zero window/door opening schedules.}
+#'       \item{`ventilation`}{Curated typed `data.table` of `ROOM_RELATION`
+#'         ventilation diagnostics (`relation_id`, `room_id`, `room_name`,
+#'         `relation_kind`, `vent_type`, `status`, `skip_reason`,
+#'         `energyplus_class`, `energyplus_name`, `schedule_name`,
+#'         `max_schedule_name`, `air_changes_per_hour`, `density_basis`,
+#'         `range_control_method`, `range_control_fidelity`,
+#'         `range_control_converted`, `variant_vent_enabled`,
+#'         `variant_vent_selection`, `increment_ach`).}
+#'       \item{`interzone_mixing`}{Typed `data.table` of emitted `ZoneMixing`
+#'         records (`zone_name`, `source_zone_name`, `object_name`,
+#'         `relation_id`, `schedule_name`, `air_changes_per_hour`).}
+#'       \item{`schedules`}{Named list with `format`, `files` (character
+#'         vector), `temperature_conflicts` (typed `data.table`), `run_period`,
+#'         and `calendar`.}
+#'       \item{`simulation`}{Named list with `effective`, `selection`, and
+#'         `response` singleton simulation settings and boundaries.}
+#'       \item{`solar`}{Named list always containing `bindings` (typed
+#'         `data.table`), `receivers` (typed `data.table`), `target` (character
+#'         scalar), and `limits` (character vector).}
+#'     }
+#'   - For [to_epw()] weather objects, an object of class
+#'     `c("destep_epw_audit", "destep_audit")` with fields covering weather
+#'     identification (`climate_id`, `hour_count`, `hour_minimum`,
+#'     `hour_maximum`, `epw_year`, `epw_start_day_of_week`, `epw_minute`,
+#'     `time_zone`), wind-fill repairs (`wind_speed_filled_hours`,
+#'     `wind_direction_filled_hours`, `wind_fill_method`), supersaturation
+#'     adjustments (`supersaturation_hours`,
+#'     `maximum_raw_relative_humidity_percent`, `maximum_dew_point_excess_c`,
+#'     `maximum_humidity_ratio_adjustment_g_kg`), and radiation-time selection
+#'     and diagnostics (`dhi_above_ghi_rounding_hours`,
+#'     `maximum_dhi_above_ghi_w_m2`,
+#'     `positive_beam_horizontal_at_nonpositive_solar_altitude_hours`,
+#'     `maximum_discarded_beam_horizontal_w_m2`, `maximum_derived_dni_w_m2`,
+#'     `radiation_time`, `radiation_time_requested`,
+#'     `radiation_time_selection_reason`, `radiation_time_candidates`,
+#'     `solar_interval_start_offset_hours`, `solar_interval_end_offset_hours`,
+#'     `solar_representative_time`, `solar_interval_samples`,
+#'     `partial_sunlight_hours`).
+#'
+#' @seealso [to_idf()], [to_epw()], [destep_opts()], [destep_schema_coverage()]
+#' @examples
+#' \dontrun{
+#' idf <- to_idf(dest, "23.1")
+#' destep_audit(idf)
+#' summary(destep_audit(idf))
+#' destep_audit(idf)$ventilation
+#'
+#' epw <- to_epw(dest)
+#' destep_audit(epw)
+#' destep_audit(epw)$radiation_time
+#' }
+#' @export
+destep_audit <- function(x) {
+    if (!inherits(x, c("Idf", "Epw"))) {
+        abort(
+            "`x` must be an eplusr Idf or Epw object returned by to_idf() or to_epw().",
+            class = "destep_invalid_audit_target"
+        )
+    }
+    audit <- attr(x, "destep_audit", exact = TRUE)
+    if (is.null(audit) || !is.list(audit)) {
+        abort(
+            "`x` does not carry destep audit metadata. Pass an object returned by to_idf() or to_epw().",
+            class = "destep_invalid_audit_target"
+        )
+    }
+    audit__copy(audit)
+}
+
+#' @rdname destep_audit
+#' @export
+print.destep_idf_audit <- function(x, ...) {
+    n_surf <- if (is.data.frame(x$surface_geometry)) {
+        nrow(x$surface_geometry)
+    } else {
+        0L
+    }
+    n_bound <- if (is.data.frame(x$surface_boundaries)) {
+        nrow(x$surface_boundaries)
+    } else {
+        0L
+    }
+    n_win <- if (is.data.frame(x$windows)) nrow(x$windows) else 0L
+    n_wbind <- if (is.data.frame(x$window_bindings)) {
+        nrow(x$window_bindings)
+    } else {
+        0L
+    }
+    n_open <- if (is.data.frame(x$opening_schedules)) {
+        nrow(x$opening_schedules)
+    } else {
+        0L
+    }
+    n_vent <- if (is.data.frame(x$ventilation)) nrow(x$ventilation) else 0L
+    n_vent_conv <- if (n_vent > 0L) {
+        sum(x$ventilation$status == "converted", na.rm = TRUE)
+    } else {
+        0L
+    }
+    n_vent_skip <- n_vent - n_vent_conv
+    n_mix <- if (is.data.frame(x$interzone_mixing)) {
+        nrow(x$interzone_mixing)
+    } else {
+        0L
+    }
+    n_sched_files <- length(x$schedules$files)
+    n_temp_conf <- if (is.data.frame(x$schedules$temperature_conflicts)) {
+        nrow(x$schedules$temperature_conflicts)
+    } else {
+        0L
+    }
+    n_ems <- if (is.data.frame(x$ems)) nrow(x$ems) else 0L
+    ems_desc <- if (n_ems > 0L) {
+        sprintf(
+            "%d program(s) (%s)",
+            n_ems,
+            paste(unique(x$ems$purpose), collapse = ", ")
+        )
+    } else {
+        "0 programs"
+    }
+    n_solar_bind <- if (is.data.frame(x$solar$bindings)) {
+        nrow(x$solar$bindings)
+    } else {
+        0L
+    }
+    n_solar_recv <- if (is.data.frame(x$solar$receivers)) {
+        nrow(x$solar$receivers)
+    } else {
+        0L
+    }
+    n_sc_people <- length(x$state_controls$people)
+    n_sc_vent <- length(x$state_controls$ventilation)
+    n_term <- if (is.data.frame(x$hvac$terminals)) {
+        nrow(x$hvac$terminals)
+    } else {
+        0L
+    }
+    n_water <- if (is.data.frame(x$hvac$water)) nrow(x$hvac$water) else 0L
+    hvac_state <- if (!is.null(x$hvac$source$state)) {
+        x$hvac$source$state
+    } else {
+        "unknown"
+    }
+
+    lines <- c(
+        "<destep_idf_audit>",
+        sprintf(
+            "  Versions:     target %s (generated %s; transition: %s)",
+            x$versions$target,
+            x$versions$generation,
+            x$versions$transition
+        ),
+        sprintf(
+            "  Options:      convection=%s | vent_density=%s | vent_control=%s | occupant_sensible=%s",
+            x$options$surface_convection,
+            x$options$ventilation_density,
+            x$options$ventilation_control,
+            x$options$occupant_sensible
+        ),
+        sprintf(
+            "  HVAC:         requested=%s, resolved=%s, source=%s (%d terminals, %d water loops)",
+            x$hvac$requested,
+            x$hvac$resolved,
+            hvac_state,
+            n_term,
+            n_water
+        ),
+        sprintf(
+            "  Geometry:     %d surfaces (%d unequal-multiplier boundary pairs)",
+            n_surf,
+            n_bound
+        ),
+        sprintf(
+            "  Windows:      %d windows (%d restored bindings, %d unconverted opening schedules)",
+            n_win,
+            n_wbind,
+            n_open
+        ),
+        sprintf(
+            "  Ventilation:  %d relations (%d converted, %d skipped), %d interzone mixing",
+            n_vent,
+            n_vent_conv,
+            n_vent_skip,
+            n_mix
+        ),
+        sprintf(
+            "  Schedules:    format=%s, %d files, %d temperature conflicts",
+            x$schedules$format,
+            n_sched_files,
+            n_temp_conf
+        ),
+        sprintf("  EMS:          %s", ems_desc),
+        sprintf(
+            "  Solar:        %d bindings, %d receivers (audit-only)",
+            n_solar_bind,
+            n_solar_recv
+        ),
+        sprintf(
+            "  State ctrl:   %d people, %d ventilation registers",
+            n_sc_people,
+            n_sc_vent
+        )
+    )
+    cat(paste(lines, collapse = "\n"), "\n", sep = "")
+    invisible(x)
+}
+
+#' @rdname destep_audit
+#' @export
+print.destep_epw_audit <- function(x, ...) {
+    tz_label <- if (is.numeric(x$time_zone) && length(x$time_zone) == 1L) {
+        sprintf("%+g", x$time_zone)
+    } else {
+        as.character(x$time_zone)
+    }
+    lines <- c(
+        "<destep_epw_audit>",
+        sprintf(
+            "  Climate:      ID %s (%d hours, %g..%g, TZ %s, EPW year %d)",
+            x$climate_id,
+            as.integer(x$hour_count),
+            x$hour_minimum,
+            x$hour_maximum,
+            tz_label,
+            as.integer(x$epw_year)
+        ),
+        sprintf(
+            "  Radiation:    %s (requested: %s; reason: %s)",
+            x$radiation_time,
+            x$radiation_time_requested,
+            x$radiation_time_selection_reason
+        ),
+        sprintf(
+            "  Solar checks: max DNI %.1f W/m2 | DHI>GHI rounding: %d h | partial sunlight: %d h",
+            x$maximum_derived_dni_w_m2,
+            as.integer(x$dhi_above_ghi_rounding_hours),
+            as.integer(x$partial_sunlight_hours)
+        ),
+        sprintf(
+            "  Repairs:      wind filled (WS=%d h, WD=%d h) | supersaturation capped: %d h",
+            as.integer(x$wind_speed_filled_hours),
+            as.integer(x$wind_direction_filled_hours),
+            as.integer(x$supersaturation_hours)
+        )
+    )
+    cat(paste(lines, collapse = "\n"), "\n", sep = "")
+    invisible(x)
+}
+
+#' @rdname destep_audit
+#' @export
+summary.destep_audit <- function(object, ...) {
+    if (inherits(object, "destep_idf_audit")) {
+        n_vent <- nrow(object$ventilation)
+        n_vent_conv <- if (n_vent > 0L) {
+            sum(object$ventilation$status == "converted", na.rm = TRUE)
+        } else {
+            0L
+        }
+        n_vent_skip <- as.integer(n_vent - n_vent_conv)
+        counts <- c(
+            surfaces = nrow(object$surface_geometry),
+            surface_boundaries = nrow(object$surface_boundaries),
+            windows = nrow(object$windows),
+            window_bindings = nrow(object$window_bindings),
+            opening_schedules = nrow(object$opening_schedules),
+            ventilation_total = n_vent,
+            ventilation_converted = as.integer(n_vent_conv),
+            ventilation_skipped = n_vent_skip,
+            interzone_mixing = nrow(object$interzone_mixing),
+            schedule_files = length(object$schedules$files),
+            temperature_conflicts = nrow(
+                object$schedules$temperature_conflicts
+            ),
+            ems_programs = nrow(object$ems),
+            solar_bindings = nrow(object$solar$bindings),
+            solar_receivers = nrow(object$solar$receivers),
+            hvac_terminals = nrow(object$hvac$terminals),
+            hvac_water = nrow(object$hvac$water),
+            hvac_air_treatment = length(object$hvac$air_treatment),
+            state_control_people = length(object$state_controls$people),
+            state_control_ventilation = length(
+                object$state_controls$ventilation
+            )
+        )
+        ems_purposes <- if (nrow(object$ems) > 0L) {
+            unique(object$ems$purpose)
+        } else {
+            character()
+        }
+        flags <- c(
+            has_ems = nrow(object$ems) > 0L,
+            has_unequal_multipliers = nrow(object$surface_boundaries) > 0L,
+            has_restored_window_bindings = nrow(object$window_bindings) > 0L,
+            has_unconverted_opening_schedules = nrow(object$opening_schedules) >
+                0L,
+            has_skipped_ventilation = n_vent_skip > 0L,
+            has_temperature_conflicts = nrow(
+                object$schedules$temperature_conflicts
+            ) >
+                0L
+        )
+        return(structure(
+            list(
+                type = "idf",
+                versions = object$versions,
+                modes = list(
+                    hvac_requested = object$hvac$requested,
+                    hvac_resolved = object$hvac$resolved,
+                    hvac_source_state = object$hvac$source$state,
+                    schedule_format = object$schedules$format,
+                    surface_convection = object$options$surface_convection,
+                    ventilation_density = object$options$ventilation_density,
+                    ventilation_control = object$options$ventilation_control,
+                    occupant_sensible = object$options$occupant_sensible
+                ),
+                counts = counts,
+                ems_purposes = ems_purposes,
+                flags = flags
+            ),
+            class = "summary_destep_audit"
+        ))
+    }
+
+    if (inherits(object, "destep_epw_audit")) {
+        counts <- c(
+            hours = as.integer(object$hour_count),
+            wind_speed_filled_hours = as.integer(
+                object$wind_speed_filled_hours
+            ),
+            wind_direction_filled_hours = as.integer(
+                object$wind_direction_filled_hours
+            ),
+            supersaturation_hours = as.integer(object$supersaturation_hours),
+            dhi_above_ghi_rounding_hours = as.integer(
+                object$dhi_above_ghi_rounding_hours
+            ),
+            partial_sunlight_hours = as.integer(object$partial_sunlight_hours)
+        )
+        flags <- c(
+            has_wind_repairs = (object$wind_speed_filled_hours +
+                object$wind_direction_filled_hours) >
+                0L,
+            has_supersaturation_repairs = object$supersaturation_hours > 0L,
+            has_dhi_rounding = object$dhi_above_ghi_rounding_hours > 0L
+        )
+        return(structure(
+            list(
+                type = "epw",
+                climate_id = object$climate_id,
+                time_zone = object$time_zone,
+                radiation_time = object$radiation_time,
+                radiation_time_requested = object$radiation_time_requested,
+                radiation_time_selection_reason = object$radiation_time_selection_reason,
+                maximum_derived_dni_w_m2 = object$maximum_derived_dni_w_m2,
+                counts = counts,
+                flags = flags
+            ),
+            class = "summary_destep_audit"
+        ))
+    }
+
+    abort(
+        "`object` must inherit from 'destep_idf_audit' or 'destep_epw_audit'.",
+        class = "destep_invalid_audit_target"
+    )
+}
+
+#' @rdname destep_audit
+#' @export
+print.summary_destep_audit <- function(x, ...) {
+    active_flags <- names(x$flags)[x$flags]
+    flag_text <- if (length(active_flags) > 0L) {
+        paste(active_flags, collapse = ", ")
+    } else {
+        "none"
+    }
+    if (identical(x$type, "idf")) {
+        lines <- c(
+            "<summary_destep_audit (idf)>",
+            sprintf(
+                "  Versions:  target=%s, generation=%s, transition=%s",
+                x$versions$target,
+                x$versions$generation,
+                x$versions$transition
+            ),
+            sprintf(
+                "  Modes:     hvac=%s->%s | schedules=%s | convection=%s | vent=%s/%s | occupant=%s",
+                x$modes$hvac_requested,
+                x$modes$hvac_resolved,
+                x$modes$schedule_format,
+                x$modes$surface_convection,
+                x$modes$ventilation_density,
+                x$modes$ventilation_control,
+                x$modes$occupant_sensible
+            ),
+            sprintf(
+                "  Counts:    surfaces=%d, windows=%d, ventilation=%d (%d skipped), mixing=%d, ems=%d",
+                x$counts[["surfaces"]],
+                x$counts[["windows"]],
+                x$counts[["ventilation_total"]],
+                x$counts[["ventilation_skipped"]],
+                x$counts[["interzone_mixing"]],
+                x$counts[["ems_programs"]]
+            ),
+            sprintf("  Flags:     %s", flag_text)
+        )
+    } else {
+        lines <- c(
+            "<summary_destep_audit (epw)>",
+            sprintf(
+                "  Climate:   ID=%s, hours=%d, TZ=%+g",
+                x$climate_id,
+                x$counts[["hours"]],
+                x$time_zone
+            ),
+            sprintf(
+                "  Radiation: %s (requested=%s, max DNI=%.1f W/m2)",
+                x$radiation_time,
+                x$radiation_time_requested,
+                x$maximum_derived_dni_w_m2
+            ),
+            sprintf("  Flags:     %s", flag_text)
+        )
+    }
+    cat(paste(lines, collapse = "\n"), "\n", sep = "")
+    invisible(x)
+}
+
+# Recursively copy nested data.table objects while preserving list structure,
+# names, and S3 classes so callers cannot mutate cached audit tables in place.
+audit__copy <- function(x) {
+    if (data.table::is.data.table(x)) {
+        return(data.table::copy(x))
+    }
+    if (is.data.frame(x)) {
+        return(x)
+    }
+    if (is.list(x)) {
+        attrs <- attributes(x)
+        out <- lapply(x, audit__copy)
+        attributes(out) <- attrs
+        return(out)
+    }
+    x
+}
+
+# Return a defensive copy of a non-empty data.table, or the canonical typed
+# 0-row fallback table when NULL or empty.
+audit__or_empty <- function(x, empty_fn) {
+    if (is.null(x) || !is.data.frame(x) || nrow(x) == 0L) {
+        return(empty_fn())
+    }
+    if (data.table::is.data.table(x)) {
+        return(data.table::copy(x))
+    }
+    data.table::as.data.table(x)
+}
+
+# Canonical 0-row typed table constructors ensuring every table slot in
+# destep_idf_audit keeps stable column names and types on empty models.
+audit__empty_window_bindings <- function() {
+    data.table::data.table(
+        window_id = integer(),
+        side = integer(),
+        surface_id = integer(),
+        enclosure_id = integer(),
+        host_surface_id = integer(),
+        original_of_room = integer(),
+        original_type = integer(),
+        restored_of_room = integer(),
+        restored_type = integer()
+    )
+}
+
+audit__empty_surface_boundaries <- function() {
+    data.table::data.table(
+        source_surface = integer(),
+        peer_source_surface = integer(),
+        room = character(),
+        peer_room = character(),
+        storey = integer(),
+        peer_storey = integer(),
+        multiplier = numeric(),
+        peer_multiplier = numeric()
+    )
+}
+
+audit__empty_surface_geometry <- function() {
+    data.table::data.table(
+        output_id = character(),
+        source_surface = integer(),
+        source_plane = integer(),
+        target_name = character(),
+        room = character(),
+        type = character(),
+        construction = character(),
+        boundary = character(),
+        peer = character(),
+        area = numeric(),
+        vertices = integer()
+    )
+}
+
+audit__empty_hvac_terminals <- function() {
+    data.table::data.table(
+        room_id = integer(),
+        zone_name = character(),
+        availability_schedule = character(),
+        heating_schedule = character(),
+        cooling_schedule = character(),
+        volume_m3 = numeric(),
+        terminal_capacity_w = numeric(),
+        terminal_type = integer(),
+        terminal_type_origin = character(),
+        terminal_has_reheat = logical(),
+        minimum_supply_flow_m3_s = numeric(),
+        maximum_supply_flow_m3_s = numeric(),
+        outdoor_air_flow_m3_s = numeric(),
+        outdoor_air_allocation_origin = character(),
+        ac_system_id = integer()
+    )
+}
+
+audit__empty_hvac_water <- function() {
+    data.table::data.table(
+        ahu_id = integer(),
+        water_type = integer(),
+        role = character(),
+        schedule_id = integer(),
+        schedule_name = character(),
+        minimum_c = numeric(),
+        maximum_c = numeric()
+    )
+}
+
+audit__empty_windows <- function() {
+    data.table::data.table(
+        WINDOW_ID = integer(),
+        TYPE_ID = integer(),
+        TYPE_NAME = character(),
+        SIMPLE_GLAZING_NAME = character(),
+        K = numeric(),
+        SC = numeric(),
+        NOMINAL_SHGC = numeric(),
+        SIDE1_BLACKNESS = numeric(),
+        SIDE2_BLACKNESS = numeric(),
+        REPRESENTATION = character(),
+        UNREPRESENTED = character(),
+        ROW_K = numeric(),
+        SOURCE_ROW_K_PRESENT = logical(),
+        LAYER_NUM = integer(),
+        DETAILED_EQUIVALENT = logical(),
+        GLASS_RESISTANCE = numeric(),
+        NORMAL_SOLAR_TAU = numeric(),
+        NORMAL_SOLAR_RHO = numeric(),
+        SOURCE_LIGHT_TRANS_RATIO = numeric(),
+        SOURCE_LIGHT_REFLECT_RATIO = numeric(),
+        SOURCE_VISIBLE_USAGE = character(),
+        NORMAL_VISIBLE_TAU = numeric(),
+        NORMAL_VISIBLE_RHO = numeric(),
+        NATIVE_DIFFUSE_TAU = numeric(),
+        NATIVE_DIFFUSE_ALPHA = numeric(),
+        TYPE_CONSTRUCTION_NAME = character()
+    )
+}
+
+audit__empty_opening_schedules <- function() {
+    data.table::data.table(
+        OBJECT_TYPE = character(),
+        OBJECT_ID = integer(),
+        OBJECT_NAME = character(),
+        SCHEDULE_ID = integer(),
+        SCHEDULE_NAME = character()
+    )
+}
+
+audit__empty_ventilation <- function() {
+    data.table::data.table(
+        relation_id = integer(),
+        room_id = integer(),
+        room_name = character(),
+        relation_kind = character(),
+        vent_type = integer(),
+        status = character(),
+        skip_reason = character(),
+        energyplus_class = character(),
+        energyplus_name = character(),
+        schedule_name = character(),
+        max_schedule_name = character(),
+        air_changes_per_hour = numeric(),
+        density_basis = character(),
+        range_control_method = character(),
+        range_control_fidelity = character(),
+        range_control_converted = logical(),
+        variant_vent_enabled = logical(),
+        variant_vent_selection = character(),
+        increment_ach = numeric()
+    )
+}
+
+audit__empty_interzone_mixing <- function() {
+    data.table::data.table(
+        zone_name = character(),
+        source_zone_name = character(),
+        object_name = character(),
+        relation_id = integer(),
+        schedule_name = character(),
+        air_changes_per_hour = numeric()
+    )
+}
+
+audit__empty_temperature_conflicts <- function() {
+    data.table::data.table(
+        HEATING_ID = integer(),
+        COOLING_ID = integer(),
+        AC_SCHEDULE_ID = integer(),
+        ROOM_IDS = list(),
+        ROOM_NAMES = list(),
+        HOURS = integer(),
+        FIRST_HOUR_INDEX = integer(),
+        HEATING_C = double(),
+        COOLING_C = double()
+    )
+}
+
+audit__empty_solar <- function() {
+    list(
+        bindings = data.table::data.table(
+            WINDOW_ID = integer(),
+            MODE_ID = integer(),
+            DIST_AIR = double(),
+            DIST_ROOF = double(),
+            DIST_FLOOR = double(),
+            DIST_AROUND = double(),
+            SOURCE_STATUS = character(),
+            SURFACE_WEIGHT_SUM = double()
+        ),
+        receivers = data.table::data.table(
+            GROUP_ID = integer(),
+            ROOM_ID = integer(),
+            SURFACE_ID = integer(),
+            RAW_AREA = double(),
+            AZIMUTH = double(),
+            ROOM_COUNT = integer(),
+            FAMILY = character(),
+            SCOPE = character()
+        ),
+        target = "EnergyPlus building-level solar algorithm",
+        limits = c(
+            "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",
+            "Weights are not normalized to one; a non-unit sum is not evidence of whole-model energy loss.",
+            "Native absorption node placement, glass capacity and shared-group dynamics are not reproduced."
+        )
+    )
+}
+
+# Project the internal 35+-column ROOM_RELATION working table into a curated,
+# stable snake_case ventilation audit table without leaking raw SQL columns
+# (START_POINT_ID, END_POINT_ID, EXT_PROPERTY, CAN_CONVERT, OF_BUILDING, etc.).
+audit__ventilation_table <- function(relation) {
+    if (is.null(relation) || !is.data.frame(relation) || nrow(relation) == 0L) {
+        return(audit__empty_ventilation())
+    }
+    converted <- is.na(relation$SKIP_REASON)
+    data.table::data.table(
+        relation_id = as.integer(relation$ID),
+        room_id = as.integer(relation$ROOM_ID),
+        room_name = as.character(relation$ROOM_NAME),
+        relation_kind = as.character(relation$RELATION_KIND),
+        vent_type = as.integer(relation$VENT_TYPE),
+        status = data.table::fifelse(converted, "converted", "skipped"),
+        skip_reason = as.character(relation$SKIP_REASON),
+        energyplus_class = as.character(relation$ENERGYPLUS_CLASS),
+        energyplus_name = data.table::fifelse(
+            converted,
+            as.character(relation$ENERGYPLUS_NAME),
+            NA_character_
+        ),
+        schedule_name = as.character(relation$SCHEDULE_NAME),
+        max_schedule_name = as.character(relation$MAX_SCHEDULE_NAME),
+        air_changes_per_hour = as.numeric(relation$AIR_CHANGES_PER_HOUR),
+        density_basis = as.character(relation$DENSITY_BASIS),
+        range_control_method = as.character(relation$RANGE_CONTROL_METHOD),
+        range_control_fidelity = as.character(relation$RANGE_CONTROL_FIDELITY),
+        range_control_converted = as.logical(relation$RANGE_CONTROL_CONVERTED),
+        variant_vent_enabled = as.logical(relation$VARIANT_VENT_ENABLED),
+        variant_vent_selection = as.character(relation$VARIANT_VENT_SELECTION),
+        increment_ach = as.numeric(relation$INCREMENT_AIR_CHANGES_PER_HOUR)
+    )
+}
+
+# Deduplicate option and EMS fields already represented at the top level of
+# destep_idf_audit so state_controls retains only its own registers and policy.
+audit__clean_state_controls <- function(state_controls) {
+    if (is.null(state_controls) || !is.list(state_controls)) {
+        return(list(
+            people = list(),
+            ventilation = list(),
+            source_results_consumed = FALSE,
+            prediction_site_policy = "EnergyPlus_location_policy",
+            limitations = character()
+        ))
+    }
+    list(
+        people = if (is.null(state_controls$people)) {
+            list()
+        } else {
+            state_controls$people
+        },
+        ventilation = if (is.null(state_controls$ventilation)) {
+            list()
+        } else {
+            state_controls$ventilation
+        },
+        source_results_consumed = isTRUE(
+            state_controls$source_results_consumed
+        ),
+        prediction_site_policy = if (
+            is.null(state_controls$prediction_site_policy)
+        ) {
+            "EnergyPlus_location_policy"
+        } else {
+            as.character(state_controls$prediction_site_policy)
+        },
+        limitations = if (is.null(state_controls$limitations)) {
+            character()
+        } else {
+            as.character(state_controls$limitations)
+        }
+    )
+}
+
+# Construct the canonical typed IDF conversion audit attached by to_idf().
+# Enforces invariant schema across empty and populated models, deduplicates
+# top-level options/EMS metadata, and projects curated ventilation diagnostics.
+conv__build_idf_audit <- function(
+    options,
+    versions,
+    ems_provenance = NULL,
+    state_controls = NULL,
+    window_bindings = NULL,
+    surface_boundaries = NULL,
+    surface_geometry = NULL,
+    hvac = NULL,
+    windows = NULL,
+    opening_schedules = NULL,
+    ventilation = NULL,
+    interzone_mixing = NULL,
+    schedules = NULL,
+    simulation = NULL,
+    solar = NULL
+) {
+    options <- conv__resolve_options(options)
+    ems <- ems__combine_provenance(ems_provenance)
+
+    hvac_audit <- if (is.list(hvac)) hvac$audit
+    hvac_slot <- list(
+        requested = if (is.list(hvac)) hvac$requested else options$hvac,
+        resolved = if (is.list(hvac)) hvac$resolved else options$hvac,
+        source = if (is.list(hvac)) hvac$source else NULL,
+        terminals = audit__or_empty(
+            if (!is.null(hvac_audit)) hvac_audit$terminals,
+            audit__empty_hvac_terminals
+        ),
+        water = audit__or_empty(
+            if (!is.null(hvac_audit)) hvac_audit$water,
+            audit__empty_hvac_water
+        ),
+        air_treatment = if (
+            !is.null(hvac_audit) && !is.null(hvac_audit$air_treatment)
+        ) {
+            hvac_audit$air_treatment
+        } else {
+            list()
+        },
+        effective_options = if (
+            !is.null(hvac_audit) && !is.null(hvac_audit$effective_options)
+        ) {
+            hvac_audit$effective_options
+        } else {
+            list()
+        }
+    )
+
+    sched_files <- if (is.list(schedules) && !is.null(schedules$files)) {
+        as.character(schedules$files)
+    } else {
+        character()
+    }
+    schedules_slot <- list(
+        format = options$schedule_format,
+        files = sched_files,
+        temperature_conflicts = audit__or_empty(
+            if (is.list(schedules)) schedules$temperature_conflicts,
+            audit__empty_temperature_conflicts
+        ),
+        run_period = options$run_period,
+        calendar = "365 days; no daylight saving; date-based values"
+    )
+
+    solar_slot <- if (is.null(solar) || !is.list(solar)) {
+        audit__empty_solar()
+    } else {
+        empty_solar <- audit__empty_solar()
+        list(
+            bindings = audit__or_empty(
+                solar$bindings,
+                function() empty_solar$bindings
+            ),
+            receivers = audit__or_empty(
+                solar$receivers,
+                function() empty_solar$receivers
+            ),
+            target = if (is.null(solar$target)) {
+                empty_solar$target
+            } else {
+                as.character(solar$target)
+            },
+            limits = if (is.null(solar$limits)) {
+                empty_solar$limits
+            } else {
+                as.character(solar$limits)
+            }
+        )
+    }
+
+    structure(
+        list(
+            versions = list(
+                generation = as.character(versions$generation),
+                target = as.character(versions$target),
+                transition = as.character(versions$transition)
+            ),
+            options = options,
+            ems = ems,
+            equipment_moisture_policy = "preserve_source_input",
+            state_controls = audit__clean_state_controls(state_controls),
+            window_bindings = audit__or_empty(
+                window_bindings,
+                audit__empty_window_bindings
+            ),
+            surface_boundaries = audit__or_empty(
+                surface_boundaries,
+                audit__empty_surface_boundaries
+            ),
+            surface_geometry = audit__or_empty(
+                surface_geometry,
+                audit__empty_surface_geometry
+            ),
+            hvac = hvac_slot,
+            windows = audit__or_empty(windows, audit__empty_windows),
+            opening_schedules = audit__or_empty(
+                opening_schedules,
+                audit__empty_opening_schedules
+            ),
+            ventilation = audit__ventilation_table(ventilation),
+            interzone_mixing = audit__or_empty(
+                interzone_mixing,
+                audit__empty_interzone_mixing
+            ),
+            schedules = schedules_slot,
+            simulation = simulation,
+            solar = solar_slot
+        ),
+        class = c("destep_idf_audit", "destep_audit")
+    )
+}
+
+# Construct the canonical typed EPW conversion audit attached by to_epw().
+epw__build_audit <- function(audit) {
+    if (is.null(audit) || !is.list(audit)) {
+        abort(
+            "`audit` must be a named list of EPW conversion diagnostics.",
+            class = "destep_invalid_audit_target"
+        )
+    }
+    structure(
+        audit__copy(unclass(audit)),
+        class = c("destep_epw_audit", "destep_audit")
+    )
+}
+
+# Inventory converter-owned EMS programs from structured provenance for
+# standalone mode/EMS diagnostics and comment generation.
+conv__mode_audit <- function(
+    options,
+    ems_provenance = NULL
+) {
+    options <- conv__resolve_options(options)
+    effective <- unclass(options[c(
+        "surface_convection",
+        "ventilation_density",
+        "occupant_sensible",
+        "ventilation_control"
+    )])
+    prov <- ems__combine_provenance(ems_provenance)
+    list(
+        effective = effective,
+        ems = prov,
+        equipment_moisture_policy = "preserve_source_input"
+    )
+}
+
+# Keep the chosen behavior visible in a saved IDF as well as the R attributes.
+# Supports both full destep_idf_audit objects (reading audit$options) and
+# lightweight conv__mode_audit() lists (reading audit$effective).
+conv__mode_comments <- function(audit) {
+    effective <- if (!is.null(audit$effective)) {
+        audit$effective
+    } else if (!is.null(audit$options)) {
+        unclass(audit$options[c(
+            "surface_convection",
+            "ventilation_density",
+            "occupant_sensible",
+            "ventilation_control"
+        )])
+    } else {
+        list()
+    }
+    settings <- paste(
+        names(effective),
+        unlist(effective),
+        sep = "=",
+        collapse = "; "
+    )
+    uses <- if (!is.null(audit$ems) && nrow(audit$ems)) {
+        paste(
+            unique(paste(audit$ems$purpose, audit$ems$requirement, sep = ":")),
+            collapse = "; "
+        )
+    } else {
+        "none generated"
+    }
+    hvac <- if (!is.null(audit$hvac) && !is.null(audit$hvac$source)) {
+        paste0(
+            "destep HVAC: requested=",
+            audit$hvac$requested,
+            "; resolved=",
+            audit$hvac$resolved,
+            "; source=",
+            audit$hvac$source$state
+        )
+    }
+    equipment <- if (!is.null(audit$hvac) && !is.null(audit$hvac$source)) {
+        paste0(
+            "destep model-local plant records: ",
+            hvac__plant_record_summary(audit$hvac$source),
+            "; LIB_* rows are catalogue entries"
+        )
+    }
+    c(
+        paste0("destep effective options: ", settings),
+        hvac,
+        equipment,
+        paste0("destep EMS purposes: ", uses)
+    )
+}

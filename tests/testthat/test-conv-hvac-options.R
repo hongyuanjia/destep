@@ -2,22 +2,51 @@ test_that("hvac__option_spec is the single source of truth for HVAC option keys 
     spec <- hvac__option_spec()
     expect_length(spec$forbidden, 17L)
     expect_length(spec$scalar_fields, 16L)
+    expect_length(spec$vav_only_fields, 5L)
     expect_identical(spec$allocation_field, "zone_outdoor_air_flow_m3_s")
     expect_length(
         intersect(spec$forbidden, c(spec$scalar_fields, spec$allocation_field)),
         0L
     )
     expect_identical(
-        hvac__common_required_options(),
-        setdiff(
-            spec$scalar_fields,
-            "heating_coil_rated_air_water_convection_ratio"
-        )
+        setdiff(names(formals(destep_hvac_opts)), "..."),
+        c(spec$scalar_fields, spec$allocation_field)
     )
+    expect_identical(
+        hvac__common_required_options(),
+        setdiff(spec$scalar_fields, spec$vav_only_fields)
+    )
+    expect_true(
+        "heating_coil_rated_air_water_convection_ratio" %in%
+            hvac__common_required_options()
+    )
+    expect_true(
+        "heating_coil_rated_air_water_convection_ratio" %in%
+            hvac__required_options("multizone_cav")
+    )
+    expect_true(
+        "heating_coil_rated_air_water_convection_ratio" %in%
+            hvac__required_options("multizone_vav")
+    )
+    expect_false(any(
+        spec$vav_only_fields %in% hvac__required_options("single_zone_cav")
+    ))
+    expect_false(any(
+        spec$vav_only_fields %in% hvac__required_options("multizone_cav")
+    ))
+    expect_true(all(
+        spec$vav_only_fields %in% hvac__required_options("multizone_vav")
+    ))
 
     source <- list(system = data.table::data.table(ac_system_id = 1L))
+    sz_defaults <- hvac__boundary_system_options(source, "single_zone_cav")
     cav_defaults <- hvac__boundary_system_options(source, "multizone_cav")
-    expect_true(all(spec$scalar_fields %in% names(cav_defaults)))
+    vav_defaults <- hvac__boundary_system_options(source, "multizone_vav")
+    expect_true(all(hvac__common_required_options() %in% names(sz_defaults)))
+    expect_true(all(hvac__common_required_options() %in% names(cav_defaults)))
+    expect_false(any(spec$vav_only_fields %in% names(sz_defaults)))
+    expect_false(any(spec$vav_only_fields %in% names(cav_defaults)))
+    expect_true(all(spec$scalar_fields %in% names(vav_defaults)))
 })
 
 test_that("hvac__validate_option_overrides rejects forbidden keys, unknown keys, bad types, and out-of-range values", {
@@ -26,11 +55,12 @@ test_that("hvac__validate_option_overrides rejects forbidden keys, unknown keys,
 
     spec <- hvac__option_spec()
     for (key in spec$forbidden) {
-        expect_error(
+        err <- tryCatch(
             hvac__validate_option_overrides(stats::setNames(list(1), key)),
-            class = "destep_conflicting_hvac_equipment_option",
-            info = key
+            destep_error = identity
         )
+        expect_s3_class(err, "destep_conflicting_hvac_equipment_option")
+        expect_s3_class(err, "destep_error")
     }
 
     # Forbidden key precedence over unknown keys ensures conflicting equipment
@@ -43,42 +73,31 @@ test_that("hvac__validate_option_overrides rejects forbidden keys, unknown keys,
         class = "destep_conflicting_hvac_equipment_option"
     )
 
-    expect_error(hvac__validate_option_overrides(list(typo = 1)))
-    expect_error(hvac__validate_option_overrides(list(0.7)))
-    expect_error(hvac__validate_option_overrides(c(
-        supply_fan_total_efficiency = 0.7
-    )))
-
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_total_efficiency = 0
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_total_efficiency = 1.05
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_motor_in_air_fraction = -0.01
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        supply_fan_delta_pressure_pa = -1
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        heating_coil_rated_air_water_convection_ratio = 0
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        heating_coil_rated_air_water_convection_ratio = -0.2
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        return_fan_power_coefficient_2 = NA_real_
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = c(0.1)
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = c("1" = -0.1)
-    )))
-    expect_error(hvac__validate_option_overrides(list(
-        zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
-    )))
+    invalid_overrides <- list(
+        list(typo = 1),
+        list(0.7),
+        c(supply_fan_total_efficiency = 0.7),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_total_efficiency = 1.05),
+        list(supply_fan_motor_in_air_fraction = -0.01),
+        list(supply_fan_delta_pressure_pa = -1),
+        list(heating_coil_rated_air_water_convection_ratio = 0),
+        list(heating_coil_rated_air_water_convection_ratio = -0.2),
+        list(return_fan_power_coefficient_2 = NA_real_),
+        list(zone_outdoor_air_flow_m3_s = c(0.1)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = -0.1)),
+        list(
+            zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
+        )
+    )
+    for (bad in invalid_overrides) {
+        err <- tryCatch(
+            hvac__validate_option_overrides(bad),
+            destep_error = identity
+        )
+        expect_s3_class(err, "destep_invalid_options")
+        expect_s3_class(err, "destep_error")
+    }
 
     valid <- list(
         supply_fan_total_efficiency = 0.75,
@@ -99,10 +118,134 @@ test_that("hvac__validate_options enforces shared physical bounds across all pat
 
         bad_eff <- eff
         bad_eff$supply_fan_total_efficiency <- 0
-        expect_error(hvac__validate_options(bad_eff, path), info = path)
-    }
+        expect_error(
+            hvac__validate_options(bad_eff, path),
+            class = "destep_invalid_options",
+            info = path
+        )
 
-    single <- hvac__boundary_system_options(source, "single_zone_cav")
-    single$heating_coil_rated_air_water_convection_ratio <- 0
-    expect_error(hvac__validate_options(single, "single_zone_cav"))
+        bad_conv <- eff
+        bad_conv$heating_coil_rated_air_water_convection_ratio <- 0
+        expect_error(
+            hvac__validate_options(bad_conv, path),
+            class = "destep_invalid_options",
+            info = path
+        )
+    }
+})
+
+test_that("destep_hvac_opts() builds, validates, and prints typed HVAC override objects", {
+    empty <- destep_hvac_opts()
+    expect_s3_class(empty, "destep_hvac_options")
+    expect_length(empty, 0L)
+    out_empty <- capture.output(res_empty <- print(empty))
+    expect_identical(res_empty, empty)
+    expect_match(out_empty[[1L]], "^<destep_hvac_options>$")
+    expect_true(any(grepl("no overrides", out_empty, fixed = TRUE)))
+
+    opts <- destep_hvac_opts(
+        supply_fan_delta_pressure_pa = 800,
+        heating_coil_rated_air_water_convection_ratio = 0.75,
+        zone_outdoor_air_flow_m3_s = c("10" = 0.05, "20" = 0.1)
+    )
+    expect_s3_class(opts, "destep_hvac_options")
+    expect_named(
+        opts,
+        c(
+            "supply_fan_delta_pressure_pa",
+            "heating_coil_rated_air_water_convection_ratio",
+            "zone_outdoor_air_flow_m3_s"
+        )
+    )
+    out_opts <- capture.output(res_opts <- print(opts))
+    expect_identical(res_opts, opts)
+    expect_true(any(grepl(
+        "supply_fan_delta_pressure_pa: 800",
+        out_opts,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "zone_outdoor_air_flow_m3_s: 10=0.05, 20=0.10",
+        out_opts,
+        fixed = TRUE
+    )))
+
+    # Unknown, unnamed, out-of-range, and forbidden keys fail fast.
+    expect_error(
+        destep_hvac_opts(0.7),
+        class = "destep_invalid_options"
+    )
+    expect_error(
+        destep_hvac_opts(unknown_knob = 1),
+        class = "destep_invalid_options"
+    )
+    expect_error(
+        destep_hvac_opts(supply_fan_total_efficiency = 0),
+        class = "destep_invalid_options"
+    )
+    for (key in hvac__option_spec()$forbidden) {
+        err <- tryCatch(
+            do.call(destep_hvac_opts, stats::setNames(list(1), key)),
+            destep_error = identity
+        )
+        expect_s3_class(err, "destep_conflicting_hvac_equipment_option")
+        expect_s3_class(err, "destep_error")
+    }
+    expect_error(
+        destep_hvac_opts(typo = 1, chiller_type = "Electric"),
+        class = "destep_conflicting_hvac_equipment_option"
+    )
+
+    # CAV paths omit VAV-only return_fan_power_coefficient_* even when overrides
+    # contain them (mixed-system case), and single_zone_cav omits multizone OA.
+    source <- list(system = data.table::data.table(ac_system_id = 1L))
+    mixed_overrides <- destep_hvac_opts(
+        supply_fan_delta_pressure_pa = 750,
+        return_fan_power_coefficient_1 = 0.25,
+        zone_outdoor_air_flow_m3_s = c("1" = 0.1)
+    )
+    sz_eff <- hvac__boundary_system_options(
+        source,
+        "single_zone_cav",
+        mixed_overrides
+    )
+    cav_eff <- hvac__boundary_system_options(
+        source,
+        "multizone_cav",
+        mixed_overrides
+    )
+    vav_eff <- hvac__boundary_system_options(
+        source,
+        "multizone_vav",
+        mixed_overrides
+    )
+    expect_equal(sz_eff$supply_fan_delta_pressure_pa, 750)
+    expect_false("return_fan_power_coefficient_1" %in% names(sz_eff))
+    expect_false("zone_outdoor_air_flow_m3_s" %in% names(sz_eff))
+    expect_false("return_fan_power_coefficient_1" %in% names(cav_eff))
+    expect_equal(cav_eff$zone_outdoor_air_flow_m3_s, c("1" = 0.1))
+    expect_equal(vav_eff$return_fan_power_coefficient_1, 0.25)
+
+    # Pre-validated destep_hvac_options objects skip redundant re-validation in
+    # mid-pipeline boundary helpers, while raw lists are still validated.
+    unvalidated_marker <- structure(
+        list(supply_fan_delta_pressure_pa = 750),
+        class = "destep_hvac_options"
+    )
+    expect_equal(
+        hvac__boundary_system_options(
+            source,
+            "multizone_cav",
+            unvalidated_marker
+        )$supply_fan_delta_pressure_pa,
+        750
+    )
+    expect_error(
+        hvac__boundary_system_options(
+            source,
+            "multizone_cav",
+            list(unknown_knob = 1)
+        ),
+        class = "destep_invalid_options"
+    )
 })

@@ -713,7 +713,8 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
     # Multipliers must not change source boundaries or require synthetic peers.
     expect_warning(
         multiplied <- surface__convert(dest, eplusr::empty_idf(23.1)),
-        "joining unequal storey multipliers"
+        "joining unequal storey multipliers",
+        class = "destep_unequal_storey_multipliers"
     )
     original_table <- multiplied$facts$table
     expect_identical(original_table$BOUNDARY, original_table$SOURCE_BOUNDARY)
@@ -1399,4 +1400,84 @@ test_that("surface__normalize_topology seeds cleanup cache for unsplit planes on
     )
     expect_equal(nrow(empty_out), 0L)
     expect_null(empty_cache$plane_cleaned)
+})
+
+test_that("surface__convert() emits destep_unequal_storey_multipliers inheriting destep_warning", {
+    pair <- surface_test__matching_pair()
+    local_mocked_bindings(
+        surface__source_table = function(dest, profile) data.table::copy(pair),
+        surface__opening_table = function(dest) data.table::data.table(),
+        surface__normalize_topology = function(surface, ...) surface,
+        surface__preserve_boundaries = function(surface, ...) surface,
+        surface_property__assign_constructions = function(surface) surface,
+        building__south_direction = function(dest) 0,
+        geom__orient_polygons_by_group = function(surface, ...) surface,
+        surface__object_records = function(surface, ep) {
+            data.table::data.table()
+        },
+        surface_property__convection_records = function(surface) NULL
+    )
+
+    seen <- NULL
+    res <- withCallingHandlers(
+        surface__convert(
+            dest = NULL,
+            ep = eplusr::empty_idf(23.1),
+            compile = FALSE
+        ),
+        destep_warning = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(seen, "destep_unequal_storey_multipliers")
+    expect_s3_class(seen, "destep_warning")
+    expect_match(conditionMessage(seen), "joining unequal storey multipliers")
+    expect_equal(nrow(seen$pairs), 1L)
+    expect_equal(nrow(res$audit$boundary_diagnostics), 1L)
+})
+
+test_that("surface__geometry_audit() uses snake_case output_id across empty and populated inputs", {
+    expected_cols <- c(
+        "output_id",
+        "source_surface",
+        "source_plane",
+        "target_name",
+        "room",
+        "type",
+        "construction",
+        "boundary",
+        "peer",
+        "area",
+        "vertices"
+    )
+    empty_null <- surface__geometry_audit(NULL)
+    expect_s3_class(empty_null, "data.table")
+    expect_identical(names(empty_null), expected_cols)
+    expect_equal(nrow(empty_null), 0L)
+
+    surf <- data.table::data.table(
+        OUTPUT_ID = rep("10-1", 4L),
+        ID = rep(10L, 4L),
+        PLANE = rep(100L, 4L),
+        NAME = rep("Wall 10", 4L),
+        ROOM = rep("Room 1", 4L),
+        TYPE = rep("Wall", 4L),
+        CONSTRUCTION = rep("ExtWall", 4L),
+        BOUNDARY = rep("Outdoors", 4L),
+        BOUNDARY_OBJECT = rep(NA_character_, 4L),
+        POINT_X = c(0, 2, 2, 0),
+        POINT_Y = c(0, 0, 0, 0),
+        POINT_Z = c(0, 0, 3, 3)
+    )
+    empty_zero <- surface__geometry_audit(surf[0L])
+    expect_identical(names(empty_zero), expected_cols)
+    expect_equal(nrow(empty_zero), 0L)
+
+    pop <- surface__geometry_audit(surf)
+    expect_identical(names(pop), expected_cols)
+    expect_equal(nrow(pop), 1L)
+    expect_identical(pop$output_id, "10-1")
+    expect_equal(pop$area, 6)
+    expect_identical(pop$vertices, 4L)
 })

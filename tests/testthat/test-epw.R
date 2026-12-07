@@ -70,6 +70,7 @@ test_that("to_epw() maps a complete CLIMATE_DATA year", {
     audit <- destep_audit(epw)
 
     expect_s3_class(epw, "Epw")
+    expect_s3_class(audit, c("destep_epw_audit", "destep_audit"))
     expect_equal(nrow(data), 8760L)
     expect_equal(period$start_day_of_week, "Monday")
     expect_equal(location$city, "Test City")
@@ -223,7 +224,21 @@ test_that("to_epw() records an explicit interval without moving source rows", {
     ))
     expect_equal(destep_audit(following)$radiation_time, "hour_start")
     expect_match(following$comment2(), "hour_start")
-    expect_error(to_epw(dest, radiation_time = "automatic"), "arg.*should be")
+    bad_rt <- tryCatch(
+        to_epw(dest, radiation_time = "automatic"),
+        destep_error = identity
+    )
+    expect_s3_class(bad_rt, "destep_invalid_argument")
+    expect_s3_class(bad_rt, "destep_error")
+    expect_match(conditionMessage(bad_rt), "radiation_time")
+    expect_error(
+        to_epw(dest, radiation_time = c("centered", "auto")),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        to_epw(dest, radiation_time = 1L),
+        class = "destep_invalid_argument"
+    )
 })
 
 test_that("hour-start radiation keeps physical guards at night and noon", {
@@ -868,16 +883,14 @@ test_that("to_epw() scopes db_open_source() to climate, environment, and city ta
     local_mocked_bindings(
         db_open_source = function(
             path,
-            allow_access = TRUE,
-            allow_sqlite = TRUE,
-            tables = NULL
+            tables = NULL,
+            verbose = FALSE
         ) {
             captured_tables <<- tables
             orig_open(
                 path,
-                allow_access = allow_access,
-                allow_sqlite = allow_sqlite,
-                tables = tables
+                tables = tables,
+                verbose = verbose
             )
         }
     )

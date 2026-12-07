@@ -2,8 +2,9 @@
 
 #' Convert a DeST model to EnergyPlus model
 #'
-#' @param dest A \[string or DBIConnection\] path to a DeST model file or a
-#'        DBIConnection object.
+#' @param dest \[string or DBIConnection\] A DBI connection, a path to a SQLite
+#'        database produced by [read_dest()], or a path to a DeST Access
+#'        `.accdb`/`.mdb` file.
 #'
 #' @param ver \[string\] A character string specifying the EnergyPlus version.
 #'        It can be `"latest"`, which is the default, to indicate using the
@@ -29,9 +30,8 @@
 #' @param verbose \[logical\] Whether to show verbose messages. Default is
 #'       `FALSE`.
 #'
-#' @param options \[string or destep_options\] Conversion configuration.
-#'       Use `"objects"` (default) or [destep_opts()] to configure source
-#'       inputs, time tables and HVAC representation.
+#' @param options \[destep_options\] Conversion configuration created by
+#'       [destep_opts()]. Defaults to `destep_opts()`.
 #'
 #' @details Outdoor ventilation retains the source minimum ACH time table.
 #'       A saved `OPTION.VARIANT_VENT = 0` disables the range supplement.
@@ -104,7 +104,7 @@
 #'       share their peak value or hour. These notes do not alter target solver
 #'       settings, shift the time axis or fit output loads.
 #'
-#' @seealso [to_epw()], [destep_opts()], [destep_audit()] for supported inputs,
+#' @seealso [to_epw()], [destep_opts()], [destep_hvac_opts()], [destep_audit()] for supported inputs,
 #'       audit fields, and HVAC limitations.
 #' @section Conversion scope:
 #' Source inputs are mapped to EnergyPlus objects with documented equivalent
@@ -130,8 +130,8 @@
 #'
 #' @examples
 #' \dontrun{
-#' to_idf(dest, "23.1", options = "objects")
-#' opts <- destep_opts("objects", run_period = c(1L, 31L))
+#' to_idf(dest, "23.1")
+#' opts <- destep_opts(run_period = c(1L, 31L))
 #' to_idf(dest, "23.1", options = opts)
 #' }
 #'
@@ -141,7 +141,7 @@ to_idf <- function(
     ver = "latest",
     copy = TRUE,
     verbose = FALSE,
-    options = "objects"
+    options = destep_opts()
 ) {
     # Resolve one configuration before reading or copying the source database.
     options <- conv__resolve_options(options)
@@ -173,9 +173,8 @@ to_idf <- function(
 
     source <- db_open_source(
         dest,
-        allow_access = TRUE,
-        allow_sqlite = TRUE,
-        tables = conv__source_tables()
+        tables = conv__source_tables(),
+        verbose = verbose
     )
     dest <- source$conn
     if (isTRUE(source$own)) {
@@ -222,6 +221,15 @@ to_idf <- function(
         hvac__assert_supported_system_types(tmpdb, hvac_inventory)
     }
     hvac <- hvac__resolve_representation(requested_hvac, hvac_inventory)
+    if (
+        options$ventilation_control == "target_prediction" &&
+            !identical(hvac, "ideal_loads")
+    ) {
+        abort(
+            "target_prediction currently requires hvac = 'ideal_loads'.",
+            class = "destep_unsupported_state_control"
+        )
+    }
     if (hvac != "physical" && !is.null(hvac_options)) {
         abort(
             "hvac_options were supplied but the source has no physical HVAC path.",
@@ -489,58 +497,42 @@ to_idf <- function(
             hvac_audit$ems_provenance
         }
     )
-    audit <- conv__mode_audit(
-        options,
-        ems_provenance = ems_provenance
-    )
-    audit$versions <- list(
-        generation = as.character(generation_version),
-        target = as.character(target_version),
-        transition = "none"
-    )
-    audit$options <- options
-    audit$state_controls <- state_control_audit
-    audit$window_bindings <- window_bindings
-    audit$surface_boundaries <- if (!is.null(conv$surface)) {
-        data.table::copy(conv$surface$audit$boundary_diagnostics)
-    }
-    audit$surface_geometry <- surface__geometry_audit(surface_table)
-    audit$hvac <- list(
-        requested = requested_hvac,
-        resolved = hvac,
-        source = hvac_inventory,
-        terminals = if (!is.null(hvac_audit)) hvac_audit$terminals,
-        water = if (!is.null(hvac_audit)) hvac_audit$water,
-        air_treatment = if (!is.null(hvac_audit)) hvac_audit$air_treatment,
-        effective_options = if (!is.null(hvac_audit)) {
-            hvac_audit$effective_options
-        }
-    )
-    audit$windows <- if (is.null(window_diagnostics)) {
-        data.table::data.table()
-    } else {
-        data.table::copy(window_diagnostics)
-    }
-    audit$opening_schedules <- if (!is.null(conv$const)) {
-        conv$const$audit$opening_schedules
-    }
-    audit$ventilation <- if (!is.null(conv$ventilation)) {
-        data.table::copy(conv$ventilation$facts$table)
-    }
-    audit$interzone_mixing <- if (!is.null(conv$ventilation)) {
-        conv$ventilation$audit$mixing_records
-    }
-    audit$schedules <- list(
-        format = options$schedule_format,
-        files = if (!is.null(conv$schedule)) conv$schedule$audit$files,
-        temperature_conflicts = if (!is.null(conv$schedule)) {
-            data.table::copy(conv$schedule$audit$temperature_conflicts)
+    audit <- conv__build_idf_audit(
+        options = options,
+        versions = list(
+            generation = as.character(generation_version),
+            target = as.character(target_version),
+            transition = "none"
+        ),
+        ems_provenance = ems_provenance,
+        state_controls = state_control_audit,
+        window_bindings = window_bindings,
+        surface_boundaries = if (!is.null(conv$surface)) {
+            conv$surface$audit$boundary_diagnostics
         },
-        run_period = options$run_period,
-        calendar = "365 days; no daylight saving; date-based values"
+        surface_geometry = surface__geometry_audit(surface_table),
+        hvac = list(
+            requested = requested_hvac,
+            resolved = hvac,
+            source = hvac_inventory,
+            audit = hvac_audit
+        ),
+        windows = window_diagnostics,
+        opening_schedules = if (!is.null(conv$const)) {
+            conv$const$audit$opening_schedules
+        },
+        ventilation = if (!is.null(conv$ventilation)) {
+            conv$ventilation$facts$table
+        },
+        interzone_mixing = if (!is.null(conv$ventilation)) {
+            conv$ventilation$audit$mixing_records
+        },
+        schedules = if (!is.null(conv$schedule)) {
+            conv$schedule$audit
+        },
+        simulation = simulation__audit(ep),
+        solar = solar__source_audit(tmpdb)
     )
-    audit$simulation <- simulation__audit(ep)
-    audit$solar <- solar__source_audit(tmpdb)
     attr(ep, "destep_audit") <- audit
     ep$Version$comment(
         c(

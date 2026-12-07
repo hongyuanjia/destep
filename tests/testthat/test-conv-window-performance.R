@@ -605,3 +605,19 @@ test_that("window__equivalent_objects deduplicates angular tables by SC across v
     # Type C (rows 5-6) has SC = 0.45 -> distinct table.
     expect_false(identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[5L]]))
 })
+
+test_that("window__warn_simple_glazing_version() emits destep_legacy_simple_glazing_defect inheriting destep_warning", {
+    seen <- NULL
+    withCallingHandlers(
+        window__warn_simple_glazing_version(eplusr::empty_idf("9.0.1"), 1L),
+        destep_warning = function(w) {
+            seen <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_s3_class(seen, "destep_legacy_simple_glazing_defect")
+    expect_s3_class(seen, "destep_warning")
+    expect_no_warning(
+        window__warn_simple_glazing_version(eplusr::empty_idf("9.4.0"), 1L)
+    )
+})

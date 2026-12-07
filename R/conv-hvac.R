@@ -40,14 +40,14 @@ hvac__read_airside_base <- function(
             !db_has_rows(dest, table) ||
                 !db_has_fields(dest, table, required[[table]])
         ) {
-            stop(
+            abort(
                 sprintf(
                     "%s requires DeST table %s with fields: %s.",
                     schema_context,
                     table,
                     paste(required[[table]], collapse = ", ")
                 ),
-                call. = FALSE
+                class = "destep_invalid_hvac_source_schema"
             )
         }
     }
@@ -625,13 +625,33 @@ hvac__system_sources <- function(dest, options = NULL) {
             ),
             use.names = FALSE
         )
-        checkmate::assert_set_equal(
-            names(allocation),
-            room_ids,
-            .var.name = paste0(
+        assert_option(
+            checkmate::check_set_equal(names(allocation), room_ids),
+            paste0(
                 "names(hvac_options$zone_outdoor_air_flow_m3_s); ",
                 "use conditioned DeST ROOM.ID values"
             )
+        )
+    }
+
+    # Reject VAV-only return-fan power coefficient overrides when no converted
+    # system uses a variable-volume return fan.
+    vav_sources <- sources[vapply(
+        sources,
+        function(descriptor) descriptor$path == "multizone_vav",
+        logical(1L)
+    )]
+    supplied_vav_keys <- intersect(
+        names(options$overrides),
+        hvac__option_spec()$vav_only_fields
+    )
+    if (!length(vav_sources) && length(supplied_vav_keys) > 0L) {
+        abort(
+            paste(
+                "Return-fan power coefficient overrides require a multizone VAV HVAC path:",
+                paste(supplied_vav_keys, collapse = ", ")
+            ),
+            class = "destep_unused_hvac_equipment_options"
         )
     }
 

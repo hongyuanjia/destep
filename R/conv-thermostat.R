@@ -37,10 +37,13 @@ thermostat__convert <- function(dest, ep) {
     )
 
     if (any(!thermostat$CAN_CONVERT)) {
-        warn(sprintf(
-            "Skipped %i ROOM row(s) that do not describe supported controlled zones.",
-            sum(!thermostat$CAN_CONVERT)
-        ))
+        warn(
+            sprintf(
+                "Skipped %i ROOM row(s) that do not describe supported controlled zones.",
+                sum(!thermostat$CAN_CONVERT)
+            ),
+            class = "destep_skipped_source_rows"
+        )
     }
 
     converted <- thermostat[thermostat$CAN_CONVERT]

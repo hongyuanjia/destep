@@ -62,8 +62,26 @@ test_that("missing mode schema and no windows have stable transparent diagnostic
     expect_equal(audit$bindings$SOURCE_STATUS, "missing_binding_field")
     expect_true(is.na(audit$bindings$MODE_ID))
     DBI::dbExecute(db, "DELETE FROM WINDOW")
-    expect_equal(nrow(solar__source_audit(db)$bindings), 0L)
-    expect_length(solar__comments(solar__source_audit(db)), 0L)
+    empty_audit <- solar__source_audit(db)
+    expect_named(empty_audit, c("bindings", "receivers", "target", "limits"))
+    expect_equal(nrow(empty_audit$bindings), 0L)
+    expect_equal(nrow(empty_audit$receivers), 0L)
+    expect_identical(
+        names(empty_audit$receivers),
+        c(
+            "GROUP_ID",
+            "ROOM_ID",
+            "SURFACE_ID",
+            "RAW_AREA",
+            "AZIMUTH",
+            "ROOM_COUNT",
+            "FAMILY",
+            "SCOPE"
+        )
+    )
+    expect_identical(empty_audit$target, audit$target)
+    expect_identical(empty_audit$limits, audit$limits)
+    expect_length(solar__comments(empty_audit), 0L)
 })
 
 test_that("duplicate mode identities cannot disappear in an audit join", {

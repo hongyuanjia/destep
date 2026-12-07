@@ -10,19 +10,32 @@ solar__source_audit <- function(dest) {
             DIST_ROOF = double(),
             DIST_FLOOR = double(),
             DIST_AROUND = double(),
-            SURFACE_WEIGHT_SUM = double(),
-            SOURCE_STATUS = character()
+            SOURCE_STATUS = character(),
+            SURFACE_WEIGHT_SUM = double()
         )
         receivers <- data.table::data.table(
             GROUP_ID = integer(),
             ROOM_ID = integer(),
             SURFACE_ID = integer(),
             RAW_AREA = double(),
+            AZIMUTH = double(),
+            ROOM_COUNT = integer(),
             FAMILY = character(),
             SCOPE = character()
         )
+        target <- "EnergyPlus building-level solar algorithm"
+        limits <- c(
+            "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",
+            "Weights are not normalized to one; a non-unit sum is not evidence of whole-model energy loss.",
+            "Native absorption node placement, glass capacity and shared-group dynamics are not reproduced."
+        )
         if (!db_has_rows(dest, "WINDOW")) {
-            return(list(bindings = bindings, receivers = receivers))
+            return(list(
+                bindings = bindings,
+                receivers = receivers,
+                target = target,
+                limits = limits
+            ))
         }
         has_binding <- db_has_fields(
             dest,
@@ -146,12 +159,8 @@ solar__source_audit <- function(dest) {
         list(
             bindings = bindings,
             receivers = receivers,
-            target = "EnergyPlus building-level solar algorithm",
-            limits = c(
-                "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",
-                "Weights are not normalized to one; a non-unit sum is not evidence of whole-model energy loss.",
-                "Native absorption node placement, glass capacity and shared-group dynamics are not reproduced."
-            )
+            target = target,
+            limits = limits
         )
     })
 }

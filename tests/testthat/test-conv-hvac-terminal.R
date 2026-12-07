@@ -178,7 +178,12 @@ test_that("default outdoor air preserves system total and declared room minima",
         hvac__terminal_outdoor_air(source),
         class = "destep_invalid_hvac_air_balance"
     )
-    expect_error(hvac__terminal_outdoor_air(source, c("20" = 0.4, "10" = 0.2)))
+    err_sum <- tryCatch(
+        hvac__terminal_outdoor_air(source, c("20" = 0.4, "10" = 0.2)),
+        destep_error = identity
+    )
+    expect_s3_class(err_sum, "destep_invalid_options")
+    expect_s3_class(err_sum, "destep_error")
     data.table::set(
         source$zones,
         NULL,

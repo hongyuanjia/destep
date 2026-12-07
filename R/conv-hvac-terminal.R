@@ -175,20 +175,29 @@ hvac__terminal_outdoor_air <- function(source, allocation = NULL) {
             "source_system_total_by_terminal_supply_share"
         }
     } else {
-        checkmate::assert_numeric(
-            allocation,
-            lower = 0,
-            finite = TRUE,
-            any.missing = FALSE,
-            names = "unique"
+        assert_option(
+            checkmate::check_numeric(
+                allocation,
+                lower = 0,
+                finite = TRUE,
+                any.missing = FALSE,
+                names = "unique"
+            ),
+            "hvac_options$zone_outdoor_air_flow_m3_s"
         )
-        checkmate::assert_subset(room_ids, names(allocation))
+        assert_option(
+            checkmate::check_subset(room_ids, names(allocation)),
+            "names(hvac_options$zone_outdoor_air_flow_m3_s)"
+        )
         values <- as.numeric(allocation[room_ids])
-        checkmate::assert_true(isTRUE(all.equal(
-            sum(values),
-            total,
-            tolerance = 1e-8
-        )))
+        assert_option(
+            checkmate::check_true(isTRUE(all.equal(
+                sum(values),
+                total,
+                tolerance = 1e-8
+            ))),
+            "sum(hvac_options$zone_outdoor_air_flow_m3_s) == system minimum outdoor-air flow"
+        )
         origin <- "user_override"
     }
     # An override changes allocation, never the source room's ventilation need.

@@ -343,18 +343,65 @@ db__create_copied_working_copy <- function(conn) {
     work_conn
 }
 
+# Validate that a non-Access source path is a readable regular file beginning
+# with the 16-byte SQLite 3 magic header ("SQLite format 3\000"), rejecting
+# directories, empty files, unreadable paths, and non-SQLite formats upfront
+# before DBI::dbConnect() defers format errors to downstream SQL queries.
+db__validate_sqlite_file <- function(path) {
+    if (dir.exists(path) || isTRUE(file.info(path)$isdir)) {
+        abort(
+            sprintf(
+                "DeST database path is a directory, not a SQLite file: %s",
+                path
+            ),
+            class = "destep_invalid_source_format"
+        )
+    }
+    if (file.access(path, mode = 4L) != 0L) {
+        abort(
+            sprintf("SQLite database file is not readable: %s", path),
+            class = "destep_invalid_source_format"
+        )
+    }
+
+    sqlite_magic <- c(charToRaw("SQLite format 3"), as.raw(0x00))
+    header <- tryCatch(
+        readBin(path, what = "raw", n = length(sqlite_magic)),
+        error = function(e) {
+            abort(
+                sprintf(
+                    "Failed to read SQLite database header from '%s': %s",
+                    path,
+                    conditionMessage(e)
+                ),
+                class = "destep_invalid_source_format"
+            )
+        }
+    )
+
+    if (!identical(header, sqlite_magic)) {
+        abort(
+            sprintf("DeST database is not a valid SQLite 3 file: %s", path),
+            class = "destep_invalid_source_format"
+        )
+    }
+    invisible(TRUE)
+}
+
 # Open a DeST database source from an existing DBI connection, a SQLite path,
 # or an Access (.accdb/.mdb) path. Optional `tables` scopes Access ingestion to
 # the intersection of requested and existing tables so callers that only need a
 # subset (such as to_epw() or to_idf()) skip exporting unrelated tables.
+# `verbose` is forwarded to Access ingestion so callers control progress output.
 # Returns list(conn, own, ephemeral, path, source_type) so callers manage
 # connection lifetime and working-copy strategy without guessing provenance.
 db_open_source <- function(
     path,
-    allow_access = TRUE,
-    allow_sqlite = TRUE,
-    tables = NULL
+    tables = NULL,
+    verbose = FALSE
 ) {
+    assert_arg(checkmate::check_flag(verbose), "verbose")
+
     if (!is.null(tables)) {
         if (
             !is_character(tables) ||
@@ -385,39 +432,34 @@ db_open_source <- function(
         ))
     }
 
-    if (!is_string(path)) {
-        msg <- if (allow_access && allow_sqlite) {
-            "`dest` must be a DBI connection or a path to a DeST database."
-        } else if (allow_sqlite) {
-            "`dest` must be a DBI connection or a path to a SQLite database."
-        } else {
-            "`dest` must be a DBI connection or a path to an Access database."
-        }
-        abort(msg, class = "destep_invalid_source")
+    if (!is_string(path) || !nzchar(path)) {
+        abort(
+            "`dest` must be a DBI connection or a path to a DeST database.",
+            class = "destep_invalid_source"
+        )
+    }
+
+    if (!file.exists(path)) {
+        abort(
+            paste0("DeST database does not exist: ", path),
+            class = "destep_source_file_not_found"
+        )
+    }
+    if (dir.exists(path)) {
+        abort(
+            sprintf("DeST database path is a directory, not a file: %s", path),
+            class = "destep_invalid_source_format"
+        )
     }
 
     ext <- tolower(tools::file_ext(path))
     is_access <- ext %in% c("accdb", "mdb")
     if (is_access) {
-        if (!allow_access) {
-            abort(
-                paste(
-                    "`dest` must be a DBI connection or a SQLite database.",
-                    "Convert Access files with read_dest() first."
-                ),
-                class = "destep_unsupported_source_format"
-            )
-        }
-        if (!file.exists(path)) {
-            abort(
-                paste0("DeST database does not exist: ", path),
-                class = "destep_source_file_not_found"
-            )
-        }
         conn <- read__dest_tables(
             path,
             tables = tables,
             sqlite = ":memory:",
+            verbose = verbose,
             allow_missing = !is.null(tables)
         )
         return(list(
@@ -429,20 +471,7 @@ db_open_source <- function(
         ))
     }
 
-    if (!allow_sqlite) {
-        abort(
-            "`dest` must be a DBI connection or a DeST Access database.",
-            class = "destep_unsupported_source_format"
-        )
-    }
-    if (!file.exists(path)) {
-        prefix <- if (allow_access) {
-            "DeST database does not exist: "
-        } else {
-            "SQLite database does not exist: "
-        }
-        abort(paste0(prefix, path), class = "destep_source_file_not_found")
-    }
+    db__validate_sqlite_file(path)
 
     list(
         conn = DBI::dbConnect(RSQLite::SQLite(), path),

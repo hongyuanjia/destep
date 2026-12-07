@@ -40,11 +40,13 @@
 #' @seealso [destep_audit()], [to_idf()]
 #' @export
 to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
-    radiation_time <- match.arg(radiation_time)
+    radiation_time <- match_choice(
+        radiation_time,
+        c("centered", "hour_start", "auto"),
+        name = "radiation_time"
+    )
     source <- db_open_source(
         dest,
-        allow_access = TRUE,
-        allow_sqlite = TRUE,
         tables = c("CLIMATE_DATA", "ENVIRONMENT", "SYS_CITY")
     )
     con <- source$conn
@@ -70,7 +72,7 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
         radiation_time
     )
     epw <- conv__read_epw_lines(lines)
-    attr(epw, "destep_audit") <- converted$audit
+    attr(epw, "destep_audit") <- epw__build_audit(converted$audit)
     epw
 }
 
