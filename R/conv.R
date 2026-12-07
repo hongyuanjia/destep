@@ -462,9 +462,6 @@ to_idf <- function(
             internal_gains$facts$people_records
         },
         ventilation = vent_records,
-        range_controls = if (!is.null(ventilation)) {
-            ventilation$facts$range_controls
-        },
         thermostats = if (!is.null(thermostat)) {
             thermostat$facts$thermostat_records
         },

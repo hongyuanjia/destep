@@ -208,3 +208,73 @@ test_that("state_controls__apply() emits structured destep_error classes for inv
     expect_s3_class(err_hvac, "destep_error")
     expect_match(conditionMessage(err_hvac), "ideal_loads")
 })
+
+test_that("state_controls__people consumes people_records$activity_schedule_name directly and validates contract", {
+    # Reordered / custom schedule names from upstream must be honored directly
+    # without independently re-deriving sequential indices.
+    reordered <- data.table::data.table(
+        zone_name = c("B", "A", "A"),
+        people_name = c("B People", "A Min", "A Sch"),
+        activity_schedule_name = c(
+            "DeST_People_Feedback_5_Activity",
+            "Custom_RoomA_Feedback",
+            "Custom_RoomA_Feedback"
+        ),
+        activity_level = c(75, 61, 61),
+        sensible_heat_fraction = c(1, 1, 1),
+        temperature_feedback = c(TRUE, TRUE, TRUE)
+    )
+    res <- state_controls__people(reordered)
+    expect_length(res$registers, 2L)
+    expect_identical(
+        res$registers[[1L]]$schedule,
+        "DeST_People_Feedback_5_Activity"
+    )
+    expect_identical(res$registers[[1L]]$zone, "B")
+    expect_identical(res$registers[[2L]]$schedule, "Custom_RoomA_Feedback")
+    expect_identical(res$registers[[2L]]$zone, "A")
+    expect_true(all(
+        c("DeST_People_Feedback_5_Activity", "Custom_RoomA_Feedback") %in%
+            res$records$value
+    ))
+    # Default-shaped schedule name keeps its matching prefix, while custom names
+    # receive a clean unique EMS identifier prefix.
+    expect_true("DeST_People_Feedback_5_Init" %in% res$ems_provenance$program)
+    expect_true("DeST_People_Feedback_1_Init" %in% res$ems_provenance$program)
+
+    # Missing or blank activity_schedule_name must fail structurally.
+    missing_sched <- data.table::copy(reordered)
+    data.table::set(missing_sched, 1L, "activity_schedule_name", NA_character_)
+    expect_error(
+        state_controls__people(missing_sched),
+        class = "destep_unsupported_state_control"
+    )
+
+    # Two rows sharing one activity_schedule_name with conflicting zone or level
+    # must fail rather than silently dropping one binding.
+    conflict_zone <- data.table::data.table(
+        zone_name = c("A", "B"),
+        people_name = c("A Ppl", "B Ppl"),
+        activity_schedule_name = c("Shared_Act", "Shared_Act"),
+        activity_level = c(61, 61),
+        sensible_heat_fraction = c(1, 1),
+        temperature_feedback = c(TRUE, TRUE)
+    )
+    expect_error(
+        state_controls__people(conflict_zone),
+        class = "destep_unsupported_state_control"
+    )
+
+    conflict_level <- data.table::data.table(
+        zone_name = c("A", "A"),
+        people_name = c("A Ppl 1", "A Ppl 2"),
+        activity_schedule_name = c("Shared_Act", "Shared_Act"),
+        activity_level = c(61, 80),
+        sensible_heat_fraction = c(1, 1),
+        temperature_feedback = c(TRUE, TRUE)
+    )
+    expect_error(
+        state_controls__people(conflict_level),
+        class = "destep_unsupported_state_control"
+    )
+})

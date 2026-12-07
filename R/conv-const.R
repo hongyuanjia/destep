@@ -621,19 +621,14 @@ const__opening_schedule_audit <- function(dest) {
         dest,
         list(SCHEDULE_YEAR = c("SCHEDULE_ID", "NAME"))
     )
-    sched_join <- if (has_sched_tbl) {
-        "LEFT JOIN SCHEDULE_YEAR S ON T.SCHEDULE = S.SCHEDULE_ID"
-    } else {
-        ""
-    }
-    sched_name_expr <- if (has_sched_tbl) "S.NAME" else "NULL"
 
     rows <- lapply(c("WINDOW", "DOOR"), function(tbl) {
         if (
-            !db_has_schema(
-                dest,
-                stats::setNames(list(c("ID", "SCHEDULE")), tbl)
-            )
+            !db_has_rows(dest, tbl) ||
+                !db_has_schema(
+                    dest,
+                    stats::setNames(list(c("ID", "SCHEDULE")), tbl)
+                )
         ) {
             return(NULL)
         }
@@ -646,23 +641,29 @@ const__opening_schedule_audit <- function(dest) {
                 '%s' AS OBJECT_TYPE,
                 T.ID AS OBJECT_ID,
                 %s AS OBJECT_NAME,
-                T.SCHEDULE AS SCHEDULE_ID,
-                %s AS SCHEDULE_NAME
+                T.SCHEDULE AS SCHEDULE_ID
             FROM %s T
-            %s
             WHERE T.SCHEDULE IS NOT NULL AND T.SCHEDULE != 0
             ORDER BY T.ID
         ",
                 tbl,
                 name_expr,
-                sched_name_expr,
-                tbl,
-                sched_join
+                tbl
             )
         ))
         if (nrow(res) == 0L) {
             return(NULL)
         }
+        sched_name <- if (has_sched_tbl) {
+            sched_index <- schedule_store__index(dest)
+            sched_index$NAME[db__match_key(
+                res$SCHEDULE_ID,
+                sched_index$SCHEDULE_ID
+            )]
+        } else {
+            rep(NA_character_, nrow(res))
+        }
+        data.table::set(res, NULL, "SCHEDULE_NAME", as.character(sched_name))
         data.table::set(res, NULL, "OBJECT_ID", as.integer(res$OBJECT_ID))
         data.table::set(res, NULL, "OBJECT_NAME", as.character(res$OBJECT_NAME))
         data.table::set(res, NULL, "SCHEDULE_ID", as.integer(res$SCHEDULE_ID))

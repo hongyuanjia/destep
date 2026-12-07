@@ -592,69 +592,15 @@ subsurface__expand_side <- function(subsurface, side) {
 }
 
 # Read DeST window geometry and resolve the same detailed or aggregate
-# aggregate construction used by the construction converter.
+# construction used by the construction converter, reusing the cached 6-table
+# opening join shared with surface__opening_table().
 window__source_table <- function(dest) {
-    window <- DBI::dbGetQuery(
-        dest,
-        sprintf(
-            "
-        WITH WIN_CONST AS (
-            SELECT
-                W.ID,
-                CASE
-                    WHEN W.WINDOW_CONSTRUCTION != 0 THEN W.WINDOW_CONSTRUCTION
-                    ELSE D.LONG
-                END AS WINDOW_CONSTRUCTION
-            FROM WINDOW W
-            LEFT JOIN DEFAULT_SETTING D
-            ON W.WINDOW_CONSTRUCTION = 0 AND
-               %s
-        )
-        SELECT
-            W.ID           AS ID,
-            W.NAME         AS NAME,
-            W.TYPE         AS TYPE,
-            SW.CNAME       AS CONSTRUCTION,
-            E.SIDE1        AS SIDE1_SURFACE_ID,
-            H1.NAME        AS SIDE1_SURFACE_NAME,
-            S1.TYPE        AS SIDE1_SURFACE_TYPE,
-            S1.AZIMUTH     AS SIDE1_AZIMUTH,
-            S1.TILT        AS SIDE1_TILT,
-            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
-            E.SIDE2        AS SIDE2_SURFACE_ID,
-            H2.NAME        AS SIDE2_SURFACE_NAME,
-            S2.TYPE        AS SIDE2_SURFACE_TYPE,
-            S2.AZIMUTH     AS SIDE2_AZIMUTH,
-            S2.TILT        AS SIDE2_TILT,
-            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
-            L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z
-        FROM WINDOW W
-        LEFT JOIN MAIN_ENCLOSURE E
-        ON W.OF_ENCLOSURE = E.ID
-        LEFT JOIN SURFACE H1
-        ON E.SIDE1 = H1.SURFACE_ID
-        LEFT JOIN SURFACE H2
-        ON E.SIDE2 = H2.SURFACE_ID
-        LEFT JOIN SURFACE S1
-        ON W.SIDE1 = S1.SURFACE_ID
-        LEFT JOIN SURFACE S2
-        ON W.SIDE2 = S2.SURFACE_ID
-        LEFT JOIN WIN_CONST WC
-        ON W.ID = WC.ID
-        LEFT JOIN SYS_WINDOW SW
-        ON WC.WINDOW_CONSTRUCTION = SW.WINDOW_ID
-        %s
-        ORDER BY W.ID, L.POINT_NO
-        ",
-            sql__default_setting_on("WINDOW", "WINDOW_CONSTRUCTION", "D"),
-            sql__plane_loop_points_joins("W.MIDDLE_PLANE", join = "LEFT")
-        )
+    src <- surface__opening_source_table(dest, "WINDOW")
+    cols <- setdiff(
+        names(src),
+        c("ENCLOSURE_ID", "ENCLOSURE_PLANE", "POINT_ID")
     )
-
-    data.table::setDT(window)
+    window <- data.table::copy(collapse::get_vars(src, cols))
 
     # The referenced active type must be valid. A SYS_WINDOW reference is not
     # a verified replacement for missing or invalid WINDOW_TYPE_DATA inputs.
@@ -675,86 +621,17 @@ window__source_table <- function(dest) {
     window
 }
 
-# Read DeST door geometry and resolve default construction references.
+# Read DeST door geometry and resolve default construction references, reusing
+# the cached 6-table opening join shared with surface__opening_table().
 # Keep host references for placement, but read heat-transfer properties from
 # the door's own faces. Native DeST uses these independently of the host wall.
 door__source_table <- function(dest) {
-    has_glazing_fields <- db_has_fields(
-        dest,
-        "SYS_DOOR",
-        c("APP_FLAG", "APP_ID")
+    src <- surface__opening_source_table(dest, "DOOR")
+    cols <- setdiff(
+        names(src),
+        c("ENCLOSURE_ID", "ENCLOSURE_PLANE", "POINT_ID")
     )
-    surface_type_expr <- if (has_glazing_fields) {
-        "CASE WHEN COALESCE(SD.APP_FLAG, 0) = 1 AND COALESCE(SD.APP_ID, 0) != 0 THEN 'GlassDoor' ELSE 'Door' END"
-    } else {
-        "'Door'"
-    }
-    door <- DBI::dbGetQuery(
-        dest,
-        sprintf(
-            "
-        WITH DOOR_CONST AS (
-            SELECT
-                DR.ID,
-                CASE
-                    WHEN DR.DOOR_CONSTRUCTION != 0 THEN DR.DOOR_CONSTRUCTION
-                    ELSE D.LONG
-                END AS DOOR_CONSTRUCTION
-            FROM DOOR DR
-            LEFT JOIN DEFAULT_SETTING D
-            ON DR.DOOR_CONSTRUCTION = 0 AND
-               %s
-        )
-        SELECT
-            DR.ID          AS ID,
-            DR.NAME        AS NAME,
-            SD.CNAME       AS CONSTRUCTION,
-            %s             AS SURFACE_TYPE,
-            E.SIDE1        AS SIDE1_SURFACE_ID,
-            H1.NAME        AS SIDE1_SURFACE_NAME,
-            H1.TYPE        AS SIDE1_SURFACE_TYPE,
-            H1.AZIMUTH     AS SIDE1_AZIMUTH,
-            H1.TILT        AS SIDE1_TILT,
-            S1.ABSORB_COEF AS SIDE1_SOLAR_ABSORPTANCE,
-            S1.BLACKNESS   AS SIDE1_THERMAL_ABSORPTANCE,
-            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
-            E.SIDE2        AS SIDE2_SURFACE_ID,
-            H2.NAME        AS SIDE2_SURFACE_NAME,
-            H2.TYPE        AS SIDE2_SURFACE_TYPE,
-            H2.AZIMUTH     AS SIDE2_AZIMUTH,
-            H2.TILT        AS SIDE2_TILT,
-            S2.ABSORB_COEF AS SIDE2_SOLAR_ABSORPTANCE,
-            S2.BLACKNESS   AS SIDE2_THERMAL_ABSORPTANCE,
-            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
-            L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z
-        FROM DOOR DR
-        LEFT JOIN MAIN_ENCLOSURE E
-        ON DR.OF_ENCLOSURE = E.ID
-        LEFT JOIN SURFACE S1
-        ON DR.SIDE1 = S1.SURFACE_ID
-        LEFT JOIN SURFACE S2
-        ON DR.SIDE2 = S2.SURFACE_ID
-        LEFT JOIN SURFACE H1
-        ON E.SIDE1 = H1.SURFACE_ID
-        LEFT JOIN SURFACE H2
-        ON E.SIDE2 = H2.SURFACE_ID
-        LEFT JOIN DOOR_CONST DC
-        ON DR.ID = DC.ID
-        LEFT JOIN SYS_DOOR SD
-        ON DC.DOOR_CONSTRUCTION = SD.DOOR_ID
-        %s
-        ORDER BY DR.ID, L.POINT_NO
-        ",
-            sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
-            surface_type_expr,
-            sql__plane_loop_points_joins("DR.MIDDLE_PLANE", join = "LEFT")
-        )
-    )
-    data.table::setDT(door)
-    door
+    data.table::copy(collapse::get_vars(src, cols))
 }
 
 # Build the long field table expected by conv__load() for all final

@@ -429,13 +429,260 @@ surface__source_table <- function(dest, geometry_profile) {
     surface__canonical_source_vertices(surface, geometry_profile)
 }
 
+# Check whether the database provides the full opening source schema needed to
+# share one cached 6-table opening query across surface__opening_table() and
+# window__source_table() / door__source_table().
+surface__has_opening_source_schema <- function(dest, table) {
+    geom_schema <- list(
+        MAIN_ENCLOSURE = c("ID", "SIDE1", "SIDE2", "MIDDLE_PLANE"),
+        PLANE = c("PLANE_ID", "GEOMETRY"),
+        GEOMETRY = c("GEOMETRY_ID", "BOUNDARY_LOOP_ID"),
+        LOOP_POINT = c("LOOP_ID", "POINT", "POINT_NO"),
+        POINT = c("POINT_ID", "X", "Y", "Z"),
+        DEFAULT_SETTING = c("TABLE_NAME", "FIELD_NAME", "TYPE", "LONG")
+    )
+    if (identical(table, "WINDOW")) {
+        required <- c(
+            list(
+                WINDOW = c(
+                    "ID",
+                    "NAME",
+                    "TYPE",
+                    "WINDOW_CONSTRUCTION",
+                    "OF_ENCLOSURE",
+                    "SIDE1",
+                    "SIDE2",
+                    "MIDDLE_PLANE"
+                ),
+                SURFACE = c(
+                    "SURFACE_ID",
+                    "NAME",
+                    "TYPE",
+                    "AZIMUTH",
+                    "TILT",
+                    "VENTILATION_COEF"
+                ),
+                SYS_WINDOW = c("WINDOW_ID", "CNAME")
+            ),
+            geom_schema
+        )
+    } else {
+        required <- c(
+            list(
+                DOOR = c(
+                    "ID",
+                    "NAME",
+                    "DOOR_CONSTRUCTION",
+                    "OF_ENCLOSURE",
+                    "SIDE1",
+                    "SIDE2",
+                    "MIDDLE_PLANE"
+                ),
+                SURFACE = c(
+                    "SURFACE_ID",
+                    "NAME",
+                    "TYPE",
+                    "AZIMUTH",
+                    "TILT",
+                    "ABSORB_COEF",
+                    "BLACKNESS",
+                    "VENTILATION_COEF"
+                ),
+                SYS_DOOR = c("DOOR_ID", "CNAME")
+            ),
+            geom_schema
+        )
+    }
+    db_has_schema(dest, required)
+}
+
+# Read and cache the shared 6-table WINDOW or DOOR opening geometry + host +
+# construction join once per conversion so surface__opening_table() and
+# window__source_table() / door__source_table() never execute it twice.
+# Returns a read-only cached data.table; callers that mutate must copy first.
+surface__opening_source_table <- function(dest, table) {
+    table <- match.arg(table, c("WINDOW", "DOOR"))
+    conv__cache_get(dest, paste0("opening_source:", table), function() {
+        enclosure_plane_expr <- if (
+            db_has_fields(dest, "MAIN_ENCLOSURE", "MIDDLE_PLANE")
+        ) {
+            "E.MIDDLE_PLANE"
+        } else {
+            "NULL"
+        }
+        if (identical(table, "WINDOW")) {
+            sql <- sprintf(
+                "
+        WITH WIN_CONST AS (
+            SELECT
+                W.ID,
+                CASE
+                    WHEN W.WINDOW_CONSTRUCTION != 0 THEN W.WINDOW_CONSTRUCTION
+                    ELSE D.LONG
+                END AS WINDOW_CONSTRUCTION
+            FROM WINDOW W
+            LEFT JOIN DEFAULT_SETTING D
+            ON W.WINDOW_CONSTRUCTION = 0 AND
+               %s
+        )
+        SELECT
+            W.ID           AS ID,
+            W.NAME         AS NAME,
+            W.TYPE         AS TYPE,
+            SW.CNAME       AS CONSTRUCTION,
+            E.SIDE1        AS SIDE1_SURFACE_ID,
+            H1.NAME        AS SIDE1_SURFACE_NAME,
+            S1.TYPE        AS SIDE1_SURFACE_TYPE,
+            S1.AZIMUTH     AS SIDE1_AZIMUTH,
+            S1.TILT        AS SIDE1_TILT,
+            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
+            E.SIDE2        AS SIDE2_SURFACE_ID,
+            H2.NAME        AS SIDE2_SURFACE_NAME,
+            S2.TYPE        AS SIDE2_SURFACE_TYPE,
+            S2.AZIMUTH     AS SIDE2_AZIMUTH,
+            S2.TILT        AS SIDE2_TILT,
+            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
+            L.POINT_NO     AS POINT_NO,
+            ROUND(P.X, 3)  AS POINT_X,
+            ROUND(P.Y, 3)  AS POINT_Y,
+            ROUND(P.Z, 3)  AS POINT_Z,
+            E.ID           AS ENCLOSURE_ID,
+            %s             AS ENCLOSURE_PLANE,
+            P.POINT_ID     AS POINT_ID
+        FROM WINDOW W
+        LEFT JOIN MAIN_ENCLOSURE E
+        ON W.OF_ENCLOSURE = E.ID
+        LEFT JOIN SURFACE H1
+        ON E.SIDE1 = H1.SURFACE_ID
+        LEFT JOIN SURFACE H2
+        ON E.SIDE2 = H2.SURFACE_ID
+        LEFT JOIN SURFACE S1
+        ON W.SIDE1 = S1.SURFACE_ID
+        LEFT JOIN SURFACE S2
+        ON W.SIDE2 = S2.SURFACE_ID
+        LEFT JOIN WIN_CONST WC
+        ON W.ID = WC.ID
+        LEFT JOIN SYS_WINDOW SW
+        ON WC.WINDOW_CONSTRUCTION = SW.WINDOW_ID
+        %s
+        ORDER BY W.ID, L.POINT_NO
+        ",
+                sql__default_setting_on("WINDOW", "WINDOW_CONSTRUCTION", "D"),
+                enclosure_plane_expr,
+                sql__plane_loop_points_joins("W.MIDDLE_PLANE", join = "LEFT")
+            )
+        } else {
+            has_glazing_fields <- db_has_fields(
+                dest,
+                "SYS_DOOR",
+                c("APP_FLAG", "APP_ID")
+            )
+            surface_type_expr <- if (has_glazing_fields) {
+                "CASE WHEN COALESCE(SD.APP_FLAG, 0) = 1 AND COALESCE(SD.APP_ID, 0) != 0 THEN 'GlassDoor' ELSE 'Door' END"
+            } else {
+                "'Door'"
+            }
+            sql <- sprintf(
+                "
+        WITH DOOR_CONST AS (
+            SELECT
+                DR.ID,
+                CASE
+                    WHEN DR.DOOR_CONSTRUCTION != 0 THEN DR.DOOR_CONSTRUCTION
+                    ELSE D.LONG
+                END AS DOOR_CONSTRUCTION
+            FROM DOOR DR
+            LEFT JOIN DEFAULT_SETTING D
+            ON DR.DOOR_CONSTRUCTION = 0 AND
+               %s
+        )
+        SELECT
+            DR.ID          AS ID,
+            DR.NAME        AS NAME,
+            SD.CNAME       AS CONSTRUCTION,
+            %s             AS SURFACE_TYPE,
+            E.SIDE1        AS SIDE1_SURFACE_ID,
+            H1.NAME        AS SIDE1_SURFACE_NAME,
+            H1.TYPE        AS SIDE1_SURFACE_TYPE,
+            H1.AZIMUTH     AS SIDE1_AZIMUTH,
+            H1.TILT        AS SIDE1_TILT,
+            S1.ABSORB_COEF AS SIDE1_SOLAR_ABSORPTANCE,
+            S1.BLACKNESS   AS SIDE1_THERMAL_ABSORPTANCE,
+            S1.VENTILATION_COEF AS SIDE1_CONVECTION_COEFFICIENT,
+            E.SIDE2        AS SIDE2_SURFACE_ID,
+            H2.NAME        AS SIDE2_SURFACE_NAME,
+            H2.TYPE        AS SIDE2_SURFACE_TYPE,
+            H2.AZIMUTH     AS SIDE2_AZIMUTH,
+            H2.TILT        AS SIDE2_TILT,
+            S2.ABSORB_COEF AS SIDE2_SOLAR_ABSORPTANCE,
+            S2.BLACKNESS   AS SIDE2_THERMAL_ABSORPTANCE,
+            S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
+            L.POINT_NO     AS POINT_NO,
+            ROUND(P.X, 3)  AS POINT_X,
+            ROUND(P.Y, 3)  AS POINT_Y,
+            ROUND(P.Z, 3)  AS POINT_Z,
+            E.ID           AS ENCLOSURE_ID,
+            %s             AS ENCLOSURE_PLANE,
+            P.POINT_ID     AS POINT_ID
+        FROM DOOR DR
+        LEFT JOIN MAIN_ENCLOSURE E
+        ON DR.OF_ENCLOSURE = E.ID
+        LEFT JOIN SURFACE S1
+        ON DR.SIDE1 = S1.SURFACE_ID
+        LEFT JOIN SURFACE S2
+        ON DR.SIDE2 = S2.SURFACE_ID
+        LEFT JOIN SURFACE H1
+        ON E.SIDE1 = H1.SURFACE_ID
+        LEFT JOIN SURFACE H2
+        ON E.SIDE2 = H2.SURFACE_ID
+        LEFT JOIN DOOR_CONST DC
+        ON DR.ID = DC.ID
+        LEFT JOIN SYS_DOOR SD
+        ON DC.DOOR_CONSTRUCTION = SD.DOOR_ID
+        %s
+        ORDER BY DR.ID, L.POINT_NO
+        ",
+                sql__default_setting_on("DOOR", "DOOR_CONSTRUCTION", "D"),
+                surface_type_expr,
+                enclosure_plane_expr,
+                sql__plane_loop_points_joins("DR.MIDDLE_PLANE", join = "LEFT")
+            )
+        }
+        data.table::setDT(DBI::dbGetQuery(dest, sql))
+    })
+}
+
 # Read both window and door outlines for host clipping and local-cut protection.
 # Prefix source IDs by table so independently numbered doors/windows stay distinct.
+# Reuses surface__opening_source_table() whenever the full opening schema is
+# present so surface and subsurface conversion share one cached 6-table join.
 surface__opening_table <- function(dest) {
     tables <- c("WINDOW", "DOOR")
     rows <- lapply(tables, function(table) {
         if (!db_has_rows(dest, table)) {
             return(NULL)
+        }
+        if (surface__has_opening_source_schema(dest, table)) {
+            src <- surface__opening_source_table(dest, table)
+            keep <- which(!is.na(src$ENCLOSURE_ID) & !is.na(src$POINT_ID))
+            if (length(keep) == 0L) {
+                return(data.table::data.table(
+                    OPENING_ID = character(),
+                    PLANE = integer(),
+                    POINT_NO = integer(),
+                    POINT_X = numeric(),
+                    POINT_Y = numeric(),
+                    POINT_Z = numeric()
+                ))
+            }
+            return(data.table::data.table(
+                OPENING_ID = paste0(table, "/", src$ID[keep]),
+                PLANE = src$ENCLOSURE_PLANE[keep],
+                POINT_NO = src$POINT_NO[keep],
+                POINT_X = src$POINT_X[keep],
+                POINT_Y = src$POINT_Y[keep],
+                POINT_Z = src$POINT_Z[keep]
+            ))
         }
         data.table::setDT(DBI::dbGetQuery(
             dest,
