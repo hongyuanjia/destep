@@ -34,7 +34,8 @@ building__north_axis <- function(dest) {
 
 # BUILDING -> Building
 # TODO: one IDF per BUILDING?
-building__convert <- function(dest, ep, which = NULL) {
+building__convert <- function(dest, ep, which = NULL, compile = TRUE) {
+    checkmate::assert_flag(compile)
     bld <- DBI::dbGetQuery(dest, "SELECT BUILDING_ID AS ID, NAME FROM BUILDING")
     assert_unique_name(bld$NAME, "building")
     data.table::setDT(bld)
@@ -88,9 +89,10 @@ building__convert <- function(dest, ep, which = NULL) {
     # model +Y axis. DeST stores the drawing-space south-vector angle from +X,
     # which gives the equivalent rotation after a 90-degree offset.
     north_axis <- building__north_axis(dest)
-    out <- conv__add(
+    records <- conv__spec_records(
         ep,
-        "Building" := list(
+        "Building",
+        list(
             name = bld$NAME,
             north_axis = north_axis,
             # Keep the maintained 9.0.1 generation baseline's six-day warmup
@@ -99,8 +101,14 @@ building__convert <- function(dest, ep, which = NULL) {
         )
     )
 
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = list(table = bld)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, records),
         facts = list(table = bld)
     )
 }

@@ -2,7 +2,8 @@
 # DesignSpecification:OutdoorAir. DeST stores the requirement as m3/h per
 # person; EnergyPlus expects m3/s per person for the Flow/Person method, so
 # values are converted once here and reused by IdealLoads.
-outdoor_air__convert <- function(dest, ep) {
+outdoor_air__convert <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     outdoor_air <- outdoor_air__occupant_table(dest)
     if (nrow(outdoor_air) == 0L) {
         return(NULL)
@@ -10,9 +11,10 @@ outdoor_air__convert <- function(dest, ep) {
 
     # Flow/Person lets EnergyPlus multiply the per-person requirement by zone
     # occupancy without repeating per-room list construction.
-    out <- conv__add(
+    records <- conv__spec_records(
         ep,
-        "DesignSpecification:OutdoorAir" := list(
+        "DesignSpecification:OutdoorAir",
+        list(
             name = outdoor_air$ENERGYPLUS_OUTDOOR_AIR_NAME,
             outdoor_air_method = "Flow/Person",
             outdoor_air_flow_per_person = outdoor_air$OUTDOOR_AIR_FLOW_PER_PERSON,
@@ -22,8 +24,14 @@ outdoor_air__convert <- function(dest, ep) {
             outdoor_air_schedule_name = NULL
         )
     )
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = list(table = outdoor_air)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, records),
         facts = list(table = outdoor_air)
     )
 }

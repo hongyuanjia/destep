@@ -243,6 +243,7 @@ test_that("batched two-pipe water availability builds schedules, managers, and r
     )
     expect_false(four_pipe$active)
     expect_null(four_pipe$objects)
+    expect_null(four_pipe$records)
     expect_null(four_pipe$coil_schedule$cooling)
     expect_null(four_pipe$loop_manager_list$cooling)
 
@@ -265,6 +266,7 @@ test_that("batched two-pipe water availability builds schedules, managers, and r
         list(list(system_id = 1L, water_phase = phases))
     )
     expect_true(built$active)
+    expect_null(built$records)
     expect_identical(
         built$coil_schedule$cooling,
         "DeST Two Pipe Cooling Availability"
@@ -305,4 +307,23 @@ test_that("batched two-pipe water availability builds schedules, managers, and r
             paste(name, "Manager")
         )
     }
+
+    # Deferred mode (compile = FALSE) emits unexpanded record fragments that
+    # compile and commit identically to eager mode.
+    ep_def <- eplusr::empty_idf("9.1")
+    built_def <- hvac__two_pipe_availability(
+        ep_def,
+        list(list(system_id = 1L, water_phase = phases)),
+        compile = FALSE
+    )
+    expect_true(built_def$active)
+    expect_null(built_def$objects)
+    expect_true(is.list(built_def$records) && length(built_def$records) == 2L)
+    expect_true(conv__is_record_bundle(built_def$records[[1L]]))
+    conv__commit_outputs(ep_def, conv__result(records = built_def$records))
+    expect_identical(ep_def$to_table(), ep$to_table())
+    expect_identical(
+        eplusr::get_priv_env(ep_def)$idf_env()$object$comment,
+        eplusr::get_priv_env(ep)$idf_env()$object$comment
+    )
 })

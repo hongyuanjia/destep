@@ -585,80 +585,183 @@ test_that("hvac_direct__target_profile unifies capability checks and IDD metadat
     )
 })
 
-test_that("batch collector vectorizes homogeneous class batches and partitions variable schemas", {
-    batch <- hvac_direct__new_batch(c(
-        "Pipe:Adiabatic" = 3L,
-        "Fan:VariableVolume" = 3L,
-        "Controller:WaterCoil" = 2L
-    ))
-    hvac_direct__batch_push(
-        batch,
-        "Pipe:Adiabatic",
-        list(name = "P1", inlet_node_name = "I1", outlet_node_name = "O1")
-    )
-    hvac_direct__batch_push(
-        batch,
-        "Pipe:Adiabatic",
-        list(name = "P2", inlet_node_name = "I2", outlet_node_name = "O2")
-    )
-    hvac_direct__batch_push(
-        batch,
-        "Pipe:Adiabatic",
-        list(name = "P3", inlet_node_name = "I3", outlet_node_name = "O3")
-    )
-    hvac_direct__batch_push(
-        batch,
-        "Fan:VariableVolume",
-        list(
-            name = "Ret1",
-            fan_power_minimum_flow_rate_input_method = "Fraction",
-            fan_power_minimum_flow_fraction = 0
+test_that("deferred HVAC spec chunks isolate per-object comments strictly by (id, class)", {
+    ep <- eplusr::empty_idf("23.1.0")
+    shared_name <- "DeST AC_SYS 1 Shared Component"
+
+    # Two distinct classes intentionally share the exact same object name;
+    # comments must attach strictly to (id, class) without leaking across
+    # classes even when names collide.
+    chunk_a <- list(
+        "Pipe:Adiabatic" = list(
+            name = shared_name,
+            inlet_node_name = "Pipe In",
+            outlet_node_name = "Pipe Out"
         )
     )
-    hvac_direct__batch_push(
-        batch,
-        "Fan:VariableVolume",
-        list(
-            name = "Sup1",
-            fan_power_minimum_flow_rate_input_method = "FixedFlowRate",
-            fan_power_minimum_air_flow_rate = 0.5
+    chunk_b <- list(
+        "Controller:WaterCoil" = list(
+            name = shared_name,
+            control_variable = "TemperatureAndHumidityRatio",
+            action = "Reverse",
+            actuator_variable = "Flow",
+            sensor_node_name = "Cool Out",
+            actuator_node_name = "ChW In",
+            controller_convergence_tolerance = "Autosize",
+            maximum_actuated_flow = "Autosize",
+            minimum_actuated_flow = 0
+        ),
+        "Controller:WaterCoil" = list(
+            name = "DeST AC_SYS 1 Heating Coil Controller",
+            control_variable = "Temperature",
+            action = "Normal",
+            actuator_variable = "Flow",
+            sensor_node_name = "Heat Out",
+            actuator_node_name = "HW In",
+            controller_convergence_tolerance = "Autosize",
+            maximum_actuated_flow = "Autosize",
+            minimum_actuated_flow = 0
         )
     )
-    hvac_direct__batch_push(
-        batch,
-        "Fan:VariableVolume",
-        list(
-            name = "Ret2",
-            fan_power_minimum_flow_rate_input_method = "Fraction",
-            fan_power_minimum_flow_fraction = 0
-        )
-    )
-    hvac_direct__batch_push(
-        batch,
-        "Controller:WaterCoil",
-        list(name = "CC1", control_variable = "TemperatureAndHumidityRatio"),
-        comment = c("Line 1", "Line 2")
-    )
-    hvac_direct__batch_push(
-        batch,
-        "Controller:WaterCoil",
-        list(name = "HC1", control_variable = "Temperature")
+    comments_b <- list(
+        list(c("Dehumidification line 1", "Dehumidification line 2")),
+        NULL
     )
 
-    compiled <- hvac_direct__compile_batch_specs(batch)
-    # Homogeneous 3-pipe batch collapses to 1 column-vectorized dot-arg.
+    flat <- hvac_direct__flatten_spec_chunks(
+        list(chunk_a, chunk_b),
+        list(NULL, comments_b)
+    )
+    bundle <- conv__records_from_specs(ep, flat$specs, comments = flat$comments)
+    expect_true(conv__is_record_bundle(bundle))
+    expect_identical(bundle$comments$class, "Controller:WaterCoil")
+    expect_identical(bundle$comments$id, 2L)
+
+    conv__commit_outputs(ep, conv__result(records = bundle))
+    pipe_obj <- ep$objects_in_class("Pipe:Adiabatic")[[1L]]
+    ctrl_objs <- ep$objects_in_class("Controller:WaterCoil")
+    expect_null(pipe_obj$comment())
     expect_identical(
-        names(compiled$specs),
-        c(
-            "Pipe:Adiabatic",
-            "Fan:VariableVolume",
-            "Fan:VariableVolume",
-            "Controller:WaterCoil"
+        ctrl_objs[[1L]]$comment(),
+        c("Dehumidification line 1", "Dehumidification line 2")
+    )
+    expect_null(ctrl_objs[[2L]]$comment())
+})
+
+test_that("hvac_direct__build performs zero in-place SimulationControl mutation and matches compile = FALSE vs TRUE", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    # Pre-existing SimulationControl on `base` must NOT be mutated in place
+    # by hvac_direct__build() or hvac__convert() (both compile = TRUE and FALSE).
+    base_sim <- hvac_test__base_idf(con, "23.1.0")
+    base_sim$add(
+        SimulationControl = list(
+            do_zone_sizing_calculation = "No",
+            do_system_sizing_calculation = "No",
+            do_plant_sizing_calculation = "No",
+            run_simulation_for_sizing_periods = "No",
+            run_simulation_for_weather_file_run_periods = "No"
         )
     )
-    expect_identical(compiled$specs[[1L]]$name, c("P1", "P2", "P3"))
-    expect_identical(compiled$specs[[2L]]$name, c("Ret1", "Ret2"))
-    expect_identical(compiled$specs[[3L]]$name, "Sup1")
-    expect_identical(compiled$specs[[4L]]$name, c("CC1", "HC1"))
-    expect_identical(compiled$comments_by_name$CC1, c("Line 1", "Line 2"))
+    sim_before <- base_sim$to_table(class = "SimulationControl")
+    classes_before <- base_sim$class_name()
+
+    res_eager <- suppressWarnings(hvac__convert(con, base_sim, compile = TRUE))
+    expect_identical(base_sim$class_name(), classes_before)
+    expect_identical(
+        base_sim$to_table(class = "SimulationControl"),
+        sim_before
+    )
+
+    res_def <- suppressWarnings(hvac__convert(con, base_sim, compile = FALSE))
+    expect_null(res_def$objects)
+    expect_true(is.list(res_def$records) && length(res_def$records) > 0L)
+    expect_identical(base_sim$class_name(), classes_before)
+    expect_identical(
+        base_sim$to_table(class = "SimulationControl"),
+        sim_before
+    )
+
+    # include_simulation_control = FALSE omits SimulationControl records even
+    # when the target IDF does not yet contain one (used by to_idf()).
+    empty_23 <- eplusr::empty_idf("23.1.0")
+    common_no_sim <- hvac_direct__common_records(
+        empty_23,
+        include_simulation_control = FALSE
+    )
+    expect_false("SimulationControl" %in% common_no_sim$class)
+    common_with_sim <- hvac_direct__common_records(
+        empty_23,
+        include_simulation_control = TRUE
+    )
+    expect_true("SimulationControl" %in% common_with_sim$class)
+
+    # Deferred (compile = FALSE) and eager (compile = TRUE) produce identical
+    # final IDFs across single-zone CAV (full features), multizone CAV, and VAV.
+    con_mzcav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 6L,
+        water_type = 2L,
+        terminal_max = c(2000, 0),
+        humidifier = 2L,
+        room_rh_min = 0.35,
+        room_rh_max = 0.65
+    )
+    on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
+    con_mzvav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L,
+        terminal_max = c(3000, 4000)
+    )
+    on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
+
+    for (cfg in list(
+        list(label = "sz_full", con = con),
+        list(label = "mz_cav", con = con_mzcav),
+        list(label = "mz_vav", con = con_mzvav)
+    )) {
+        ep_eager <- hvac_test__base_idf(cfg$con, "23.1.0")
+        ep_defer <- hvac_test__base_idf(cfg$con, "23.1.0")
+        out_eager <- suppressWarnings(hvac__convert(
+            cfg$con,
+            ep_eager,
+            compile = TRUE
+        ))
+        out_defer <- suppressWarnings(hvac__convert(
+            cfg$con,
+            ep_defer,
+            compile = FALSE
+        ))
+        conv__commit_outputs(ep_eager, out_eager)
+        conv__commit_outputs(ep_defer, out_defer)
+        expect_true(ep_eager$is_valid("final"), info = cfg$label)
+        expect_true(ep_defer$is_valid("final"), info = cfg$label)
+        expect_identical(
+            ep_defer$to_table(),
+            ep_eager$to_table(),
+            info = cfg$label
+        )
+        expect_identical(
+            eplusr::get_priv_env(ep_defer)$idf_env()$object$comment,
+            eplusr::get_priv_env(ep_eager)$idf_env()$object$comment,
+            info = cfg$label
+        )
+    }
 })
