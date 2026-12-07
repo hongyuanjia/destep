@@ -238,17 +238,17 @@ surface__multiplier_pairs <- function(surface) {
 # Retain source identities and exact output ownership for reviewing each local
 # split. This is an audit of exported objects, not another input or shadow model.
 surface__geometry_audit <- function(surface) {
-    if (nrow(surface) == 0L) {
+    if (is.null(surface) || nrow(surface) == 0L) {
         return(data.table::data.table(
-            OUTPUT_ID = surface$OUTPUT_ID[0L],
-            source_surface = surface$ID[0L],
-            source_plane = surface$PLANE[0L],
-            target_name = surface$NAME[0L],
-            room = surface$ROOM[0L],
-            type = surface$TYPE[0L],
-            construction = surface$CONSTRUCTION[0L],
-            boundary = surface$BOUNDARY[0L],
-            peer = surface$BOUNDARY_OBJECT[0L],
+            output_id = character(),
+            source_surface = integer(),
+            source_plane = integer(),
+            target_name = character(),
+            room = character(),
+            type = character(),
+            construction = character(),
+            boundary = character(),
+            peer = character(),
             area = numeric(),
             vertices = integer()
         ))
@@ -262,7 +262,7 @@ surface__geometry_audit <- function(surface) {
         g
     )
     data.table::data.table(
-        OUTPUT_ID = g$groups[[1L]],
+        output_id = g$groups[[1L]],
         source_surface = surface$ID[starts],
         source_plane = surface$PLANE[starts],
         target_name = surface$NAME[starts],
@@ -619,7 +619,7 @@ surface__convert <- function(
 
     pairs <- surface__multiplier_pairs(surface)
     if (nrow(pairs) > 0L) {
-        warning(
+        warn(
             sprintf(
                 paste(
                     "Preserved %d source interzone surface pair(s) joining unequal",
@@ -629,7 +629,8 @@ surface__convert <- function(
                 ),
                 nrow(pairs)
             ),
-            call. = FALSE
+            class = "destep_unequal_storey_multipliers",
+            pairs = data.table::copy(pairs)
         )
     }
 

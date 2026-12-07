@@ -459,10 +459,17 @@ test_that("skips air-conditioned rooms without availability schedules", {
     "
     )
 
-    expect_warning(
-        ideal <- ideal_loads__convert(dest, ep),
-        "Skipped 1 ROOM row"
+    seen_skip <- NULL
+    ideal <- withCallingHandlers(
+        ideal_loads__convert(dest, ep),
+        destep_warning = function(w) {
+            seen_skip <<- w
+            invokeRestart("muffleWarning")
+        }
     )
+    expect_s3_class(seen_skip, "destep_skipped_source_rows")
+    expect_s3_class(seen_skip, "destep_warning")
+    expect_match(conditionMessage(seen_skip), "Skipped 1 ROOM row")
 
     tab <- ideal$facts$table
     expect_equal(sum(tab$CAN_CONVERT), 1L)

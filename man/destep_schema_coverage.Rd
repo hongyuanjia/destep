@@ -2,21 +2,33 @@
 % Please edit documentation in R/schema.R
 \name{destep_schema_coverage}
 \alias{destep_schema_coverage}
+\alias{print.destep_schema_coverage}
 \title{Summarize DeST schema coverage for a DeST model}
 \usage{
 destep_schema_coverage(dest)
+
+\method{print}{destep_schema_coverage}(x, ...)
 }
 \arguments{
 \item{dest}{A DBI connection, a path to a SQLite database produced by
 \code{\link[=read_dest]{read_dest()}}, or a path to a DeST Access \code{.accdb}/\code{.mdb} file.}
+
+\item{x}{A \code{destep_schema_coverage} object returned by
+\code{\link[=destep_schema_coverage]{destep_schema_coverage()}}.}
+
+\item{...}{Additional arguments (currently unused).}
 }
 \value{
-A named list with two data frames:
+An object of class \code{"destep_schema_coverage"} (a named list with
+two data frames):
 \describe{
-\item{\code{tables}}{Table-level coverage, with one row for each table in the
-database or \code{tables.tsv}.}
-\item{\code{fields}}{Field-level coverage, with one row for each field in the
-database or \code{fields.tsv}.}
+\item{\code{tables}}{Table-level coverage (\code{table}, \code{in_database}, \code{rows},
+\code{is_non_empty}, \code{in_catalog}, \code{status}, \code{category}, \code{converter},
+\code{used_by}, \code{energyplus_classes}, \code{is_converted}, \code{notes}), with one row
+for each table in the database or \code{tables.tsv}.}
+\item{\code{fields}}{Field-level coverage (\code{table}, \code{field}, \code{ordinal},
+\code{in_database}, \code{in_catalog}, \code{role}, \code{semantics}, \code{notes}), with one row
+for each field in the database or \code{fields.tsv}.}
 }
 }
 \description{
@@ -25,4 +37,7 @@ against the schema catalog shipped with destep. It is intended as a
 development diagnostic for tracking which DeST tables are cataloged, which
 non-empty tables are not cataloged yet, and whether cataloged fields drift
 from real models.
+}
+\seealso{
+\code{\link[=destep_audit]{destep_audit()}}, \code{\link[=to_idf]{to_idf()}}, \code{\link[=to_epw]{to_epw()}}
 }

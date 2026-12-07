@@ -39,13 +39,94 @@ test_that("db_open_source validates inputs and tracks source provenance", {
         class = "destep_invalid_source"
     )
     expect_error(
+        db_open_source(""),
+        class = "destep_invalid_source"
+    )
+    expect_error(
+        db_open_source(mem, verbose = "yes"),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
+        db_open_source(mem, verbose = NA),
+        class = "destep_invalid_argument"
+    )
+    expect_error(
         db_open_source(tempfile(fileext = ".sqlite")),
         class = "destep_source_file_not_found"
     )
-    expect_error(
-        db_open_source(tempfile(fileext = ".accdb"), allow_access = FALSE),
-        class = "destep_unsupported_source_format"
+
+    # Reject directories, empty files, and non-SQLite regular files upfront
+    err_dir <- expect_error(
+        db_open_source(tempdir()),
+        class = "destep_invalid_source_format"
     )
+    expect_s3_class(err_dir, "destep_error")
+
+    fake_accdb_dir <- tempfile("destep-dir-", fileext = ".accdb")
+    dir.create(fake_accdb_dir)
+    on.exit(unlink(fake_accdb_dir, recursive = TRUE), add = TRUE)
+    expect_error(
+        db_open_source(fake_accdb_dir),
+        class = "destep_invalid_source_format"
+    )
+
+    empty_file <- tempfile("destep-empty-", fileext = ".sqlite")
+    file.create(empty_file)
+    on.exit(unlink(empty_file), add = TRUE)
+    expect_error(
+        db_open_source(empty_file),
+        class = "destep_invalid_source_format"
+    )
+
+    csv_file <- tempfile("destep-not-sqlite-", fileext = ".csv")
+    writeLines(c("id,name", "1,room"), csv_file)
+    on.exit(unlink(csv_file), add = TRUE)
+    expect_error(
+        db_open_source(csv_file),
+        class = "destep_invalid_source_format"
+    )
+
+    # Reject unreadable regular SQLite files when permissions block reading
+    if (.Platform$OS.type == "unix") {
+        unreadable_sql <- tempfile("destep-unreadable-", fileext = ".sqlite")
+        seed_unreadable <- DBI::dbConnect(RSQLite::SQLite(), unreadable_sql)
+        DBI::dbExecute(seed_unreadable, "CREATE TABLE T (ID INTEGER)")
+        DBI::dbDisconnect(seed_unreadable)
+        Sys.chmod(unreadable_sql, mode = "000")
+        on.exit(
+            {
+                if (file.exists(unreadable_sql)) {
+                    Sys.chmod(unreadable_sql, mode = "644")
+                    unlink(unreadable_sql)
+                }
+            },
+            add = TRUE
+        )
+        if (file.access(unreadable_sql, mode = 4L) != 0L) {
+            expect_error(
+                db_open_source(unreadable_sql),
+                class = "destep_invalid_source_format"
+            )
+        }
+    }
+
+    # Valid SQLite 3 files with 0 tables still open cleanly
+    empty_sqlite <- tempfile("destep-zero-tables-", fileext = ".sqlite")
+    on.exit(unlink(empty_sqlite), add = TRUE)
+    seed_empty <- DBI::dbConnect(RSQLite::SQLite(), empty_sqlite)
+    DBI::dbExecute(seed_empty, "CREATE TABLE TMP_INIT (ID INTEGER)")
+    DBI::dbExecute(seed_empty, "DROP TABLE TMP_INIT")
+    DBI::dbDisconnect(seed_empty)
+
+    src_empty_sql <- db_open_source(empty_sqlite)
+    on.exit(
+        if (DBI::dbIsValid(src_empty_sql$conn)) {
+            DBI::dbDisconnect(src_empty_sql$conn)
+        },
+        add = TRUE
+    )
+    expect_equal(src_empty_sql$source_type, "sqlite")
+    expect_equal(db_list_tables(src_empty_sql$conn), character())
 
     DBI::dbDisconnect(mem)
     expect_error(
@@ -323,8 +404,6 @@ test_that("db_open_source scopes Access tables and prepares zero-copy working co
     # Requesting existing + missing optional tables intersects cleanly
     source <- db_open_source(
         path,
-        allow_access = TRUE,
-        allow_sqlite = TRUE,
         tables = c(
             "CLIMATE_DATA",
             "ENVIRONMENT",
@@ -368,12 +447,84 @@ test_that("db_open_source scopes Access tables and prepares zero-copy working co
     expect_error(
         db_open_source(
             path,
-            allow_access = TRUE,
-            allow_sqlite = TRUE,
             tables = c("NO_SUCH_TABLE_A", "NO_SUCH_TABLE_B")
         ),
         class = "destep_no_tables_to_convert"
     )
+
+    # verbose = TRUE forwards progress reporting to Access ingestion
+    expect_message(
+        src_verbose <- db_open_source(
+            path,
+            tables = "ENVIRONMENT",
+            verbose = TRUE
+        )
+    )
+    on.exit(
+        if (DBI::dbIsValid(src_verbose$conn)) {
+            DBI::dbDisconnect(src_verbose$conn)
+        },
+        add = TRUE
+    )
+    expect_equal(db_list_tables(src_verbose$conn), "ENVIRONMENT")
+})
+
+test_that("db_open_source forwards verbose and tables to Access ingestion", {
+    fake_accdb <- tempfile("destep-mock-", fileext = ".accdb")
+    file.create(fake_accdb)
+    on.exit(unlink(fake_accdb), add = TRUE)
+
+    calls <- list()
+    local_mocked_bindings(
+        read__dest_tables = function(
+            accdb,
+            tables = NULL,
+            sqlite = ":memory:",
+            verbose = FALSE,
+            drop = TRUE,
+            allow_missing = FALSE
+        ) {
+            calls[[length(calls) + 1L]] <<- list(
+                accdb = accdb,
+                tables = tables,
+                sqlite = sqlite,
+                verbose = verbose,
+                allow_missing = allow_missing
+            )
+            DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+        }
+    )
+
+    src_quiet <- db_open_source(fake_accdb, tables = c("ROOM", "ROOM"))
+    on.exit(DBI::dbDisconnect(src_quiet$conn), add = TRUE)
+    expect_equal(src_quiet$source_type, "access")
+    expect_true(src_quiet$own)
+    expect_true(src_quiet$ephemeral)
+
+    src_verbose <- db_open_source(fake_accdb, verbose = TRUE)
+    on.exit(DBI::dbDisconnect(src_verbose$conn), add = TRUE)
+
+    expect_length(calls, 2L)
+    expect_false(calls[[1L]]$verbose)
+    expect_identical(calls[[1L]]$tables, "ROOM")
+    expect_true(calls[[1L]]$allow_missing)
+    expect_true(calls[[2L]]$verbose)
+    expect_null(calls[[2L]]$tables)
+    expect_false(calls[[2L]]$allow_missing)
+
+    # Verify to_idf(verbose = TRUE) forwards verbose to db_open_source()
+    captured_verbose <- NULL
+    local_mocked_bindings(
+        db_open_source = function(path, tables = NULL, verbose = FALSE) {
+            captured_verbose <<- verbose
+            abort("stop_after_open", class = "destep_test_sentinel")
+        }
+    )
+    expect_error(
+        suppressMessages(to_idf(fake_accdb, ver = "23.1", verbose = TRUE)),
+        class = "destep_test_sentinel"
+    )
+    expect_true(captured_verbose)
 })
 
 test_that("db__prepare_working_copy works on the real SQLite fixture without touching disk", {

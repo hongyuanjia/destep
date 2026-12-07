@@ -228,10 +228,17 @@ test_that("skips rooms without complete ROOM_TYPE_DATA setpoints", {
     "
     )
 
-    expect_warning(
-        thermostat <- thermostat__convert(dest, ep),
-        "Skipped 1 ROOM row"
+    seen_skip <- NULL
+    thermostat <- withCallingHandlers(
+        thermostat__convert(dest, ep),
+        destep_warning = function(w) {
+            seen_skip <<- w
+            invokeRestart("muffleWarning")
+        }
     )
+    expect_s3_class(seen_skip, "destep_skipped_source_rows")
+    expect_s3_class(seen_skip, "destep_warning")
+    expect_match(conditionMessage(seen_skip), "Skipped 1 ROOM row")
 
     tab <- thermostat$facts$table
     expect_equal(sum(tab$CAN_CONVERT), 2L)

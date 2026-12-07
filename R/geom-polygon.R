@@ -10,7 +10,7 @@ eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
     major_minor <- sprintf("%d.%d", version[[1L, 1L]], version[[1L, 2L]])
     validated <- major_minor %in% EP_VERSIONS$geom_validated
     if (!validated) {
-        warning(
+        warn(
             sprintf(
                 paste(
                     "EnergyPlus %s uses the geometry compatibility profile",
@@ -19,7 +19,7 @@ eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
                 as.character(version),
                 as.character(reference_version)
             ),
-            call. = FALSE
+            class = "destep_unvalidated_geometry_version"
         )
     }
     list(

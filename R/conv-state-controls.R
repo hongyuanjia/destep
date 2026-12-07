@@ -6,9 +6,9 @@ state_controls__apply <- function(model, options, facts, compile = TRUE) {
     checkmate::assert_flag(compile)
     options <- conv__resolve_options(options)
     if (is.null(facts) || !is.list(facts)) {
-        stop(
+        abort(
             "'facts' must be a structured list of conversion facts.",
-            call. = FALSE
+            class = "destep_invalid_argument"
         )
     }
     hvac_mode <- if (is.list(facts$hvac)) {
@@ -34,9 +34,9 @@ state_controls__apply <- function(model, options, facts, compile = TRUE) {
     )
     if (options$ventilation_control == "target_prediction") {
         if (!identical(hvac_mode, "ideal_loads")) {
-            stop(
+            abort(
                 "target_prediction currently requires hvac = 'ideal_loads'.",
-                call. = FALSE
+                class = "destep_unsupported_state_control"
             )
         }
         prediction_res <- state_controls__ventilation(model, facts)
@@ -111,9 +111,9 @@ state_controls__people <- function(people_records) {
                 !is.finite(levels)
         )
     ) {
-        stop(
+        abort(
             "Temperature feedback requires generated sensible-only People with constant nominal activity.",
-            call. = FALSE
+            class = "destep_unsupported_state_control"
         )
     }
 
@@ -223,9 +223,9 @@ state_controls__assert_prediction_physics <- function(model) {
         tab <- model$to_table(class = "ZoneAirHeatBalanceAlgorithm")
         alg <- tab$value[tolower(tab$field) == "algorithm"]
         if (length(alg) > 0L && any(alg != "ThirdOrderBackwardDifference")) {
-            stop(
+            abort(
                 "target_prediction requires ThirdOrderBackwardDifference.",
-                call. = FALSE
+                class = "destep_unsupported_state_control"
             )
         }
     }
@@ -233,9 +233,9 @@ state_controls__assert_prediction_physics <- function(model) {
         tab <- model$to_table(class = "RoomAirModelType")
         air <- tab$value[tolower(tab$field) == "room-air modeling type"]
         if (length(air) > 0L && any(air != "Mixing")) {
-            stop(
+            abort(
                 "target_prediction requires well-mixed room air.",
-                call. = FALSE
+                class = "destep_unsupported_state_control"
             )
         }
     }
@@ -248,9 +248,9 @@ state_controls__assert_prediction_physics <- function(model) {
         ]
         mult_num <- suppressWarnings(as.numeric(mult))
         if (any(is.finite(mult_num) & mult_num != 1)) {
-            stop(
+            abort(
                 "target_prediction currently requires unit sensible air capacitance multiplier.",
-                call. = FALSE
+                class = "destep_unsupported_state_control"
             )
         }
     }
@@ -298,9 +298,9 @@ state_controls__ventilation <- function(model, facts) {
             is.null(location$elevation) ||
             !is.finite(as.numeric(location$elevation))
     ) {
-        stop(
+        abort(
             "target_prediction requires structured site location elevation.",
-            call. = FALSE
+            class = "destep_unsupported_state_control"
         )
     }
     elevation <- as.numeric(location$elevation)
@@ -361,7 +361,10 @@ state_controls__ventilation <- function(model, facts) {
                 length(volume) != 1L ||
                 !is.finite(volume)
         ) {
-            stop("Cannot resolve prediction zone controls.", call. = FALSE)
+            abort(
+                "Cannot resolve prediction zone controls.",
+                class = "destep_unsupported_state_control"
+            )
         }
 
         heat_sched <- as.character(control$heating_schedule[[1L]])
@@ -372,9 +375,9 @@ state_controls__ventilation <- function(model, facts) {
                 is.na(cool_sched) ||
                 !nzchar(cool_sched)
         ) {
-            stop(
+            abort(
                 "target_prediction requires ordinary DualSetpoint controls.",
-                call. = FALSE
+                class = "destep_unsupported_state_control"
             )
         }
         avail_sched <- as.character(system$availability_schedule[[1L]])
@@ -472,9 +475,9 @@ state_controls__ventilation <- function(model, facts) {
                 b
             ]])
             if (!identical(method, "AirChanges/Hour")) {
-                stop(
+                abort(
                     "Prediction supports generated ACH base flows only.",
-                    call. = FALSE
+                    class = "destep_unsupported_state_control"
                 )
             }
             sensor <- sub(paste0("P_BaseSch", b))

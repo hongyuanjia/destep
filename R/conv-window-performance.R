@@ -1130,7 +1130,7 @@ window__warn_simple_glazing_version <- function(ep, glazing_count) {
         version >= numeric_version("9.0.0") &&
             version < numeric_version("9.4.0")
     ) {
-        warning(
+        warn(
             paste(
                 "EnergyPlus 9.0-9.3 contain a known",
                 "WindowMaterial:SimpleGlazingSystem angular-reflectance",
@@ -1138,7 +1138,7 @@ window__warn_simple_glazing_version <- function(ep, glazing_count) {
                 "Transition the converted IDF to EnergyPlus 9.4 or later",
                 "before using its simulation results."
             ),
-            call. = FALSE
+            class = "destep_legacy_simple_glazing_defect"
         )
     }
     invisible(NULL)

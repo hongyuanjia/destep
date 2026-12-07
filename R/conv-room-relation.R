@@ -333,10 +333,13 @@ ventilation__convert <- function(
     )
 
     if (any(!relation$CAN_CONVERT)) {
-        warn(sprintf(
-            "Skipped %i ROOM_RELATION row(s) that do not describe supported outdoor ventilation or interzone mixing.",
-            sum(!relation$CAN_CONVERT)
-        ))
+        warn(
+            sprintf(
+                "Skipped %i ROOM_RELATION row(s) that do not describe supported outdoor ventilation or interzone mixing.",
+                sum(!relation$CAN_CONVERT)
+            ),
+            class = "destep_skipped_source_rows"
+        )
     }
     unresolved_range <- relation$CAN_CONVERT &
         relation$IS_OUTDOOR_RELATION &
@@ -359,23 +362,26 @@ ventilation__convert <- function(
         relation$IS_AC_ROOM != 0L &
         relation$RANGE_CONTROL_CONVERTED
     if (any(range_converted) && ventilation_control == "outdoor_band") {
-        warn(sprintf(
-            paste0(
-                "Mapped %i DeST ventilation-range ROOM_RELATION row(s) using ",
-                "the documented outdoor-temperature-band rule in AC zones. This preserves ",
-                "the declared minimum/maximum ACH schedules but does not claim ",
-                "equivalence to DeST's undocumented solver-state coupling.",
-                if (selection$source == "legacy_missing_option") {
-                    paste0(
-                        " No saved VARIANT_VENT switch was found; ",
-                        "the legacy enabled setting is assumed."
-                    )
-                } else {
-                    ""
-                }
+        warn(
+            sprintf(
+                paste0(
+                    "Mapped %i DeST ventilation-range ROOM_RELATION row(s) using ",
+                    "the documented outdoor-temperature-band rule in AC zones. This preserves ",
+                    "the declared minimum/maximum ACH schedules but does not claim ",
+                    "equivalence to DeST's undocumented solver-state coupling.",
+                    if (selection$source == "legacy_missing_option") {
+                        paste0(
+                            " No saved VARIANT_VENT switch was found; ",
+                            "the legacy enabled setting is assumed."
+                        )
+                    } else {
+                        ""
+                    }
+                ),
+                sum(range_converted)
             ),
-            sum(range_converted)
-        ))
+            class = "destep_outdoor_band_ventilation"
+        )
     }
 
     ventilation <- relation[

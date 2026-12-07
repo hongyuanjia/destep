@@ -2,10 +2,10 @@
 % Please edit documentation in R/conv-mode.R
 \name{destep_opts}
 \alias{destep_opts}
+\alias{print.destep_options}
 \title{Configure DeST-to-EnergyPlus conversion}
 \usage{
 destep_opts(
-  preset = "objects",
   ...,
   schedule_format = "compact",
   schedule_directory = NULL,
@@ -17,12 +17,12 @@ destep_opts(
   occupant_sensible = "nominal",
   ventilation_control = "outdoor_band"
 )
+
+\method{print}{destep_options}(x, ...)
 }
 \arguments{
-\item{preset}{[string] \code{"objects"} selects source input conversion.
-Necessary moisture EMS remains available.}
-
-\item{...}{Must be empty. Supply custom settings by their full names.}
+\item{...}{Must be empty in \code{\link[=destep_opts]{destep_opts()}}; supply settings by their full
+names. Unused in \code{\link[=print]{print()}}.}
 
 \item{schedule_format}{[string] \code{"compact"} (default) writes date-based
 Schedule:Compact objects, losslessly merging consecutive identical
@@ -92,7 +92,9 @@ Nonzero people or equipment moisture requires the target calling point
 physical-system and moisture runs emit directly at 9.1.0 and newer
 versions. 9.0.1 lacks that calling point and rejects nonzero sources.}
 
-\item{hvac_options}{[list or NULL] Optional target equipment overrides.
+\item{hvac_options}{[destep_hvac_options, list, or NULL] Optional target
+equipment overrides, created with \code{\link[=destep_hvac_opts]{destep_hvac_opts()}} or supplied as a
+named list. Empty lists are normalized to \code{NULL}.
 Missing fan inputs use EnergyPlus 9.0.1 template defaults: total
 efficiency 0.7, motor efficiency 0.9, motor-in-air fraction 1;
 CAV supply/return pressure 600/300 Pa, VAV pressure 1000/500 Pa, and
@@ -100,8 +102,9 @@ native inlet-vane power coefficients. These are target assumptions,
 not a conversion of DeST AHU fan-power fields. Accepted names are
 \code{supply_fan_total_efficiency}, \code{supply_fan_delta_pressure_pa},
 \code{supply_fan_motor_efficiency}, \code{supply_fan_motor_in_air_fraction},
-the corresponding four \verb{return_fan_*} fields, five
-\code{return_fan_power_coefficient_1} through \verb{_5} fields,
+the corresponding four \verb{return_fan_*} fields, five VAV-only
+\code{return_fan_power_coefficient_1} through \verb{_5} fields (rejected on
+CAV-only models),
 \code{zone_exhaust_fan_total_efficiency}, \code{zone_exhaust_fan_pressure_rise_pa},
 and \code{heating_coil_rated_air_water_convection_ratio} (native default 0.5).
 Flow-balancing exhaust and water-loop pumps default to zero pressure
@@ -151,14 +154,17 @@ reproduce the DeST coupled solver or guarantee improved annual loads.
 This option retains Site:Location (including elevation) when weather
 headers differ, keeping the predictor and standard-density flow on
 the same site reference. It does not read external simulation results.}
+
+\item{x}{A \code{destep_options} object returned by \code{\link[=destep_opts]{destep_opts()}}.}
 }
 \value{
 An object of class \code{destep_options}, accepted by \code{to_idf(options = )}.
 }
 \description{
-Build a reusable options object for \code{\link[=to_idf]{to_idf()}}. A preset supplies defaults;
-explicitly named settings override those defaults. The constructor checks
-option values and dependencies; conversion checks model and target version
+Build a reusable options object for \code{\link[=to_idf]{to_idf()}}. Explicitly named settings
+configure schedule formatting, run period, HVAC representation, and
+standalone target-state options. The constructor checks option values and
+static dependencies; conversion checks model and target version
 requirements. Windows use a documented equivalent-glazing or SimpleGlazing
 approximation and do not promise full DeST solver equivalence.
 }
@@ -253,11 +259,11 @@ destep_opts()
 destep_opts(schedule_format = "file", schedule_directory = "schedules",
     run_period = c(59L, 61L))
 opts <- destep_opts(
-    "objects",
-    surface_convection = "energyplus"
+    surface_convection = "energyplus",
+    hvac_options = destep_hvac_opts(supply_fan_delta_pressure_pa = 800)
 )
 # to_idf(dest, "23.1", options = opts)
 }
 \seealso{
-\code{\link[=to_idf]{to_idf()}}, \code{\link[=destep_audit]{destep_audit()}}
+\code{\link[=to_idf]{to_idf()}}, \code{\link[=destep_hvac_opts]{destep_hvac_opts()}}, \code{\link[=destep_audit]{destep_audit()}}
 }
