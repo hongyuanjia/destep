@@ -254,7 +254,49 @@ test_that("destep_schema_coverage summarizes ad hoc SQLite databases", {
 
     coverage <- destep_schema_coverage(con)
 
+    expect_s3_class(coverage, "destep_schema_coverage")
     expect_named(coverage, c("tables", "fields"))
+    printed <- capture.output(res <- print(coverage))
+    expect_identical(res, coverage)
+    expect_lte(length(printed), 8L)
+    expect_true(any(grepl("<destep_schema_coverage>", printed, fixed = TRUE)))
+    expect_true(any(grepl(
+        "2 in database (2 non-empty) | 1 cataloged (1 converted, 0 supporting, 0 unsupported)",
+        printed,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "1 uncataloged tables (1 non-empty)",
+        printed,
+        fixed = TRUE
+    )))
+
+    # Cataloged breakdown counts only cataloged DB tables (converted + supporting
+    # + unsupported == cataloged) and keeps uncataloged DB tables separate.
+    con_mix <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con_mix), add = TRUE)
+    DBI::dbExecute(
+        con_mix,
+        "CREATE TABLE BUILDING (BUILDING_ID INTEGER, NAME TEXT)"
+    )
+    DBI::dbExecute(con_mix, "INSERT INTO BUILDING VALUES (1, 'Demo')")
+    DBI::dbExecute(con_mix, "CREATE TABLE STOREY (ID INTEGER)")
+    DBI::dbExecute(con_mix, "CREATE TABLE VRV_SOURCE (ID INTEGER)")
+    DBI::dbExecute(con_mix, "INSERT INTO VRV_SOURCE VALUES (1)")
+    DBI::dbExecute(con_mix, "CREATE TABLE CUSTOM_UNCATALOGED (ID INTEGER)")
+    DBI::dbExecute(con_mix, "INSERT INTO CUSTOM_UNCATALOGED VALUES (1)")
+    DBI::dbExecute(con_mix, "CREATE TABLE CUSTOM_EMPTY (ID INTEGER)")
+    mix_printed <- capture.output(print(destep_schema_coverage(con_mix)))
+    expect_true(any(grepl(
+        "5 in database (3 non-empty) | 3 cataloged (1 converted, 1 supporting, 1 unsupported)",
+        mix_printed,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "2 uncataloged tables (1 non-empty)",
+        mix_printed,
+        fixed = TRUE
+    )))
     expect_named(
         coverage$tables,
         c(

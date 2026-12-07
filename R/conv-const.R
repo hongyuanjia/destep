@@ -195,7 +195,7 @@ const__append_dest_ground_soil <- function(layer) {
             abs(ground$MATERIAL_SPECIFIC_HEAT - 1010) < 1e-8
     )
     if (length(matching_soil)) {
-        warning(
+        warn(
             sprintf(
                 paste(
                     "Construction(s) %s contain an explicit layer matching DeST automatic soil.",
@@ -207,7 +207,7 @@ const__append_dest_ground_soil <- function(layer) {
                     collapse = ", "
                 )
             ),
-            call. = FALSE
+            class = "destep_explicit_ground_soil"
         )
     }
 

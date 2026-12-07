@@ -847,12 +847,17 @@ test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and 
     expect_lt(n_sched, 30L)
     expect_lt(nrow(idf$to_table(class = "Schedule:Compact")), 10000L)
 
-    # Unified audit exposes folded ventilation table with zero legacy attributes.
+    # Unified audit exposes typed S3 audit with curated ventilation projection.
     audit <- destep_audit(idf)
+    expect_s3_class(audit, c("destep_idf_audit", "destep_audit"))
     expect_null(attr(idf, "conversion"))
     expect_null(attr(idf, "ventilation"))
     expect_s3_class(audit$ventilation, "data.table")
     expect_gt(nrow(audit$ventilation), 0L)
+    expect_true(all(
+        c("relation_id", "room_name", "status") %in% names(audit$ventilation)
+    ))
+    expect_false("START_POINT_ID" %in% names(audit$ventilation))
 
     # Scoped .accdb ingest with zero-copy working copy emits identical structure.
     accdb_path <- destep_test_fixture_file(
@@ -1126,4 +1131,180 @@ test_that("to_idf() signals destep_* condition classes for invalid public inputs
         to_idf(tempfile(fileext = ".sqlite"), ver = "23.1"),
         class = "destep_source_file_not_found"
     )
+    expect_error(
+        to_idf(NULL, ver = "23.1", options = "objects"),
+        class = "destep_invalid_options"
+    )
+})
+
+test_that("to_idf() fails fast on dynamic target_prediction HVAC mismatch and normalizes empty hvac_options", {
+    # Dynamic fail-fast: hvac = "auto" resolving to "physical" or "none" with
+    # target_prediction aborts immediately after HVAC resolution with
+    # destep_unsupported_state_control (before version gates or geometry).
+    src_phys <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(src_phys), add = TRUE)
+    DBI::dbWriteTable(
+        src_phys,
+        "BUILDING",
+        data.frame(BUILDING_ID = 1L, NAME = "B1")
+    )
+    DBI::dbExecute(
+        src_phys,
+        "ALTER TABLE AHU ADD COLUMN NAME TEXT DEFAULT 'A1'"
+    )
+    DBI::dbExecute(
+        src_phys,
+        "ALTER TABLE ROOM_GROUP ADD COLUMN NAME TEXT DEFAULT 'G1'"
+    )
+    pred_opts <- destep_opts(
+        hvac = "auto",
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction"
+    )
+    err_phys <- tryCatch(
+        to_idf(src_phys, ver = "23.1", options = pred_opts),
+        destep_error = identity
+    )
+    expect_s3_class(err_phys, "destep_unsupported_state_control")
+    expect_s3_class(err_phys, "destep_error")
+
+    DBI::dbExecute(src_phys, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0")
+    err_none <- tryCatch(
+        to_idf(src_phys, ver = "23.1", options = pred_opts),
+        destep_error = identity
+    )
+    expect_s3_class(err_none, "destep_unsupported_state_control")
+    expect_s3_class(err_none, "destep_error")
+
+    # Empty hvac_options = list() and destep_hvac_opts() normalize to NULL so
+    # non-physical conversions succeed without raising unused-options errors,
+    # whereas a non-empty override still raises destep_unused_hvac_equipment_options.
+    src_none <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(src_none), add = TRUE)
+    DBI::dbWriteTable(
+        src_none,
+        "BUILDING",
+        data.frame(BUILDING_ID = 1L, NAME = "B1")
+    )
+    DBI::dbWriteTable(
+        src_none,
+        "STOREY",
+        data.frame(
+            ID = 1L,
+            NAME = "S1",
+            NO = 1L,
+            OF_BUILDING = 1L,
+            MULTIPLE = 1L,
+            HEIGHT = 3
+        )
+    )
+    DBI::dbWriteTable(
+        src_none,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "R1",
+            OF_STOREY = 1L,
+            OF_ROOM_GROUP = 1L,
+            TYPE = 0L,
+            VOLUME = 100,
+            AREA = 25
+        )
+    )
+    DBI::dbWriteTable(
+        src_none,
+        "ROOM_GROUP",
+        data.frame(
+            ROOM_GROUP_ID = 1L,
+            NAME = "G1",
+            IS_AC_ROOM = 0L,
+            OF_AC_SYS = 0L
+        )
+    )
+    DBI::dbWriteTable(
+        src_none,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            AC_SCHEDULE_ID = 0L,
+            O_MAXNUMBER = 0,
+            O_MINNUMBER = 0,
+            O_DAMP_PER_PERSON = 0,
+            E_MAX_HUM = 0,
+            E_MIN_HUM = 0
+        )
+    )
+
+    # Empty hvac_options = list() and destep_hvac_opts() normalize to NULL and
+    # pass the hvac_options gate (reaching the downstream version gate instead
+    # of raising destep_unused_hvac_equipment_options), whereas a non-empty
+    # override aborts immediately with destep_unused_hvac_equipment_options.
+    err_empty_list <- tryCatch(
+        to_idf(
+            src_none,
+            ver = "9.0.1",
+            options = destep_opts(
+                occupant_sensible = "temperature_feedback",
+                hvac_options = list()
+            )
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(err_empty_list, "destep_unsupported_target_version")
+
+    err_empty_typed <- tryCatch(
+        to_idf(
+            src_none,
+            ver = "9.0.1",
+            options = destep_opts(
+                occupant_sensible = "temperature_feedback",
+                hvac_options = destep_hvac_opts()
+            )
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(err_empty_typed, "destep_unsupported_target_version")
+
+    err_unused <- tryCatch(
+        to_idf(
+            src_none,
+            ver = "9.0.1",
+            options = destep_opts(
+                occupant_sensible = "temperature_feedback",
+                hvac_options = destep_hvac_opts(
+                    supply_fan_delta_pressure_pa = 800
+                )
+            )
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(err_unused, "destep_unused_hvac_equipment_options")
+    expect_s3_class(err_unused, "destep_error")
+})
+
+test_that("to_idf() completes non-physical conversion with empty hvac_options on real fixture", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    idf_list <- suppressWarnings(to_idf(
+        src,
+        ver = "23.1",
+        options = destep_opts(hvac_options = list())
+    ))
+    expect_true(idf_list$is_valid())
+    expect_null(destep_audit(idf_list)$options$hvac_options)
+
+    idf_typed <- suppressWarnings(to_idf(
+        src,
+        ver = "23.1",
+        options = destep_opts(hvac_options = destep_hvac_opts())
+    ))
+    expect_true(idf_typed$is_valid())
+    expect_null(destep_audit(idf_typed)$options$hvac_options)
 })

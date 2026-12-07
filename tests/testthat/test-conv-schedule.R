@@ -135,13 +135,21 @@ test_that("unused references are ignored while duplicate identities and invalid 
     expect_null(schedule__convert(dest, ep))
     DBI::dbExecute(dest, "UPDATE SCHEDULE_USAGE SET SCHEDULE_ID = 1")
     DBI::dbExecute(dest, "UPDATE SCHEDULE_YEAR SET TYPE = 99")
-    expect_error(schedule__convert(dest, ep), "TYPE")
+    expect_error(
+        schedule__convert(dest, ep),
+        "TYPE",
+        class = "destep_invalid_schedule_data"
+    )
     DBI::dbExecute(dest, "UPDATE SCHEDULE_YEAR SET TYPE = 4")
     DBI::dbExecute(
         dest,
         "INSERT INTO SCHEDULE_YEAR SELECT * FROM SCHEDULE_YEAR"
     )
-    expect_error(schedule__convert(dest, ep), "Duplicate")
+    expect_error(
+        schedule__convert(dest, ep),
+        "Duplicate",
+        class = "destep_invalid_schedule_data"
+    )
 })
 
 test_that("schedule options validate format, files and inclusive source days", {
@@ -992,4 +1000,56 @@ test_that("demand-driven schedule__convert scales RH only for explicit rh_ids or
     expect_equal(with_rh$facts$table$TYPE, c(4L, 4L))
     expect_equal(with_rh$facts$table$DATA[[1L]][[1L]], 40)
     expect_equal(with_rh$facts$table$DATA[[2L]][[1L]], 60)
+})
+
+test_that("schedule conversion directory and lookup errors inherit destep_error", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- destep_test_schedule_db(list(rep(1, 8760L)))
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    err_missing <- tryCatch(
+        schedule__convert(dest, ep, required_ids = 999L),
+        destep_error = identity
+    )
+    expect_s3_class(err_missing, "destep_unresolved_schedule")
+    expect_s3_class(err_missing, "destep_error")
+
+    parent_dir <- withr::local_tempdir()
+    delim_dir <- file.path(parent_dir, "bad,dir")
+    err_delim <- tryCatch(
+        schedule__convert(dest, ep, format = "file", directory = delim_dir),
+        destep_error = identity
+    )
+    expect_s3_class(err_delim, "destep_invalid_schedule_directory")
+    expect_s3_class(err_delim, "destep_error")
+    expect_match(conditionMessage(err_delim), "IDF delimiters")
+    expect_false(dir.exists(delim_dir))
+
+    # Relative path inside a working directory containing IDF delimiters also
+    # fails before creating the subdirectory on disk.
+    comma_parent <- file.path(parent_dir, "parent;semi")
+    dir.create(comma_parent)
+    err_rel <- withr::with_dir(comma_parent, {
+        tryCatch(
+            schedule__convert(dest, ep, format = "file", directory = "nested"),
+            destep_error = identity
+        )
+    })
+    expect_s3_class(err_rel, "destep_invalid_schedule_directory")
+    expect_s3_class(err_rel, "destep_error")
+    expect_false(dir.exists(file.path(comma_parent, "nested")))
+
+    blocker_file <- file.path(parent_dir, "not_a_dir")
+    writeLines("x", blocker_file)
+    err_create <- tryCatch(
+        suppressWarnings(schedule__convert(
+            dest,
+            ep,
+            format = "file",
+            directory = file.path(blocker_file, "nested")
+        )),
+        destep_error = identity
+    )
+    expect_s3_class(err_create, "destep_invalid_schedule_directory")
+    expect_s3_class(err_create, "destep_error")
 })

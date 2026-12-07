@@ -14,6 +14,84 @@ download__cors_headers <- function() {
     )
 }
 
+# Extract and sanitize the archive filename from an HTTP Content-Disposition
+# header. Supports RFC 5987 `filename*`, quoted `filename="..."`, and unquoted
+# token `filename=...` forms, failing with a typed `destep_download_failed`
+# error when the header is absent, malformed, empty, or contains path segments.
+download__parse_filename <- function(disposition) {
+    if (!is_string(disposition) || !nzchar(trimws(disposition))) {
+        abort(
+            paste(
+                "Failed to determine downloaded filename:",
+                "missing or empty 'Content-Disposition' response header."
+            ),
+            class = "destep_download_failed"
+        )
+    }
+
+    filename <- NULL
+    # Prefer RFC 5987 extended parameter `filename*=charset'lang'percent-encoded`
+    ext_match <- regexec(
+        "(?:^|;)\\s*filename\\*\\s*=\\s*[^';\\s\"]*'[^']*'(?:\"([^\"]+)\"|([^;\\s\"]+))",
+        disposition,
+        ignore.case = TRUE,
+        perl = TRUE
+    )
+    ext_parts <- regmatches(disposition, ext_match)[[1L]]
+    if (length(ext_parts) >= 3L) {
+        raw_name <- if (nzchar(ext_parts[[2L]])) {
+            ext_parts[[2L]]
+        } else {
+            ext_parts[[3L]]
+        }
+        if (nzchar(raw_name)) {
+            filename <- tryCatch(
+                utils::URLdecode(raw_name),
+                error = function(e) NULL,
+                warning = function(w) NULL
+            )
+        }
+    }
+
+    # Fall back to standard `filename="..."` or unquoted `filename=...`
+    if (is.null(filename)) {
+        std_match <- regexec(
+            "(?:^|;)\\s*filename\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s\"]+))",
+            disposition,
+            ignore.case = TRUE,
+            perl = TRUE
+        )
+        std_parts <- regmatches(disposition, std_match)[[1L]]
+        if (length(std_parts) >= 3L) {
+            filename <- if (nzchar(std_parts[[2L]])) {
+                std_parts[[2L]]
+            } else {
+                std_parts[[3L]]
+            }
+        }
+    }
+
+    if (
+        !is_string(filename) ||
+            !nzchar(trimws(filename)) ||
+            grepl("[/\\\\]", filename) ||
+            filename %in% c(".", "..")
+    ) {
+        abort(
+            sprintf(
+                paste(
+                    "Failed to determine downloaded filename from malformed",
+                    "'Content-Disposition' response header: '%s'."
+                ),
+                disposition
+            ),
+            class = "destep_download_failed"
+        )
+    }
+
+    filename
+}
+
 #' Download a typical building model from the DeST website
 #'
 #' @details
@@ -40,6 +118,33 @@ download__cors_headers <- function() {
 #'
 #' @export
 download_dest_model <- function(building_type, location, year, dir = ".") {
+    assert_arg(
+        checkmate::check_string(building_type, min.chars = 1L, pattern = "\\S"),
+        "building_type"
+    )
+    assert_arg(
+        checkmate::check_string(location, min.chars = 1L, pattern = "\\S"),
+        "location"
+    )
+    assert_arg(
+        checkmate::check_int(year, lower = 1L),
+        "year"
+    )
+    year <- as.integer(year)
+    assert_arg(
+        checkmate::check_string(dir, min.chars = 1L, pattern = "\\S"),
+        "dir"
+    )
+    if (file.exists(dir) && !dir.exists(dir)) {
+        abort(
+            sprintf(
+                "Assertion on 'dir' failed: '%s' is an existing file, not a directory.",
+                dir
+            ),
+            class = "destep_invalid_argument"
+        )
+    }
+
     if (!requireNamespace("httr2", quietly = TRUE)) {
         abort(
             paste(
@@ -109,17 +214,15 @@ download_dest_model <- function(building_type, location, year, dir = ".") {
     # perform the POST request
     resp <- httr2::req_perform(req)
 
+    # extract and validate the filename before touching the filesystem
+    zipname <- download__parse_filename(
+        httr2::resp_header(resp, "Content-Disposition")
+    )
+
     # create the directory if it does not exist
     if (!dir.exists(dir)) {
         dir.create(dir, recursive = TRUE)
     }
-
-    # extract the filename from the Content-Disposition header
-    zipname <- sub(
-        '.+filename="(.+)"',
-        "\\1",
-        httr2::resp_header(resp, "Content-Disposition")
-    )
     zippath <- file.path(dir, zipname)
 
     # save the response body to a file

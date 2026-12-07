@@ -5,11 +5,22 @@ test_that("maps verified DeST outdoor-air control types", {
     expect_error(hvac__economizer_type(2L), "DeST FRESH_AIR_TYPE")
 })
 
-test_that("selects fan parameters for each multizone operating mode", {
+test_that("selects fan parameters for each operating mode", {
     coefficients <- paste0("return_fan_power_coefficient_", seq_len(5L))
 
+    expect_false(any(
+        coefficients %in% hvac__required_options("single_zone_cav")
+    ))
     expect_false(any(coefficients %in% hvac__required_options("multizone_cav")))
     expect_true(all(coefficients %in% hvac__required_options("multizone_vav")))
+    expect_true(
+        "heating_coil_rated_air_water_convection_ratio" %in%
+            hvac__required_options("multizone_cav")
+    )
+    expect_true(
+        "heating_coil_rated_air_water_convection_ratio" %in%
+            hvac__required_options("multizone_vav")
+    )
 })
 
 # Main coil technology comes from the water-source model; no plant selection,
@@ -1013,5 +1024,142 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
             1L
         ]] %in%
             res_mz$facts$schedule_ids
+    )
+})
+
+test_that("hvac__read_airside_base() and hvac__system_sources() emit structured destep_error classes", {
+    empty_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(empty_db), add = TRUE)
+
+    err_schema <- tryCatch(
+        hvac__read_airside_base(empty_db, 1L),
+        destep_error = identity
+    )
+    expect_s3_class(err_schema, "destep_invalid_hvac_source_schema")
+    expect_s3_class(err_schema, "destep_error")
+
+    con_mz <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_mz), add = TRUE)
+    err_alloc <- tryCatch(
+        hvac__system_sources(
+            con_mz,
+            options = list(zone_outdoor_air_flow_m3_s = c("999" = 0.1))
+        ),
+        destep_error = identity
+    )
+    expect_s3_class(err_alloc, "destep_invalid_options")
+    expect_s3_class(err_alloc, "destep_error")
+})
+
+test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VAV and convection overrides align", {
+    vav_override <- destep_hvac_opts(return_fan_power_coefficient_1 = 0.25)
+
+    # Single-zone CAV and multizone CAV reject VAV-only return-fan overrides.
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+    err_sz <- tryCatch(
+        hvac__system_sources(con_sz, options = vav_override),
+        destep_error = identity
+    )
+    expect_s3_class(err_sz, "destep_unused_hvac_equipment_options")
+    expect_s3_class(err_sz, "destep_error")
+
+    con_mzcav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
+    err_mzcav <- tryCatch(
+        hvac__system_sources(con_mzcav, options = vav_override),
+        destep_error = identity
+    )
+    expect_s3_class(err_mzcav, "destep_unused_hvac_equipment_options")
+    expect_s3_class(err_mzcav, "destep_error")
+
+    # Multizone CAV emits and audits heating_coil_rated_air_water_convection_ratio
+    # and never carries return_fan_power_coefficient_* in effective options.
+    base_cav <- hvac_test__base_idf(con_mzcav, "23.1.0")
+    out_cav <- suppressWarnings(hvac_test__commit(
+        con_mzcav,
+        base_cav,
+        options = destep_hvac_opts(
+            heating_coil_rated_air_water_convection_ratio = 0.75
+        )
+    ))
+    eff_cav <- out_cav$result$audit$effective_options[[1L]]
+    expect_equal(
+        eff_cav$options$heating_coil_rated_air_water_convection_ratio,
+        0.75
+    )
+    expect_identical(
+        unname(eff_cav$origins[
+            "heating_coil_rated_air_water_convection_ratio"
+        ]),
+        "user_override"
+    )
+    expect_false(any(
+        hvac__option_spec()$vav_only_fields %in% names(eff_cav$options)
+    ))
+    expect_false(any(
+        hvac__option_spec()$vav_only_fields %in% names(eff_cav$origins)
+    ))
+    coils <- out_cav$model$to_table(class = "Coil:Heating:Water", wide = TRUE)
+    expect_equal(
+        as.numeric(coils[["Rated Ratio for Air and Water Convection"]]),
+        0.75
+    )
+
+    # Mixed single-zone CAV + multizone VAV accepts VAV return-fan overrides,
+    # stamping "user_override" ONLY on the VAV system and omitting them on CAV.
+    con_multi <- hvac_test__synthetic_multi_system_dest()
+    on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
+    base_multi <- hvac_test__base_idf(con_multi, "23.1.0")
+    out_multi <- suppressWarnings(hvac_test__commit(
+        con_multi,
+        base_multi,
+        options = destep_hvac_opts(
+            return_fan_power_coefficient_1 = 0.25,
+            heating_coil_rated_air_water_convection_ratio = 0.8
+        )
+    ))
+    eff_list <- out_multi$result$audit$effective_options
+    eff_sys1 <- eff_list[[which(
+        vapply(eff_list, `[[`, numeric(1L), "system_id") == 1L
+    )]]
+    eff_sys2 <- eff_list[[which(
+        vapply(eff_list, `[[`, numeric(1L), "system_id") == 2L
+    )]]
+    expect_false(any(
+        hvac__option_spec()$vav_only_fields %in% names(eff_sys1$options)
+    ))
+    expect_false(any(
+        hvac__option_spec()$vav_only_fields %in% names(eff_sys1$origins)
+    ))
+    expect_equal(eff_sys2$options$return_fan_power_coefficient_1, 0.25)
+    expect_identical(
+        unname(eff_sys2$origins["return_fan_power_coefficient_1"]),
+        "user_override"
+    )
+    expect_equal(
+        eff_sys2$options$heating_coil_rated_air_water_convection_ratio,
+        0.8
+    )
+    expect_identical(
+        unname(eff_sys2$origins[
+            "heating_coil_rated_air_water_convection_ratio"
+        ]),
+        "user_override"
     )
 })

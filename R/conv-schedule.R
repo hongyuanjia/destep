@@ -70,14 +70,20 @@ schedule__convert <- function(
         if (demand_driven) {
             unresolved <- setdiff(ids_ref, schedule$SCHEDULE_ID)
             if (length(unresolved) > 0L) {
-                abort(sprintf(
-                    "Cannot resolve requested SCHEDULE_YEAR ID(s): [%s].",
-                    fmt_integer_sample(unresolved)
-                ))
+                abort(
+                    sprintf(
+                        "Cannot resolve requested SCHEDULE_YEAR ID(s): [%s].",
+                        fmt_integer_sample(unresolved)
+                    ),
+                    class = "destep_unresolved_schedule"
+                )
             }
         }
         if (collapse::any_duplicated(schedule$SCHEDULE_ID)) {
-            stop("Duplicate SCHEDULE_YEAR IDs.", call. = FALSE)
+            abort(
+                "Duplicate SCHEDULE_YEAR IDs.",
+                class = "destep_invalid_schedule_data"
+            )
         }
         if (nrow(schedule) > 0L) {
             decoded <- schedule_store__read_values(dest, schedule$SCHEDULE_ID)
@@ -200,9 +206,9 @@ schedule__convert <- function(
 # Validate both decoded and derived schedules before formatting or writing files.
 schedule__validate <- function(schedule) {
     if (anyNA(schedule$TYPE) || any(!schedule$TYPE %in% 1:5)) {
-        stop(
+        abort(
             "Unsupported SCHEDULE_YEAR TYPE; expected 1 through 5.",
-            call. = FALSE
+            class = "destep_invalid_schedule_data"
         )
     }
     if (
@@ -210,7 +216,10 @@ schedule__validate <- function(schedule) {
             any(!nzchar(schedule$NAME)) ||
             collapse::any_duplicated(tolower(schedule$NAME))
     ) {
-        stop("Schedule names must be nonempty and unique.", call. = FALSE)
+        abort(
+            "Schedule names must be nonempty and unique.",
+            class = "destep_invalid_schedule_data"
+        )
     }
     valid <- vapply(
         schedule$DATA,
@@ -222,13 +231,13 @@ schedule__validate <- function(schedule) {
         logical(1L)
     )
     if (!all(valid)) {
-        stop(
+        abort(
             sprintf(
                 "Schedules require %i finite hourly values: %s",
                 DEST_HOURS_PER_YEAR,
                 paste(schedule$NAME[!valid], collapse = ", ")
             ),
-            call. = FALSE
+            class = "destep_invalid_schedule_data"
         )
     }
 }
@@ -275,13 +284,52 @@ schedule__compact_values <- function(values, name, limits) {
 # strings retain round-trip double precision; a unique filename protects earlier
 # conversions. The caller owns these files after successful conversion.
 schedule__write_csv <- function(schedule, directory) {
-    checkmate::assert_string(directory, min.chars = 1L)
+    assert_option(
+        checkmate::check_string(directory, min.chars = 1L),
+        "schedule_directory"
+    )
+    # Validate IDF delimiters before creating any directory on disk, checking
+    # both the raw/expanded path and the resolved deepest existing ancestor so
+    # an invalid directory is never created as a side effect.
+    if (grepl("[,;!\\r\\n]", directory, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
+    expanded_dir <- path.expand(directory)
+    if (!grepl("^(/|[A-Za-z]:[/\\\\]|\\\\\\\\)", expanded_dir)) {
+        expanded_dir <- file.path(getwd(), expanded_dir)
+    }
+    if (grepl("[,;!\\r\\n]", expanded_dir, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
+    probe <- expanded_dir
+    while (!file.exists(probe) && !identical(probe, dirname(probe))) {
+        probe <- dirname(probe)
+    }
+    probe_resolved <- normalizePath(probe, winslash = "/", mustWork = FALSE)
+    if (grepl("[,;!\\r\\n]", probe_resolved, perl = TRUE)) {
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
+    }
     if (!dir.exists(directory) && !dir.create(directory, recursive = TRUE)) {
-        stop("Cannot create schedule_directory: ", directory, call. = FALSE)
+        abort(
+            paste0("Cannot create schedule_directory: ", directory),
+            class = "destep_invalid_schedule_directory"
+        )
     }
     directory <- normalizePath(directory, winslash = "/", mustWork = TRUE)
     if (grepl("[,;!\\r\\n]", directory, perl = TRUE)) {
-        stop("schedule_directory contains IDF delimiters.", call. = FALSE)
+        abort(
+            "schedule_directory contains IDF delimiters.",
+            class = "destep_invalid_schedule_directory"
+        )
     }
     path <- tempfile("destep-schedules-", tmpdir = directory, fileext = ".csv")
     columns <- lapply(schedule$DATA, sprintf, fmt = "%.17g")
@@ -353,12 +401,12 @@ schedule__scale_relative_humidity <- function(
     rows <- collapse::whichv(schedule$SCHEDULE_ID %in% humidity_ids, TRUE)
     unresolved <- setdiff(humidity_ids, schedule$SCHEDULE_ID[rows])
     if (length(unresolved) > 0L) {
-        stop(
+        abort(
             sprintf(
                 "Cannot resolve relative-humidity schedule ID(s): [%s].",
                 paste(unresolved, collapse = ", ")
             ),
-            call. = FALSE
+            class = "destep_unresolved_schedule"
         )
     }
 
@@ -371,7 +419,7 @@ schedule__scale_relative_humidity <- function(
                 any(!is.finite(values)) ||
                 any(values < 0 | values > 1)
         ) {
-            stop(
+            abort(
                 sprintf(
                     paste(
                         "Relative-humidity schedule %s must contain %i finite",
@@ -380,7 +428,7 @@ schedule__scale_relative_humidity <- function(
                     schedule$SCHEDULE_ID[[row]],
                     DEST_HOURS_PER_YEAR
                 ),
-                call. = FALSE
+                class = "destep_invalid_schedule_data"
             )
         }
     }

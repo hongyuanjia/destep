@@ -380,10 +380,13 @@ test_that("stops when multiple ground data IDs cannot be selected", {
     )
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
-    expect_error(
+    err <- tryCatch(
         site__convert_ground_temperature(dest, ep),
-        "Cannot choose GROUND_DATA ID"
+        destep_error = identity
     )
+    expect_s3_class(err, "destep_ambiguous_ground_data_id")
+    expect_s3_class(err, "destep_error")
+    expect_match(conditionMessage(err), "Cannot choose GROUND_DATA ID")
 })
 
 test_that("stops on invalid hourly ground data", {
@@ -394,7 +397,8 @@ test_that("stops on invalid hourly ground data", {
     DBI::dbExecute(missing_hour, "DELETE FROM GROUND_DATA WHERE HOUR = 8759")
     expect_error(
         site__convert_ground_temperature(missing_hour, ep),
-        "missing HOUR"
+        "missing HOUR",
+        class = "destep_invalid_ground_data"
     )
 
     duplicate_hour <- site_test__ground_temperature_db()
@@ -408,7 +412,8 @@ test_that("stops on invalid hourly ground data", {
     )
     expect_error(
         site__convert_ground_temperature(duplicate_hour, ep),
-        "duplicate HOUR"
+        "duplicate HOUR",
+        class = "destep_invalid_ground_data"
     )
 
     missing_temperature <- site_test__ground_temperature_db()
@@ -423,7 +428,8 @@ test_that("stops on invalid hourly ground data", {
     )
     expect_error(
         site__convert_ground_temperature(missing_temperature, ep),
-        "T contains missing values"
+        "T contains missing values",
+        class = "destep_invalid_ground_data"
     )
 })
 
@@ -502,8 +508,43 @@ test_that("to_idf() includes valid ground temperatures", {
 test_that("non-finite ground temperature is not converted to a monthly boundary", {
     data <- data.table::data.table(ID = 1, HOUR = 0:8759, T = 10)
     data.table::set(data, 1L, "T", Inf)
-    expect_error(
+    err <- tryCatch(
         site__validate_ground_temperature(data, 1),
-        "T contains non-finite"
+        destep_error = identity
     )
+    expect_s3_class(err, "destep_invalid_ground_data")
+    expect_s3_class(err, "destep_error")
+    expect_match(conditionMessage(err), "T contains non-finite")
+})
+
+test_that("site environment validation errors carry destep_invalid_environment_data and destep_error", {
+    ep <- eplusr::empty_idf(23.1)
+
+    missing_col_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(missing_col_db), add = TRUE)
+    DBI::dbWriteTable(
+        missing_col_db,
+        "ENVIRONMENT",
+        data.frame(ENVIRONMENT_ID = 1L, NAME = "Incomplete")
+    )
+    err_loc <- tryCatch(
+        site__convert_location(missing_col_db, ep),
+        destep_error = identity
+    )
+    expect_s3_class(err_loc, "destep_invalid_environment_data")
+    expect_s3_class(err_loc, "destep_error")
+
+    bad_refl_db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(bad_refl_db), add = TRUE)
+    DBI::dbWriteTable(
+        bad_refl_db,
+        "ENVIRONMENT",
+        data.frame(ENVIRONMENT_ID = 1L, GROUND_REFLECT_COEF = 1.5)
+    )
+    err_refl <- tryCatch(
+        site__convert_ground_reflectance(bad_refl_db, ep),
+        destep_error = identity
+    )
+    expect_s3_class(err_refl, "destep_invalid_environment_data")
+    expect_s3_class(err_refl, "destep_error")
 })
