@@ -34,36 +34,42 @@
 #' and candidate diagnostics. Automatic-selection errors inherit from
 #' `destep_radiation_time_error` and expose these diagnostics as `$candidates`.
 #'
-#' @return An `eplusr::Epw` object. The `destep_audit` attribute records input
-#'   repairs and radiation diagnostics.
+#' @return An `eplusr::Epw` object. Use [destep_audit()] to read the attached
+#'   input repairs and radiation diagnostics.
 #'
+#' @seealso [destep_audit()], [to_idf()]
 #' @export
 to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     radiation_time <- match.arg(radiation_time)
-    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
+    source <- db_open_source(
+        dest,
+        allow_access = TRUE,
+        allow_sqlite = TRUE,
+        tables = c("CLIMATE_DATA", "ENVIRONMENT", "SYS_CITY")
+    )
     con <- source$conn
     if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)
     }
 
-    climate <- epw__climate_data(con)
+    climate_src <- epw__climate_data(con)
     environment <- epw__environment(con)
     missing <- epw__missing_codes()
-    converted <- epw__data(climate, environment, missing, radiation_time)
+    converted <- epw__data(
+        climate_src$climate,
+        environment,
+        radiation_time,
+        wind_audit = climate_src$wind_audit
+    )
 
-    path <- tempfile("destep-", fileext = ".epw")
-    on.exit(unlink(path), add = TRUE)
-    epw__write(
-        path,
+    lines <- epw__format_lines(
         converted$data,
         environment,
+        missing,
         converted$audit$radiation_time,
         radiation_time
     )
-    epw <- suppressWarnings(eplusr::read_epw(path))
-    # Detach the deleted temporary backing path so the returned in-memory Epw
-    # does not carry a dangling file path; callers persist via $save().
-    epw <- conv__detach_temporary_path(epw)
+    epw <- conv__read_epw_lines(lines)
     attr(epw, "destep_audit") <- converted$audit
     epw
 }
@@ -71,7 +77,10 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
 # Select and validate the single complete non-leap CLIMATE_DATA series.
 epw__climate_data <- function(dest) {
     if (!db_has_rows(dest, "CLIMATE_DATA")) {
-        stop("No CLIMATE_DATA rows found in the DeST model.", call. = FALSE)
+        abort(
+            "No CLIMATE_DATA rows found in the DeST model.",
+            class = "destep_missing_climate_data"
+        )
     }
     required <- c(
         "ID",
@@ -102,16 +111,19 @@ epw__climate_data <- function(dest) {
     )
     data.table::setDT(climate)
     dt_force_numeric(climate, names(climate))
-    climate <- epw__expand_sparse_wind(climate)
-    epw__validate_climate(climate, climate_id)
-    climate
+    expanded <- epw__expand_sparse_wind(climate)
+    epw__validate_climate(expanded$climate, climate_id)
+    expanded
 }
 
-# Cache version-matched eplusr EPW missing codes across to_epw() calls.
+# Cache version-matched eplusr EPW missing codes and reference calendar prefixes
+# across to_epw() calls.
 .epw_cache <- new.env(parent = emptyenv())
 
 # Expand the six-hourly wind observations stored by DeST Access models using
 # the same zero-initialized last-observation rule found in DeST's solver input.
+# Returns list(climate, wind_audit) explicitly instead of attaching hidden
+# attributes to the climate data.table.
 epw__expand_sparse_wind <- function(climate) {
     fields <- c("WS", "WD")
     missing <- integer(length(fields))
@@ -131,15 +143,17 @@ epw__expand_sparse_wind <- function(climate) {
             data.table::set(climate, NULL, field, filled)
         }
     }
-    attr(climate, "destep_wind_audit") <- list(
-        wind_speed_filled_hours = unname(missing[["WS"]]),
-        wind_direction_filled_hours = unname(missing[["WD"]]),
-        wind_fill_method = paste(
-            "zero-initialized last observation carried forward",
-            "matching DeST solver serialization"
+    list(
+        climate = climate,
+        wind_audit = list(
+            wind_speed_filled_hours = unname(missing[["WS"]]),
+            wind_direction_filled_hours = unname(missing[["WD"]]),
+            wind_fill_method = paste(
+                "zero-initialized last observation carried forward",
+                "matching DeST solver serialization"
+            )
         )
     )
-    climate
 }
 
 # Resolve the active climate through ENVIRONMENT/SYS_CITY when possible, then
@@ -150,12 +164,12 @@ epw__select_climate_id <- function(dest) {
         return(resolved[[1L]])
     }
     if (length(resolved) > 1L) {
-        stop(
+        abort(
             sprintf(
                 "Multiple CLIMATE_DATA IDs are referenced by ENVIRONMENT/SYS_CITY: %s",
                 paste(resolved, collapse = ", ")
             ),
-            call. = FALSE
+            class = "destep_ambiguous_climate_id"
         )
     }
 
@@ -167,7 +181,7 @@ epw__select_climate_id <- function(dest) {
     if (length(ids) == 1L) {
         return(ids[[1L]])
     }
-    stop(
+    abort(
         sprintf(
             paste(
                 "Cannot choose CLIMATE_DATA ID; multiple IDs are present and",
@@ -175,7 +189,7 @@ epw__select_climate_id <- function(dest) {
             ),
             paste(ids, collapse = ", ")
         ),
-        call. = FALSE
+        class = "destep_ambiguous_climate_id"
     )
 }
 
@@ -262,10 +276,16 @@ epw__validate_climate <- function(climate, climate_id) {
         "WD",
         "B"
     )
-    for (field in core) {
-        if (anyNA(climate[[field]])) {
-            issues <- c(issues, sprintf("%s contains missing values", field))
-        }
+    missing_core <- core[vapply(
+        core,
+        function(field) anyNA(climate[[field]]),
+        logical(1L)
+    )]
+    if (length(missing_core) > 0L) {
+        issues <- c(
+            issues,
+            sprintf("%s contains missing values", missing_core)
+        )
     }
     if (
         any(climate$DRY_BULB_T <= -70 | climate$DRY_BULB_T >= 70, na.rm = TRUE)
@@ -294,7 +314,7 @@ epw__validate_climate <- function(climate, climate_id) {
         issues <- c(issues, "B contains value(s) outside (31000, 120000) Pa")
     }
     if (length(issues)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Source weather data validation failed.",
@@ -304,7 +324,7 @@ epw__validate_climate <- function(climate, climate_id) {
                 climate_id,
                 paste(issues, collapse = "; ")
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
     invisible(climate)
@@ -313,7 +333,10 @@ epw__validate_climate <- function(climate, climate_id) {
 # Read the unique site metadata row required by the EPW LOCATION header.
 epw__environment <- function(dest) {
     if (!db_has_rows(dest, "ENVIRONMENT")) {
-        stop("No ENVIRONMENT rows found in the DeST model.", call. = FALSE)
+        abort(
+            "No ENVIRONMENT rows found in the DeST model.",
+            class = "destep_missing_environment_data"
+        )
     }
     required <- c(
         "CITY_ID",
@@ -334,12 +357,12 @@ epw__environment <- function(dest) {
         )
     ))
     if (nrow(environment) != 1L) {
-        stop(
+        abort(
             sprintf(
                 "Expected one ENVIRONMENT row but found %i.",
                 nrow(environment)
             ),
-            call. = FALSE
+            class = "destep_invalid_environment_data"
         )
     }
     dt_force_numeric(
@@ -358,9 +381,9 @@ epw__environment <- function(dest) {
             is.na(environment$LONGITUDE) ||
             abs(environment$LONGITUDE) > 180
     ) {
-        stop(
+        abort(
             "ENVIRONMENT contains an invalid latitude or longitude.",
-            call. = FALSE
+            class = "destep_invalid_environment_data"
         )
     }
     environment
@@ -399,7 +422,7 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
     supersaturated <- raw_rh > 100 | raw_dew_point > dry_bulb
     excessive <- raw_rh > 101.5 | raw_dew_point - dry_bulb > 0.25
     if (any(excessive)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "CLIMATE_DATA supersaturation exceeds supported rounding bounds at",
@@ -409,7 +432,7 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
                 max(raw_rh),
                 max(raw_dew_point - dry_bulb)
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
 
@@ -486,7 +509,11 @@ epw__solar_sine_altitude <- function(
 }
 
 # Accumulate positive solar-altitude counts and sine sums across sub-hour
-# offsets without allocating full n x samples matrices.
+# offsets without allocating full n x samples matrices. When offsets lie within
+# +/-0.5 h of their midpoint, sin(altitude) changes by at most ~0.131 over the
+# half-span (<= 0.5 h earth rotation + declination drift), so hours with
+# midpoint sine < -0.15 are provably dark across every offset and skipped
+# before running the sub-hour integration loop.
 epw__solar_accumulate_offsets <- function(
     hour,
     offsets,
@@ -497,11 +524,46 @@ epw__solar_accumulate_offsets <- function(
     cos_lat
 ) {
     n <- length(hour)
-    sunlit_samples <- integer(n)
-    sunlit_sine_sum <- numeric(n)
+    if (n == 0L || length(offsets) == 0L) {
+        return(list(
+            sunlit_samples = integer(n),
+            sunlit_sine_sum = numeric(n)
+        ))
+    }
+
+    off_range <- range(offsets)
+    mid_offset <- 0.5 * (off_range[[1L]] + off_range[[2L]])
+    half_span <- 0.5 * (off_range[[2L]] - off_range[[1L]])
+
+    cand <- if (half_span <= 0.5) {
+        sine_mid <- epw__solar_sine_altitude(
+            hour + mid_offset,
+            latitude,
+            longitude,
+            time_zone,
+            sin_lat = sin_lat,
+            cos_lat = cos_lat
+        )
+        which(sine_mid >= -0.15)
+    } else {
+        seq_len(n)
+    }
+
+    n_cand <- length(cand)
+    if (n_cand == 0L) {
+        return(list(
+            sunlit_samples = integer(n),
+            sunlit_sine_sum = numeric(n)
+        ))
+    }
+
+    use_subset <- n_cand < n
+    work_hour <- if (use_subset) hour[cand] else hour
+    work_samples <- integer(n_cand)
+    work_sine_sum <- numeric(n_cand)
     for (offset in offsets) {
         sine <- epw__solar_sine_altitude(
-            hour + offset,
+            work_hour + offset,
             latitude,
             longitude,
             time_zone,
@@ -510,14 +572,25 @@ epw__solar_accumulate_offsets <- function(
         )
         pos <- sine > 0
         if (any(pos)) {
-            collapse::setop(sunlit_samples, "+", pos)
+            collapse::setop(work_samples, "+", pos)
             collapse::setv(sine, pos, 0, invert = TRUE)
-            collapse::setop(sunlit_sine_sum, "+", sine)
+            collapse::setop(work_sine_sum, "+", sine)
         }
     }
+
+    if (use_subset) {
+        sunlit_samples <- integer(n)
+        sunlit_sine_sum <- numeric(n)
+        sunlit_samples[cand] <- work_samples
+        sunlit_sine_sum[cand] <- work_sine_sum
+        return(list(
+            sunlit_samples = sunlit_samples,
+            sunlit_sine_sum = sunlit_sine_sum
+        ))
+    }
     list(
-        sunlit_samples = sunlit_samples,
-        sunlit_sine_sum = sunlit_sine_sum
+        sunlit_samples = work_samples,
+        sunlit_sine_sum = work_sine_sum
     )
 }
 
@@ -552,7 +625,10 @@ epw__solar_interval_sine <- function(
             samples < 1L ||
             samples != as.integer(samples)
     ) {
-        stop("`samples` must be one positive integer.", call. = FALSE)
+        abort(
+            "`samples` must be one positive integer.",
+            class = "destep_invalid_argument"
+        )
     }
     samples <- as.integer(samples)
     offsets <- (seq_len(samples) - 0.5) / samples - 0.5
@@ -594,7 +670,10 @@ epw__solar_auto_intervals <- function(
             samples != as.integer(samples) ||
             samples %% 2L != 0L
     ) {
-        stop("`samples` must be one positive even integer.", call. = FALSE)
+        abort(
+            "`samples` must be one positive even integer.",
+            class = "destep_invalid_argument"
+        )
     }
     samples <- as.integer(samples)
     half <- samples %/% 2L
@@ -745,7 +824,7 @@ epw__radiation <- function(
     radiation_time <- match.arg(radiation_time)
     discrepancy <- climate$HORI_SCATTER_RAD - climate$HORI_TOTAL_RAD
     if (any(discrepancy > 1)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Source weather data error:",
@@ -757,7 +836,7 @@ epw__radiation <- function(
                 sum(discrepancy > 1),
                 max(discrepancy)
             ),
-            call. = FALSE
+            class = "destep_invalid_climate_data"
         )
     }
     global <- pmax(climate$HORI_TOTAL_RAD, climate$HORI_SCATTER_RAD)
@@ -802,7 +881,7 @@ epw__radiation <- function(
     daylight <- solar_interval$daylight
     unrepresented <- beam_horizontal > 0 & !daylight
     if (any(unrepresented)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Positive horizontal beam radiation without sunlight at",
@@ -816,12 +895,12 @@ epw__radiation <- function(
                 fmt_integer_sample(climate$HOUR[unrepresented]),
                 radiation_time
             ),
-            call. = FALSE
+            class = "destep_invalid_radiation"
         )
     }
     direct_normal <- selected$direct_normal
     if (any(direct_normal > 1500)) {
-        stop(
+        abort(
             sprintf(
                 paste(
                     "Derived direct normal radiation exceeds 1500 W/m2;",
@@ -835,7 +914,7 @@ epw__radiation <- function(
                 climate$HOUR[[which.max(direct_normal)]],
                 radiation_time
             ),
-            call. = FALSE
+            class = "destep_invalid_radiation"
         )
     }
 
@@ -895,12 +974,14 @@ epw__source_flags <- function(daylight) {
     flags
 }
 
-# Construct the 35 EPW data fields and attach machine-readable diagnostics.
+# Construct the dynamic EPW weather series and attach machine-readable
+# diagnostics. Constant missing-code columns and calendar timestamps are baked
+# during serialization rather than replicated across 8,760 rows here.
 epw__data <- function(
     climate,
     environment,
-    missing,
-    radiation_time = "centered"
+    radiation_time = "centered",
+    wind_audit = NULL
 ) {
     humidity <- epw__humidity(
         climate$DRY_BULB_T,
@@ -909,45 +990,19 @@ epw__data <- function(
     )
     radiation <- epw__radiation(climate, environment, radiation_time)
     ref_year <- as.integer(format(DEST_REF_YEAR_START, "%Y"))
-    datetime <- as.POSIXct(
-        paste0(format(DEST_REF_YEAR_START, "%Y-%m-%d"), " 01:00:00"),
-        tz = "UTC"
-    ) +
-        climate$HOUR * 3600
     data <- data.table::data.table(
-        datetime = datetime,
-        year = ref_year,
         data_source = epw__source_flags(radiation$daylight),
         dry_bulb_temperature = climate$DRY_BULB_T,
         dew_point_temperature = humidity$dew_point_temperature,
         relative_humidity = humidity$relative_humidity,
         atmospheric_pressure = climate$B,
-        extraterrestrial_horizontal_radiation = missing$extraterrestrial_horizontal_radiation,
-        extraterrestrial_direct_normal_radiation = missing$extraterrestrial_direct_normal_radiation,
         horizontal_infrared_radiation_intensity_from_sky = 5.6697e-8 *
             climate$T_SKY^4,
         global_horizontal_radiation = radiation$global_horizontal,
         direct_normal_radiation = radiation$direct_normal,
         diffuse_horizontal_radiation = radiation$diffuse_horizontal,
-        global_horizontal_illuminance = missing$global_horizontal_illuminance,
-        direct_normal_illuminance = missing$direct_normal_illuminance,
-        diffuse_horizontal_illuminance = missing$diffuse_horizontal_illuminance,
-        zenith_luminance = missing$zenith_luminance,
         wind_direction = epw__wind_direction(climate$WD),
-        wind_speed = climate$WS,
-        total_sky_cover = missing$total_sky_cover,
-        opaque_sky_cover = missing$opaque_sky_cover,
-        visibility = missing$visibility,
-        ceiling_height = missing$ceiling_height,
-        present_weather_observation = missing$present_weather_observation,
-        present_weather_codes = missing$present_weather_codes,
-        precipitable_water = missing$precipitable_water,
-        aerosol_optical_depth = missing$aerosol_optical_depth,
-        snow_depth = missing$snow_depth,
-        days_since_last_snow = missing$days_since_last_snow,
-        albedo = missing$albedo,
-        liquid_precip_depth = missing$liquid_precip_depth,
-        liquid_precip_rate = missing$liquid_precip_rate
+        wind_speed = climate$WS
     )
     list(
         data = data,
@@ -962,7 +1017,7 @@ epw__data <- function(
                 epw_minute = 60L,
                 time_zone = epw__time_zone(environment)
             ),
-            attr(climate, "destep_wind_audit"),
+            wind_audit,
             humidity$audit,
             radiation$audit
         )
@@ -974,36 +1029,46 @@ epw__wind_direction <- function(wind_direction) {
     data.table::fifelse(wind_direction == 0, 0, (wind_direction - 1) * 22.5)
 }
 
-# Ask eplusr for its version-matched EPW missing-code table and cache it per
-# eplusr version so to_epw() avoids writing and parsing a placeholder EPW.
+# Ask eplusr for its version-matched EPW missing-code table using a minimal
+# 1-day placeholder template and cache it per eplusr version.
 epw__missing_codes <- function() {
     key <- as.character(utils::packageVersion("eplusr"))
     if (exists(key, envir = .epw_cache, inherits = FALSE)) {
         return(get(key, envir = .epw_cache, inherits = FALSE))
     }
-    path <- tempfile("destep-missing-code-", fileext = ".epw")
-    on.exit(unlink(path), add = TRUE)
-    epw__write_missing_template(path)
-    codes <- suppressWarnings(eplusr::read_epw(path)$missing_code())
+    epw <- conv__read_epw_lines(
+        epw__missing_template_lines(),
+        prefix = "destep-missing-code-"
+    )
+    codes <- epw$missing_code()
     assign(key, codes, envir = .epw_cache)
     codes
 }
 
-# Generate the standard non-leap reference calendar (month, day, hour) shared
-# by both placeholder missing-code templates and full EPW exports.
-epw__reference_calendar <- function() {
+# Generate and cache the pre-formatted non-leap 2001 calendar prefix
+# ("YYYY,M,D,H,60") shared by template lookup and full EPW serialization.
+epw__calendar_prefix <- function() {
+    key <- paste0("calendar_prefix_", format(DEST_REF_YEAR_START, "%Y-%m-%d"))
+    if (exists(key, envir = .epw_cache, inherits = FALSE)) {
+        return(get(key, envir = .epw_cache, inherits = FALSE))
+    }
     ref_year <- as.integer(format(DEST_REF_YEAR_START, "%Y"))
     dates <- seq(DEST_REF_YEAR_START, length.out = 365L, by = "day")
-    list(
-        year = ref_year,
-        month = rep(as.integer(format(dates, "%m")), each = 24L),
-        day = rep(as.integer(format(dates, "%d")), each = 24L),
-        hour = rep(1:24, times = length(dates))
-    )
+    month <- rep(as.integer(format(dates, "%m")), each = 24L)
+    day <- rep(as.integer(format(dates, "%d")), each = 24L)
+    hour <- rep(seq_len(24L), times = length(dates))
+    prefix <- sprintf("%d,%d,%d,%d,60", ref_year, month, day, hour)
+    assign(key, prefix, envir = .epw_cache)
+    prefix
 }
 
 # Build the eight-line EPW header block shared between template and export runs.
-epw__format_header <- function(location_line, comment1, comment2) {
+epw__format_header <- function(
+    location_line,
+    comment1,
+    comment2,
+    data_periods = "DATA PERIODS,1,1,Data,Monday, 1/ 1,12/31"
+) {
     c(
         location_line,
         "DESIGN CONDITIONS,0",
@@ -1012,38 +1077,80 @@ epw__format_header <- function(location_line, comment1, comment2) {
         "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0",
         paste0("COMMENTS 1,", comment1),
         paste0("COMMENTS 2,", comment2),
-        "DATA PERIODS,1,1,Data,Monday, 1/ 1,12/31"
+        data_periods
     )
 }
 
-# Write a valid placeholder year used only to initialize missing-code lookup.
-epw__write_missing_template <- function(path) {
+# Build a minimal valid 1-day placeholder EPW used only to query eplusr's
+# version-matched missing-code table once per session.
+epw__missing_template_lines <- function() {
     header <- epw__format_header(
         "LOCATION,DeST Template,NA,Unknown,DeST,000000,0,0,0,0",
         "Generated by destep for EPW missing-code lookup",
-        "Weather data are placeholders"
+        "Weather data are placeholders",
+        data_periods = "DATA PERIODS,1,1,Data,Monday, 1/ 1, 1/ 1"
     )
-    cal <- epw__reference_calendar()
-    data <- sprintf(
-        paste0(
-            "%d,%d,%d,%d,60,?,20,10,50,101325,9999,9999,300,0,",
-            "9999,0,999999,999999,999999,9999,0,0,99,99,9999,",
-            "99999,9,999999999,999,0.999,999,99,999,999,99"
-        ),
-        cal$year,
-        cal$month,
-        cal$day,
-        cal$hour
+    prefix <- epw__calendar_prefix()[seq_len(24L)]
+    data <- paste0(
+        prefix,
+        ",?,20,10,50,101325,9999,9999,300,0,",
+        "9999,0,999999,999999,999999,9999,0,0,99,99,9999,",
+        "99999,9,999999999,999,0.999,999,99,999,999,99"
     )
-    writeLines(c(header, data), path, useBytes = TRUE)
+    c(header, data)
 }
 
-# Serialize a complete EPW file with hour-ending timestamps on the non-leap
+# Bake the 19 constant EPW missing-code columns once into a single sprintf
+# template so hourly row serialization formats only the 12 varying fields.
+epw__row_format <- function(missing) {
+    escape_pct <- function(x) gsub("%", "%%", x, fixed = TRUE)
+    extraterrestrial <- escape_pct(sprintf(
+        "%.10g,%.10g",
+        missing$extraterrestrial_horizontal_radiation,
+        missing$extraterrestrial_direct_normal_radiation
+    ))
+    illuminance <- escape_pct(sprintf(
+        "%.10g,%.10g,%.10g,%.10g",
+        missing$global_horizontal_illuminance,
+        missing$direct_normal_illuminance,
+        missing$diffuse_horizontal_illuminance,
+        missing$zenith_luminance
+    ))
+    tail_missing <- escape_pct(sprintf(
+        paste0(
+            "%.10g,%.10g,%.10g,%.10g,%d,%s,",
+            "%.10g,%.10g,%.10g,%d,%.10g,%.10g,%.10g"
+        ),
+        missing$total_sky_cover,
+        missing$opaque_sky_cover,
+        missing$visibility,
+        missing$ceiling_height,
+        missing$present_weather_observation,
+        missing$present_weather_codes,
+        missing$precipitable_water,
+        missing$aerosol_optical_depth,
+        missing$snow_depth,
+        missing$days_since_last_snow,
+        missing$albedo,
+        missing$liquid_precip_depth,
+        missing$liquid_precip_rate
+    ))
+    paste0(
+        "%s,%s,%.10g,%.10g,%.10g,%.10g,",
+        extraterrestrial,
+        ",%.10g,%.10g,%.10g,%.10g,",
+        illuminance,
+        ",%.10g,%.10g,",
+        tail_missing
+    )
+}
+
+# Format a complete EPW line vector with hour-ending timestamps on the non-leap
 # 2001 calendar. Converted schedules select dates independently of weekdays.
-epw__write <- function(
-    path,
+epw__format_lines <- function(
     weather,
     environment,
+    missing,
     radiation_time = "centered",
     radiation_time_requested = radiation_time
 ) {
@@ -1069,52 +1176,22 @@ epw__write <- function(
             radiation_time_requested
         )
     )
-    cal <- epw__reference_calendar()
     data <- sprintf(
-        paste(
-            "%d,%d,%d,%d,60,%s,",
-            "%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,",
-            "%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,%.10g,",
-            "%.10g,%.10g,%.10g,%.10g,%d,%s,%.10g,%.10g,%.10g,%d,",
-            "%.10g,%.10g,%.10g",
-            sep = ""
-        ),
-        cal$year,
-        cal$month,
-        cal$day,
-        cal$hour,
+        epw__row_format(missing),
+        epw__calendar_prefix(),
         weather$data_source,
         weather$dry_bulb_temperature,
         weather$dew_point_temperature,
         weather$relative_humidity,
         weather$atmospheric_pressure,
-        weather$extraterrestrial_horizontal_radiation,
-        weather$extraterrestrial_direct_normal_radiation,
         weather$horizontal_infrared_radiation_intensity_from_sky,
         weather$global_horizontal_radiation,
         weather$direct_normal_radiation,
         weather$diffuse_horizontal_radiation,
-        weather$global_horizontal_illuminance,
-        weather$direct_normal_illuminance,
-        weather$diffuse_horizontal_illuminance,
-        weather$zenith_luminance,
         weather$wind_direction,
-        weather$wind_speed,
-        weather$total_sky_cover,
-        weather$opaque_sky_cover,
-        weather$visibility,
-        weather$ceiling_height,
-        weather$present_weather_observation,
-        weather$present_weather_codes,
-        weather$precipitable_water,
-        weather$aerosol_optical_depth,
-        weather$snow_depth,
-        weather$days_since_last_snow,
-        weather$albedo,
-        weather$liquid_precip_depth,
-        weather$liquid_precip_rate
+        weather$wind_speed
     )
-    writeLines(c(header, data), path, useBytes = TRUE)
+    c(header, data)
 }
 
 # Normalize required LOCATION values and prevent comma-delimited header damage.

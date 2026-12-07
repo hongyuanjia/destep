@@ -62,39 +62,15 @@ shading__index_stored_geometry <- function(stored_geometry) {
     )
 }
 
-# Extract an N x 3 numeric vertex matrix from a Shading:Zone:Detailed value
-# list by explicit EnergyPlus vertex field names instead of positional slicing.
-shading__object_vertices <- function(object) {
-    n_verts <- as.integer(object[["number_of_vertices"]])
-    if (length(n_verts) != 1L || is.na(n_verts) || n_verts < 3L) {
-        abort("Shading object must specify at least three vertices.")
-    }
-    fields <- sprintf(
-        "vertex_%d_%s_coordinate",
-        rep(seq_len(n_verts), each = 3L),
-        rep(c("x", "y", "z"), times = n_verts)
-    )
-    missing <- setdiff(fields, names(object))
-    if (length(missing) > 0L) {
-        abort(sprintf(
-            "Shading object is missing required vertex field(s): %s.",
-            paste(missing, collapse = ", ")
-        ))
-    }
-    matrix(
-        as.double(unlist(object[fields], use.names = FALSE)),
-        ncol = 3L,
-        byrow = TRUE
-    )
-}
-
 # Require a one-to-one match after moving the source exterior window frame to
-# the target middle-plane frame. This tests relative shade geometry; it does
-# not assert that moving the whole window frame preserves solar response.
+# the target middle-plane frame. Accepts the unified shading panel list
+# (each list(name, base_surface, vertices)) directly without scalar field
+# packing/unpacking. This tests relative shade geometry; it does not assert
+# that moving the whole window frame preserves solar response.
 shading__check_stored_geometry <- function(
     window,
     parameter,
-    objects,
+    panels,
     source,
     profile
 ) {
@@ -186,11 +162,24 @@ shading__check_stored_geometry <- function(
     }
     shades <- collapse::ss(source, collapse::whichv(source$KIND, "shade"))
     ids <- collapse::funique(shades$SURFACE_ID)
-    if (length(ids) != length(objects) || length(ids) == 0L) {
+    if (length(ids) != length(panels) || length(ids) == 0L) {
         fail()
     }
-    used <- rep(FALSE, length(objects))
-    target <- lapply(objects, shading__object_vertices)
+    used <- rep(FALSE, length(panels))
+    target <- lapply(panels, .subset2, "vertices")
+    for (candidate in target) {
+        if (
+            !is.matrix(candidate) ||
+                !is.numeric(candidate) ||
+                ncol(candidate) != 3L ||
+                nrow(candidate) < 3L ||
+                !all(is.finite(candidate))
+        ) {
+            abort(
+                "Shading panel must provide a finite N x 3 numeric vertex matrix with at least three vertices."
+            )
+        }
+    }
     # The supported family contains at most three panels per window. Keeping
     # each polygon intact avoids introducing any subdivision or new surfaces.
     for (id in ids) {

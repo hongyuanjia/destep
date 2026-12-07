@@ -1,8 +1,9 @@
 # Build explicit target-state control EMS objects using structured conversion
 # facts passed directly from upstream converters. Consumes no source simulation
 # results, performs zero in-place IDF mutation, and returns an explicit
-# conv__result(objects, audit) ready for unified conv__commit_outputs().
-state_controls__apply <- function(model, options, facts) {
+# conv__result(objects/records, audit) ready for unified conv__commit_outputs().
+state_controls__apply <- function(model, options, facts, compile = TRUE) {
+    checkmate::assert_flag(compile)
     options <- conv__resolve_options(options)
     if (is.null(facts) || !is.list(facts)) {
         stop(
@@ -17,17 +18,17 @@ state_controls__apply <- function(model, options, facts) {
     }
 
     people_res <- if (options$occupant_sensible == "temperature_feedback") {
-        state_controls__people(model, facts$people)
+        state_controls__people(facts$people)
     } else {
         list(
-            objects = NULL,
+            records = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         )
     }
 
     prediction_res <- list(
-        objects = NULL,
+        records = NULL,
         registers = list(),
         ems_provenance = ems__empty_provenance()
     )
@@ -47,11 +48,9 @@ state_controls__apply <- function(model, options, facts) {
         }
     }
 
-    objects <- conv__combine_outputs(
-        list(
-            people = people_res$objects,
-            ventilation = prediction_res$objects
-        )
+    record_list <- list(
+        people = people_res$records,
+        ventilation = prediction_res$records
     )
     audit <- list(
         ventilation_density = options$ventilation_density,
@@ -76,6 +75,16 @@ state_controls__apply <- function(model, options, facts) {
             "No native coupled-network prediction or mode equivalence"
         )
     )
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(),
+            audit = audit
+        ))
+    }
+    # Compile people-feedback and ventilation-prediction EMS records in one
+    # batched conv__load() pass instead of expanding each subsystem separately.
+    objects <- conv__compile_records(model, record_list)
     conv__result(objects = objects, facts = list(), audit = audit)
 }
 
@@ -83,124 +92,124 @@ state_controls__apply <- function(model, options, facts) {
 # from structured people_records, sharing a single loop between minimum and
 # scheduled People objects in the same physical room. People objects already
 # bind to these schedule names upfront during internal_gains__convert().
-state_controls__people <- function(model, people_records) {
+state_controls__people <- function(people_records) {
     if (is.null(people_records) || nrow(people_records) == 0L) {
         return(list(
-            objects = NULL,
+            records = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
     }
 
-    n_people <- nrow(people_records)
-    registers <- list()
-    spec_chunks <- vector("list", n_people)
-    prov_chunks <- vector("list", n_people)
-
-    for (idx in seq_len(n_people)) {
-        zone_name <- as.character(people_records$zone_name[[idx]])
-        sensible_fraction <- as.numeric(
-            people_records$sensible_heat_fraction[[idx]]
+    zone_names <- as.character(people_records$zone_name)
+    sensible_fractions <- as.numeric(people_records$sensible_heat_fraction)
+    levels <- as.numeric(people_records$activity_level)
+    if (
+        any(
+            !is.finite(sensible_fractions) |
+                sensible_fractions != 1 |
+                !is.finite(levels)
         )
-        level <- as.numeric(people_records$activity_level[[idx]])
-        if (
-            !is.finite(sensible_fraction) ||
-                sensible_fraction != 1 ||
-                !is.finite(level)
-        ) {
-            stop(
-                "Temperature feedback requires generated sensible-only People with constant nominal activity.",
-                call. = FALSE
-            )
-        }
-        key <- paste(zone_name, format(level, digits = 17), sep = "\r")
-        if (is.null(registers[[key]])) {
-            prefix <- paste0(
-                EP_EMS_PREFIXES$people_feedback,
-                length(registers) + 1L
-            )
-            activity <- paste0(prefix, "_Activity")
-            sub <- function(text) ems__substitute_prefix(prefix, text)
-            prog_names <- sub(c("P_Init", "P_Begin", "P_End"))
-            spec_chunks[[idx]] <- list(
-                `Schedule:Constant` = list(
-                    name = activity,
-                    schedule_type_limits_name = NULL,
-                    hourly_value = level
-                ),
-                `EnergyManagementSystem:Sensor` = list(
-                    name = sub("P_T"),
-                    output_variable_or_output_meter_index_key_name = zone_name,
-                    output_variable_or_output_meter_name = "Zone Mean Air Temperature"
-                ),
-                `EnergyManagementSystem:GlobalVariable` = list(
-                    variables = sub("P_Last")
-                ),
-                `EnergyManagementSystem:Actuator` = list(
-                    name = sub("P_Activity"),
-                    actuated_component_unique_name = activity,
-                    actuated_component_type = "Schedule:Constant",
-                    actuated_component_control_type = "Schedule Value"
-                ),
-                `EnergyManagementSystem:Program` = list(
-                    name = prog_names[[1L]],
-                    lines = sub("SET P_Last = 26")
-                ),
-                `EnergyManagementSystem:Program` = list(
-                    name = prog_names[[2L]],
-                    lines = c(
-                        "IF TimeStepNum == 1",
-                        sub(sprintf(
-                            "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
-                            level
-                        )),
-                        "ENDIF"
-                    )
-                ),
-                `EnergyManagementSystem:Program` = list(
-                    name = prog_names[[3L]],
-                    lines = sub("SET P_Last = P_T")
-                ),
-                `EnergyManagementSystem:ProgramCallingManager` = list(
-                    name = sub("P_Init_Manager"),
-                    energyplus_model_calling_point = "BeginNewEnvironment",
-                    programs = prog_names[[1L]]
-                ),
-                `EnergyManagementSystem:ProgramCallingManager` = list(
-                    name = sub("P_Begin_Manager"),
-                    energyplus_model_calling_point = "BeginZoneTimestepBeforeInitHeatBalance",
-                    programs = prog_names[[2L]]
-                ),
-                `EnergyManagementSystem:ProgramCallingManager` = list(
-                    name = sub("P_End_Manager"),
-                    energyplus_model_calling_point = "EndOfZoneTimestepAfterZoneReporting",
-                    programs = prog_names[[3L]]
+    ) {
+        stop(
+            "Temperature feedback requires generated sensible-only People with constant nominal activity.",
+            call. = FALSE
+        )
+    }
+
+    keys <- paste(zone_names, format(levels, digits = 17), sep = "\r")
+    keep <- collapse::whichv(collapse::fduplicated(keys), FALSE)
+    n_unique <- length(keep)
+    registers <- vector("list", n_unique)
+    spec_chunks <- vector("list", n_unique)
+    prov_chunks <- vector("list", n_unique)
+
+    for (k in seq_len(n_unique)) {
+        idx <- keep[[k]]
+        zone_name <- zone_names[[idx]]
+        level <- levels[[idx]]
+        prefix <- paste0(EP_EMS_PREFIXES$people_feedback, k)
+        activity <- paste0(prefix, "_Activity")
+        sub <- function(text) ems__substitute_prefix(prefix, text)
+        prog_names <- sub(c("P_Init", "P_Begin", "P_End"))
+        spec_chunks[[k]] <- list(
+            `Schedule:Constant` = list(
+                name = activity,
+                schedule_type_limits_name = NULL,
+                hourly_value = level
+            ),
+            `EnergyManagementSystem:Sensor` = list(
+                name = sub("P_T"),
+                output_variable_or_output_meter_index_key_name = zone_name,
+                output_variable_or_output_meter_name = "Zone Mean Air Temperature"
+            ),
+            `EnergyManagementSystem:GlobalVariable` = list(
+                variables = sub("P_Last")
+            ),
+            `EnergyManagementSystem:Actuator` = list(
+                name = sub("P_Activity"),
+                actuated_component_unique_name = activity,
+                actuated_component_type = "Schedule:Constant",
+                actuated_component_control_type = "Schedule Value"
+            ),
+            `EnergyManagementSystem:Program` = list(
+                name = prog_names[[1L]],
+                lines = sub("SET P_Last = 26")
+            ),
+            `EnergyManagementSystem:Program` = list(
+                name = prog_names[[2L]],
+                lines = c(
+                    "IF TimeStepNum == 1",
+                    sub(sprintf(
+                        "SET P_Activity = @MAX 0 (%.17g + 5.536 * (26 - P_Last))",
+                        level
+                    )),
+                    "ENDIF"
                 )
+            ),
+            `EnergyManagementSystem:Program` = list(
+                name = prog_names[[3L]],
+                lines = sub("SET P_Last = P_T")
+            ),
+            `EnergyManagementSystem:ProgramCallingManager` = list(
+                name = sub("P_Init_Manager"),
+                energyplus_model_calling_point = "BeginNewEnvironment",
+                programs = prog_names[[1L]]
+            ),
+            `EnergyManagementSystem:ProgramCallingManager` = list(
+                name = sub("P_Begin_Manager"),
+                energyplus_model_calling_point = "BeginZoneTimestepBeforeInitHeatBalance",
+                programs = prog_names[[2L]]
+            ),
+            `EnergyManagementSystem:ProgramCallingManager` = list(
+                name = sub("P_End_Manager"),
+                energyplus_model_calling_point = "EndOfZoneTimestepAfterZoneReporting",
+                programs = prog_names[[3L]]
             )
-            prov_chunks[[idx]] <- data.table::data.table(
-                program = prog_names,
-                purpose = rep.int("people_sensible_temperature_feedback", 3L),
-                requirement = rep.int(
-                    "selected_target_state_approximation",
-                    3L
-                ),
-                zone_name = rep.int(zone_name, 3L),
-                object_name = rep.int(activity, 3L)
-            )
-            registers[[key]] <- list(
-                zone = zone_name,
-                nominal_W_person = level,
-                schedule = activity
-            )
-        }
+        )
+        prov_chunks[[k]] <- data.table::data.table(
+            program = prog_names,
+            purpose = rep.int("people_sensible_temperature_feedback", 3L),
+            requirement = rep.int(
+                "selected_target_state_approximation",
+                3L
+            ),
+            zone_name = rep.int(zone_name, 3L),
+            object_name = rep.int(activity, 3L)
+        )
+        registers[[k]] <- list(
+            zone = zone_name,
+            nominal_W_person = level,
+            schedule = activity
+        )
     }
 
     specs <- unlist(spec_chunks, recursive = FALSE)
-    objects <- ems__build_objects(NULL, model, specs)
+    records <- ems__compile_records(specs)
 
     list(
-        objects = objects,
-        registers = unname(registers),
+        records = records,
+        registers = registers,
         ems_provenance = do.call(ems__combine_provenance, prov_chunks)
     )
 }
@@ -256,7 +265,7 @@ state_controls__ventilation <- function(model, facts) {
     vents <- facts$ventilation
     if (is.null(vents) || nrow(vents) == 0L) {
         return(list(
-            objects = NULL,
+            records = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
@@ -265,7 +274,7 @@ state_controls__ventilation <- function(model, facts) {
     supp_idx <- collapse::whichv(vents$role, "range_supplement")
     if (length(supp_idx) == 0L) {
         return(list(
-            objects = NULL,
+            records = NULL,
             registers = list(),
             ems_provenance = ems__empty_provenance()
         ))
@@ -654,9 +663,9 @@ state_controls__ventilation <- function(model, facts) {
     }
 
     specs <- unlist(spec_chunks, recursive = FALSE)
-    objects <- ems__build_objects(NULL, model, specs)
+    records <- ems__compile_records(specs)
     list(
-        objects = objects,
+        records = records,
         registers = registers,
         ems_provenance = do.call(ems__combine_provenance, prov_chunks)
     )

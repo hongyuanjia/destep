@@ -927,4 +927,12 @@ test_that("subsurface__split_by_surface fast path preserves parity with general 
     expect_true(all(b_got$POINT_X > 0.0))
     # Non-rectangular trapezoid falls through and triangulates into 2 pieces.
     expect_equal(data.table::uniqueN(res[OUTPUT_ID == "4-1"]$PIECE), 2L)
+
+    # Off-plane interior rectangle raises coplanarity error via geometry seam.
+    off_plane <- make_win("5-1", 5L, "OffPlane", c(1, 2, 2, 1), c(1, 1, 3, 3))
+    data.table::set(off_plane, NULL, "POINT_Y", 0.01)
+    expect_error(
+        subsurface__split_by_surface(off_plane, host, profile),
+        "not coplanar"
+    )
 })

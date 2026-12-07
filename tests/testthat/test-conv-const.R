@@ -191,7 +191,6 @@ test_that("maps ordinary SYS_WINDOW glass from refraction inputs", {
     )
 
     converted <- const__assemble_objects(
-        TRUE,
         ep,
         material,
         glazing,
@@ -349,7 +348,6 @@ test_that("rejects glazing whose optical inputs do not support a material", {
     )
     expect_error(
         const__assemble_objects(
-            TRUE,
             ep,
             material,
             glazing,
@@ -449,7 +447,6 @@ test_that("maps DeST's thermally massless sentinel to Material:NoMass", {
     )
 
     converted <- const__assemble_objects(
-        TRUE,
         ep,
         material,
         data.table::data.table(),
@@ -502,7 +499,6 @@ test_that("maps DeST's near-zero heat capacity layers to Material:NoMass", {
     )
 
     converted <- const__assemble_objects(
-        TRUE,
         ep,
         material,
         data.table::data.table(),
@@ -563,6 +559,16 @@ test_that("whole-window K preserves glass resistance across nominal film convent
         window__simple_glazing_u_factor(6.3),
         "cannot preserve glass thermal resistance"
     )
+})
+
+test_that("const__convert accepts canonical surface_properties without obsolete surface/subsurface params", {
+    expect_identical(
+        names(formals(const__convert)),
+        c("dest", "ep", "surface_properties")
+    )
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    expect_null(const__convert(con, eplusr::empty_idf(23.1)))
 })
 
 test_that("can convert 'Construction' and 'Material'", {

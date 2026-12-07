@@ -317,6 +317,66 @@ test_that("destep_schema_coverage summarizes ad hoc SQLite databases", {
         path_coverage$tables$table == "CUSTOM_TABLE",
     ]
     expect_equal(path_custom_table$rows, 1L)
+
+    # Attached working-copy connections expose both TEMP and read-only src tables
+    src <- db_open_source(sqlite)
+    on.exit(
+        if (DBI::dbIsValid(src$conn)) {
+            DBI::dbDisconnect(src$conn)
+        },
+        add = TRUE
+    )
+    work <- db__prepare_working_copy(
+        src,
+        copy = TRUE,
+        mutable_tables = "BUILDING"
+    )
+    on.exit(
+        if (DBI::dbIsValid(work$conn)) {
+            DBI::dbDisconnect(work$conn)
+        },
+        add = TRUE
+    )
+    work_coverage <- destep_schema_coverage(work$conn)
+    expect_equal(
+        work_coverage$tables[
+            work_coverage$tables$table == "CUSTOM_TABLE",
+            "rows"
+        ],
+        1L
+    )
+    expect_equal(
+        work_coverage$tables[work_coverage$tables$table == "BUILDING", "rows"],
+        1L
+    )
+})
+
+test_that("destep_schema_coverage accepts Access .accdb models directly", {
+    skip_on_cran()
+
+    accdb <- ensure_dest_test_file()
+    sqlite_con <- ensure_dest_sqlite_file()
+    on.exit(DBI::dbDisconnect(sqlite_con), add = TRUE)
+
+    cov_accdb <- destep_schema_coverage(accdb)
+    cov_sqlite <- destep_schema_coverage(sqlite_con)
+
+    expect_named(cov_accdb, c("tables", "fields"))
+    expect_equal(
+        cov_accdb$tables[cov_accdb$tables$table == "WINDOW", "rows"],
+        45L
+    )
+    expect_equal(
+        cov_accdb$tables[
+            cov_accdb$tables$in_catalog,
+            c("table", "in_database", "rows")
+        ],
+        cov_sqlite$tables[
+            cov_sqlite$tables$in_catalog,
+            c("table", "in_database", "rows")
+        ],
+        ignore_attr = "row.names"
+    )
 })
 
 test_that("destep_schema_coverage reports real fixture coverage", {
@@ -370,4 +430,15 @@ test_that("destep_schema_coverage reports real fixture coverage", {
         coverage$fields$in_catalog & !coverage$fields$in_database,
     ]
     expect_equal(nrow(missing_catalog_fields), 0L)
+})
+
+test_that("destep_schema_coverage() signals destep_* error classes on invalid input", {
+    expect_error(
+        destep_schema_coverage(123),
+        class = "destep_invalid_source"
+    )
+    expect_error(
+        destep_schema_coverage(tempfile(fileext = ".sqlite")),
+        class = "destep_source_file_not_found"
+    )
 })

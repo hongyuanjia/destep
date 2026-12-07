@@ -67,7 +67,7 @@ test_that("to_epw() maps a complete CLIMATE_DATA year", {
     location <- epw$location()
     period <- epw$period()
     humidity <- epw_test__humidity(20, 7.5, 101325)
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
 
     expect_s3_class(epw, "Epw")
     expect_equal(nrow(data), 8760L)
@@ -123,7 +123,7 @@ test_that("to_epw() derives finite direct normal radiation and source flags", {
     expect_true(all(
         data$direct_normal_radiation[data$global_horizontal_radiation == 0] == 0
     ))
-    expect_lt(attr(epw, "destep_audit")$maximum_derived_dni_w_m2, 1500)
+    expect_lt(destep_audit(epw)$maximum_derived_dni_w_m2, 1500)
 })
 
 # Keep every positional pair and row name intact when expanding the two flags.
@@ -221,7 +221,7 @@ test_that("to_epw() records an explicit interval without moving source rows", {
         following$data()$direct_normal_radiation,
         centered$data()$direct_normal_radiation
     ))
-    expect_equal(attr(following, "destep_audit")$radiation_time, "hour_start")
+    expect_equal(destep_audit(following)$radiation_time, "hour_start")
     expect_match(following$comment2(), "hour_start")
     expect_error(to_epw(dest, radiation_time = "automatic"), "arg.*should be")
 })
@@ -400,7 +400,7 @@ test_that("source radiation errors are distinguished from hour interpretation", 
     original <- DBI::dbReadTable(dest, "CLIMATE_DATA")
     for (choice in c("centered", "hour_start", "auto")) {
         error <- tryCatch(to_epw(dest, choice), error = identity)
-        expect_s3_class(error, "error")
+        expect_s3_class(error, "destep_invalid_climate_data")
         expect_false(inherits(error, "destep_radiation_time_error"))
         message <- conditionMessage(error)
         expect_match(message, "Source weather data error:", fixed = TRUE)
@@ -432,7 +432,7 @@ test_that("to_epw() propagates automatic selection and preserves weather values"
     automatic <- to_epw(dest, "auto")
     explicit <- to_epw(dest, "hour_start")
     expect_equal(automatic$data(), explicit$data())
-    expect_equal(attr(automatic, "destep_audit")$radiation_time, "hour_start")
+    expect_equal(destep_audit(automatic)$radiation_time, "hour_start")
     expect_match(
         automatic$comment2(),
         "radiation_time=hour_start; requested=auto",
@@ -483,7 +483,7 @@ test_that("to_epw() expands sparse DeST wind observations", {
 
     epw <- to_epw(dest)
     data <- epw$data()
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
 
     expect_equal(data$wind_speed[1:8], c(0, 0, rep(2, 6)))
     expect_equal(data$wind_direction[1:8], c(0, 0, rep(22.5, 6)))
@@ -507,24 +507,36 @@ test_that("to_epw() selects a city-linked climate series", {
     epw <- to_epw(dest)
 
     expect_equal(epw$data()$dry_bulb_temperature[[1L]], 30)
-    expect_equal(attr(epw, "destep_audit")$climate_id, 2)
+    expect_equal(destep_audit(epw)$climate_id, 2)
 })
 
 test_that("to_epw() rejects ambiguous or incomplete climate series", {
     ambiguous <- epw_test__database(ids = c(1L, 2L), offsets = c(0, 10))
     on.exit(DBI::dbDisconnect(ambiguous), add = TRUE)
-    expect_error(to_epw(ambiguous), "Cannot choose CLIMATE_DATA ID")
+    expect_error(
+        to_epw(ambiguous),
+        "Cannot choose CLIMATE_DATA ID",
+        class = "destep_ambiguous_climate_id"
+    )
 
     missing_hour <- epw_test__database()
     on.exit(DBI::dbDisconnect(missing_hour), add = TRUE)
     DBI::dbExecute(missing_hour, "DELETE FROM CLIMATE_DATA WHERE HOUR = 8759")
-    expect_error(to_epw(missing_hour), "missing HOUR")
+    expect_error(
+        to_epw(missing_hour),
+        "missing HOUR",
+        class = "destep_invalid_climate_data"
+    )
 
     duplicate_hour <- epw_test__database()
     on.exit(DBI::dbDisconnect(duplicate_hour), add = TRUE)
     row <- epw_test__climate()[1L, ]
     DBI::dbWriteTable(duplicate_hour, "CLIMATE_DATA", row, append = TRUE)
-    expect_error(to_epw(duplicate_hour), "duplicate HOUR")
+    expect_error(
+        to_epw(duplicate_hour),
+        "duplicate HOUR",
+        class = "destep_invalid_climate_data"
+    )
 })
 
 test_that("to_epw() audits small radiation rounding and rejects larger inversions", {
@@ -538,7 +550,7 @@ test_that("to_epw() audits small radiation rounding and rejects larger inversion
         )
     )
     epw <- to_epw(rounded)
-    expect_equal(attr(epw, "destep_audit")$dhi_above_ghi_rounding_hours, 1L)
+    expect_equal(destep_audit(epw)$dhi_above_ghi_rounding_hours, 1L)
     expect_equal(epw$data()$global_horizontal_radiation[[13L]], 100)
 
     invalid <- epw_test__database()
@@ -550,7 +562,11 @@ test_that("to_epw() audits small radiation rounding and rejects larger inversion
             "HORI_SCATTER_RAD = 100 WHERE HOUR = 12"
         )
     )
-    expect_error(to_epw(invalid), "exceeds HORI_TOTAL_RAD by more than 1")
+    expect_error(
+        to_epw(invalid),
+        "exceeds HORI_TOTAL_RAD by more than 1",
+        class = "destep_invalid_climate_data"
+    )
 })
 
 test_that("to_epw() caps mild supersaturation and rejects larger violations", {
@@ -559,7 +575,7 @@ test_that("to_epw() caps mild supersaturation and rejects larger violations", {
     # At 20 C and 101325 Pa, 14.8 g/kg is only mildly supersaturated.
     DBI::dbExecute(mild, "UPDATE CLIMATE_DATA SET DAMP = 14.8 WHERE HOUR = 0")
     epw <- to_epw(mild)
-    expect_equal(attr(epw, "destep_audit")$supersaturation_hours, 1L)
+    expect_equal(destep_audit(epw)$supersaturation_hours, 1L)
     expect_equal(epw$data()$relative_humidity[[1L]], 100)
     expect_equal(epw$data()$dew_point_temperature[[1L]], 20)
 
@@ -583,9 +599,9 @@ test_that("to_epw() converts the real DeST climate series", {
     epw <- to_epw(src)
     automatic <- to_epw(src, "auto")
     expect_equal(automatic$data(), epw$data())
-    expect_equal(attr(automatic, "destep_audit")$radiation_time, "centered")
+    expect_equal(destep_audit(automatic)$radiation_time, "centered")
     data <- epw$data()
-    audit <- attr(epw, "destep_audit")
+    audit <- destep_audit(epw)
     raw <- data.table::as.data.table(DBI::dbReadTable(src, "CLIMATE_DATA"))
     data.table::setorder(raw, HOUR)
 
@@ -673,5 +689,220 @@ test_that("Chebyshev solar altitude and three-bin auto intervals match direct fo
     expect_error(
         epw__solar_auto_intervals(hour[1:2], lat, lon, tz, samples = 3L),
         "positive even integer"
+    )
+})
+
+test_that("night-time solar pruning is bit-for-bit identical across latitudes and offset spans", {
+    # Unpruned direct reference matching the original offset accumulation loop.
+    unpruned_accumulate <- function(hour, offsets, lat, lon, tz) {
+        lat_rad <- lat * pi / 180
+        sin_lat <- sin(lat_rad)
+        cos_lat <- cos(lat_rad)
+        n <- length(hour)
+        sunlit_samples <- integer(n)
+        sunlit_sine_sum <- numeric(n)
+        for (offset in offsets) {
+            sine <- epw__solar_sine_altitude(
+                hour + offset,
+                lat,
+                lon,
+                tz,
+                sin_lat = sin_lat,
+                cos_lat = cos_lat
+            )
+            pos <- sine > 0
+            if (any(pos)) {
+                sunlit_samples <- sunlit_samples + as.integer(pos)
+                sunlit_sine_sum <- sunlit_sine_sum + ifelse(pos, sine, 0)
+            }
+        }
+        list(
+            sunlit_samples = sunlit_samples,
+            sunlit_sine_sum = sunlit_sine_sum
+        )
+    }
+
+    hours <- seq.int(0L, 8759L)
+    centered_offsets <- (seq_len(60L) - 0.5) / 60L - 0.5
+    bin3_offsets <- (seq_len(30L) - 0.5) / 60L + 0.5
+
+    sites <- list(
+        list(lat = 0, lon = 120, tz = 8),
+        list(lat = 29.58333, lon = 106.4667, tz = 8),
+        list(lat = 39.833, lon = -104.65, tz = -7),
+        list(lat = 66.5, lon = 25, tz = 2),
+        list(lat = -66.5, lon = 0, tz = 0)
+    )
+    for (site in sites) {
+        lat_rad <- site$lat * pi / 180
+        sin_lat <- sin(lat_rad)
+        cos_lat <- cos(lat_rad)
+        for (offs in list(centered_offsets, bin3_offsets)) {
+            actual <- epw__solar_accumulate_offsets(
+                hours,
+                offs,
+                site$lat,
+                site$lon,
+                site$tz,
+                sin_lat = sin_lat,
+                cos_lat = cos_lat
+            )
+            expected <- unpruned_accumulate(
+                hours,
+                offs,
+                site$lat,
+                site$lon,
+                site$tz
+            )
+            expect_identical(actual$sunlit_samples, expected$sunlit_samples)
+            expect_identical(actual$sunlit_sine_sum, expected$sunlit_sine_sum)
+        }
+    }
+
+    # Edge cases: empty hours, empty offsets, all-dark, all-sunlit, wide span (> 1 h).
+    lat_rad <- 80 * pi / 180
+    sin_lat <- sin(lat_rad)
+    cos_lat <- cos(lat_rad)
+    empty_offs <- epw__solar_accumulate_offsets(
+        hours[1:5],
+        numeric(),
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_identical(empty_offs$sunlit_samples, integer(5L))
+    expect_identical(empty_offs$sunlit_sine_sum, numeric(5L))
+
+    polar_winter <- epw__solar_accumulate_offsets(
+        0:23,
+        centered_offsets,
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_identical(polar_winter$sunlit_samples, integer(24L))
+
+    polar_summer <- epw__solar_accumulate_offsets(
+        (171L * 24L):(171L * 24L + 23L),
+        centered_offsets,
+        80,
+        0,
+        0,
+        sin_lat,
+        cos_lat
+    )
+    expect_true(all(polar_summer$sunlit_samples == 60L))
+
+    wide_offsets <- c(-1.5, 0, 1.5)
+    wide_actual <- epw__solar_accumulate_offsets(
+        0:23,
+        wide_offsets,
+        0,
+        0,
+        0,
+        sin(0),
+        cos(0)
+    )
+    wide_expected <- unpruned_accumulate(0:23, wide_offsets, 0, 0, 0)
+    expect_identical(wide_actual$sunlit_samples, wide_expected$sunlit_samples)
+    expect_identical(wide_actual$sunlit_sine_sum, wide_expected$sunlit_sine_sum)
+})
+
+test_that("epw__expand_sparse_wind and epw__data avoid attribute side channels and unused allocations", {
+    dt <- data.table::data.table(
+        WS = c(NA_real_, NA_real_, 3.5, NA_real_),
+        WD = c(NA_real_, 4, NA_real_, NA_real_)
+    )
+    expanded <- epw__expand_sparse_wind(dt)
+    expect_named(expanded, c("climate", "wind_audit"))
+    expect_null(attr(expanded$climate, "destep_wind_audit"))
+    expect_equal(expanded$climate$WS, c(0, 0, 3.5, 3.5))
+    expect_equal(expanded$climate$WD, c(0, 4, 4, 4))
+    expect_equal(expanded$wind_audit$wind_speed_filled_hours, 3L)
+    expect_equal(expanded$wind_audit$wind_direction_filled_hours, 3L)
+
+    # All-NA series fills cleanly to zero.
+    all_na <- data.table::data.table(
+        WS = c(NA_real_, NA_real_),
+        WD = c(NA_real_, NA_real_)
+    )
+    res_na <- epw__expand_sparse_wind(all_na)
+    expect_equal(res_na$climate$WS, c(0, 0))
+    expect_equal(res_na$climate$WD, c(0, 0))
+    expect_equal(res_na$wind_audit$wind_speed_filled_hours, 2L)
+
+    # epw__data() omits unused POSIXct datetime and constant missing-code columns.
+    dest <- epw_test__database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    climate_src <- epw__climate_data(dest)
+    env <- epw__environment(dest)
+    converted <- epw__data(
+        climate_src$climate,
+        env,
+        "centered",
+        wind_audit = climate_src$wind_audit
+    )
+    expect_false("datetime" %in% names(converted$data))
+    expect_false("total_sky_cover" %in% names(converted$data))
+    expect_equal(ncol(converted$data), 11L)
+    expect_equal(converted$audit$wind_speed_filled_hours, 0L)
+
+    # epw__row_format() escapes percent characters defensively in constant fields.
+    codes <- epw__missing_codes()
+    codes_pct <- codes
+    codes_pct$present_weather_codes <- "999%99999"
+    fmt <- epw__row_format(codes_pct)
+    expect_match(fmt, "999%%99999", fixed = TRUE)
+})
+
+test_that("to_epw() scopes db_open_source() to climate, environment, and city tables", {
+    dest <- epw_test__database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    captured_tables <- NULL
+    orig_open <- db_open_source
+    local_mocked_bindings(
+        db_open_source = function(
+            path,
+            allow_access = TRUE,
+            allow_sqlite = TRUE,
+            tables = NULL
+        ) {
+            captured_tables <<- tables
+            orig_open(
+                path,
+                allow_access = allow_access,
+                allow_sqlite = allow_sqlite,
+                tables = tables
+            )
+        }
+    )
+
+    epw <- to_epw(dest)
+    expect_s3_class(epw, "Epw")
+    expect_identical(
+        captured_tables,
+        c("CLIMATE_DATA", "ENVIRONMENT", "SYS_CITY")
+    )
+})
+
+test_that("to_epw() on real Access fixture matches SQLite with 3-table scoped ingest", {
+    skip_on_cran()
+    accdb <- ensure_dest_test_file()
+    src <- ensure_dest_sqlite_file()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    epw_accdb <- to_epw(accdb)
+    epw_sql <- to_epw(src)
+
+    expect_null(epw_accdb$path())
+    expect_equal(epw_accdb$data(), epw_sql$data(), tolerance = 0)
+    expect_identical(
+        destep_audit(epw_accdb),
+        destep_audit(epw_sql)
     )
 })

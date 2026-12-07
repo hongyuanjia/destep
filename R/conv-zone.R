@@ -49,7 +49,6 @@ zone__convert <- function(dest, ep) {
     )
 
     zone <- conv__add(
-        dest,
         ep,
         "Zone" := list(
             name = room$NAME,
@@ -72,9 +71,8 @@ zone__convert <- function(dest, ep) {
             floor_area = room$AREA
         )
     )
-    zonelist <- conv__load(dest, ep, zonelist_records)
+    zonelist <- conv__load(ep, zonelist_records)
     zonegroup <- conv__add(
-        dest,
         ep,
         "ZoneGroup" := list(
             name = storey_names,

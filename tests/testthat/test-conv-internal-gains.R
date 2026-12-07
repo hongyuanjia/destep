@@ -1034,6 +1034,10 @@ test_that("can convert internal gains from a real DeST model", {
         nrow(gains$audit$ems_provenance),
         sum(gains$objects$object$class_name == "EnergyManagementSystem:Program")
     )
+    expect_identical(
+        gains$facts$schedule_ids,
+        c(1503L, 1581L, 1582L, 4618L, 4636L)
+    )
 })
 
 test_that("shares one always-on Schedule:Constant across all minimum internal gains", {
@@ -1443,4 +1447,71 @@ test_that("vectorized internal gains handle mixed total and per-area methods", {
         ],
         c(-20, -24, -6)
     )
+})
+
+test_that("internal_gains__convert reports exact consumed schedule_ids across variable, minimum-only, and moisture paths", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, NAME = "Room 1", AREA = 20, TYPE = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(11L, 12L, 13L, 99L),
+            NAME = c("Occ", "Light", "Equip", "Unused Template")
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DIST_MODE",
+        data.frame(DIST_MODE_ID = 1L, DIST_AIR = 1.0)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Active", "Unused"),
+            O_SCHEDULE = c(11L, 99L),
+            O_MAXNUMBER = c(2, 5),
+            O_MINNUMBER = c(2, 0),
+            O_HEAT_PER_PERSON = c(60, 60),
+            O_DAMP_PER_PERSON = c(0, 0),
+            O_PER_AREA = c(0L, 0L),
+            O_DIST_MODE = c(1L, 1L),
+            L_SCHEDULE = c(12L, 99L),
+            L_MAXPOWER = c(100, 100),
+            L_MINPOWER = c(20, 0),
+            L_HEAT_RATE = c(1, 1),
+            L_PER_AREA = c(0L, 0L),
+            L_DIST_MODE = c(1L, 1L),
+            E_SCHEDULE = c(13L, 99L),
+            E_MAXPOWER = c(50, 50),
+            E_MINPOWER = c(50, 0),
+            E_MAX_HUM = c(0, 0),
+            E_MIN_HUM = c(0, 0),
+            E_PER_AREA = c(0L, 0L),
+            E_DIST_MODE = c(1L, 1L)
+        )
+    )
+
+    # Minimum-only people/equipment with zero moisture use only the constant
+    # always-on schedule; only variable lighting consumes a SCHEDULE_YEAR ID.
+    min_only <- internal_gains__convert(dest, ep)
+    expect_identical(min_only$facts$schedule_ids, 12L)
+
+    # Enabling moisture on minimum-only people and equipment brings their
+    # source schedules back in because moisture EMS sensors reference them.
+    DBI::dbExecute(
+        dest,
+        "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = 50, E_MAX_HUM = 0.2 WHERE ID = 1"
+    )
+    with_moisture <- internal_gains__convert(dest, ep)
+    expect_identical(with_moisture$facts$schedule_ids, c(11L, 12L, 13L))
 })

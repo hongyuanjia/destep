@@ -520,14 +520,11 @@ const__object_tables <- function(source, window_construction = NULL) {
 }
 
 # MAIN_ENCLOSURE$CONSTRUCTION -> Construction -> Material
-# Accepts either a pre-extracted surface_properties spec table (from
-# surface_property__extract_specs()) or raw surface/subsurface tables for
-# compatibility until conv.R passes extracted specs directly.
+# Accepts an optional pre-extracted surface_properties spec table (from
+# surface_property__extract_specs()) to apply exposed-face property clones.
 const__convert <- function(
     dest,
     ep,
-    surface = NULL,
-    subsurface = NULL,
     surface_properties = NULL
 ) {
     if (!db_has_rows(dest, "MAIN_ENCLOSURE")) {
@@ -537,14 +534,9 @@ const__convert <- function(
     source <- const__prepare_layers(dest)
     window_const <- window__convert_constructions(dest, ep)
     object <- const__object_tables(source, window_const$construction)
-    specs <- if (!is.null(surface_properties)) {
-        surface_property__extract_specs(surface_properties)
-    } else {
-        surface_property__extract_specs(surface, subsurface)
-    }
+    specs <- surface_property__extract_specs(surface_properties)
     object <- surface_property__apply_constructions(object, specs)
     out <- const__assemble_objects(
-        dest,
         ep,
         object$material,
         object$glazing,
@@ -798,7 +790,6 @@ const__is_refraction_glazing <- function(glazing) {
 # Assemble opaque, door-glazing, gas, and construction classes after source
 # layers and surface-property clones have been resolved.
 const__assemble_objects <- function(
-    dest,
     ep,
     dt_mat,
     dt_glaze,
@@ -836,7 +827,6 @@ const__assemble_objects <- function(
 
     material_output <- if (nrow(dt_mat) > 0L) {
         conv__add(
-            dest,
             ep,
             "Material" := list(
                 name = dt_mat$MATERIAL_NAME,
@@ -858,7 +848,6 @@ const__assemble_objects <- function(
 
     refraction_output <- if (nrow(refraction_glazing) > 0L) {
         conv__add(
-            dest,
             ep,
             "WindowMaterial:Glazing:RefractionExtinctionMethod" := list(
                 name = refraction_glazing$MATERIAL_NAME,
@@ -880,7 +869,6 @@ const__assemble_objects <- function(
 
     air_output <- if (nrow(dt_air) > 0L) {
         conv__add(
-            dest,
             ep,
             "WindowMaterial:Gas" := list(
                 name = dt_air$MATERIAL_NAME,
@@ -900,14 +888,13 @@ const__assemble_objects <- function(
             index = sequence(const_lengths),
             value = unlist(const_values, use.names = FALSE)
         )
-        conv__load(dest, ep, const_records)
+        conv__load(ep, const_records)
     }
 
     # Material:NoMass objects remain after Construction so mixed
     # Material/NoMass constructions retain deterministic object identifiers.
     no_mass_output <- if (nrow(no_mass) > 0L) {
         conv__add(
-            dest,
             ep,
             "Material:NoMass" := list(
                 name = no_mass$MATERIAL_NAME,

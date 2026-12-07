@@ -4,7 +4,7 @@ read__normalize_tables <- function(tables) {
     if (!is.character(tables) || anyNA(tables)) {
         abort(
             "'tables' should be a character vector with no missing values",
-            "error_invalid_table_names"
+            "destep_invalid_table_names"
         )
     }
 
@@ -26,7 +26,7 @@ read__normalize_tables <- function(tables) {
         )
     )
     if (length(tables) == 0L) {
-        abort("No tables to convert", "error_no_tables_to_convert")
+        abort("No tables to convert", "destep_no_tables_to_convert")
     }
     tables
 }
@@ -113,11 +113,33 @@ read_dest <- function(
     verbose = FALSE,
     drop = TRUE
 ) {
+    read__dest_tables(
+        accdb = accdb,
+        tables = tables,
+        sqlite = sqlite,
+        verbose = verbose,
+        drop = drop,
+        allow_missing = FALSE
+    )
+}
+
+# Shared Access-to-SQLite ingestion entry point used by read_dest() and
+# db_open_source(). When allow_missing = TRUE, requested tables are intersected
+# with tables actually present in the Access database so declarative caller
+# scopes tolerate absent optional tables while still failing if none match.
+read__dest_tables <- function(
+    accdb,
+    tables = NULL,
+    sqlite = ":memory:",
+    verbose = FALSE,
+    drop = TRUE,
+    allow_missing = FALSE
+) {
     # TODO: support DBIConnection input
     if (!is_string(accdb)) {
         abort(
             "'accdb' should be a single file path string",
-            "error_invalid_accdb_path"
+            "destep_invalid_accdb_path"
         )
     }
 
@@ -125,32 +147,49 @@ read_dest <- function(
     if (!file.exists(accdb)) {
         abort(
             sprintf("Input 'accdb' file '%s' did not exist", accdb),
-            "error_accdb_file_not_found"
+            "destep_accdb_file_not_found"
         )
     }
 
     if (!is.null(tables) && !is_character(tables)) {
-        abort("'tables' should be a character vector", "error_invalid_argument")
+        abort(
+            "'tables' should be a character vector",
+            "destep_invalid_argument"
+        )
     }
 
     if (!is_flag(drop)) {
         abort(
             "'drop' should be a single logical value of 'TRUE' or 'FALSE'",
-            "error_invalid_argument"
+            "destep_invalid_argument"
         )
     }
 
     if (!is_flag(verbose)) {
         abort(
             "'verbose' should be a single logical value of 'TRUE' or 'FALSE'",
-            "error_invalid_argument"
+            "destep_invalid_argument"
+        )
+    }
+
+    if (!is_flag(allow_missing)) {
+        abort(
+            "'allow_missing' should be a single logical value of 'TRUE' or 'FALSE'",
+            "destep_invalid_argument"
         )
     }
 
     # Try to use ODBC first
     if (.Platform$OS.type == "windows") {
         # On Windows, we only use ODBC
-        read__access_to_sqlite_odbc(accdb, sqlite, tables, drop, verbose)
+        read__access_to_sqlite_odbc(
+            accdb,
+            sqlite,
+            tables,
+            drop,
+            verbose,
+            allow_missing = allow_missing
+        )
     } else {
         # On non-Windows, we try ODBC first, then MDBTools
         fall_back <- function(e) {
@@ -168,15 +207,23 @@ read_dest <- function(
                 sqlite,
                 tables,
                 drop,
-                verbose
+                verbose,
+                allow_missing = allow_missing
             )
         }
         tryCatch(
-            read__access_to_sqlite_odbc(accdb, sqlite, tables, drop, verbose),
-            error_odbc_driver_missing = fall_back,
-            error_odbc_connection_failed = fall_back,
-            error_list_tables_failed = fall_back,
-            error_invalid_attribute_option_identifier = fall_back
+            read__access_to_sqlite_odbc(
+                accdb,
+                sqlite,
+                tables,
+                drop,
+                verbose,
+                allow_missing = allow_missing
+            ),
+            destep_odbc_driver_missing = fall_back,
+            destep_odbc_connection_failed = fall_back,
+            destep_list_tables_failed = fall_back,
+            destep_invalid_attribute_option_identifier = fall_back
         )
     }
 }
@@ -184,6 +231,8 @@ read_dest <- function(
 #' Connect to Microsoft Access database using ODBC
 #'
 #' @inheritParams read_dest
+#' @param allow_missing If `TRUE`, silently omit requested `tables` that do not
+#'   exist in the Access source rather than erroring.
 #'
 #' @keywords internal
 read__access_to_sqlite_odbc <- function(
@@ -191,7 +240,8 @@ read__access_to_sqlite_odbc <- function(
     sqlite = ":memory:",
     tables = NULL,
     drop = TRUE,
-    verbose = FALSE
+    verbose = FALSE,
+    allow_missing = FALSE
 ) {
     # check for available ODBC drivers
     odbc_drivers <- odbc::odbcListDrivers()
@@ -245,7 +295,7 @@ read__access_to_sqlite_odbc <- function(
                 )
             }
         }
-        abort(msg, "error_odbc_driver_missing")
+        abort(msg, "destep_odbc_driver_missing")
     }
 
     if (verbose) {
@@ -261,15 +311,16 @@ read__access_to_sqlite_odbc <- function(
         error = function(e) {
             abort(
                 paste0("Failed to connect using ODBC: ", e$message),
-                class = "error_odbc_connection_failed"
+                class = "destep_odbc_connection_failed"
             )
         }
     )
 
     on.exit(DBI::dbDisconnect(conn_accdb), add = TRUE)
 
-    if (is.null(tables)) {
-        tables <- tryCatch(
+    available <- NULL
+    if (is.null(tables) || isTRUE(allow_missing)) {
+        available <- tryCatch(
             DBI::dbListTables(conn_accdb),
             error = function(e) {
                 abort(
@@ -277,12 +328,28 @@ read__access_to_sqlite_odbc <- function(
                         "Failed to list tables from Access database: ",
                         e$message
                     ),
-                    class = "error_list_tables_failed"
+                    class = "destep_list_tables_failed"
                 )
             }
         )
     }
-    tables <- read__normalize_tables(tables)
+    if (is.null(tables)) {
+        tables <- read__normalize_tables(available)
+    } else {
+        tables <- read__normalize_tables(tables)
+        if (isTRUE(allow_missing)) {
+            tables <- intersect(tables, available)
+            if (length(tables) == 0L) {
+                abort(
+                    sprintf(
+                        "None of the requested table(s) were found in '%s'",
+                        accdb
+                    ),
+                    "destep_no_tables_to_convert"
+                )
+            }
+        }
+    }
 
     read__with_sqlite_target(sqlite, function(conn_sql) {
         tryCatch(
@@ -329,7 +396,7 @@ read__access_to_sqlite_odbc <- function(
                             "Failed to convert Microsoft Access database to SQLite: %s",
                             e$message
                         ),
-                        "error_invalid_attribute_option_identifier"
+                        "destep_invalid_attribute_option_identifier"
                     )
                 } else {
                     stop(e)
@@ -416,7 +483,7 @@ read__dump_mdb_schemas <- function(mdb_schema, mdb_schema_args, accdb) {
                 accdb,
                 paste(schema, collapse = "\n")
             ),
-            "error_mdb_schema_failed"
+            "destep_mdb_schema_failed"
         )
     }
     read__parse_mdb_schemas(schema)
@@ -486,19 +553,26 @@ read__split_mdb_inserts <- function(sql, batch_size = 500L) {
         return(character())
     }
 
-    # Check common statement delimiters emitted by mdb-export while avoiding any
-    # copy/scan on single-statement tables such as the 40+ MB SCHEDULE_YEAR.
-    sep <- NULL
-    if (grepl(";\nINSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
-        sep <- ";\nINSERT INTO "
-    } else if (grepl(";\r\nINSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
-        sep <- ";\r\nINSERT INTO "
-    } else if (grepl(";INSERT INTO ", sql, fixed = TRUE, useBytes = TRUE)) {
-        sep <- ";INSERT INTO "
+    # Scan once with a single PCRE2 pattern covering all three mdb-export
+    # statement delimiters so large single-statement dumps (e.g., 40+ MB
+    # SCHEDULE_YEAR) are never scanned three separate times.
+    delim_match <- regexpr(
+        ";(?:\r?\n)?INSERT INTO ",
+        sql,
+        perl = TRUE,
+        useBytes = TRUE
+    )
+    if (delim_match[[1L]] < 1L) {
+        return(sql)
     }
 
-    if (is.null(sep)) {
-        return(sql)
+    delim_len <- attr(delim_match, "match.length")[[1L]]
+    sep <- if (delim_len == 14L) {
+        ";\nINSERT INTO "
+    } else if (delim_len == 15L) {
+        ";\r\nINSERT INTO "
+    } else {
+        ";INSERT INTO "
     }
 
     stmts <- strsplit(sql, sep, fixed = TRUE, useBytes = TRUE)[[1L]]
@@ -547,7 +621,7 @@ read__export_mdb_table <- function(mdb_export, accdb, tbl, sql_file, err_file) {
                 accdb,
                 err_msg
             ),
-            "error_mdb_export_failed"
+            "destep_mdb_export_failed"
         )
     }
     sql_file
@@ -556,6 +630,8 @@ read__export_mdb_table <- function(mdb_export, accdb, tbl, sql_file, err_file) {
 #' Convert Microsoft Access database to SQLite using mdbtools
 #'
 #' @inheritParams read_dest
+#' @param allow_missing If `TRUE`, silently omit requested `tables` that do not
+#'   exist in the Access source rather than erroring.
 #'
 #' @note This function requires 'mdbtools' installed and can be found in PATH,
 #'       which means that it only works on macOS and Linux. For Windows, use
@@ -567,7 +643,8 @@ read__access_to_sqlite_mdbtools <- function(
     sqlite = ":memory:",
     tables = NULL,
     drop = TRUE,
-    verbose = FALSE
+    verbose = FALSE,
+    allow_missing = FALSE
 ) {
     # use mdbtools on macOS and Linux
     mdbtools <- c(
@@ -585,7 +662,7 @@ read__access_to_sqlite_mdbtools <- function(
                 ),
                 names(miss)[miss][[1L]]
             ),
-            "error_mdbtools_not_found"
+            "destep_mdbtools_not_found"
         )
     }
 
@@ -603,7 +680,7 @@ read__access_to_sqlite_mdbtools <- function(
     if (!is.null(attr(mdb_schema_ver, "status"))) {
         abort(
             "Failed to get the version of 'mdb-schema'.",
-            "error_mdbtools_schema_version_failed"
+            "destep_mdbtools_schema_version_failed"
         )
     }
     mdb_schema_ver <- numeric_version(sub(
@@ -648,7 +725,7 @@ read__access_to_sqlite_mdbtools <- function(
         if (!is.null(attr(tables, "status"))) {
             abort(
                 sprintf("Failed to list tables from '%s': %s", accdb, tables),
-                "error_mdb_tables_failed"
+                "destep_mdb_tables_failed"
             )
         }
     }
@@ -661,16 +738,29 @@ read__access_to_sqlite_mdbtools <- function(
         mdb_schema_args,
         accdb
     )
-    missing_tables <- setdiff(tables, names(schemas))
-    if (length(missing_tables) > 0L) {
-        abort(
-            sprintf(
-                "Failed to dump schema of table '%s' from '%s': table not found",
-                missing_tables[[1L]],
-                accdb
-            ),
-            "error_mdb_schema_failed"
-        )
+    if (isTRUE(allow_missing)) {
+        tables <- intersect(tables, names(schemas))
+        if (length(tables) == 0L) {
+            abort(
+                sprintf(
+                    "None of the requested table(s) were found in '%s'",
+                    accdb
+                ),
+                "destep_no_tables_to_convert"
+            )
+        }
+    } else {
+        missing_tables <- setdiff(tables, names(schemas))
+        if (length(missing_tables) > 0L) {
+            abort(
+                sprintf(
+                    "Failed to dump schema of table '%s' from '%s': table not found",
+                    missing_tables[[1L]],
+                    accdb
+                ),
+                "destep_mdb_schema_failed"
+            )
+        }
     }
 
     sql_file <- tempfile("destep-mdb-export-", fileext = ".sql")

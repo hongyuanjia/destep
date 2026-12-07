@@ -58,18 +58,30 @@ test_that("retired solver adapter options cannot silently alter a model", {
         )
     }
     expect_error(destep_opts(c("objects", "dest")), "preset")
-    expect_error(destep_opts("objects", "constant"), "Unknown or unnamed")
+    expect_error(
+        destep_opts("objects", "constant"),
+        "Unknown or unnamed",
+        class = "destep_invalid_options"
+    )
     expect_s3_class(destep_opts(hvac_options = list()), "destep_options")
     expect_error(
         destep_opts(hvac = "ideal_loads", hvac_options = list()),
-        "hvac_options"
+        "hvac_options",
+        class = "destep_invalid_options"
     )
     expect_s3_class(destep_opts(hvac = "physical"), "destep_options")
+    expect_error(
+        destep_opts(
+            hvac = "physical",
+            hvac_options = list(chiller_nominal_cop = 4)
+        ),
+        class = "destep_conflicting_hvac_equipment_option"
+    )
     opts <- destep_opts(
         hvac = "physical",
-        hvac_options = list(chiller_nominal_cop = 4)
+        hvac_options = list(supply_fan_delta_pressure_pa = 800)
     )
-    expect_equal(opts$hvac_options$chiller_nominal_cop, 4)
+    expect_equal(opts$hvac_options$supply_fan_delta_pressure_pa, 800)
     invalid <- destep_opts()
     invalid$terrain <- "Forest"
     expect_error(to_idf(NULL, options = invalid), "fields")
@@ -84,12 +96,120 @@ test_that("retired solver adapter options cannot silently alter a model", {
         invalid$window_model <- method
         expect_error(to_idf(NULL, options = invalid), "fields")
     }
-    expect_error(to_idf(NULL, options = list()), "destep_opts")
+    expect_error(
+        to_idf(NULL, options = list()),
+        "destep_opts",
+        class = "destep_invalid_options"
+    )
 })
 
-test_that("conversion audit labels necessary moisture EMS", {
-    basic <- conv__conversion_options(destep_opts())
-    expect_equal(nrow(conv__mode_audit(basic)$ems), 0L)
+test_that("destep_opts eagerly validates hvac_options overrides at construction time", {
+    spec <- hvac__option_spec()
+    expect_length(spec$forbidden, 17L)
+    for (key in spec$forbidden) {
+        expect_error(
+            destep_opts(
+                hvac = "physical",
+                hvac_options = stats::setNames(list(1), key)
+            ),
+            class = "destep_conflicting_hvac_equipment_option",
+            info = key
+        )
+    }
+
+    # Unknown keys, non-list inputs, unnamed lists, and duplicate names fail fast.
+    expect_error(destep_opts(hvac_options = list(unknown_knob = 1)))
+    expect_error(destep_opts(
+        hvac_options = c(supply_fan_total_efficiency = 0.7)
+    ))
+    expect_error(destep_opts(hvac_options = list(0.7)))
+    expect_error(destep_opts(
+        hvac_options = list(
+            supply_fan_total_efficiency = 0.7,
+            supply_fan_total_efficiency = 0.8
+        )
+    ))
+
+    # Wrong types and non-finite / out-of-range physical values fail fast.
+    invalid_cases <- list(
+        list(supply_fan_total_efficiency = "0.7"),
+        list(supply_fan_total_efficiency = TRUE),
+        list(supply_fan_total_efficiency = NULL),
+        list(supply_fan_total_efficiency = c(0.6, 0.7)),
+        list(supply_fan_total_efficiency = NA_real_),
+        list(supply_fan_total_efficiency = Inf),
+        list(supply_fan_total_efficiency = 0),
+        list(supply_fan_total_efficiency = -0.1),
+        list(supply_fan_total_efficiency = 1.01),
+        list(supply_fan_motor_efficiency = 0),
+        list(supply_fan_motor_efficiency = 1.1),
+        list(supply_fan_motor_in_air_fraction = -0.01),
+        list(supply_fan_motor_in_air_fraction = 1.01),
+        list(supply_fan_delta_pressure_pa = -1),
+        list(return_fan_total_efficiency = 0),
+        list(return_fan_motor_efficiency = 0),
+        list(return_fan_motor_in_air_fraction = -0.1),
+        list(return_fan_delta_pressure_pa = -10),
+        list(return_fan_power_coefficient_1 = "0.2"),
+        list(return_fan_power_coefficient_3 = NA_real_),
+        list(return_fan_power_coefficient_5 = Inf),
+        list(zone_exhaust_fan_total_efficiency = 0),
+        list(zone_exhaust_fan_total_efficiency = 1.5),
+        list(zone_exhaust_fan_pressure_rise_pa = -0.1),
+        list(heating_coil_rated_air_water_convection_ratio = 0),
+        list(heating_coil_rated_air_water_convection_ratio = -0.5),
+        list(heating_coil_rated_air_water_convection_ratio = Inf),
+        list(zone_outdoor_air_flow_m3_s = c(0.1, 0.2)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = -0.05)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = NA_real_)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = Inf)),
+        list(zone_outdoor_air_flow_m3_s = c("1" = 0.1, "1" = 0.2)),
+        list(
+            zone_outdoor_air_flow_m3_s = stats::setNames(numeric(), character())
+        ),
+        list(zone_outdoor_air_flow_m3_s = list("1" = 0.1))
+    )
+    for (bad in invalid_cases) {
+        expect_error(
+            destep_opts(hvac = "physical", hvac_options = bad),
+            info = paste(names(bad)[[1L]], deparse(bad[[1L]]))
+        )
+    }
+
+    # Valid overrides across all 17 accepted keys succeed, including exact boundaries.
+    valid <- list(
+        supply_fan_total_efficiency = 1,
+        supply_fan_delta_pressure_pa = 0,
+        supply_fan_motor_efficiency = 0.85,
+        supply_fan_motor_in_air_fraction = 0,
+        return_fan_total_efficiency = 0.75,
+        return_fan_delta_pressure_pa = 0,
+        return_fan_motor_efficiency = 1,
+        return_fan_motor_in_air_fraction = 1,
+        return_fan_power_coefficient_1 = 0.35,
+        return_fan_power_coefficient_2 = 0.30,
+        return_fan_power_coefficient_3 = -0.54,
+        return_fan_power_coefficient_4 = 0.87,
+        return_fan_power_coefficient_5 = 0,
+        zone_exhaust_fan_total_efficiency = 0.6,
+        zone_exhaust_fan_pressure_rise_pa = 0,
+        heating_coil_rated_air_water_convection_ratio = 0.5,
+        zone_outdoor_air_flow_m3_s = c("1" = 0, "2" = 0.25)
+    )
+    opts <- destep_opts(hvac = "physical", hvac_options = valid)
+    expect_s3_class(opts, "destep_options")
+    expect_identical(opts$hvac_options, valid)
+
+    # Post-construction mutation is also caught at the conv__resolve_options() boundary.
+    mutated <- opts
+    mutated$hvac_options$supply_fan_total_efficiency <- 2
+    expect_error(conv__resolve_options(mutated))
+})
+
+test_that("conversion audit accepts destep_options directly and labels necessary moisture EMS", {
+    opts <- destep_opts()
+    expect_equal(nrow(conv__mode_audit(opts)$ems), 0L)
+    expect_identical(conv__mode_audit(opts)$preset, "objects")
     equip_prov <- data.table::data.table(
         program = "DeST_Moisture_1_Control",
         purpose = "equipment_moisture",
@@ -97,7 +217,8 @@ test_that("conversion audit labels necessary moisture EMS", {
         zone_name = "Room 1",
         object_name = "Room 1 Equipment Moisture"
     )
-    audit <- conv__mode_audit(basic, ems_provenance = equip_prov)
+    audit <- conv__mode_audit(opts, ems_provenance = equip_prov)
+    expect_identical(audit$preset, "objects")
     expect_identical(audit$ems$purpose, "equipment_moisture")
     expect_identical(audit$ems$requirement, "source_input")
     expect_match(
@@ -113,7 +234,7 @@ test_that("conversion audit labels necessary moisture EMS", {
         object_name = "Room 1 People Moisture"
     )
     combined <- ems__combine_provenance(equip_prov, people_prov)
-    audit <- conv__mode_audit(basic, ems_provenance = combined)
+    audit <- conv__mode_audit(opts, ems_provenance = combined)
     expect_identical(tail(audit$ems$purpose, 1L), "people_moisture")
     expect_true(all(audit$ems$requirement == "source_input"))
 })
@@ -129,14 +250,16 @@ test_that("preset strings and options objects produce equivalent real conversion
     from_object <- suppressWarnings(to_idf(src, "23.1", options = opts))
     expect_equal(from_object$to_table(), from_string$to_table())
     expect_equal(
-        attr(from_object, "conversion"),
-        attr(from_string, "conversion")
+        destep_audit(from_object),
+        destep_audit(from_string)
     )
+    expect_null(attr(from_object, "conversion"))
+    expect_null(attr(from_object, "ventilation"))
     expect_identical(opts, destep_opts())
     custom <- destep_opts(surface_convection = "energyplus")
     converted <- suppressWarnings(to_idf(src, "23.1", options = custom))
     expect_true(converted$is_valid())
-    audit <- attr(converted, "conversion")
+    audit <- destep_audit(converted)
     expect_identical(audit$options, custom)
     expect_s3_class(audit$hvac$source$components, "data.table")
     expect_true(any(grepl(
@@ -145,7 +268,7 @@ test_that("preset strings and options objects produce equivalent real conversion
         fixed = TRUE
     )))
     expect_equal(audit$effective$surface_convection, "energyplus")
-    expect_equal(audit$simulation, attr(from_string, "conversion")$simulation)
+    expect_equal(audit$simulation, destep_audit(from_string)$simulation)
     expect_true(all(audit$simulation$selection == "retained_default"))
     expect_true(
         "SurfaceProperty:ConvectionCoefficients" %in%
@@ -206,7 +329,7 @@ test_that("conversion audit identifies supply humidity EMS", {
         object_name = c("DeST AC_SYS 1", "DeST AC_SYS 1")
     )
     audit <- conv__mode_audit(
-        list(mode = "objects"),
+        destep_opts(),
         ems_provenance = supply_prov
     )
     expect_identical(
@@ -238,7 +361,8 @@ test_that("state control choices are explicit and validated", {
     expect_identical(destep_opts()$ventilation_control, "outdoor_band")
     expect_error(
         destep_opts(ventilation_control = "target_prediction"),
-        "standard"
+        "standard",
+        class = "destep_invalid_options"
     )
     expect_error(
         destep_opts(occupant_sensible = "native_replay"),
@@ -246,7 +370,11 @@ test_that("state control choices are explicit and validated", {
     )
     db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(db))
-    expect_error(conv__generation_version(db, "23.1", options), "26.1")
+    expect_error(
+        conv__generation_version(db, "23.1", options),
+        "26.1",
+        class = "destep_unsupported_target_version"
+    )
     expect_equal(
         as.character(conv__generation_version(db, "26.1", options)),
         "26.1.0"
@@ -267,7 +395,11 @@ test_that("state control choices are explicit and validated", {
         "26.2.0"
     )
     feedback_opts <- destep_opts(occupant_sensible = "temperature_feedback")
-    expect_error(conv__generation_version(db, "9.1", feedback_opts), "9.2")
+    expect_error(
+        conv__generation_version(db, "9.1", feedback_opts),
+        "9.2",
+        class = "destep_unsupported_target_version"
+    )
     expect_equal(
         as.character(conv__generation_version(db, "26.2", feedback_opts)),
         "26.2.0"
@@ -332,7 +464,7 @@ test_that("target-state controls emit upfront fields and structured provenance",
         fixed = TRUE
     )))
 
-    audit <- attr(idf, "conversion")
+    audit <- destep_audit(idf)
     expect_identical(audit$versions$generation, "26.2.0")
     expect_identical(audit$versions$target, "26.2.0")
     expect_identical(audit$versions$transition, "none")
@@ -346,7 +478,9 @@ test_that("target-state controls emit upfront fields and structured provenance",
         audit$state_controls$prediction_site_policy,
         "source_location_retained_including_elevation"
     )
-    expect_true(all(attr(idf, "ventilation")$DENSITY_BASIS == "standard"))
+    expect_true(all(audit$ventilation$DENSITY_BASIS == "standard"))
+    expect_null(attr(idf, "ventilation"))
+    expect_null(attr(idf, "conversion"))
 })
 
 # A small source database distinguishes effective inputs from unused catalogue
@@ -564,7 +698,7 @@ test_that("direct target-version emission produces valid IDFs across 9.2 to 26.2
 
     for (ver in installed) {
         idf <- suppressWarnings(to_idf(src, ver = ver))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$target, ver)
@@ -633,7 +767,7 @@ test_that("direct target-version emission works for target_prediction on 26.2", 
 
     for (ver in targets) {
         idf <- suppressWarnings(to_idf(src, ver = ver, options = opts))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$target, ver)
@@ -668,11 +802,68 @@ test_that("direct emission handles hvac = none and 9.0.1/9.1.0 targets", {
 
     for (ver in installed) {
         idf <- suppressWarnings(to_idf(src, ver = ver))
-        audit <- attr(idf, "conversion")
+        audit <- destep_audit(idf)
         expect_identical(audit$hvac$resolved, "none", info = ver)
         expect_identical(as.character(idf$version()), ver)
         expect_identical(audit$versions$generation, ver)
         expect_identical(audit$versions$transition, "none")
         expect_true(idf$is_valid(level = "final"), info = ver)
     }
+})
+
+test_that("destep_audit() validates targets and reads unified to_idf()/to_epw() audits", {
+    expect_error(destep_audit(NULL), class = "destep_invalid_audit_target")
+    expect_error(destep_audit(list()), class = "destep_invalid_audit_target")
+    expect_error(destep_audit(42L), class = "destep_invalid_audit_target")
+    fake <- structure(list(), destep_audit = list(preset = "objects"))
+    expect_error(destep_audit(fake), class = "destep_invalid_audit_target")
+    expect_error(
+        destep_audit(eplusr::empty_idf("23.1")),
+        class = "destep_invalid_audit_target"
+    )
+    expect_false(exists(
+        "conv__conversion_options",
+        envir = asNamespace("destep"),
+        inherits = FALSE
+    ))
+
+    # Synthetic EPW output carries the unified destep_audit attribute readable via destep_audit().
+    epw_con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(epw_con), add = TRUE)
+    DBI::dbWriteTable(
+        epw_con,
+        "ENVIRONMENT",
+        data.frame(
+            CITY_ID = 1L,
+            CITY_NAME = "Test City",
+            PROVINCE = "Test Province",
+            COUNTRY = "Test Country",
+            LATITUDE = 0,
+            LONGITUDE = 120,
+            ELEVATION = 10,
+            PROPERTY = 12000L
+        )
+    )
+    DBI::dbWriteTable(
+        epw_con,
+        "CLIMATE_DATA",
+        data.frame(
+            ID = rep(1L, 8760L),
+            HOUR = 0:8759,
+            DRY_BULB_T = rep(20, 8760L),
+            DAMP = rep(7.5, 8760L),
+            HORI_TOTAL_RAD = rep(0, 8760L),
+            HORI_SCATTER_RAD = rep(0, 8760L),
+            T_GROUND = rep(15, 8760L),
+            T_SKY = rep(260, 8760L),
+            WS = rep(2, 8760L),
+            WD = rep(1L, 8760L),
+            B = rep(101325, 8760L)
+        )
+    )
+    epw <- to_epw(epw_con)
+    epw_audit <- destep_audit(epw)
+    expect_type(epw_audit, "list")
+    expect_identical(epw_audit$hour_count, 8760L)
+    expect_null(attr(epw, "conversion"))
 })

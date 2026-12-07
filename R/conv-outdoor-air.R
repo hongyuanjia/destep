@@ -11,7 +11,6 @@ outdoor_air__convert <- function(dest, ep) {
     # Flow/Person lets EnergyPlus multiply the per-person requirement by zone
     # occupancy without repeating per-room list construction.
     out <- conv__add(
-        dest,
         ep,
         "DesignSpecification:OutdoorAir" := list(
             name = outdoor_air$ENERGYPLUS_OUTDOOR_AIR_NAME,

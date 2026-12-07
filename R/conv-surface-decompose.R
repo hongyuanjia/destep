@@ -288,13 +288,18 @@ surface__partition_by_diagonals <- function(
     surface,
     avoid_points = data.table::data.table(),
     profile = eplus_geom__profile(),
-    strategy = "shortest"
+    strategy = "shortest",
+    frame = NULL
 ) {
     count <- nrow(surface)
     if (count < 3L || count > 128L || nrow(avoid_points) > 0L) {
         return(NULL)
     }
-    coordinates <- geom__coordinates(surface)
+    coordinates <- if (!is.null(frame)) {
+        frame$coordinates
+    } else {
+        geom__coordinates(surface)
+    }
     if (
         anyNA(coordinates) ||
             any(!is.finite(coordinates)) ||
@@ -305,7 +310,7 @@ surface__partition_by_diagonals <- function(
     }
     # Ordinary convex decomposition must not turn a harmless straight point into
     # a required diagonal. Remove only redundant boundary vertices here.
-    if (any(surface__redundant_vertices(surface, profile))) {
+    if (any(surface__redundant_vertices(coordinates, profile))) {
         surface <- data.table::copy(surface)
         data.table::set(surface, j = "PROTECTED", value = FALSE)
         surface <- surface__simplify_polygon(surface, profile)
@@ -313,12 +318,15 @@ surface__partition_by_diagonals <- function(
         if (count < 3L) {
             return(NULL)
         }
+        coordinates <- geom__coordinates(surface)
+        if (anyNA(coordinates) || any(!is.finite(coordinates))) {
+            return(NULL)
+        }
+        frame <- NULL
     }
-    coordinates <- geom__coordinates(surface)
-    if (anyNA(coordinates) || any(!is.finite(coordinates))) {
-        return(NULL)
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(coordinates, profile$normal_magnitude)
     }
-    frame <- geom__polygon_frame(surface, profile$normal_magnitude)
     if (!frame$valid || frame$planarity_error > profile$planarity_distance) {
         return(NULL)
     }
@@ -510,12 +518,15 @@ surface__partition_by_diagonals <- function(
 surface__triangulate_polygon <- function(
     surface,
     avoid_points = data.table::data.table(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    frame = NULL
 ) {
     tolerance <- profile$intersection
     distance_tolerance <- profile$coordinate_distance
     surface <- data.table::copy(surface)
-    frame <- geom__polygon_frame(surface, profile$normal_magnitude)
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(surface, profile$normal_magnitude)
+    }
     if (!frame$valid) {
         geom__unit_normal(surface, profile$normal_magnitude)
     }
@@ -569,7 +580,7 @@ surface__triangulate_polygon <- function(
     # boundary-only triangulations without changing the aggregate host area.
     if (
         nrow(avoid_xy) > 0L &&
-            geom__polygon_is_convex(surface, profile$angle)
+            geom__polygon_is_convex(surface, profile$angle, frame = frame)
     ) {
         span <- apply(xy, 2L, range)
         grid <- expand.grid(
@@ -808,13 +819,19 @@ surface__triangulate_polygon <- function(
 surface__partition_polygon <- function(
     surface,
     avoid_points = data.table::data.table(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    frame = NULL
 ) {
-    direct <- surface__partition_by_diagonals(surface, avoid_points, profile)
+    direct <- surface__partition_by_diagonals(
+        surface,
+        avoid_points,
+        profile,
+        frame = frame
+    )
     if (!is.null(direct)) {
         return(direct)
     }
-    surface__triangulate_polygon(surface, avoid_points, profile)
+    surface__triangulate_polygon(surface, avoid_points, profile, frame = frame)
 }
 
 # Merge adjacent triangulation parts with a deterministic greedy policy whenever
@@ -1007,11 +1024,14 @@ surface__merge_convex_parts <- function(
 # Decompose only explicit convex clipping consumer planes that are concave,
 # merge redundant triangulation diagonals back into maximal convex regions, and
 # attach deterministic PART / PART_COUNT columns to the plane point table.
+# Optional `plane_frames` (list(planes, frames)) avoids rebuilding frames for
+# planes already validated in surface__normalize_topology().
 surface__decompose_planes <- function(
     point,
     surface,
     window = data.table::data.table(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    plane_frames = NULL
 ) {
     coordinate_columns <- geom__coordinate_columns()
     point <- data.table::copy(point)
@@ -1041,13 +1061,30 @@ surface__decompose_planes <- function(
             empty_window <- window[0L]
             window_by_plane <- NULL
             n_cand <- length(cand_planes)
+            frame_match <- if (!is.null(plane_frames)) {
+                collapse::fmatch(cand_planes, plane_frames$planes)
+            } else {
+                rep.int(NA_integer_, n_cand)
+            }
             split_list <- vector("list", n_cand)
             split_planes <- vector(typeof(cand_planes), n_cand)
             n_split <- 0L
             for (i in seq_len(n_cand)) {
                 idx <- cand_groups[[i]]
-                coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
-                if (!geom__polygon_is_convex(coords, profile$angle)) {
+                fm <- frame_match[[i]]
+                p_frame <- if (!is.na(fm)) plane_frames$frames[[fm]] else NULL
+                coords <- if (!is.null(p_frame)) {
+                    p_frame$coordinates
+                } else {
+                    cbind(pt_x[idx], pt_y[idx], pt_z[idx])
+                }
+                if (
+                    !geom__polygon_is_convex(
+                        coords,
+                        profile$angle,
+                        frame = p_frame
+                    )
+                ) {
                     # Only consumers requiring convex clipping enter this branch.
                     # Prefer direct convex regions for shadow geometry. A
                     # protected point alone does not require this split: the
@@ -1086,7 +1123,8 @@ surface__decompose_planes <- function(
                             c("PLANE", coordinate_columns)
                         ),
                         avoid_points,
-                        profile
+                        profile,
+                        frame = p_frame
                     )
                     n_split <- n_split + 1L
                     split_list[[n_split]] <- collapse::ss(

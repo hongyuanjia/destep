@@ -20,8 +20,8 @@ checks. If both pass or both fail, conversion stops with both diagnostics.
 Explicit choices should follow source provenance.}
 }
 \value{
-An \code{eplusr::Epw} object. The \code{destep_audit} attribute records input
-repairs and radiation diagnostics.
+An \code{eplusr::Epw} object. Use \code{\link[=destep_audit]{destep_audit()}} to read the attached
+input repairs and radiation diagnostics.
 }
 \description{
 \code{to_epw()} converts the selected \code{CLIMATE_DATA} hourly series in a DeST
@@ -46,4 +46,7 @@ an all-zero year), both candidates can pass and an explicit choice is needed.
 The audit records the requested and selected conventions, selection reason,
 and candidate diagnostics. Automatic-selection errors inherit from
 \code{destep_radiation_time_error} and expose these diagnostics as \verb{$candidates}.
+}
+\seealso{
+\code{\link[=destep_audit]{destep_audit()}}, \code{\link[=to_idf]{to_idf()}}
 }

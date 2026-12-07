@@ -218,7 +218,7 @@ test_that("single-room main water coil uses the source water boundary", {
         target$class_name()
     )))
     expect_equal(target$object_num(class = "Coil:Heating:Electric"), 0L)
-    water <- attr(target, "conversion")$hvac$water
+    water <- destep_audit(target)$hvac$water
     expect_equal(water$schedule_id, c(52L, 52L))
     expect_equal(water$minimum_c, c(60, 60))
     manager <- target$to_table(
@@ -398,7 +398,7 @@ test_that("room terminal capacity is independent of central AHU reheat", {
         )]),
         c(10000, 10000)
     )
-    audit <- attr(idf, "conversion")$hvac$terminals
+    audit <- destep_audit(idf)$hvac$terminals
     expect_equal(audit$terminal_capacity_w, c(10000, 10000))
     expect_identical(
         unique(audit$terminal_type_origin),
@@ -535,7 +535,9 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
             availability_schedule = "\u7a7a\u8c03\u65f6\u95f4\u8868",
             heating_schedule = "Heat SP",
             cooling_schedule = "Cool SP"
-        )
+        ),
+        humidity_schedule_names = c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP"),
+        supply_rh_schedule_name = "\u6e7f\u5ea6\u4e0b\u9650"
     )
     multi <- list(
         system_id = 2L,
@@ -552,7 +554,9 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
             availability_schedule = c("AC Avail", "AC Avail"),
             heating_schedule = c("Heat SP", "Heat SP"),
             cooling_schedule = c("Cool SP", "Cool SP")
-        )
+        ),
+        humidity_schedule_names = character(),
+        supply_rh_schedule_name = NULL
     )
 
     expect_identical(hvac__descriptor_system(single), single$system)
@@ -575,9 +579,7 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
     modern_out <- hvac__normalize_legacy_names(
         model = ep_modern,
         sources = list(single, multi),
-        water = data.table::copy(water_modern),
-        humidity_names = list(character(), character()),
-        supply_rh_names = list(NULL, NULL)
+        water = data.table::copy(water_modern)
     )
     expect_length(modern_out$name_map$zone, 0L)
     expect_length(modern_out$name_map$schedule, 0L)
@@ -586,9 +588,32 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
         "\u529e\u516c\u5ba41"
     )
     expect_identical(modern_out$water$schedule_name, "\u51b7\u6c34")
+    expect_identical(
+        modern_out$sources[[1L]]$humidity_schedule_names,
+        c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP")
+    )
+    expect_identical(
+        modern_out$sources[[1L]]$supply_rh_schedule_name,
+        "\u6e7f\u5ea6\u4e0b\u9650"
+    )
 
-    # On <= 9.0.1 targets with non-ASCII names, dictionary remapping updates
-    # zones, system/zone/water/humidity schedules in one vectorized pass.
+    # On <= 9.0.1 targets with ASCII-only names, no renames occur.
+    ep_legacy_ascii <- eplusr::empty_idf("9.0.1")
+    ep_legacy_ascii$add(
+        Zone = list(name = "Zone_1"),
+        `Schedule:Constant` = list(name = "AC Avail", hourly_value = 1)
+    )
+    ascii_out <- hvac__normalize_legacy_names(
+        model = ep_legacy_ascii,
+        sources = list(single, multi),
+        water = data.table::copy(water_modern)
+    )
+    expect_length(ascii_out$name_map$zone, 0L)
+    expect_length(ascii_out$name_map$schedule, 0L)
+
+    # On <= 9.0.1 targets with non-ASCII names, conv__normalize_object_names()
+    # rename table updates zones, system/zone/water/humidity schedules directly
+    # on canonical descriptors in one vectorized pass.
     ep_legacy <- eplusr::empty_idf("9.0.1")
     ep_legacy$add(
         Zone = list(name = "\u529e\u516c\u5ba41"),
@@ -612,12 +637,7 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
     legacy_out <- hvac__normalize_legacy_names(
         model = ep_legacy,
         sources = list(single, multi),
-        water = data.table::copy(water_modern),
-        humidity_names = list(
-            c("\u6e7f\u5ea6\u4e0b\u9650", "Cool SP"),
-            character()
-        ),
-        supply_rh_names = list("\u6e7f\u5ea6\u4e0b\u9650", NULL)
+        water = data.table::copy(water_modern)
     )
     expect_length(legacy_out$name_map$zone, 2L)
     expect_length(legacy_out$name_map$schedule, 4L)
@@ -642,9 +662,23 @@ test_that("descriptor accessors and legacy name normalization handle single-zone
         "^DeST Object [0-9]+$"
     )
     expect_match(legacy_out$water$schedule_name, "^DeST Object [0-9]+$")
-    expect_match(legacy_out$humidity_names[[1L]][[1L]], "^DeST Object [0-9]+$")
-    expect_identical(legacy_out$humidity_names[[1L]][[2L]], "Cool SP")
-    expect_match(legacy_out$supply_rh_names[[1L]], "^DeST Object [0-9]+$")
+    expect_match(
+        legacy_out$sources[[1L]]$humidity_schedule_names[[1L]],
+        "^DeST Object [0-9]+$"
+    )
+    expect_identical(
+        legacy_out$sources[[1L]]$humidity_schedule_names[[2L]],
+        "Cool SP"
+    )
+    expect_match(
+        legacy_out$sources[[1L]]$supply_rh_schedule_name,
+        "^DeST Object [0-9]+$"
+    )
+    expect_identical(
+        legacy_out$sources[[2L]]$humidity_schedule_names,
+        character()
+    )
+    expect_null(legacy_out$sources[[2L]]$supply_rh_schedule_name)
 
     expect_error(
         hvac__validate_air_treatment_path(
@@ -687,17 +721,20 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
     conv__cache_init(con)
     on.exit(conv__cache_clear(con), add = TRUE)
 
-    # Required schedule IDs collect AHU water and AC_SYS supply-RH references.
-    req_ids <- hvac__required_schedule_ids(con)
-    expect_setequal(req_ids, c(8L, 9L, 10L, 11L, 12L))
+    # Prepared schedule IDs collect active two-pipe water (8), active EMS supply
+    # minimum RH (11), and active room control IDs without over-reporting unused
+    # four-pipe water (9, 10) or unmapped supply maximum RH (12).
+    prep <- hvac__prepare_sources(con)
+    expect_setequal(prep$schedule_ids, c(1L, 2L, 3L, 4L, 5L, 8L, 11L))
+    expect_setequal(prep$rh_schedule_ids, c(4L, 5L))
 
     base <- hvac_test__base_idf(con, "9.1.0")
     expect_warning(
-        hvac_out <- hvac__convert(con, base, options = NULL),
+        hvac_out <- hvac_test__commit(con, base, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct <- hvac_out$model
-    result <- hvac_out$result
+    result <- hvac_out$result$audit
     expect_true(direct$is_valid())
     expect_null(attr(direct, "hvac_result"))
 
@@ -729,6 +766,11 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
     expect_equal(desc$zones$terminal_capacity_w, 1500)
     expect_identical(desc$recovery$status, "constant_sensible")
     expect_identical(desc$air_treatment$status, "native_electric_steam")
+    expect_identical(
+        desc$humidity_schedule_names,
+        c("Room RH Min", "Room RH Max")
+    )
+    expect_identical(desc$supply_rh_schedule_name, "Supply RH Min")
 
     # Boundary plants replaced with PlantComponent:TemperatureSource and
     # two-pipe availability schedules wired to loops and coils.
@@ -816,11 +858,11 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
     base_cav <- hvac_test__base_idf(con_cav, "9.1.0")
     expect_warning(
-        cav_out <- hvac__convert(con_cav, base_cav, options = NULL),
+        cav_out <- hvac_test__commit(con_cav, base_cav, options = NULL),
         class = "destep_assumed_hvac_terminal_type"
     )
     direct_cav <- cav_out$model
-    res_cav <- cav_out$result
+    res_cav <- cav_out$result$audit
     expect_true(direct_cav$is_valid())
     expect_null(attr(direct_cav, "hvac_result"))
     expect_identical(res_cav$systems[[1L]]$path, "multizone_cav")
@@ -862,7 +904,7 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
     base_vav <- hvac_test__base_idf(con_vav, "9.1.0")
     expect_warning(
-        vav_out <- hvac__convert(
+        vav_out <- hvac_test__commit(
             con_vav,
             base_vav,
             options = list(return_fan_power_coefficient_1 = 0.25)
@@ -870,7 +912,7 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
         class = "destep_assumed_hvac_terminal_type"
     )
     direct_vav <- vav_out$model
-    res_vav <- vav_out$result
+    res_vav <- vav_out$result$audit
     expect_true(direct_vav$is_valid())
     expect_null(attr(direct_vav, "hvac_result"))
     expect_identical(res_vav$systems[[1L]]$path, "multizone_vav")
@@ -893,4 +935,83 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
         2L
     )
     expect_equal(direct_vav$object_num(class = "Fan:ZoneExhaust"), 2L)
+})
+
+test_that("hvac__convert returns a pure conv__result bundle with schedule_ids and deferred commit", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    base <- hvac_test__base_idf(con, "23.1.0")
+    before_classes <- base$class_name()
+
+    conv_res <- suppressWarnings(hvac__convert(con, base))
+    expect_true(conv__is_result(conv_res))
+    expect_true(is.list(conv_res$objects))
+    expect_true(nrow(conv_res$objects$object) > 0L)
+    expect_true(data.table::is.data.table(conv_res$records))
+    expect_true(nrow(conv_res$records) > 0L)
+
+    # Pure builder does not commit HVAC loops onto `base` before explicit commit.
+    expect_identical(base$class_name(), before_classes)
+    expect_false("AirLoopHVAC" %in% base$class_name())
+
+    # facts$schedule_ids includes exact active two-pipe water (8) + EMS supply
+    # RH (11) + room control IDs without unused four-pipe water (9, 10) or
+    # unmapped max RH (12).
+    expect_setequal(
+        conv_res$facts$schedule_ids,
+        c(1L, 2L, 3L, 4L, 5L, 8L, 11L)
+    )
+    expect_setequal(conv_res$facts$rh_schedule_ids, c(4L, 5L))
+    expect_false(anyNA(conv_res$facts$schedule_ids))
+    expect_false(anyDuplicated(conv_res$facts$schedule_ids) > 0L)
+
+    # EMS provenance is carried symmetrically in both facts and audit.
+    expect_identical(
+        conv_res$facts$ems_provenance,
+        conv_res$audit$ems_provenance
+    )
+    expect_equal(nrow(conv_res$facts$ems_provenance), 2L)
+
+    # Committing the conv__result() bundle yields a valid final EnergyPlus IDF.
+    conv__commit_outputs(base, conv_res)
+    expect_true(base$is_valid("final"))
+    expect_equal(base$object_num(class = "AirLoopHVAC"), 1L)
+    expect_equal(base$object_num(class = "EnergyManagementSystem:Program"), 2L)
+
+    # Without supply-RH EMS, $records is NULL while schedule_ids covers multizone
+    # supply-temperature and room control schedules.
+    con_mz <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        water_type = 2L,
+        terminal_max = c(3000, 4000)
+    )
+    on.exit(DBI::dbDisconnect(con_mz), add = TRUE)
+    base_mz <- hvac_test__base_idf(con_mz, "23.1.0")
+    res_mz <- suppressWarnings(hvac__convert(con_mz, base_mz))
+    expect_true(conv__is_result(res_mz))
+    expect_null(res_mz$records)
+    expect_equal(nrow(res_mz$facts$ems_provenance), 0L)
+    expect_setequal(res_mz$facts$schedule_ids, c(1L, 2L, 3L, 6L, 9L, 10L))
+    expect_identical(res_mz$facts$rh_schedule_ids, integer())
+    expect_true(
+        res_mz$facts$systems[[1L]]$system$supply_temperature_schedule_id[[
+            1L
+        ]] %in%
+            res_mz$facts$schedule_ids
+    )
 })
