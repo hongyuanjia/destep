@@ -1,68 +1,6 @@
 # Pure eplusr IDF/IDD private-environment bridge helpers used by to_idf() and
 # converter modules to assemble EnergyPlus IDF objects.
 
-# Give non-ASCII objects stable names accepted by the EnergyPlus 9.0.1 parser
-# and return a structured old -> new rename mapping data.table(class_name,
-# object_id, old_name, new_name). Normalize only when the target version
-# requires ASCII (<= 9.0.1), returning an empty typed table with zero object
-# snapshot overhead when no normalization is needed.
-conv__normalize_object_names <- function(ep, target_version = ep$version()) {
-    empty_map <- data.table::data.table(
-        class_name = character(),
-        object_id = integer(),
-        old_name = character(),
-        new_name = character()
-    )
-    if (
-        as.numeric_version(target_version) >
-            as.numeric_version(EP_VERSIONS$legacy_base)
-    ) {
-        return(empty_map)
-    }
-
-    # Read object identifiers, class ids, and names directly from eplusr's
-    # internal tables instead of expanding every field via ep$to_table() or
-    # capturing before/after model$object() snapshots.
-    priv <- eplusr::get_priv_env(ep)
-    objects <- priv$idf_env()$object
-    named <- collapse::whichNA(objects$object_name, invert = TRUE)
-    non_ascii <- if (length(named) > 0L) {
-        named[grepl(
-            "[^\\x01-\\x7f]",
-            objects$object_name[named],
-            perl = TRUE
-        )]
-    } else {
-        integer()
-    }
-    if (length(non_ascii) == 0L) {
-        return(empty_map)
-    }
-
-    # Capture original metadata before ep$rename() mutates idf_env()$object.
-    # Object ids are deterministic within one converted model, remain short,
-    # and avoid collisions between distinct source names after normalization.
-    ids <- as.integer(objects$object_id[non_ascii])
-    old_names <- as.character(objects$object_name[non_ascii])
-    idd_cls <- priv$idd_env()$class
-    class_names <- as.character(
-        idd_cls$class_name[collapse::fmatch(
-            objects$class_id[non_ascii],
-            idd_cls$class_id
-        )]
-    )
-    replacements <- sprintf("DeST Object %d", ids)
-    arguments <- as.list(stats::setNames(ids, replacements))
-    invisible(do.call(ep$rename, arguments))
-
-    data.table::data.table(
-        class_name = class_names,
-        object_id = ids,
-        old_name = old_names,
-        new_name = replacements
-    )
-}
-
 # Attach single-line comments to existing IDF objects selected by class or id.
 conv__comment <- function(ep, class = NULL, object = NULL, comment) {
     obj <- eplusr::get_idf_object(

@@ -405,21 +405,50 @@ hvac__resolve_system_options <- function(
         )
         effective$cooling_coil_design_setpoint_c <- supply_bounds[[1L]]
         effective$heating_coil_design_setpoint_c <- supply_bounds[[2L]]
+        system <- data.table::copy(source$system)
+        data.table::set(
+            system,
+            1L,
+            "cooling_design_supply_temperature_c",
+            supply_bounds[[1L]]
+        )
+        data.table::set(
+            system,
+            1L,
+            "heating_design_supply_temperature_c",
+            supply_bounds[[2L]]
+        )
+        source$system <- system
     }
 
     hvac__assert_heater_source(
         source$system$source_heater_id[[1L]],
         source$system$ac_system_id[[1L]]
     )
+    # AHU reheat is a central component, not permission for zone reheat.
+    # Stop until that separate component has an independently verified mapping.
+    hvac__assert_no_central_reheat(
+        source$system$source_reheat_type[[1L]],
+        system_id = source$system$ac_system_id[[1L]]
+    )
     hvac__validate_options(effective, path)
 
-    if (path != "single_zone_cav") {
-        # AHU reheat is a central component, not permission for zone reheat.
-        # Stop until that separate component has an independently verified mapping.
-        hvac__assert_no_central_reheat(
-            source$system$source_reheat_type[[1L]],
-            system_id = source$system$ac_system_id[[1L]]
+    if (path == "single_zone_cav") {
+        zones <- data.table::copy(source$zones)
+        data.table::set(
+            zones,
+            NULL,
+            "outdoor_air_flow_m3_s",
+            source$system$outdoor_air_flow_m3_s[[1L]]
         )
+        data.table::set(
+            zones,
+            NULL,
+            "outdoor_air_allocation_origin",
+            "source_single_zone_system_total"
+        )
+        source$zones <- zones
+    } else {
         if (
             any(
                 source$zones$terminal_has_reheat &

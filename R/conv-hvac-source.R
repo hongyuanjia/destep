@@ -126,15 +126,6 @@ hvac__economizer_type <- function(outdoor_air_control_type) {
     unname(control_types[[source_code]])
 }
 
-# Select the active controller maximum while retaining source capacity.
-hvac__maximum_outdoor_air_flow <- function(source) {
-    checkmate::assert_data_table(source, nrows = 1L)
-    if (source$economizer_type[[1L]] == "NoEconomizer") {
-        return(source$outdoor_air_flow_m3_s[[1L]])
-    }
-    source$outdoor_air_capacity_m3_s[[1L]]
-}
-
 # Read and validate the conditioned-room ownership records used by physical HVAC.
 hvac__conditioned_controls <- function(dest) {
     controls <- control__room_table(dest)
@@ -1251,4 +1242,658 @@ hvac__system_property <- function(dest, system_id, name) {
         )
     }
     value
+}
+
+# Read validated ROOM terminal capacities and linked ROOM_REHEATER_TYPE
+# properties while keeping EXT_PROPERTY traversal and ROOM/ROOM_GROUP schema
+# checks private to the HVAC source module.
+hvac__read_room_terminal_inputs <- function(dest, room_ids) {
+    checkmate::assert_integerish(room_ids, any.missing = FALSE, unique = TRUE)
+    hvac__assert_source_table(
+        dest,
+        "ROOM",
+        c("ID", "SET_TERMINAL_MAX"),
+        "The DeST model",
+        TRUE
+    )
+    rooms <- hvac__read_table(dest, "ROOM")
+    hvac__assert_unique_key(rooms$ID, "ROOM.ID")
+    rows <- collapse::fmatch(room_ids, rooms$ID)
+    if (anyNA(rows)) {
+        abort(
+            "Unresolved ROOM terminal references.",
+            class = "destep_unresolved_hvac_terminal"
+        )
+    }
+    rooms <- collapse::ss(rooms, rows)
+    roots <- if ("EXT_PROPERTY" %in% names(rooms)) {
+        rooms$EXT_PROPERTY
+    } else {
+        rep(0L, nrow(rooms))
+    }
+    property_type <- hvac__linked_integer_property(
+        dest,
+        roots,
+        "ROOM_REHEATER_TYPE"
+    )
+    group_property_type <- rep(NA_integer_, nrow(rooms))
+    if (
+        "OF_ROOM_GROUP" %in%
+            names(rooms) &&
+            db_has_fields(
+                dest,
+                "ROOM_GROUP",
+                c("ROOM_GROUP_ID", "EXT_PROPERTY")
+            )
+    ) {
+        groups <- hvac__read_table(dest, "ROOM_GROUP")
+        hvac__assert_unique_key(
+            groups$ROOM_GROUP_ID,
+            "ROOM_GROUP.ROOM_GROUP_ID"
+        )
+        group_roots <- groups$EXT_PROPERTY[collapse::fmatch(
+            rooms$OF_ROOM_GROUP,
+            groups$ROOM_GROUP_ID
+        )]
+        group_property_type <- hvac__linked_integer_property(
+            dest,
+            group_roots,
+            "ROOM_REHEATER_TYPE"
+        )
+    }
+    list(
+        room_ids = as.integer(room_ids),
+        capacity = as.numeric(rooms$SET_TERMINAL_MAX),
+        property_type = property_type,
+        group_property_type = group_property_type
+    )
+}
+
+# Construct the strictly symmetric 1-row airside system descriptor shared by
+# single-zone CAV, multizone CAV, and multizone VAV so downstream graph
+# builders consume identical column names and types without path branching.
+hvac__airside_system_record <- function(
+    systems,
+    air_handlers,
+    availability_schedule,
+    minimum_supply_flow_m3_s,
+    maximum_supply_flow_m3_s,
+    outdoor_air_flow_m3_s,
+    outdoor_air_capacity_m3_s,
+    supply_temperature_schedule_id = NA_integer_,
+    supply_temperature_schedule = NA_character_,
+    cooling_design_supply_temperature_c = NA_real_,
+    heating_design_supply_temperature_c = NA_real_
+) {
+    economizer_type <- hvac__economizer_type(systems$FRESH_AIR_TYPE[[1L]])
+    maximum_outdoor_air_flow <- if (economizer_type == "NoEconomizer") {
+        outdoor_air_flow_m3_s
+    } else {
+        outdoor_air_capacity_m3_s
+    }
+    data.table::data.table(
+        ac_system_id = as.integer(systems$AC_SYS_ID[[1L]]),
+        ac_system_name = as.character(systems$NAME[[1L]]),
+        ac_system_type = as.integer(systems$AC_SYS_TYPE[[1L]]),
+        source_water_type = as.integer(systems$WATER_TYPE[[1L]]),
+        outdoor_air_control_type = as.integer(systems$FRESH_AIR_TYPE[[1L]]),
+        economizer_type = economizer_type,
+        ahu_id = as.integer(air_handlers$AHU_ID[[1L]]),
+        source_heater_id = as.integer(air_handlers$HEATER[[1L]]),
+        source_reheat_type = as.integer(air_handlers$REHEAT_TYPE[[1L]]),
+        availability_schedule = as.character(availability_schedule),
+        minimum_supply_flow_m3_s = as.numeric(minimum_supply_flow_m3_s),
+        maximum_supply_flow_m3_s = as.numeric(maximum_supply_flow_m3_s),
+        outdoor_air_flow_m3_s = as.numeric(outdoor_air_flow_m3_s),
+        outdoor_air_capacity_m3_s = as.numeric(outdoor_air_capacity_m3_s),
+        maximum_outdoor_air_flow_m3_s = as.numeric(maximum_outdoor_air_flow),
+        return_air_capacity_m3_s = as.numeric(
+            maximum_supply_flow_m3_s - outdoor_air_flow_m3_s
+        ),
+        supply_temperature_schedule_id = as.integer(
+            supply_temperature_schedule_id
+        ),
+        supply_temperature_schedule = as.character(
+            supply_temperature_schedule
+        ),
+        cooling_design_supply_temperature_c = as.numeric(
+            cooling_design_supply_temperature_c
+        ),
+        heating_design_supply_temperature_c = as.numeric(
+            heating_design_supply_temperature_c
+        )
+    )
+}
+
+# Load and validate the shared AC_SYS, AHU, ROOM, fresh-air, and terminal
+# records common to single-zone CAV and multizone CAV/VAV airside sources.
+hvac__read_airside_base <- function(
+    dest,
+    system_id,
+    extra_fields = list(),
+    allowed_types = DEST_AC_SYS_TYPE$supported,
+    schema_context = "Physical HVAC conversion",
+    type_context = "Physical HVAC conversion",
+    single_room = FALSE
+) {
+    checkmate::assert_number(
+        system_id,
+        finite = TRUE,
+        .var.name = "DeST AC_SYS_ID"
+    )
+    required <- list(
+        AC_SYS = unique(c(
+            "AC_SYS_ID",
+            "NAME",
+            "AC_SYS_TYPE",
+            "WATER_TYPE",
+            "FRESH_AIR_TYPE",
+            "MIN_FRESH_AIR_VOLUME",
+            "MAX_FRESH_AIR_VOLUME",
+            "SUPPLY_T_MIN",
+            "SUPPLY_T_MAX",
+            extra_fields$AC_SYS
+        )),
+        AHU = unique(c(
+            "AHU_ID",
+            "OF_AC_SYS",
+            "HEATER",
+            "REHEAT_TYPE",
+            extra_fields$AHU
+        )),
+        ROOM = unique(c(
+            "ID",
+            "VOLUME",
+            "SET_AIR_FLOWNUM_MAX",
+            "SET_TERMINAL_MAX",
+            "OF_ROOM_GROUP",
+            extra_fields$ROOM
+        ))
+    )
+    for (table in names(required)) {
+        if (
+            !db_has_rows(dest, table) ||
+                !db_has_fields(dest, table, required[[table]])
+        ) {
+            abort(
+                sprintf(
+                    "%s requires DeST table %s with fields: %s.",
+                    schema_context,
+                    table,
+                    paste(required[[table]], collapse = ", ")
+                ),
+                class = "destep_invalid_hvac_source_schema"
+            )
+        }
+    }
+
+    controls <- hvac__conditioned_controls(dest)
+    controls <- controls[controls$OF_AC_SYS == system_id]
+    if (single_room) {
+        checkmate::assert_data_table(
+            controls,
+            nrows = 1L,
+            .var.name = paste("one conditioned room for AC_SYS", system_id)
+        )
+    } else {
+        checkmate::assert_data_table(
+            controls,
+            min.rows = 1L,
+            .var.name = paste("conditioned rooms for AC_SYS", system_id)
+        )
+    }
+
+    systems <- hvac__read_table(dest, "AC_SYS")
+    systems <- systems[systems$AC_SYS_ID == system_id]
+    checkmate::assert_data_table(
+        systems,
+        nrows = 1L,
+        .var.name = paste("one physical-HVAC AC_SYS", system_id)
+    )
+    hvac__assert_ac_sys_type(
+        systems$AC_SYS_TYPE[[1L]],
+        allowed = allowed_types,
+        system_id = system_id,
+        context = type_context
+    )
+    hvac__assert_fresh_air_type(
+        systems$FRESH_AIR_TYPE[[1L]],
+        system_id = system_id
+    )
+
+    air_handlers <- hvac__read_table(dest, "AHU")
+    air_handlers <- air_handlers[air_handlers$OF_AC_SYS == system_id]
+    checkmate::assert_data_table(
+        air_handlers,
+        nrows = 1L,
+        .var.name = paste("one physical-HVAC AHU for AC_SYS", system_id)
+    )
+
+    rooms <- hvac__read_table(dest, "ROOM")
+    room_index <- collapse::fmatch(controls$ROOM_ID, rooms$ID)
+    checkmate::assert_integerish(
+        room_index,
+        len = nrow(controls),
+        lower = 1L,
+        any.missing = FALSE,
+        .var.name = "conditioned ROOM references"
+    )
+    selected_rooms <- collapse::ss(rooms, room_index)
+
+    outdoor_minimum <- hvac__flow_m3_h_to_m3_s(
+        systems$MIN_FRESH_AIR_VOLUME[[1L]]
+    )
+    outdoor_maximum <- hvac__flow_m3_h_to_m3_s(
+        systems$MAX_FRESH_AIR_VOLUME[[1L]]
+    )
+    checkmate::assert_number(
+        outdoor_minimum,
+        lower = .Machine$double.eps,
+        finite = TRUE,
+        .var.name = "AC_SYS minimum outdoor-air flow"
+    )
+    checkmate::assert_number(
+        outdoor_maximum,
+        lower = outdoor_minimum,
+        finite = TRUE,
+        .var.name = "AC_SYS maximum outdoor-air flow"
+    )
+
+    terminals <- hvac__room_terminal_source(dest, controls$ROOM_ID)
+    zones <- data.table::data.table(
+        room_id = controls$ROOM_ID,
+        zone_name = controls$ROOM_NAME,
+        availability_schedule = controls$AC_SCHEDULE_NAME,
+        heating_schedule = controls$HEATING_SCHEDULE_NAME,
+        cooling_schedule = controls$COOLING_SCHEDULE_NAME,
+        volume_m3 = as.numeric(selected_rooms$VOLUME)
+    )
+    for (field in setdiff(names(terminals), "room_id")) {
+        data.table::set(zones, NULL, field, terminals[[field]])
+    }
+
+    list(
+        controls = controls,
+        system = systems,
+        ahu = air_handlers,
+        rooms = selected_rooms,
+        terminals = terminals,
+        zones = zones,
+        outdoor_minimum = outdoor_minimum,
+        outdoor_maximum = outdoor_maximum
+    )
+}
+
+# Read source-backed fields for one single-zone type-0 air system onto the
+# strictly symmetric list(system = <1-row dt>, zones = <1-row dt>) plan shape
+# shared with multizone systems.
+hvac__single_zone_cav_source <- function(dest, system_id) {
+    base <- hvac__read_airside_base(
+        dest,
+        system_id,
+        allowed_types = DEST_AC_SYS_TYPE$cav,
+        schema_context = "Physical HVAC conversion",
+        type_context = "Single-zone physical HVAC conversion",
+        single_room = TRUE
+    )
+    systems <- base$system
+    air_handlers <- base$ahu
+    rooms <- base$rooms
+    zones <- base$zones
+    outdoor_minimum <- base$outdoor_minimum
+    outdoor_maximum <- base$outdoor_maximum
+    bounds <- hvac__single_supply_bounds(dest, systems)
+
+    supply_flow <- hvac__flow_m3_h_to_m3_s(
+        rooms$SET_AIR_FLOWNUM_MAX[[1L]] * rooms$VOLUME[[1L]]
+    )
+    checkmate::assert_number(
+        supply_flow,
+        lower = .Machine$double.eps,
+        finite = TRUE,
+        .var.name = "ROOM maximum supply-air flow"
+    )
+    checkmate::assert_true(
+        supply_flow >= outdoor_minimum,
+        .var.name = "supply flow not lower than outdoor-air flow"
+    )
+
+    if (
+        zones$terminal_has_reheat[[1L]] &&
+            zones$terminal_type[[1L]] != DEST_ROOM_REHEATER_TYPE$electric
+    ) {
+        abort(
+            "Single-zone CAV hot-water terminal reheat requires a verified terminal water-loop mapping.",
+            class = "destep_unsupported_hvac_terminal_type"
+        )
+    }
+
+    min_ach <- if ("SET_AIR_FLOWNUM_MIN" %in% names(rooms)) {
+        as.numeric(rooms$SET_AIR_FLOWNUM_MIN)
+    } else {
+        NA_real_
+    }
+    source_min_oa <- if (
+        "MIN_FRESH_FLOW_NUM" %in%
+            names(rooms) &&
+            !anyNA(rooms$MIN_FRESH_FLOW_NUM)
+    ) {
+        hvac__flow_m3_h_to_m3_s(rooms$MIN_FRESH_FLOW_NUM)
+    } else {
+        NA_real_
+    }
+    source_min_supply <- if (!is.na(min_ach[[1L]])) {
+        hvac__flow_m3_h_to_m3_s(min_ach * zones$volume_m3)
+    } else {
+        NA_real_
+    }
+
+    data.table::set(zones, NULL, "minimum_air_changes_per_hour", min_ach)
+    data.table::set(
+        zones,
+        NULL,
+        "maximum_air_changes_per_hour",
+        as.numeric(rooms$SET_AIR_FLOWNUM_MAX)
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_outdoor_air_flow_m3_s",
+        source_min_oa
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_supply_flow_m3_s",
+        source_min_supply
+    )
+    data.table::set(zones, NULL, "maximum_supply_flow_m3_s", supply_flow)
+    data.table::set(zones, NULL, "minimum_supply_flow_m3_s", supply_flow)
+
+    list(
+        system = hvac__airside_system_record(
+            systems = systems,
+            air_handlers = air_handlers,
+            availability_schedule = zones$availability_schedule[[1L]],
+            minimum_supply_flow_m3_s = supply_flow,
+            maximum_supply_flow_m3_s = supply_flow,
+            outdoor_air_flow_m3_s = outdoor_minimum,
+            outdoor_air_capacity_m3_s = outdoor_maximum,
+            cooling_design_supply_temperature_c = bounds[[1L]],
+            heating_design_supply_temperature_c = bounds[[2L]]
+        ),
+        zones = zones
+    )
+}
+
+# Reconcile a small terminal-flow closure gap against minimum outdoor air.
+hvac__reconcile_minimum_supply_flows <- function(
+    minimum_supply_flows,
+    minimum_outdoor_air_flow,
+    relative_tolerance = 1e-4
+) {
+    checkmate::assert_numeric(
+        minimum_supply_flows,
+        min.len = 1L,
+        lower = .Machine$double.eps,
+        finite = TRUE
+    )
+    checkmate::assert_number(
+        minimum_outdoor_air_flow,
+        lower = .Machine$double.eps,
+        finite = TRUE
+    )
+    checkmate::assert_number(
+        relative_tolerance,
+        lower = .Machine$double.eps,
+        upper = 1,
+        finite = TRUE
+    )
+
+    supply_total <- sum(minimum_supply_flows)
+    deficit <- minimum_outdoor_air_flow - supply_total
+    if (deficit <= 0) {
+        return(minimum_supply_flows)
+    }
+
+    tolerance <- max(
+        1e-8,
+        minimum_outdoor_air_flow * relative_tolerance
+    )
+    if (deficit > tolerance) {
+        abort(
+            sprintf(
+                paste0(
+                    "ROOM minimum supply-air flows sum to %.9f m3/s, ",
+                    "below the AC_SYS minimum outdoor-air flow %.9f m3/s ",
+                    "by more than the %.4f%% reconciliation tolerance."
+                ),
+                supply_total,
+                minimum_outdoor_air_flow,
+                relative_tolerance * 100
+            ),
+            class = "destep_invalid_hvac_air_balance"
+        )
+    }
+
+    # Preserve each zone's source share while closing the system air balance.
+    reconciled <- minimum_supply_flows *
+        minimum_outdoor_air_flow /
+        supply_total
+    reconciled[[length(reconciled)]] <- reconciled[[length(reconciled)]] +
+        minimum_outdoor_air_flow -
+        sum(reconciled)
+    if (deficit > 1e-8) {
+        warn(
+            sprintf(
+                paste0(
+                    "ROOM minimum supply-air flows sum to %.9f m3/s, ",
+                    "slightly below the AC_SYS minimum outdoor-air flow ",
+                    "%.9f m3/s. Terminal minimum flows were scaled ",
+                    "proportionally to close the air balance."
+                ),
+                supply_total,
+                minimum_outdoor_air_flow
+            ),
+            class = "destep_normalized_hvac_minimum_flow"
+        )
+    }
+    reconciled
+}
+
+# Read one supported multizone airside ownership and flow graph onto the
+# strictly symmetric list(system, zones) schema shared with single-zone CAV.
+hvac__multizone_airside_source <- function(dest, system_id) {
+    base <- hvac__read_airside_base(
+        dest,
+        system_id,
+        extra_fields = list(
+            ROOM = c("SET_AIR_FLOWNUM_MIN", "MIN_FRESH_FLOW_NUM")
+        ),
+        allowed_types = DEST_AC_SYS_TYPE$supported,
+        schema_context = "Multizone physical HVAC conversion",
+        type_context = "The current multizone physical HVAC path",
+        single_room = FALSE
+    )
+    systems <- base$system
+    air_handlers <- base$ahu
+    rooms <- base$rooms
+    zones <- base$zones
+    outdoor_minimum <- base$outdoor_minimum
+    outdoor_maximum <- base$outdoor_maximum
+
+    supply_temperature <- hvac__supply_temperature_source(dest, systems)
+
+    data.table::set(
+        zones,
+        NULL,
+        "minimum_air_changes_per_hour",
+        as.numeric(rooms$SET_AIR_FLOWNUM_MIN)
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "maximum_air_changes_per_hour",
+        as.numeric(rooms$SET_AIR_FLOWNUM_MAX)
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_outdoor_air_flow_m3_s",
+        hvac__flow_m3_h_to_m3_s(rooms$MIN_FRESH_FLOW_NUM)
+    )
+    data.table::setorderv(zones, "room_id")
+    data.table::set(
+        zones,
+        NULL,
+        "source_minimum_supply_flow_m3_s",
+        hvac__flow_m3_h_to_m3_s(
+            zones$minimum_air_changes_per_hour * zones$volume_m3
+        )
+    )
+    data.table::set(
+        zones,
+        NULL,
+        "maximum_supply_flow_m3_s",
+        hvac__flow_m3_h_to_m3_s(
+            zones$maximum_air_changes_per_hour * zones$volume_m3
+        )
+    )
+    checkmate::assert_numeric(
+        zones$source_minimum_supply_flow_m3_s,
+        len = nrow(zones),
+        lower = .Machine$double.eps,
+        finite = TRUE,
+        .var.name = "ROOM declared minimum supply-air flows"
+    )
+    checkmate::assert_numeric(
+        zones$maximum_supply_flow_m3_s,
+        len = nrow(zones),
+        lower = .Machine$double.eps,
+        finite = TRUE,
+        .var.name = "ROOM maximum supply-air flows"
+    )
+    checkmate::assert_true(
+        all(
+            zones$maximum_supply_flow_m3_s >=
+                zones$source_minimum_supply_flow_m3_s
+        ),
+        .var.name = "ROOM maximum flows not lower than minimum flows"
+    )
+
+    # Type 0 operates each terminal at its design flow; the stored ROOM minimum
+    # does not describe the constant-flow operating limit observed in AE300.
+    if (systems$AC_SYS_TYPE[[1L]] == DEST_AC_SYS_TYPE$cav) {
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            zones$maximum_supply_flow_m3_s
+        )
+    } else {
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            zones$source_minimum_supply_flow_m3_s
+        )
+    }
+    availability <- unique(zones$availability_schedule)
+    checkmate::assert_character(
+        availability,
+        len = 1L,
+        min.chars = 1L,
+        .var.name = "one shared multizone availability schedule"
+    )
+
+    supply_maximum <- sum(zones$maximum_supply_flow_m3_s)
+    if (systems$AC_SYS_TYPE[[1L]] == DEST_AC_SYS_TYPE$vav) {
+        data.table::set(
+            zones,
+            NULL,
+            "minimum_supply_flow_m3_s",
+            hvac__reconcile_minimum_supply_flows(
+                zones$minimum_supply_flow_m3_s,
+                outdoor_minimum
+            )
+        )
+    }
+    checkmate::assert_true(
+        all(
+            zones$maximum_supply_flow_m3_s >= zones$minimum_supply_flow_m3_s
+        ),
+        .var.name = "normalized minimum flows not above maximum flows"
+    )
+    supply_minimum <- sum(zones$minimum_supply_flow_m3_s)
+    checkmate::assert_true(
+        supply_minimum >= outdoor_minimum,
+        .var.name = "minimum supply flow not lower than outdoor-air flow"
+    )
+    checkmate::assert_true(
+        supply_maximum + 1e-8 >= outdoor_maximum,
+        .var.name = "maximum supply flow not lower than outdoor-air capacity"
+    )
+
+    list(
+        system = hvac__airside_system_record(
+            systems = systems,
+            air_handlers = air_handlers,
+            availability_schedule = availability[[1L]],
+            minimum_supply_flow_m3_s = supply_minimum,
+            maximum_supply_flow_m3_s = supply_maximum,
+            outdoor_air_flow_m3_s = outdoor_minimum,
+            outdoor_air_capacity_m3_s = outdoor_maximum,
+            supply_temperature_schedule_id = supply_temperature$supply_temperature_schedule_id,
+            supply_temperature_schedule = supply_temperature$supply_temperature_schedule,
+            cooling_design_supply_temperature_c = supply_temperature$cooling_design_supply_temperature_c
+        ),
+        zones = zones
+    )
+}
+
+# Deep airside source-planning seam: enumerate every conditioned DeST AC_SYS,
+# enforce fan-network and system-type boundaries, and return strictly symmetric
+# list(system_id, path, system, zones) airside plans without exposing table
+# reading, EXT_PROPERTY traversal, or unit conversions to downstream planners.
+hvac__plan_airside_systems <- function(dest) {
+    controls <- hvac__conditioned_controls(dest)
+    systems <- hvac__read_table(dest, "AC_SYS")
+    system_ids <- sort(unique(controls$OF_AC_SYS))
+    hvac__assert_supported_fan_networks(dest, system_ids)
+    lapply(system_ids, function(system_id) {
+        system <- systems[systems$AC_SYS_ID == system_id]
+        checkmate::assert_data_table(
+            system,
+            nrows = 1L,
+            .var.name = paste("one referenced AC_SYS", system_id)
+        )
+        room_count <- length(collapse::whichv(controls$OF_AC_SYS, system_id))
+        system_type <- system$AC_SYS_TYPE[[1L]]
+        hvac__assert_ac_sys_type(
+            system_type,
+            allowed = DEST_AC_SYS_TYPE$supported,
+            system_id = system_id
+        )
+
+        # A one-room type-0 system uses the dedicated single-zone CAV path,
+        # normalized onto the exact symmetric list(system, zones) schema shared
+        # with multizone CAV and VAV paths.
+        if (system_type == DEST_AC_SYS_TYPE$cav && room_count == 1L) {
+            path <- "single_zone_cav"
+            source <- hvac__single_zone_cav_source(dest, system_id)
+        } else {
+            path <- if (system_type == DEST_AC_SYS_TYPE$cav) {
+                "multizone_cav"
+            } else {
+                "multizone_vav"
+            }
+            source <- hvac__multizone_airside_source(dest, system_id)
+        }
+        list(
+            system_id = system_id,
+            path = path,
+            system = source$system,
+            zones = source$zones
+        )
+    })
 }
