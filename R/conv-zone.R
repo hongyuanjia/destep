@@ -4,24 +4,22 @@
 zone__convert <- function(dest, ep, compile = TRUE) {
     checkmate::assert_flag(compile)
     # Floor area scales both sensible and moisture gains. Keep source precision
-    # so small rooms do not acquire a systematic per-area source bias.
-    room <- DBI::dbGetQuery(
-        dest,
-        "SELECT
-            R.ID                 AS ID,
-            R.NAME               AS NAME,
-            ROUND(R.VOLUME, 3)   AS VOLUME,
-            R.AREA               AS AREA,
-            S.NAME               AS STOREY_NAME,
-            S.MULTIPLE           AS STOREY_MULTIPLIER,
-            ROUND(S.HEIGHT, 3)   AS HEIGHT
-        FROM ROOM R
-        INNER JOIN STOREY S
-        ON R.OF_STOREY = S.ID
-        "
+    # so small rooms do not acquire a systematic per-area source bias. Reuse
+    # cached ROOM and STOREY reads instead of re-querying ROOM per converter.
+    room_dt <- db__read_table_cached(dest, "ROOM")
+    storey_dt <- db__read_table_cached(dest, "STOREY")
+    s_idx <- db__match_key(room_dt$OF_STOREY, storey_dt$ID)
+    keep <- collapse::whichNA(s_idx, invert = TRUE)
+    room <- data.table::data.table(
+        ID = room_dt$ID[keep],
+        NAME = room_dt$NAME[keep],
+        VOLUME = round(as.numeric(room_dt$VOLUME[keep]), 3L),
+        AREA = room_dt$AREA[keep],
+        STOREY_NAME = storey_dt$NAME[s_idx[keep]],
+        STOREY_MULTIPLIER = storey_dt$MULTIPLE[s_idx[keep]],
+        HEIGHT = round(as.numeric(storey_dt$HEIGHT[s_idx[keep]]), 3L)
     )
     assert_unique_name(room$NAME, "room")
-    data.table::setDT(room)
 
     # Group rooms by storey in first-appearance order to preserve deterministic
     # ZoneList and ZoneGroup numbering.

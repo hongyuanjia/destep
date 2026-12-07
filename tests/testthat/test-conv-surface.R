@@ -1481,3 +1481,25 @@ test_that("surface__geometry_audit() uses snake_case output_id across empty and 
     expect_equal(pop$area, 6)
     expect_identical(pop$vertices, 4L)
 })
+
+test_that("surface__opening_table and window__source_table share one cached opening join", {
+    dest <- destep_test__memory_fixture()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    openings <- surface__opening_table(dest)
+    expect_gt(nrow(openings), 0L)
+
+    # After surface__opening_table() warms opening_source:WINDOW, deleting from
+    # WINDOW on disk must not affect window__source_table(), proving zero
+    # repeated 6-table SQL joins.
+    DBI::dbExecute(dest, "DELETE FROM WINDOW")
+    win <- window__source_table(dest)
+    expect_gt(nrow(win), 0L)
+    expect_setequal(
+        paste0("WINDOW/", unique(win$ID)),
+        unique(openings$OPENING_ID[grepl("^WINDOW/", openings$OPENING_ID)])
+    )
+})

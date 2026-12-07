@@ -176,11 +176,17 @@ MAP_ID_NAME <- list(
     WINDOW_TYPE_DATA = c(id = "ID", name = "NAME", prefix = "Window Type Data")
 )
 
-# Check whether the bundled SQLite engine supports UPDATE ... FROM (3.33+).
-conv__sqlite_supports_update_from <- function() {
-    numeric_version(RSQLite::rsqliteVersion()[["library"]]) >=
-        numeric_version("3.33.0")
-}
+# Enclosure-kind prefixes prepended unconditionally to non-empty opaque
+# construction catalog tables because one DeST construction identifier can
+# appear across multiple EnergyPlus construction scopes.
+CONV_CONSTRUCTION_NAME_PREFIXES <- c(
+    SYS_OUTWALL = "ExtWall",
+    SYS_INWALL = "IntWall",
+    SYS_ROOF = "Roof",
+    SYS_GROUNDFLOOR = "GroundFloor",
+    SYS_MIDDLEFLOOR = "Ceiling",
+    SYS_AIRFLOOR = "Airfloor"
+)
 
 # Return the subset of MAP_ID_NAME tables whose normalized NAME/CNAME values
 # are actually consumed by to_idf() converters or contextual name prefixes,
@@ -213,6 +219,54 @@ conv__used_name_tables <- function() {
         "WINDOW",
         "WINDOW_TYPE_DATA"
     )
+}
+
+# Return tables eligible for the lightweight read-only clean-table precheck
+# before attach_temp materialization and name normalization: SCHEDULE_YEAR
+# (large BLOB payloads) and all SYS_* catalog tables consumed by to_idf().
+conv__precheck_name_tables <- function() {
+    c(
+        "SCHEDULE_YEAR",
+        grep("^SYS_", conv__used_name_tables(), value = TRUE)
+    )
+}
+
+# Inspect only the name column of one MAP_ID_NAME table to determine whether
+# conv__update_names() would mutate any row. Empty tables, missing tables, and
+# unprefixed tables with unique non-NULL, non-'.' (and ASCII when requested)
+# names return FALSE so attach_temp working copies keep them read-only on disk
+# and conv__update_names() skips unnecessary writes and ROW_NUMBER() sorts.
+conv__table_needs_name_update <- function(dest, table, ascii_only = FALSE) {
+    checkmate::assert_flag(ascii_only)
+    input <- MAP_ID_NAME[[table]]
+    if (
+        is.null(input) ||
+            !db__table_exists(dest, table) ||
+            !db_has_fields(dest, table, c(input[["id"]], input[["name"]]))
+    ) {
+        return(FALSE)
+    }
+    q_table <- as.character(DBI::dbQuoteIdentifier(dest, table))
+    q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
+    names_col <- DBI::dbGetQuery(
+        dest,
+        sprintf("SELECT %s FROM %s", q_name, q_table)
+    )[[1L]]
+    if (length(names_col) == 0L) {
+        return(FALSE)
+    }
+    if (table %in% names(CONV_CONSTRUCTION_NAME_PREFIXES)) {
+        return(TRUE)
+    }
+    if (anyNA(names_col)) {
+        return(TRUE)
+    }
+    if (!is.character(names_col)) {
+        names_col <- as.character(names_col)
+    }
+    collapse::anyv(names_col, ".") ||
+        collapse::any_duplicated(names_col) ||
+        (ascii_only && conv__has_non_ascii(names_col))
 }
 
 # Resolve requested DeST name-bearing tables and enforce the dependency order
@@ -333,11 +387,12 @@ conv__prefix_room_names <- function(dest, input) {
         MAP_ID_NAME$BUILDING[["id"]]
     ))
 
-    if (conv__sqlite_supports_update_from()) {
-        DBI::dbExecute(
-            dest,
-            sprintf(
-                "
+    # RSQLite (>= 2.2.1) bundles SQLite 3.33+, so UPDATE ... FROM joins rooms
+    # to their owning buildings in one pass without correlated subqueries.
+    DBI::dbExecute(
+        dest,
+        sprintf(
+            "
             WITH TMP AS (
                 SELECT ROOM.%s AS _ROOM_ID, BUILDING.%s AS _BLDG_NAME
                 FROM ROOM
@@ -349,43 +404,16 @@ conv__prefix_room_names <- function(dest, input) {
             FROM TMP
             WHERE TMP._ROOM_ID = ROOM.%s
             ",
-                q_id,
-                q_bldg_name,
-                q_storey_id,
-                q_bldg_id,
-                q_name,
-                q_name,
-                q_id
-            )
-        )
-        return(invisible(NULL))
-    }
-
-    DBI::dbExecute(
-        dest,
-        sprintf(
-            "
-        WITH TMP AS (
-            SELECT ROOM.%s, BUILDING.%s FROM ROOM
-            LEFT JOIN STOREY ON ROOM.OF_STOREY = STOREY.%s
-            LEFT JOIN BUILDING ON STOREY.OF_BUILDING = BUILDING.%s
-        )
-        UPDATE ROOM
-        SET %s = (
-            SELECT TMP.%s FROM TMP WHERE TMP.%s = ROOM.%s
-        ) || ' ' || %s
-        ",
             q_id,
             q_bldg_name,
             q_storey_id,
             q_bldg_id,
             q_name,
-            q_bldg_name,
-            q_id,
-            q_id,
-            q_name
+            q_name,
+            q_id
         )
     )
+    invisible(NULL)
 }
 
 # Prefix storey names with their owning building in multi-building models.
@@ -414,7 +442,7 @@ conv__prefix_storey_names <- function(dest, input) {
 
 # Derive surface names from the adjacent room or boundary plus the DeST
 # enclosure kind, then fall back to the generic surface prefix.
-conv__prefix_surface_names <- function(dest, table, input) {
+conv__prefix_surface_names <- function(dest, input) {
     q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
     q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
     q_prefix <- as.character(DBI::dbQuoteString(dest, input[["prefix"]]))
@@ -489,13 +517,12 @@ conv__prefix_surface_names <- function(dest, table, input) {
         q_shd_id
     )
 
-    if (conv__sqlite_supports_update_from()) {
-        # Use UPDATE ... FROM to join the derived names in one pass instead of
-        # an O(N^2) correlated CTE lookup followed by a second fallback scan.
-        DBI::dbExecute(
-            dest,
-            sprintf(
-                "
+    # Use UPDATE ... FROM (SQLite 3.33+, guaranteed by RSQLite >= 2.2.1) to
+    # join derived names and apply the generic fallback in a single pass.
+    DBI::dbExecute(
+        dest,
+        sprintf(
+            "
             WITH TMP AS (
                 SELECT
                     S.%s AS _SURF_ID,
@@ -514,42 +541,6 @@ conv__prefix_surface_names <- function(dest, table, input) {
             FROM TMP
             WHERE SURFACE.%s = TMP._SURF_ID
             ",
-                q_id,
-                q_room_name,
-                q_out_name,
-                q_gnd_name,
-                q_shd_name,
-                kind_case,
-                owner_joins,
-                q_name,
-                q_prefix,
-                q_id
-            )
-        )
-        return(invisible(NULL))
-    }
-
-    DBI::dbExecute(
-        dest,
-        sprintf(
-            "
-        WITH TMP AS (
-            SELECT
-                %s,
-                COALESCE(
-                    ROOM.%s, OUTSIDE.%s, GROUND.%s, SHADING.%s
-                ) AS ROOM_NAME,
-                %s AS SURFACE_KIND
-            FROM SURFACE S
-            %s
-        )
-        UPDATE SURFACE
-        SET %s = (
-            SELECT TMP.ROOM_NAME || ' ' || TMP.SURFACE_KIND
-            FROM TMP
-            WHERE SURFACE.%s = TMP.%s
-        )
-        ",
             q_id,
             q_room_name,
             q_out_name,
@@ -558,26 +549,17 @@ conv__prefix_surface_names <- function(dest, table, input) {
             kind_case,
             owner_joins,
             q_name,
-            q_id,
+            q_prefix,
             q_id
         )
     )
-
-    conv__fill_default_names(dest, table, input[["name"]], input[["prefix"]])
+    invisible(NULL)
 }
 
 # Add the enclosure kind to construction-library names because one DeST
 # construction identifier can occur in several EnergyPlus construction scopes.
 conv__prefix_construction_names <- function(dest, table, input) {
-    prefixes <- c(
-        SYS_OUTWALL = "ExtWall",
-        SYS_INWALL = "IntWall",
-        SYS_ROOF = "Roof",
-        SYS_GROUNDFLOOR = "GroundFloor",
-        SYS_MIDDLEFLOOR = "Ceiling",
-        SYS_AIRFLOOR = "Airfloor"
-    )
-    prefix <- unname(prefixes[table])
+    prefix <- unname(CONV_CONSTRUCTION_NAME_PREFIXES[table])
     if (length(prefix) == 0L || is.na(prefix)) {
         return(invisible(NULL))
     }
@@ -631,7 +613,7 @@ conv__prefix_contextual_names <- function(
             }
         }
     } else if (table == "SURFACE" && conv__has_multiple_rows(dest, "ROOM")) {
-        conv__prefix_surface_names(dest, table, input)
+        conv__prefix_surface_names(dest, input)
     } else {
         conv__prefix_construction_names(dest, table, input)
     }
@@ -645,13 +627,12 @@ conv__deduplicate_names <- function(dest, table, input) {
     q_id <- as.character(DBI::dbQuoteIdentifier(dest, input[["id"]]))
     q_name <- as.character(DBI::dbQuoteIdentifier(dest, input[["name"]]))
 
-    if (conv__sqlite_supports_update_from()) {
-        # Update only duplicated rows via UPDATE ... FROM to avoid an O(N^2)
-        # correlated CTE scan across every row in large tables such as SURFACE.
-        DBI::dbExecute(
-            dest,
-            sprintf(
-                "WITH TMP AS (
+    # Update only duplicated rows via UPDATE ... FROM (SQLite 3.33+, guaranteed
+    # by RSQLite >= 2.2.1) instead of scanning every row in a correlated CTE.
+    DBI::dbExecute(
+        dest,
+        sprintf(
+            "WITH TMP AS (
                 SELECT
                     %s AS _ROW_ID,
                     ' ' || CAST(SUFFIX - 1 AS TEXT) AS SUFFIX
@@ -667,41 +648,6 @@ conv__deduplicate_names <- function(dest, table, input) {
             SET %s = %s || TMP.SUFFIX
             FROM TMP
             WHERE %s.%s = TMP._ROW_ID",
-                q_id,
-                q_id,
-                q_name,
-                q_id,
-                q_table,
-                q_table,
-                q_name,
-                q_name,
-                q_table,
-                q_id
-            )
-        )
-        return(invisible(NULL))
-    }
-
-    DBI::dbExecute(
-        dest,
-        sprintf(
-            "-- create a temporary table to store the name suffix for duplicated names
-        WITH TMP AS (
-            SELECT
-                %s,
-                CASE WHEN SUFFIX = 1 THEN '' ELSE ' ' || CAST(SUFFIX - 1 AS TEXT) END AS SUFFIX
-            FROM
-            (
-                SELECT
-                    %s,
-                    ROW_NUMBER() OVER (PARTITION BY %s ORDER BY %s) AS SUFFIX
-                FROM %s
-            )
-        )
-
-        -- add suffix to the names
-        UPDATE %s
-        SET %s = %s || (SELECT SUFFIX FROM TMP WHERE %s.%s = TMP.%s)",
             q_id,
             q_id,
             q_name,
@@ -711,10 +657,10 @@ conv__deduplicate_names <- function(dest, table, input) {
             q_name,
             q_name,
             q_table,
-            q_id,
             q_id
         )
     )
+    invisible(NULL)
 }
 
 # Return 1-based positions of elements containing any non-ASCII character
@@ -874,6 +820,57 @@ conv__update_names <- function(dest, tables = NULL, ascii_only = FALSE) {
                 next
             }
             quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
+            # For static SYS_* catalog tables and SCHEDULE_YEAR, inspect only
+            # the name column first so clean tables avoid full-table UPDATE
+            # scans and ROW_NUMBER() window sorts, while prefixed opaque
+            # construction tables still receive their enclosure-kind prefixes
+            # and skip ROW_NUMBER() when names are already unique and complete.
+            if (table == "SCHEDULE_YEAR" || startsWith(table, "SYS_")) {
+                q_name <- as.character(DBI::dbQuoteIdentifier(
+                    dest,
+                    input[["name"]]
+                ))
+                names_col <- DBI::dbGetQuery(
+                    dest,
+                    sprintf("SELECT %s FROM %s", q_name, quoted)
+                )[[1L]]
+                if (length(names_col) == 0L) {
+                    next
+                }
+                has_prefix <- table %in% names(CONV_CONSTRUCTION_NAME_PREFIXES)
+                has_na <- anyNA(names_col)
+                names_chr <- if (is.character(names_col)) {
+                    names_col
+                } else {
+                    as.character(names_col)
+                }
+                has_missing <- has_na || collapse::anyv(names_chr, ".")
+                has_dups <- collapse::any_duplicated(names_chr)
+                has_non_ascii <- isTRUE(ascii_only) &&
+                    conv__has_non_ascii(names_chr)
+                if (
+                    !has_prefix &&
+                        !has_missing &&
+                        !has_dups &&
+                        !has_non_ascii
+                ) {
+                    next
+                }
+                if (has_missing) {
+                    conv__fill_missing_names(dest, table, input)
+                }
+                if (has_non_ascii) {
+                    conv__sanitize_non_ascii_names(dest, table, input)
+                }
+                if (has_prefix) {
+                    conv__prefix_construction_names(dest, table, input)
+                }
+                if (has_missing || has_dups) {
+                    conv__deduplicate_names(dest, table, input)
+                }
+                next
+            }
+
             has_rows <- nrow(DBI::dbGetQuery(
                 dest,
                 paste0("SELECT 1 FROM ", quoted, " LIMIT 1")

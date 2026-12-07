@@ -62,16 +62,14 @@ solar__source_audit <- function(dest) {
             if (has_binding) "unresolved_mode" else "missing_binding_field"
         )
         if (db_has_schema(dest, list(DIST_MODE = c("DIST_MODE_ID", fields)))) {
-            modes <- DBI::dbGetQuery(
-                dest,
-                "SELECT DIST_MODE_ID, DIST_AIR, DIST_ROOF, DIST_FLOOR, DIST_AROUND FROM DIST_MODE"
+            modes_all <- db__read_table_cached(dest, "DIST_MODE")
+            keep_modes <- !is.na(modes_all$DIST_MODE_ID) &
+                modes_all$DIST_MODE_ID %in% bindings$MODE_ID
+            modes <- collapse::ss(
+                modes_all,
+                which(keep_modes),
+                c("DIST_MODE_ID", fields)
             )
-            modes <- modes[
-                !is.na(modes$DIST_MODE_ID) &
-                    modes$DIST_MODE_ID %in% bindings$MODE_ID,
-                ,
-                drop = FALSE
-            ]
             if (collapse::any_duplicated(modes$DIST_MODE_ID)) {
                 abort(
                     "Ambiguous DIST_MODE_ID in window solar input.",

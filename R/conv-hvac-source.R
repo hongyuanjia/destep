@@ -640,6 +640,8 @@ hvac__read_ahu_properties <- function(dest, ahu_ids = NULL) {
 # Count model-local component records separately from embedded catalogue rows.
 # Neither a non-empty LIB_* table nor a component row alone establishes plant
 # ownership by the converted air system; later stages must resolve references.
+# Batches all present tables into one UNION ALL query (cached per active
+# conversion) instead of issuing up to ten separate SELECT COUNT(*) roundtrips.
 hvac__source_component_counts <- function(
     dest,
     tables = db_list_tables(dest)
@@ -656,23 +658,36 @@ hvac__source_component_counts <- function(
         "LIB_BOILER",
         "LIB_COOLINGTOWER"
     )
-    counts <- rep(NA_integer_, length(names))
     present <- names %in% tables
-    for (i in which(present)) {
-        counts[[i]] <- DBI::dbGetQuery(
-            dest,
-            paste0('SELECT COUNT(*) AS N FROM "', names[[i]], '"')
-        )$N[[1L]]
-    }
-    data.table::data.table(
-        TABLE = names,
-        SOURCE_ROLE = c(
-            rep("model_component", 7L),
-            rep("catalogue", 3L)
-        ),
-        PRESENT = present,
-        ROW_COUNT = counts
+    idx <- which(present)
+    cache_key <- paste0(
+        "hvac_source_component_counts:",
+        paste(idx, collapse = ",")
     )
+    data.table::copy(conv__cache_get(dest, cache_key, function() {
+        counts <- rep(NA_integer_, length(names))
+        if (length(idx) > 0L) {
+            sql <- paste(
+                sprintf(
+                    'SELECT %i AS IDX, COUNT(*) AS N FROM "%s"',
+                    idx,
+                    names[idx]
+                ),
+                collapse = " UNION ALL "
+            )
+            res <- DBI::dbGetQuery(dest, sql)
+            counts[res$IDX] <- as.integer(res$N)
+        }
+        data.table::data.table(
+            TABLE = names,
+            SOURCE_ROLE = c(
+                rep("model_component", 7L),
+                rep("catalogue", 3L)
+            ),
+            PRESENT = present,
+            ROW_COUNT = counts
+        )
+    }))
 }
 
 # Summarize plant records without treating catalogue rows as selected equipment.

@@ -20,7 +20,7 @@ Imports:
     DBI,
     eplusr,
     odbc,
-    RSQLite
+    RSQLite (>= 2.2.1)
 Suggests: 
     archive,
     httr2,

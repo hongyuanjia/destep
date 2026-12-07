@@ -176,6 +176,46 @@ db_has_rows <- function(dest, table) {
     query_has_rows(dest, table)
 }
 
+# Read one lightweight DeST source table once per active conversion, returning
+# a read-only cached data.table snapshot. Also populates the active db_has_rows
+# cache so subsequent existence checks avoid extra SQL roundtrips. Callers must
+# NOT mutate the returned data.table in place without calling data.table::copy().
+db__read_table_cached <- function(dest, table) {
+    checkmate::assert_class(dest, "DBIConnection")
+    checkmate::assert_string(table, min.chars = 1L)
+    conv__cache_get(dest, paste0("source_table:", table), function() {
+        if (!db__table_exists(dest, table)) {
+            return(data.table::data.table())
+        }
+        quoted <- as.character(DBI::dbQuoteIdentifier(dest, table))
+        out <- data.table::setDT(DBI::dbGetQuery(
+            dest,
+            paste0("SELECT * FROM ", quoted)
+        ))
+        cache <- conv__cache_env(dest)
+        if (!is.null(cache)) {
+            assign(table, nrow(out) > 0L, envir = cache$db_has_rows)
+        }
+        out
+    })
+}
+
+# Match join keys with SQL LEFT JOIN NULL semantics: missing keys in `x` never
+# match missing keys in `table`, while non-missing keys use fast C hashing.
+db__match_key <- function(x, table) {
+    if (length(x) == 0L) {
+        return(integer())
+    }
+    if (length(table) == 0L) {
+        return(rep.int(NA_integer_, length(x)))
+    }
+    idx <- collapse::fmatch(x, table)
+    if (anyNA(x)) {
+        idx[collapse::whichNA(x)] <- NA_integer_
+    }
+    idx
+}
+
 # Check optional DeST schema fields before a converter builds dependent SQL.
 db_has_fields <- function(dest, table, fields) {
     all(fields %in% db_list_fields(dest, table))

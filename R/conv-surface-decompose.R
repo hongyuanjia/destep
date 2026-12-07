@@ -41,13 +41,18 @@ surface__redundant_vertices <- function(
 # Matrix-native vertex cleanup returning surviving row indices (or integer() if
 # the polygon collapses). Avoids per-face data.table construction in hot closure
 # and normalization loops while keeping identical tolerances and ordering.
+# Set `input_valid = TRUE` only when the caller already verified that `coords`
+# has Newell magnitude > `profile$normal_magnitude`, so untouched polygons skip
+# a redundant Newell recomputation.
 surface__simplify_coordinates <- function(
     coords,
     profile = eplus_geom__profile(),
-    protected = NULL
+    protected = NULL,
+    input_valid = FALSE
 ) {
     distance_tolerance <- profile$coordinate_distance
-    keep_idx <- seq_len(nrow(coords))
+    n_orig <- nrow(coords)
+    keep_idx <- seq_len(n_orig)
     cur <- coords
 
     repeat {
@@ -80,7 +85,9 @@ surface__simplify_coordinates <- function(
         keep_idx <- keep_idx[keep_r]
     }
 
-    if (nrow(cur) >= 3L) {
+    if (
+        nrow(cur) >= 3L && !(isTRUE(input_valid) && length(keep_idx) == n_orig)
+    ) {
         # Vertex cleanup can collapse a very narrow source polygon into one line
         # even when its remaining edges are long. Omit the zero-area face before
         # any normal or convexity calculation tries to interpret it.
@@ -872,12 +879,16 @@ surface__merge_convex_parts <- function(
     polygon_key <- function(value) paste(sort(value), collapse = ",")
     polygon <- polygon[order(vapply(polygon, polygon_key, character(1L)))]
 
+    # Pack undirected integer vertex pairs into exact double keys to avoid
+    # per-edge string formatting and strsplit() inside the merge loop.
+    edge_stride <- as.double(nrow(coordinates)) + 1.0
+
     merge_boundary <- function(first, second) {
         first_next <- c(first[-1L], first[[1L]])
         second_next <- c(second[-1L], second[[1L]])
         start <- c(first, second)
         end <- c(first_next, second_next)
-        edge <- geom__edge_key(start, end)
+        edge <- pmin(start, end) + pmax(start, end) * edge_stride
         g_edge <- collapse::GRP(edge, sort = FALSE)
         repeated_idx <- collapse::whichv(g_edge$group.sizes, 2L)
         if (length(repeated_idx) != 1L) {
@@ -945,13 +956,19 @@ surface__merge_convex_parts <- function(
             use.names = FALSE
         )
         owners <- rep.int(seq_along(polygon), lengths(polygon))
-        g_occ <- collapse::GRP(geom__edge_key(starts, ends), sort = FALSE)
+        edge_lo <- pmin(starts, ends)
+        edge_hi <- pmax(starts, ends)
+        g_occ <- collapse::GRP(
+            edge_lo + edge_hi * edge_stride,
+            sort = FALSE,
+            return.order = FALSE
+        )
         pair_groups <- collapse::whichv(g_occ$group.sizes, 2L)
         if (!length(pair_groups)) {
             break
         }
         occ_owners <- collapse::gsplit(owners, g_occ)
-        occ_edges <- g_occ$groups[[1L]]
+        occ_starts <- g_occ$group.starts
 
         n_pairs <- length(pair_groups)
         candidate_first <- integer(n_pairs)
@@ -977,14 +994,10 @@ surface__merge_convex_parts <- function(
             if (is.null(metric)) {
                 next
             }
-            endpoint <- as.integer(strsplit(
-                occ_edges[[grp_idx]],
-                "/",
-                fixed = TRUE
-            )[[1L]])
+            edge_pos <- occ_starts[[grp_idx]]
             shared_length <- sqrt(sum(
-                (coordinates[endpoint[[1L]], ] -
-                    coordinates[endpoint[[2L]], ])^2
+                (coordinates[edge_lo[[edge_pos]], ] -
+                    coordinates[edge_hi[[edge_pos]], ])^2
             ))
             n_cand <- n_cand + 1L
             candidate_first[[n_cand]] <- first

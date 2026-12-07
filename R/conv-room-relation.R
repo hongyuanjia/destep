@@ -44,35 +44,8 @@ ventilation__convert <- function(
         )
     }
 
-    relation <- DBI::dbGetQuery(
-        dest,
-        "
-            SELECT
-                RR.ID,
-                RR.NAME,
-                RR.OF_BUILDING,
-                RR.ROOM_ID,
-                R.NAME AS ROOM_NAME,
-                RR.RELA_ROOM_ID,
-                O.NAME AS OUTSIDE_NAME,
-                R2.NAME AS RELA_ROOM_NAME,
-                RR.VENT_SCHEDULE_ID,
-                RR.VENT_SET_MAX,
-                RR.VENT_TYPE,
-                RR.START_POINT_ID,
-                RR.END_POINT_ID,
-                RR.EXT_PROPERTY
-            FROM ROOM_RELATION RR
-            LEFT JOIN ROOM R
-            ON RR.ROOM_ID = R.ID
-            LEFT JOIN OUTSIDE O
-            ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
-            LEFT JOIN ROOM R2
-            ON RR.RELA_ROOM_ID = R2.ID
-            ORDER BY RR.ID
-            "
-    )
-    data.table::setDT(relation)
+    relation <- data.table::copy(ventilation__relation_table(dest))
+    data.table::set(relation, NULL, "OUTSIDE_ID", NULL)
     # Resolve schedule names from the cached SCHEDULE_YEAR index instead of
     # joining SCHEDULE_YEAR repeatedly per ROOM_RELATION query.
     sched_index <- schedule_store__index(dest)
@@ -521,45 +494,6 @@ ventilation__convert <- function(
         base_records,
         supplement_records
     ))
-    range_controls <- if (nrow(supplement) > 0L) {
-        data.table::data.table(
-            zone_name = supplement$ROOM_NAME,
-            relation_id = as.integer(supplement$ID),
-            min_ach = as.numeric(supplement$MIN_ACH_MIN),
-            max_ach = as.numeric(supplement$MAX_ACH_MAX),
-            increment_ach = as.numeric(
-                supplement$INCREMENT_AIR_CHANGES_PER_HOUR
-            ),
-            volume_m3 = as.numeric(supplement$ROOM_VOLUME),
-            base_ach = as.numeric(supplement$AIR_CHANGES_PER_HOUR),
-            base_object_name = supplement$ENERGYPLUS_NAME,
-            base_schedule_name = supplement$SCHEDULE_NAME,
-            supplement_object_name = supplement$RANGE_ENERGYPLUS_NAME,
-            supplement_schedule_name = supplement$INCREMENT_SCHEDULE_NAME,
-            min_outdoor_temp = supplement$HEATING_SCHEDULE_NAME,
-            max_outdoor_temp = supplement$COOLING_SCHEDULE_NAME,
-            is_ac_room = as.integer(supplement$IS_AC_ROOM),
-            vent_type = as.integer(supplement$VENT_TYPE)
-        )
-    } else {
-        data.table::data.table(
-            zone_name = character(),
-            relation_id = integer(),
-            min_ach = numeric(),
-            max_ach = numeric(),
-            increment_ach = numeric(),
-            volume_m3 = numeric(),
-            base_ach = numeric(),
-            base_object_name = character(),
-            base_schedule_name = character(),
-            supplement_object_name = character(),
-            supplement_schedule_name = character(),
-            min_outdoor_temp = character(),
-            max_outdoor_temp = character(),
-            is_ac_room = integer(),
-            vent_type = integer()
-        )
-    }
     mixing_records <- data.table::data.table(
         zone_name = mixing$ROOM_NAME,
         source_zone_name = mixing$RELA_ROOM_NAME,
@@ -589,7 +523,6 @@ ventilation__convert <- function(
     facts <- list(
         table = relation,
         ventilation_records = ventilation_records,
-        range_controls = range_controls,
         schedule_ids = schedule_ids
     )
     audit <- list(
@@ -608,6 +541,102 @@ ventilation__convert <- function(
         facts = facts,
         audit = audit
     )
+}
+
+# Read and cache the ROOM_RELATION table joined against cached ROOM and OUTSIDE
+# lookups once per conversion so ventilation__convert() and
+# ventilation__range_controls() never query ROOM_RELATION twice.
+ventilation__relation_table <- function(dest) {
+    conv__cache_get(dest, "ventilation_relation_table", function() {
+        empty <- data.table::data.table(
+            ID = integer(),
+            NAME = character(),
+            OF_BUILDING = integer(),
+            ROOM_ID = integer(),
+            ROOM_NAME = character(),
+            RELA_ROOM_ID = integer(),
+            OUTSIDE_ID = integer(),
+            OUTSIDE_NAME = character(),
+            RELA_ROOM_NAME = character(),
+            VENT_SCHEDULE_ID = integer(),
+            VENT_SET_MAX = integer(),
+            VENT_TYPE = integer(),
+            START_POINT_ID = integer(),
+            END_POINT_ID = integer(),
+            EXT_PROPERTY = integer()
+        )
+        if (!db_has_rows(dest, "ROOM_RELATION")) {
+            return(empty)
+        }
+        rr <- db__read_table_cached(dest, "ROOM_RELATION")
+        if (nrow(rr) == 0L) {
+            return(empty)
+        }
+        if (nrow(rr) > 1L) {
+            ord <- collapse::radixorderv(rr$ID, na.last = FALSE)
+            rr <- collapse::ss(rr, ord, check = FALSE)
+        }
+        n <- nrow(rr)
+        room_dt <- db__read_table_cached(dest, "ROOM")
+        outside_dt <- db__read_table_cached(dest, "OUTSIDE")
+        has_room <- all(c("ID", "NAME") %in% names(room_dt))
+        has_outside <- all(c("OUTSIDE_ID", "NAME") %in% names(outside_dt))
+        room_idx <- if (has_room) {
+            db__match_key(rr$ROOM_ID, room_dt$ID)
+        } else {
+            rep.int(NA_integer_, n)
+        }
+        rela_room_idx <- if (has_room) {
+            db__match_key(rr$RELA_ROOM_ID, room_dt$ID)
+        } else {
+            rep.int(NA_integer_, n)
+        }
+        outside_idx <- if (has_outside) {
+            db__match_key(rr$RELA_ROOM_ID, outside_dt$OUTSIDE_ID)
+        } else {
+            rep.int(NA_integer_, n)
+        }
+        opt_int <- function(col) {
+            if (col %in% names(rr)) rr[[col]] else rep.int(NA_integer_, n)
+        }
+        data.table::data.table(
+            ID = rr$ID,
+            NAME = if ("NAME" %in% names(rr)) {
+                rr$NAME
+            } else {
+                rep.int(NA_character_, n)
+            },
+            OF_BUILDING = opt_int("OF_BUILDING"),
+            ROOM_ID = rr$ROOM_ID,
+            ROOM_NAME = if (has_room) {
+                room_dt$NAME[room_idx]
+            } else {
+                rep.int(NA_character_, n)
+            },
+            RELA_ROOM_ID = rr$RELA_ROOM_ID,
+            OUTSIDE_ID = if (has_outside) {
+                outside_dt$OUTSIDE_ID[outside_idx]
+            } else {
+                rep.int(NA_integer_, n)
+            },
+            OUTSIDE_NAME = if (has_outside) {
+                outside_dt$NAME[outside_idx]
+            } else {
+                rep.int(NA_character_, n)
+            },
+            RELA_ROOM_NAME = if (has_room) {
+                room_dt$NAME[rela_room_idx]
+            } else {
+                rep.int(NA_character_, n)
+            },
+            VENT_SCHEDULE_ID = rr$VENT_SCHEDULE_ID,
+            VENT_SET_MAX = opt_int("VENT_SET_MAX"),
+            VENT_TYPE = opt_int("VENT_TYPE"),
+            START_POINT_ID = opt_int("START_POINT_ID"),
+            END_POINT_ID = opt_int("END_POINT_ID"),
+            EXT_PROPERTY = opt_int("EXT_PROPERTY")
+        )
+    })
 }
 
 # A saved zero disables only the variable increment; fixed/minimum ventilation
@@ -674,32 +703,32 @@ ventilation__range_controls <- function(dest) {
                 return(data.table::data.table())
             }
 
-            # Query relation-level outdoor range references and resolve schedule
-            # names from the cached SCHEDULE_YEAR index plus control__room_table()
-            # so ROOM + ROOM_GROUP + ROOM_TYPE_DATA and SCHEDULE_YEAR are each
-            # read once per conversion.
-            rel <- data.table::setDT(DBI::dbGetQuery(
-                dest,
-                sprintf(
-                    "
-                SELECT
-                    RR.ID AS RELATION_ID,
-                    RR.NAME AS RELATION_NAME,
-                    RR.ROOM_ID,
-                    RR.VENT_SCHEDULE_ID AS MIN_SCHEDULE_ID,
-                    RR.VENT_SET_MAX AS MAX_SCHEDULE_ID
-                FROM ROOM_RELATION RR
-                INNER JOIN OUTSIDE O
-                ON RR.RELA_ROOM_ID = O.OUTSIDE_ID
-                WHERE RR.VENT_TYPE = %i
-                ORDER BY RR.ID
-            ",
-                    DEST_VENT_TYPE_VARIABLE
-                )
-            ))
-            if (nrow(rel) == 0L) {
-                return(rel)
+            # Reuse the cached ROOM_RELATION table and resolve schedule names
+            # from the cached SCHEDULE_YEAR index plus control__room_table() so
+            # ROOM_RELATION, ROOM + ROOM_GROUP + ROOM_TYPE_DATA, and
+            # SCHEDULE_YEAR are each read once per conversion.
+            rel_all <- ventilation__relation_table(dest)
+            keep_rel <- which(
+                !is.na(rel_all$OUTSIDE_ID) &
+                    !is.na(rel_all$VENT_TYPE) &
+                    rel_all$VENT_TYPE == DEST_VENT_TYPE_VARIABLE
+            )
+            if (length(keep_rel) == 0L) {
+                return(data.table::data.table(
+                    RELATION_ID = integer(),
+                    RELATION_NAME = character(),
+                    ROOM_ID = integer(),
+                    MIN_SCHEDULE_ID = integer(),
+                    MAX_SCHEDULE_ID = integer()
+                ))
             }
+            rel <- data.table::data.table(
+                RELATION_ID = rel_all$ID[keep_rel],
+                RELATION_NAME = rel_all$NAME[keep_rel],
+                ROOM_ID = rel_all$ROOM_ID[keep_rel],
+                MIN_SCHEDULE_ID = rel_all$VENT_SCHEDULE_ID[keep_rel],
+                MAX_SCHEDULE_ID = rel_all$VENT_SET_MAX[keep_rel]
+            )
 
             sched_index <- schedule_store__index(dest)
             data.table::set(

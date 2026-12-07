@@ -43,8 +43,9 @@ control__empty_room_table <- function() {
 # each room. ROOM_GROUP retains zone membership and the air-conditioned flag,
 # while ROOM.TYPE selects the effective ROOM_TYPE_DATA schedule definitions.
 # Optional columns omitted by minimal unit-test fixtures resolve to typed NAs
-# so every downstream control, schedule, and ventilation consumer shares this
-# single ROOM + ROOM_GROUP + ROOM_TYPE_DATA query.
+# so every downstream control, schedule, and ventilation consumer shares cached
+# ROOM, ROOM_GROUP, and ROOM_TYPE_DATA reads plus in-memory schedule-index
+# matching (eliminating 5 unindexed LEFT JOIN SCHEDULE_YEAR clauses).
 control__room_table <- function(dest) {
     # Return a copy because downstream converters (thermostat, ideal loads)
     # annotate the returned data.table in place via data.table::set().
@@ -58,27 +59,19 @@ control__room_table <- function(dest) {
             return(control__empty_room_table())
         }
 
-        room_fields <- db_list_fields(dest, "ROOM")
-        group_fields <- db_list_fields(dest, "ROOM_GROUP")
-        type_fields <- db_list_fields(dest, "ROOM_TYPE_DATA")
+        room_dt <- db__read_table_cached(dest, "ROOM")
+        if (nrow(room_dt) == 0L) {
+            return(control__empty_room_table())
+        }
+        group_dt <- db__read_table_cached(dest, "ROOM_GROUP")
+        type_dt <- db__read_table_cached(dest, "ROOM_TYPE_DATA")
+
+        room_fields <- names(room_dt)
+        group_fields <- names(group_dt)
+        type_fields <- names(type_dt)
         has_schedule_year <- "SCHEDULE_YEAR" %in%
             db_list_tables(dest) &&
             db_has_fields(dest, "SCHEDULE_YEAR", c("SCHEDULE_ID", "NAME"))
-
-        opt_col <- function(fields, alias, col, out_name, sql_type) {
-            if (col %in% fields) {
-                sprintf("%s.%s AS %s", alias, col, out_name)
-            } else {
-                sprintf("CAST(NULL AS %s) AS %s", sql_type, out_name)
-            }
-        }
-        sched_col <- function(present, sched_alias, out_name) {
-            if (present && has_schedule_year) {
-                sprintf("%s.NAME AS %s", sched_alias, out_name)
-            } else {
-                sprintf("CAST(NULL AS TEXT) AS %s", out_name)
-            }
-        }
 
         has_ac <- "AC_SCHEDULE_ID" %in% type_fields
         has_t_min <- "SET_T_MIN_SCHEDULE" %in% type_fields
@@ -86,177 +79,384 @@ control__room_table <- function(dest) {
         has_rh_min <- "SET_RH_MIN_SCHEDULE" %in% type_fields
         has_rh_max <- "SET_RH_MAX_SCHEDULE" %in% type_fields
 
-        select_cols <- c(
-            "R.ID AS ROOM_ID",
-            opt_col(room_fields, "R", "NAME", "ROOM_NAME", "TEXT"),
-            if ("VOLUME" %in% room_fields) {
-                "ROUND(R.VOLUME, 3) AS ROOM_VOLUME"
-            } else {
-                "CAST(NULL AS REAL) AS ROOM_VOLUME"
-            },
-            "R.TYPE AS ROOM_TYPE_ID",
-            "T.ID AS ROOM_TYPE_DATA_ID",
-            opt_col(type_fields, "T", "NAME", "ROOM_TYPE_NAME", "TEXT"),
-            "R.OF_ROOM_GROUP",
-            "G.ROOM_GROUP_ID",
-            opt_col(group_fields, "G", "NAME", "ROOM_GROUP_NAME", "TEXT"),
-            opt_col(group_fields, "G", "OF_AC_SYS", "OF_AC_SYS", "INTEGER"),
-            opt_col(group_fields, "G", "IS_AC_ROOM", "IS_AC_ROOM", "INTEGER"),
-            opt_col(
-                type_fields,
-                "T",
-                "AC_SCHEDULE_ID",
-                "AC_SCHEDULE_ID",
-                "INTEGER"
-            ),
-            sched_col(has_ac, "S_AC", "AC_SCHEDULE_NAME"),
-            opt_col(
-                type_fields,
-                "T",
-                "SET_T_MIN_SCHEDULE",
-                "SET_T_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            sched_col(has_t_min, "S_T_MIN", "HEATING_SCHEDULE_NAME"),
-            opt_col(
-                type_fields,
-                "T",
-                "SET_T_MAX_SCHEDULE",
-                "SET_T_MAX_SCHEDULE",
-                "INTEGER"
-            ),
-            sched_col(has_t_max, "S_T_MAX", "COOLING_SCHEDULE_NAME"),
-            opt_col(
-                type_fields,
-                "T",
-                "SET_RH_MIN_SCHEDULE",
-                "SET_RH_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            sched_col(has_rh_min, "S_RH_MIN", "HUMIDIFYING_SCHEDULE_NAME"),
-            opt_col(
-                type_fields,
-                "T",
-                "SET_RH_MAX_SCHEDULE",
-                "SET_RH_MAX_SCHEDULE",
-                "INTEGER"
-            ),
-            sched_col(has_rh_max, "S_RH_MAX", "DEHUMIDIFYING_SCHEDULE_NAME"),
-            opt_col(
-                type_fields,
-                "T",
-                "AC_T_MIN_SCHEDULE",
-                "AC_T_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                type_fields,
-                "T",
-                "AC_T_MAX_SCHEDULE",
-                "AC_T_MAX_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "AC_SCHEDULE_ID",
-                "ROOM_GROUP_AC_SCHEDULE_ID",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "SET_T_MIN_SCHEDULE",
-                "ROOM_GROUP_SET_T_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "SET_T_MAX_SCHEDULE",
-                "ROOM_GROUP_SET_T_MAX_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "SET_RH_MIN_SCHEDULE",
-                "ROOM_GROUP_SET_RH_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "SET_RH_MAX_SCHEDULE",
-                "ROOM_GROUP_SET_RH_MAX_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "AC_T_MIN_SCHEDULE",
-                "ROOM_GROUP_AC_T_MIN_SCHEDULE",
-                "INTEGER"
-            ),
-            opt_col(
-                group_fields,
-                "G",
-                "AC_T_MAX_SCHEDULE",
-                "ROOM_GROUP_AC_T_MAX_SCHEDULE",
-                "INTEGER"
-            )
-        )
+        dup_keys <- collapse::any_duplicated(collapse::na_rm(
+            group_dt$ROOM_GROUP_ID
+        )) ||
+            collapse::any_duplicated(collapse::na_rm(type_dt$ID))
 
-        joins <- c(
-            "FROM ROOM R",
-            "LEFT JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID",
-            "LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID"
-        )
-        if (has_schedule_year) {
+        if (dup_keys) {
+            # Preserve exact SQL LEFT JOIN multiplicity when a malformed source
+            # contains duplicate ROOM_GROUP or ROOM_TYPE_DATA keys.
+            opt_col <- function(fields, alias, col, out_name, sql_type) {
+                if (col %in% fields) {
+                    sprintf("%s.%s AS %s", alias, col, out_name)
+                } else {
+                    sprintf("CAST(NULL AS %s) AS %s", sql_type, out_name)
+                }
+            }
+            select_cols <- c(
+                "R.ID AS ROOM_ID",
+                opt_col(room_fields, "R", "NAME", "ROOM_NAME", "TEXT"),
+                if ("VOLUME" %in% room_fields) {
+                    "ROUND(R.VOLUME, 3) AS ROOM_VOLUME"
+                } else {
+                    "CAST(NULL AS REAL) AS ROOM_VOLUME"
+                },
+                "R.TYPE AS ROOM_TYPE_ID",
+                "T.ID AS ROOM_TYPE_DATA_ID",
+                opt_col(type_fields, "T", "NAME", "ROOM_TYPE_NAME", "TEXT"),
+                "R.OF_ROOM_GROUP",
+                "G.ROOM_GROUP_ID",
+                opt_col(group_fields, "G", "NAME", "ROOM_GROUP_NAME", "TEXT"),
+                opt_col(group_fields, "G", "OF_AC_SYS", "OF_AC_SYS", "INTEGER"),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "IS_AC_ROOM",
+                    "IS_AC_ROOM",
+                    "INTEGER"
+                ),
+                opt_col(
+                    type_fields,
+                    "T",
+                    "AC_SCHEDULE_ID",
+                    "AC_SCHEDULE_ID",
+                    "INTEGER"
+                ),
+                "CAST(NULL AS TEXT) AS AC_SCHEDULE_NAME",
+                opt_col(
+                    type_fields,
+                    "T",
+                    "SET_T_MIN_SCHEDULE",
+                    "SET_T_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                "CAST(NULL AS TEXT) AS HEATING_SCHEDULE_NAME",
+                opt_col(
+                    type_fields,
+                    "T",
+                    "SET_T_MAX_SCHEDULE",
+                    "SET_T_MAX_SCHEDULE",
+                    "INTEGER"
+                ),
+                "CAST(NULL AS TEXT) AS COOLING_SCHEDULE_NAME",
+                opt_col(
+                    type_fields,
+                    "T",
+                    "SET_RH_MIN_SCHEDULE",
+                    "SET_RH_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                "CAST(NULL AS TEXT) AS HUMIDIFYING_SCHEDULE_NAME",
+                opt_col(
+                    type_fields,
+                    "T",
+                    "SET_RH_MAX_SCHEDULE",
+                    "SET_RH_MAX_SCHEDULE",
+                    "INTEGER"
+                ),
+                "CAST(NULL AS TEXT) AS DEHUMIDIFYING_SCHEDULE_NAME",
+                opt_col(
+                    type_fields,
+                    "T",
+                    "AC_T_MIN_SCHEDULE",
+                    "AC_T_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    type_fields,
+                    "T",
+                    "AC_T_MAX_SCHEDULE",
+                    "AC_T_MAX_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "AC_SCHEDULE_ID",
+                    "ROOM_GROUP_AC_SCHEDULE_ID",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "SET_T_MIN_SCHEDULE",
+                    "ROOM_GROUP_SET_T_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "SET_T_MAX_SCHEDULE",
+                    "ROOM_GROUP_SET_T_MAX_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "SET_RH_MIN_SCHEDULE",
+                    "ROOM_GROUP_SET_RH_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "SET_RH_MAX_SCHEDULE",
+                    "ROOM_GROUP_SET_RH_MAX_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "AC_T_MIN_SCHEDULE",
+                    "ROOM_GROUP_AC_T_MIN_SCHEDULE",
+                    "INTEGER"
+                ),
+                opt_col(
+                    group_fields,
+                    "G",
+                    "AC_T_MAX_SCHEDULE",
+                    "ROOM_GROUP_AC_T_MAX_SCHEDULE",
+                    "INTEGER"
+                )
+            )
+            query <- paste(
+                "SELECT",
+                paste(select_cols, collapse = ",\n    "),
+                "FROM ROOM R",
+                "LEFT JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID",
+                "LEFT JOIN ROOM_TYPE_DATA T ON R.TYPE = T.ID",
+                "ORDER BY R.ID",
+                sep = "\n"
+            )
+            control <- data.table::setDT(DBI::dbGetQuery(dest, query))
+        } else {
+            if (nrow(room_dt) > 1L) {
+                ord <- collapse::radixorderv(room_dt$ID, na.last = FALSE)
+                room_dt <- collapse::ss(room_dt, ord, check = FALSE)
+            }
+            n <- nrow(room_dt)
+            g_idx <- db__match_key(
+                room_dt$OF_ROOM_GROUP,
+                group_dt$ROOM_GROUP_ID
+            )
+            t_idx <- db__match_key(room_dt$TYPE, type_dt$ID)
+
+            opt_room <- function(col, na_val) {
+                if (col %in% room_fields) {
+                    room_dt[[col]]
+                } else {
+                    rep(na_val, n)
+                }
+            }
+            opt_joined <- function(dt, fields, idx, col, na_val) {
+                if (col %in% fields) {
+                    dt[[col]][idx]
+                } else {
+                    rep(na_val, n)
+                }
+            }
+            room_volume <- if ("VOLUME" %in% room_fields) {
+                round(as.numeric(room_dt$VOLUME), 3L)
+            } else {
+                rep(NA_real_, n)
+            }
+            control <- data.table::data.table(
+                ROOM_ID = room_dt$ID,
+                ROOM_NAME = as.character(opt_room("NAME", NA_character_)),
+                ROOM_VOLUME = room_volume,
+                ROOM_TYPE_ID = room_dt$TYPE,
+                ROOM_TYPE_DATA_ID = type_dt$ID[t_idx],
+                ROOM_TYPE_NAME = as.character(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "NAME",
+                    NA_character_
+                )),
+                OF_ROOM_GROUP = room_dt$OF_ROOM_GROUP,
+                ROOM_GROUP_ID = group_dt$ROOM_GROUP_ID[g_idx],
+                ROOM_GROUP_NAME = as.character(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "NAME",
+                    NA_character_
+                )),
+                OF_AC_SYS = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "OF_AC_SYS",
+                    NA_integer_
+                )),
+                IS_AC_ROOM = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "IS_AC_ROOM",
+                    NA_integer_
+                )),
+                AC_SCHEDULE_ID = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "AC_SCHEDULE_ID",
+                    NA_integer_
+                )),
+                AC_SCHEDULE_NAME = rep(NA_character_, n),
+                SET_T_MIN_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "SET_T_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                HEATING_SCHEDULE_NAME = rep(NA_character_, n),
+                SET_T_MAX_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "SET_T_MAX_SCHEDULE",
+                    NA_integer_
+                )),
+                COOLING_SCHEDULE_NAME = rep(NA_character_, n),
+                SET_RH_MIN_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "SET_RH_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                HUMIDIFYING_SCHEDULE_NAME = rep(NA_character_, n),
+                SET_RH_MAX_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "SET_RH_MAX_SCHEDULE",
+                    NA_integer_
+                )),
+                DEHUMIDIFYING_SCHEDULE_NAME = rep(NA_character_, n),
+                AC_T_MIN_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "AC_T_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                AC_T_MAX_SCHEDULE = as.integer(opt_joined(
+                    type_dt,
+                    type_fields,
+                    t_idx,
+                    "AC_T_MAX_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_AC_SCHEDULE_ID = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "AC_SCHEDULE_ID",
+                    NA_integer_
+                )),
+                ROOM_GROUP_SET_T_MIN_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "SET_T_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_SET_T_MAX_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "SET_T_MAX_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_SET_RH_MIN_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "SET_RH_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_SET_RH_MAX_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "SET_RH_MAX_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_AC_T_MIN_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "AC_T_MIN_SCHEDULE",
+                    NA_integer_
+                )),
+                ROOM_GROUP_AC_T_MAX_SCHEDULE = as.integer(opt_joined(
+                    group_dt,
+                    group_fields,
+                    g_idx,
+                    "AC_T_MAX_SCHEDULE",
+                    NA_integer_
+                ))
+            )
+        }
+
+        # Resolve all five schedule names in memory against the cached
+        # SCHEDULE_YEAR index instead of five unindexed SQL LEFT JOINs.
+        n <- nrow(control)
+        if (n > 0L && has_schedule_year) {
+            sched_index <- schedule_store__index(dest)
+            sched_ids <- sched_index$SCHEDULE_ID
+            sched_names <- sched_index$NAME
+            lookup_sched <- function(ids) {
+                sched_names[db__match_key(ids, sched_ids)]
+            }
             if (has_ac) {
-                joins <- c(
-                    joins,
-                    "LEFT JOIN SCHEDULE_YEAR S_AC ON T.AC_SCHEDULE_ID = S_AC.SCHEDULE_ID"
+                data.table::set(
+                    control,
+                    NULL,
+                    "AC_SCHEDULE_NAME",
+                    lookup_sched(control$AC_SCHEDULE_ID)
                 )
             }
             if (has_t_min) {
-                joins <- c(
-                    joins,
-                    "LEFT JOIN SCHEDULE_YEAR S_T_MIN ON T.SET_T_MIN_SCHEDULE = S_T_MIN.SCHEDULE_ID"
+                data.table::set(
+                    control,
+                    NULL,
+                    "HEATING_SCHEDULE_NAME",
+                    lookup_sched(control$SET_T_MIN_SCHEDULE)
                 )
             }
             if (has_t_max) {
-                joins <- c(
-                    joins,
-                    "LEFT JOIN SCHEDULE_YEAR S_T_MAX ON T.SET_T_MAX_SCHEDULE = S_T_MAX.SCHEDULE_ID"
+                data.table::set(
+                    control,
+                    NULL,
+                    "COOLING_SCHEDULE_NAME",
+                    lookup_sched(control$SET_T_MAX_SCHEDULE)
                 )
             }
             if (has_rh_min) {
-                joins <- c(
-                    joins,
-                    "LEFT JOIN SCHEDULE_YEAR S_RH_MIN ON T.SET_RH_MIN_SCHEDULE = S_RH_MIN.SCHEDULE_ID"
+                data.table::set(
+                    control,
+                    NULL,
+                    "HUMIDIFYING_SCHEDULE_NAME",
+                    lookup_sched(control$SET_RH_MIN_SCHEDULE)
                 )
             }
             if (has_rh_max) {
-                joins <- c(
-                    joins,
-                    "LEFT JOIN SCHEDULE_YEAR S_RH_MAX ON T.SET_RH_MAX_SCHEDULE = S_RH_MAX.SCHEDULE_ID"
+                data.table::set(
+                    control,
+                    NULL,
+                    "DEHUMIDIFYING_SCHEDULE_NAME",
+                    lookup_sched(control$SET_RH_MAX_SCHEDULE)
                 )
             }
         }
 
-        query <- paste(
-            "SELECT",
-            paste(select_cols, collapse = ",\n    "),
-            paste(joins, collapse = "\n"),
-            "ORDER BY R.ID",
-            sep = "\n"
-        )
-        control <- data.table::setDT(DBI::dbGetQuery(dest, query))
-
         # Resolve shared-unit names once for both bounds. Each resolution scans
         # source references, so separate calls repeat the same database work.
-        n <- nrow(control)
         if (n > 0L && has_schedule_year && (has_rh_min || has_rh_max)) {
             humidity_names <- schedule_store__rh_reference_names(
                 dest,

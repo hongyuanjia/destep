@@ -164,7 +164,7 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         1
     )
     vent_records <- ventilation$facts$ventilation_records
-    range_controls <- ventilation$facts$range_controls
+    expect_null(ventilation$facts$range_controls)
     expect_s3_class(vent_records, "data.table")
     expect_equal(nrow(vent_records), 3L)
     expect_identical(vent_records$role, c("base", "base", "range_supplement"))
@@ -177,18 +177,16 @@ test_that("can convert ROOM_RELATION outdoor ventilation", {
         c(1, 1, 9.5)
     )
     expect_identical(vent_records$density_basis, rep("Outdoor", 3L))
-    expect_s3_class(range_controls, "data.table")
-    expect_equal(nrow(range_controls), 1L)
-    expect_identical(range_controls$zone_name, "Room 101")
-    expect_identical(range_controls$min_ach, 0.5)
-    expect_identical(range_controls$max_ach, 10)
-    expect_identical(range_controls$increment_ach, 9.5)
+    supp_rec <- vent_records[vent_records$role == "range_supplement"]
+    expect_equal(nrow(supp_rec), 1L)
+    expect_identical(supp_rec$zone_name, "Room 101")
+    expect_identical(supp_rec$air_changes_per_hour, 9.5)
     expect_identical(
-        range_controls$supplement_schedule_name,
+        supp_rec$schedule_name,
         "DeST Derived Ventilation Range 22 Minus 20"
     )
-    expect_identical(range_controls$min_outdoor_temp, "Heating Setpoint")
-    expect_identical(range_controls$max_outdoor_temp, "Cooling Setpoint")
+    expect_identical(supp_rec$min_outdoor_temp, "Heating Setpoint")
+    expect_identical(supp_rec$max_outdoor_temp, "Cooling Setpoint")
     # Active range supplement consumes base ACH (20) and outdoor-temp gates
     # (30, 31); VENT_SET_MAX (22) is represented by the derived increment only.
     expect_identical(ventilation$facts$schedule_ids, c(20L, 30L, 31L))
@@ -710,12 +708,12 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     expect_identical(conv$facts$schedule_ids, c(20L, 21L))
 
     # Interzone-only ROOM_RELATION (with no outdoor ventilation rows) still
-    # emits ZoneMixing and empty typed ventilation_records/range_controls.
+    # emits ZoneMixing and empty typed ventilation_records.
     DBI::dbExecute(dest, "DELETE FROM ROOM_RELATION WHERE ID = 100")
     expect_no_warning(mix_only <- ventilation__convert(dest, ep23))
     expect_equal(mix_only$objects$object$class_name, "ZoneMixing")
     expect_equal(nrow(mix_only$facts$ventilation_records), 0L)
-    expect_equal(nrow(mix_only$facts$range_controls), 0L)
+    expect_null(mix_only$facts$range_controls)
     expect_equal(nrow(mix_only$audit$mixing_records), 1L)
 
     # EnergyPlus 9.0.1 uses "Zone Name" and "Source Zone Name".
@@ -880,7 +878,11 @@ test_that("can convert ROOM_RELATION from a real DeST model", {
     expect_false(anyNA(tab$SCHEDULE_NAME))
     expect_identical(unique(tab$DENSITY_BASIS), "outdoor")
     expect_equal(nrow(ventilation$facts$ventilation_records), 51L)
-    expect_equal(nrow(ventilation$facts$range_controls), 23L)
+    expect_equal(
+        sum(ventilation$facts$ventilation_records$role == "range_supplement"),
+        23L
+    )
+    expect_null(ventilation$facts$range_controls)
     expect_identical(ventilation$facts$schedule_ids, c(4628L, 4630L, 4643L))
 })
 
@@ -991,7 +993,8 @@ test_that("ventilation emits standard density and target-prediction metadata upf
         ventilation$facts$ventilation_records$density_basis,
         c("Standard", "Standard")
     )
-    expect_identical(ventilation$facts$range_controls$volume_m3, 120.5)
+    expect_null(ventilation$facts$range_controls)
+    expect_identical(tab$ROOM_VOLUME, 120.5)
 })
 
 test_that("ventilation__range_controls checks heating > cooling only on active supplement hours and warns", {
@@ -1172,4 +1175,86 @@ test_that("ventilation range helpers reuse cached schedule_store__index without 
         "DeST Derived Ventilation Range 22 Minus 20"
     )
     expect_identical(rows$SCHEDULE_ID, -1L)
+})
+
+test_that("ventilation__convert and ventilation__range_controls share one cached ROOM_RELATION read", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = 1L,
+            NAME = "Room 1",
+            VOLUME = 50,
+            OF_ROOM_GROUP = 11L,
+            TYPE = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 11L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 10L, NAME = "Outside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            SET_T_MIN_SCHEDULE = 30L,
+            SET_T_MAX_SCHEDULE = 31L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(20L, 22L, 30L, 31L),
+            NAME = c("Min", "Max", "Heat", "Cool"),
+            TYPE = 4L,
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.5, 8760L)),
+                destep_test_schedule_blob(rep(5.0, 8760L)),
+                destep_test_schedule_blob(rep(18, 8760L)),
+                destep_test_schedule_blob(rep(26, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_RELATION",
+        data.frame(
+            ID = 100L,
+            NAME = ".",
+            OF_BUILDING = 1L,
+            ROOM_ID = 1L,
+            RELA_ROOM_ID = 10L,
+            VENT_SCHEDULE_ID = 20L,
+            VENT_SET_MAX = 22L,
+            VENT_TYPE = 1L,
+            START_POINT_ID = 0L,
+            END_POINT_ID = 0L,
+            EXT_PROPERTY = 0L
+        )
+    )
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    # Prime the ROOM_RELATION cache, then delete ROOM_RELATION rows on disk:
+    # both ventilation__convert() and ventilation__range_controls() must reuse
+    # the cached snapshot without re-querying ROOM_RELATION.
+    invisible(ventilation__relation_table(dest))
+    DBI::dbExecute(dest, "DELETE FROM ROOM_RELATION")
+
+    ep <- eplusr::empty_idf("23.1")
+    vent <- suppressWarnings(ventilation__convert(dest, ep, compile = FALSE))
+    expect_equal(nrow(vent$facts$ventilation_records), 2L)
+    expect_null(vent$facts$range_controls)
 })
