@@ -285,7 +285,7 @@ test_that("conversion audit accepts destep_options directly and labels necessary
     expect_identical(audit$ems$purpose, "equipment_moisture")
     expect_identical(audit$ems$requirement, "source_input")
     expect_match(
-        conv__mode_comments(audit)[[2L]],
+        conv__mode_comments(audit)[[1L]],
         "surface_convection=dest",
         fixed = TRUE
     )
@@ -409,7 +409,7 @@ test_that("conversion audit identifies supply humidity EMS", {
         c("source_input", "source_input")
     )
     expect_match(
-        conv__mode_comments(audit)[[3L]],
+        conv__mode_comments(audit)[[2L]],
         "supply_humidity:source_input",
         fixed = TRUE
     )

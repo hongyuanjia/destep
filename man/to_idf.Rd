@@ -4,11 +4,18 @@
 \alias{to_idf}
 \title{Convert a DeST model to EnergyPlus model}
 \usage{
-to_idf(dest, ver = "latest", copy = TRUE, verbose = FALSE, options = "objects")
+to_idf(
+  dest,
+  ver = "latest",
+  copy = TRUE,
+  verbose = FALSE,
+  options = destep_opts()
+)
 }
 \arguments{
-\item{dest}{A [string or DBIConnection] path to a DeST model file or a
-DBIConnection object.}
+\item{dest}{[string or DBIConnection] A DBI connection, a path to a SQLite
+database produced by \code{\link[=read_dest]{read_dest()}}, or a path to a DeST Access
+\code{.accdb}/\code{.mdb} file.}
 
 \item{ver}{[string] A character string specifying the EnergyPlus version.
 It can be \code{"latest"}, which is the default, to indicate using the
@@ -34,9 +41,8 @@ will be modified during the conversion. Default is \code{TRUE}.}
 \item{verbose}{[logical] Whether to show verbose messages. Default is
 \code{FALSE}.}
 
-\item{options}{[string or destep_options] Conversion configuration.
-Use \code{"objects"} (default) or \code{\link[=destep_opts]{destep_opts()}} to configure source
-inputs, time tables and HVAC representation.}
+\item{options}{[destep_options] Conversion configuration created by
+\code{\link[=destep_opts]{destep_opts()}}. Defaults to \code{destep_opts()}.}
 }
 \value{
 [eplusr::Idf] The converted EnergyPlus model. Use \code{\link[=destep_audit]{destep_audit()}}
@@ -140,13 +146,13 @@ defaults. Edit the returned \link[eplusr:Idf]{eplusr::Idf} to change target simu
 
 \examples{
 \dontrun{
-to_idf(dest, "23.1", options = "objects")
-opts <- destep_opts("objects", run_period = c(1L, 31L))
+to_idf(dest, "23.1")
+opts <- destep_opts(run_period = c(1L, 31L))
 to_idf(dest, "23.1", options = opts)
 }
 
 }
 \seealso{
-\code{\link[=to_epw]{to_epw()}}, \code{\link[=destep_opts]{destep_opts()}}, \code{\link[=destep_audit]{destep_audit()}} for supported inputs,
+\code{\link[=to_epw]{to_epw()}}, \code{\link[=destep_opts]{destep_opts()}}, \code{\link[=destep_hvac_opts]{destep_hvac_opts()}}, \code{\link[=destep_audit]{destep_audit()}} for supported inputs,
 audit fields, and HVAC limitations.
 }

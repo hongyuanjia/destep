@@ -945,15 +945,11 @@ conv__mode_audit <- function(
         "ventilation_control"
     )])
     prov <- ems__combine_provenance(ems_provenance)
-    out <- list(
+    list(
         effective = effective,
         ems = prov,
         equipment_moisture_policy = "preserve_source_input"
     )
-    if (!is.null(options$preset)) {
-        out <- c(list(preset = options$preset), out)
-    }
-    out
 }
 
 # Keep the chosen behavior visible in a saved IDF as well as the R attributes.
@@ -1003,16 +999,7 @@ conv__mode_comments <- function(audit) {
             "; LIB_* rows are catalogue entries"
         )
     }
-    preset_val <- if (!is.null(audit$preset)) {
-        audit$preset
-    } else if (!is.null(audit$options$preset)) {
-        audit$options$preset
-    }
-    preset_line <- if (!is.null(preset_val)) {
-        paste0("destep conversion preset: ", preset_val)
-    }
     c(
-        preset_line,
         paste0("destep effective options: ", settings),
         hvac,
         equipment,
