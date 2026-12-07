@@ -146,6 +146,10 @@ test_that("can convert ROOM_TYPE_DATA setpoints with shared dual setpoints", {
     expect_identical(records$zone_name, c("Room 1", "Room 3"))
     expect_identical(records$heating_schedule, c("Heating 18C", "Heating 20C"))
     expect_identical(records$cooling_schedule, c("Cooling 26C", "Cooling 24C"))
+    expect_identical(
+        thermostat$facts$schedule_ids,
+        c(100L, 101L, 200L, 201L)
+    )
 })
 
 test_that("stops when ROOM_TYPE_DATA setpoint schedules cannot be resolved", {
@@ -276,6 +280,7 @@ test_that("can convert ROOM_TYPE_DATA thermostat setpoints from a real DeST mode
         sum(thermostat$objects$object$class_name == "ZoneControl:Thermostat"),
         27L
     )
+    expect_identical(thermostat$facts$schedule_ids, c(4628L, 4630L))
 })
 
 test_that("to_idf() includes resolvable thermostat references", {

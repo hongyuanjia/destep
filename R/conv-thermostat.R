@@ -61,9 +61,9 @@ thermostat__convert <- function(dest, ep) {
 
     out <- conv__combine_outputs(
         list(
-            control_type = thermostat__control_type_schedule(dest, ep),
-            setpoint = thermostat__setpoint_objects(dest, ep, setpoint),
-            control = thermostat__control_objects(dest, ep, converted)
+            control_type = thermostat__control_type_schedule(ep),
+            setpoint = thermostat__setpoint_objects(ep, setpoint),
+            control = thermostat__control_objects(ep, converted)
         )
     )
     thermostat_records <- data.table::data.table(
@@ -78,11 +78,17 @@ thermostat__convert <- function(dest, ep) {
         cooling_schedule = converted$COOLING_SCHEDULE_NAME
     )
 
+    schedule_ids <- schedule_store__clean_ids(
+        setpoint$SET_T_MIN_SCHEDULE,
+        setpoint$SET_T_MAX_SCHEDULE
+    )
+
     conv__result(
         objects = out,
         facts = list(
             table = thermostat,
-            thermostat_records = thermostat_records
+            thermostat_records = thermostat_records,
+            schedule_ids = schedule_ids
         )
     )
 }
@@ -146,9 +152,8 @@ thermostat__setpoint_names <- function(thermostat) {
 
 # EnergyPlus uses control type 4 to select ThermostatSetpoint:DualSetpoint. A
 # single constant schedule can be shared by every ZoneControl:Thermostat.
-thermostat__control_type_schedule <- function(dest, ep) {
+thermostat__control_type_schedule <- function(ep) {
     conv__add(
-        dest,
         ep,
         "Schedule:Constant" := list(
             name = "DeST Dual Setpoint Control Type",
@@ -160,13 +165,12 @@ thermostat__control_type_schedule <- function(dest, ep) {
 
 # Create one shared DualSetpoint object for each distinct DeST lower/upper
 # temperature schedule pair.
-thermostat__setpoint_objects <- function(dest, ep, setpoint) {
+thermostat__setpoint_objects <- function(ep, setpoint) {
     if (nrow(setpoint) == 0L) {
         return(NULL)
     }
 
     conv__add(
-        dest,
         ep,
         "ThermostatSetpoint:DualSetpoint" := list(
             name = setpoint$ENERGYPLUS_SETPOINT_NAME,
@@ -178,7 +182,7 @@ thermostat__setpoint_objects <- function(dest, ep, setpoint) {
 
 # Create one ZoneControl:Thermostat per room while reusing the shared dual
 # setpoint object selected by the room type's schedule pair.
-thermostat__control_objects <- function(dest, ep, thermostat) {
+thermostat__control_objects <- function(ep, thermostat) {
     if (nrow(thermostat) == 0L) {
         return(NULL)
     }
@@ -191,5 +195,5 @@ thermostat__control_objects <- function(dest, ep, thermostat) {
         control_1_name = thermostat$ENERGYPLUS_SETPOINT_NAME
     )
     values[[zone_field]] <- thermostat$ROOM_NAME
-    conv__add(dest, ep, "ZoneControl:Thermostat" := values)
+    conv__add(ep, "ZoneControl:Thermostat" := values)
 }

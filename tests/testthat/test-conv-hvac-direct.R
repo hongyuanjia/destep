@@ -26,7 +26,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
 
     for (ver in versions) {
         base <- hvac_test__base_idf(con_plain, ver)
-        out <- hvac__convert(con_plain, base)
+        out <- hvac_test__commit(con_plain, base)
         ep <- out$model
         expect_true(ep$is_valid("final"), info = paste("SZ-CAV plain", ver))
         expect_false(any(grepl(
@@ -109,7 +109,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
     for (ver in versions) {
         base <- hvac_test__base_idf(con_full, ver)
         expect_warning(
-            out <- hvac__convert(con_full, base),
+            out <- hvac_test__commit(con_full, base),
             class = "destep_assumed_hvac_terminal_type"
         )
         ep <- out$model
@@ -124,7 +124,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
             ep$object_num(class = "PlantComponent:TemperatureSource"),
             2L
         )
-        expect_equal(nrow(out$result$ems_provenance), 2L)
+        expect_equal(nrow(out$result$audit$ems_provenance), 2L)
         if (ver == "26.2.0") {
             hm <- ep$to_table(class = "ZoneControl:Humidistat", wide = TRUE)
             expect_identical(
@@ -165,7 +165,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
 
     for (ver in versions) {
         base_cav <- hvac_test__base_idf(con_mzcav, ver)
-        out_cav <- suppressWarnings(hvac__convert(con_mzcav, base_cav))
+        out_cav <- suppressWarnings(hvac_test__commit(con_mzcav, base_cav))
         expect_true(
             out_cav$model$is_valid("final"),
             info = paste("MZ-CAV", ver)
@@ -180,7 +180,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
         )
 
         base_vav <- hvac_test__base_idf(con_mzvav, ver)
-        out_vav <- suppressWarnings(hvac__convert(
+        out_vav <- suppressWarnings(hvac_test__commit(
             con_mzvav,
             base_vav,
             options = list(return_fan_power_coefficient_1 = 0.25)
@@ -195,7 +195,7 @@ test_that("native direct HVAC builds valid final IDFs across EnergyPlus 9.0.1 to
         )
 
         base_multi <- hvac_test__base_idf(con_multi, ver)
-        out_multi <- suppressWarnings(hvac__convert(con_multi, base_multi))
+        out_multi <- suppressWarnings(hvac_test__commit(con_multi, base_multi))
         ep_m <- out_multi$model
         expect_true(
             ep_m$is_valid("final"),
@@ -251,7 +251,7 @@ test_that("native direct HVAC normalizes non-ASCII zone and schedule names clean
     )
 
     base <- hvac_test__base_idf(con, "9.0.1")
-    out <- suppressWarnings(hvac__convert(con, base))
+    out <- suppressWarnings(hvac_test__commit(con, base))
     ep <- out$model
     expect_true(ep$is_valid("final"))
     all_names <- unlist(ep$object_name(), use.names = FALSE)
@@ -276,7 +276,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         supply_rh_max = 1
     )
     on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
-    ep_sz <- suppressWarnings(hvac__convert(
+    ep_sz <- suppressWarnings(hvac_test__commit(
         con_sz,
         hvac_test__base_idf(con_sz, "26.2.0")
     ))$model
@@ -416,7 +416,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         room_rh_max = 0.65
     )
     on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
-    ep_mzcav <- suppressWarnings(hvac__convert(
+    ep_mzcav <- suppressWarnings(hvac_test__commit(
         con_mzcav,
         hvac_test__base_idf(con_mzcav, "26.2.0")
     ))$model
@@ -456,7 +456,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         terminal_max = c(3000, 4000)
     )
     on.exit(DBI::dbDisconnect(con_mzvav), add = TRUE)
-    ep_mzvav <- suppressWarnings(hvac__convert(
+    ep_mzvav <- suppressWarnings(hvac_test__commit(
         con_mzvav,
         hvac_test__base_idf(con_mzvav, "26.2.0"),
         options = list(return_fan_power_coefficient_1 = 0.25)
@@ -493,7 +493,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
     #    and shared PlantComponent:TemperatureSource + Sizing:Plant parameters.
     con_multi <- hvac_test__synthetic_multi_system_dest()
     on.exit(DBI::dbDisconnect(con_multi), add = TRUE)
-    ep_multi <- suppressWarnings(hvac__convert(
+    ep_multi <- suppressWarnings(hvac_test__commit(
         con_multi,
         hvac_test__base_idf(con_multi, "26.2.0")
     ))$model
@@ -520,4 +520,145 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
     )
     sp_tbl <- ep_multi$to_table(class = "Sizing:Plant", wide = TRUE)
     expect_equal(nrow(sp_tbl), 2L)
+})
+
+test_that("hvac_direct__target_profile unifies capability checks and IDD metadata in one pass", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        water_type = 1L,
+        terminal_max = 1500,
+        humidifier = 2L,
+        heat_recover = 2L,
+        recovery_eff = 0.55,
+        room_rh_min = 0.4,
+        room_rh_max = 0.6,
+        supply_rh_min = 0.25,
+        supply_rh_max = 1
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+    sources <- suppressWarnings(hvac__system_sources(con))
+
+    prof_901 <- hvac_direct__target_profile(eplusr::empty_idf("9.0.1"), sources)
+    expect_true(prof_901$use_uncontrolled)
+    expect_false(prof_901$eq_has_seq_fraction)
+    expect_true(prof_901$hx_has_75_fields)
+    expect_length(prof_901$humidistat_rh_fields, 2L)
+    expect_true(prof_901$features$has_single_cav)
+    expect_true(prof_901$features$has_single_reheat)
+    expect_true(prof_901$features$has_recovery)
+    expect_true(prof_901$features$has_humidifier)
+    expect_true(prof_901$features$has_humidity_control)
+    expect_true(prof_901$features$has_single_humidity)
+    expect_true(prof_901$features$has_supply_rh_ems)
+    expect_false(prof_901$features$has_multi_humidity)
+
+    prof_910 <- hvac_direct__target_profile(eplusr::empty_idf("9.1.0"), sources)
+    expect_true(prof_910$use_uncontrolled)
+    expect_true(prof_910$eq_has_seq_fraction)
+    expect_true(prof_910$hx_has_75_fields)
+
+    prof_262 <- hvac_direct__target_profile(
+        eplusr::empty_idf("26.2.0"),
+        sources
+    )
+    expect_false(prof_262$use_uncontrolled)
+    expect_false(prof_262$eq_has_seq_fraction)
+    expect_false(prof_262$hx_has_75_fields)
+    expect_identical(
+        prof_262$humidistat_rh_fields,
+        c(
+            "Humidifying Setpoint Schedule Name",
+            "Dehumidifying Setpoint Schedule Name"
+        )
+    )
+
+    # Missing required IDD class fails cleanly with the typed condition class.
+    fake_model <- list(
+        class_name = function(all = FALSE) c("AirLoopHVAC", "Branch"),
+        version = function() numeric_version("9.0.1")
+    )
+    expect_error(
+        hvac_direct__target_profile(fake_model, sources),
+        class = "destep_unsupported_hvac_target_capability"
+    )
+})
+
+test_that("batch collector vectorizes homogeneous class batches and partitions variable schemas", {
+    batch <- hvac_direct__new_batch(c(
+        "Pipe:Adiabatic" = 3L,
+        "Fan:VariableVolume" = 3L,
+        "Controller:WaterCoil" = 2L
+    ))
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P1", inlet_node_name = "I1", outlet_node_name = "O1")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P2", inlet_node_name = "I2", outlet_node_name = "O2")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Pipe:Adiabatic",
+        list(name = "P3", inlet_node_name = "I3", outlet_node_name = "O3")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Ret1",
+            fan_power_minimum_flow_rate_input_method = "Fraction",
+            fan_power_minimum_flow_fraction = 0
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Sup1",
+            fan_power_minimum_flow_rate_input_method = "FixedFlowRate",
+            fan_power_minimum_air_flow_rate = 0.5
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Fan:VariableVolume",
+        list(
+            name = "Ret2",
+            fan_power_minimum_flow_rate_input_method = "Fraction",
+            fan_power_minimum_flow_fraction = 0
+        )
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Controller:WaterCoil",
+        list(name = "CC1", control_variable = "TemperatureAndHumidityRatio"),
+        comment = c("Line 1", "Line 2")
+    )
+    hvac_direct__batch_push(
+        batch,
+        "Controller:WaterCoil",
+        list(name = "HC1", control_variable = "Temperature")
+    )
+
+    compiled <- hvac_direct__compile_batch_specs(batch)
+    # Homogeneous 3-pipe batch collapses to 1 column-vectorized dot-arg.
+    expect_identical(
+        names(compiled$specs),
+        c(
+            "Pipe:Adiabatic",
+            "Fan:VariableVolume",
+            "Fan:VariableVolume",
+            "Controller:WaterCoil"
+        )
+    )
+    expect_identical(compiled$specs[[1L]]$name, c("P1", "P2", "P3"))
+    expect_identical(compiled$specs[[2L]]$name, c("Ret1", "Ret2"))
+    expect_identical(compiled$specs[[3L]]$name, "Sup1")
+    expect_identical(compiled$specs[[4L]]$name, c("CC1", "HC1"))
+    expect_identical(compiled$comments_by_name$CC1, c("Line 1", "Line 2"))
 })

@@ -2,6 +2,173 @@
 # Depends strictly downward on R/conv-surface-decompose.R and R/geom-polygon.R;
 # never calls back into R/conv-surface.R.
 
+# Return TRUE if any two distinct vertices lie within `tol` on all three axes
+# (L_inf <= tol). Uses an X-sorted sliding window in O(V log V) average time so
+# Pass 1 can certify rooms whose vertices are separated by more than 1 cm.
+surface__has_close_vertices <- function(x, y, z, tol) {
+    n <- length(x)
+    if (n <= 1L) {
+        return(FALSE)
+    }
+    ord <- collapse::radixorderv(x)
+    sx <- x[ord]
+    if (all(diff(sx) > tol)) {
+        return(FALSE)
+    }
+    sy <- y[ord]
+    sz <- z[ord]
+    right <- 1L
+    for (left in seq_len(n - 1L)) {
+        while (right < n && (sx[[right + 1L]] - sx[[left]]) <= tol) {
+            right <- right + 1L
+        }
+        if (right > left) {
+            cand <- seq.int(left + 1L, right)
+            if (
+                any(
+                    abs(sy[cand] - sy[[left]]) <= tol &
+                        abs(sz[cand] - sz[[left]]) <= tol
+                )
+            ) {
+                return(TRUE)
+            }
+        }
+    }
+    FALSE
+}
+
+# Cluster exact-deduplicated 3-D vertices under EnergyPlus's first-appearance
+# coordinate-wise L_inf tolerance (< tol). Short-circuits at micro-tolerances
+# when coordinates are 1 mm-rounded; otherwise finds close pairs via an X-sorted
+# sliding window in O(V log V) and replays greedy first-appearance assignment.
+surface__cluster_vertices <- function(ex_x, ex_y, ex_z, tol) {
+    n <- length(ex_x)
+    if (n <= 1L) {
+        return(list(
+            exact_to_cluster = seq_len(n),
+            ux = ex_x,
+            uy = ex_y,
+            uz = ex_z,
+            n_unique = n
+        ))
+    }
+    # Exact 1 mm-rounded distinct triples differ by >= 1e-3 m on at least one
+    # axis, so no pair can lie within tol <= 1e-6.
+    if (
+        tol <= 1e-6 &&
+            all(ex_x == round(ex_x, 3L)) &&
+            all(ex_y == round(ex_y, 3L)) &&
+            all(ex_z == round(ex_z, 3L))
+    ) {
+        return(list(
+            exact_to_cluster = seq_len(n),
+            ux = ex_x,
+            uy = ex_y,
+            uz = ex_z,
+            n_unique = n
+        ))
+    }
+
+    ord <- collapse::radixorderv(ex_x)
+    sx <- ex_x[ord]
+    if (all(diff(sx) >= tol)) {
+        return(list(
+            exact_to_cluster = seq_len(n),
+            ux = ex_x,
+            uy = ex_y,
+            uz = ex_z,
+            n_unique = n
+        ))
+    }
+
+    sy <- ex_y[ord]
+    sz <- ex_z[ord]
+    cap <- max(16L, n)
+    pair_lo <- integer(cap)
+    pair_hi <- integer(cap)
+    n_pairs <- 0L
+    right <- 1L
+    for (left in seq_len(n - 1L)) {
+        # Use <= tol for window expansion to avoid 1-ULP boundary misses, then
+        # apply the exact strict < tol check on all three axes.
+        while (right < n && (sx[[right + 1L]] - sx[[left]]) <= tol) {
+            right <- right + 1L
+        }
+        if (right > left) {
+            cand <- seq.int(left + 1L, right)
+            hits <- cand[
+                abs(sx[cand] - sx[[left]]) < tol &
+                    abs(sy[cand] - sy[[left]]) < tol &
+                    abs(sz[cand] - sz[[left]]) < tol
+            ]
+            nh <- length(hits)
+            if (nh > 0L) {
+                if (n_pairs + nh > cap) {
+                    cap <- max(2L * cap, n_pairs + nh)
+                    length(pair_lo) <- cap
+                    length(pair_hi) <- cap
+                }
+                orig_l <- ord[[left]]
+                orig_h <- ord[hits]
+                idx <- seq.int(n_pairs + 1L, n_pairs + nh)
+                pair_lo[idx] <- pmin(orig_l, orig_h)
+                pair_hi[idx] <- pmax(orig_l, orig_h)
+                n_pairs <- n_pairs + nh
+            }
+        }
+    }
+
+    if (n_pairs == 0L) {
+        return(list(
+            exact_to_cluster = seq_len(n),
+            ux = ex_x,
+            uy = ex_y,
+            uz = ex_z,
+            n_unique = n
+        ))
+    }
+
+    pair_lo <- pair_lo[seq_len(n_pairs)]
+    pair_hi <- pair_hi[seq_len(n_pairs)]
+    g_hi <- collapse::GRP(pair_hi, sort = FALSE)
+    hi_vertices <- g_hi$groups[[1L]]
+    hi_neighbors <- collapse::gsplit(pair_lo, g_hi)
+    neighbor_slot <- integer(n)
+    neighbor_slot[hi_vertices] <- seq_along(hi_vertices)
+
+    exact_to_cluster <- integer(n)
+    rep_cluster <- integer(n)
+    ux <- numeric(n)
+    uy <- numeric(n)
+    uz <- numeric(n)
+    n_unique <- 0L
+    for (k in seq_len(n)) {
+        slot <- neighbor_slot[[k]]
+        if (slot > 0L) {
+            nbr_clusters <- rep_cluster[hi_neighbors[[slot]]]
+            active <- nbr_clusters[nbr_clusters > 0L]
+            if (length(active) > 0L) {
+                exact_to_cluster[[k]] <- min(active)
+                next
+            }
+        }
+        n_unique <- n_unique + 1L
+        ux[[n_unique]] <- ex_x[[k]]
+        uy[[n_unique]] <- ex_y[[k]]
+        uz[[n_unique]] <- ex_z[[k]]
+        exact_to_cluster[[k]] <- n_unique
+        rep_cluster[[k]] <- n_unique
+    }
+
+    list(
+        exact_to_cluster = exact_to_cluster,
+        ux = ux[seq_len(n_unique)],
+        uy = uy[seq_len(n_unique)],
+        uz = uz[seq_len(n_unique)],
+        n_unique = n_unique
+    )
+}
+
 # Check room closure on a cleaned geometry copy using the compatibility profile.
 # EnergyPlus removes coincident/collinear vertices before volume calculation;
 # checking the uncleaned shell can miss a break exposed by that preprocessing.
@@ -11,7 +178,8 @@ surface__energyplus_unclosed_rooms <- function(
     surface,
     profile = eplus_geom__profile(),
     details = FALSE,
-    cleanup_cache = NULL
+    cleanup_cache = NULL,
+    check_engine_tolerance = NULL
 ) {
     vertex_tolerance <- profile$closure_vertex_distance
     rooms <- unique(surface$ROOM)
@@ -23,6 +191,29 @@ surface__energyplus_unclosed_rooms <- function(
     filt_x <- filtered$POINT_X
     filt_y <- filtered$POINT_Y
     filt_z <- filtered$POINT_Z
+    has_plane_cache <- !is.null(cleanup_cache) &&
+        !is.null(cleanup_cache$plane_cleaned) &&
+        all(c("PLANE", "PART_COUNT") %in% names(filtered))
+    if (has_plane_cache) {
+        pc_planes <- cleanup_cache$plane_cleaned$planes
+        pc_coords <- cleanup_cache$plane_cleaned$coords
+        filt_plane <- filtered$PLANE
+        filt_part_count <- filtered$PART_COUNT
+    }
+    oid_cache <- NULL
+    coord_cache <- NULL
+    if (!is.null(cleanup_cache)) {
+        oid_cache <- cleanup_cache$oid
+        if (is.null(oid_cache)) {
+            oid_cache <- new.env(hash = TRUE, parent = emptyenv())
+            cleanup_cache$oid <- oid_cache
+        }
+        coord_cache <- cleanup_cache$coord
+        if (is.null(coord_cache)) {
+            coord_cache <- new.env(hash = TRUE, parent = emptyenv())
+            cleanup_cache$coord <- coord_cache
+        }
+    }
     room_row_groups <- list()
     room_group_match <- rep.int(NA_integer_, length(rooms))
     if (nrow(filtered) > 0L) {
@@ -41,21 +232,59 @@ surface__energyplus_unclosed_rooms <- function(
                 points = NULL,
                 score = Inf,
                 defects = Inf,
-                first_defects = Inf
+                first_defects = Inf,
+                strict_closed = FALSE
             ))
         }
         g_oid <- collapse::GRP(filt_oid[row_idx], sort = FALSE)
         output_ids <- g_oid$groups[[1L]]
+        n_faces <- length(output_ids)
         face_row_groups <- collapse::gsplit(row_idx, g_oid)
-        faces <- lapply(face_row_groups, function(f_idx) {
+        oid_chr <- as.character(output_ids)
+        # Locally cut faces reuse "-L<k>" OUTPUT_IDs across trial cuts and must
+        # fall back to coordinate keys; untouched faces use PLANE or OUTPUT_ID.
+        is_local <- grepl("-L", oid_chr, fixed = TRUE)
+        plane_hits <- rep.int(NA_integer_, n_faces)
+        if (has_plane_cache) {
+            first_rows <- row_idx[g_oid$group.starts]
+            unsplit_idx <- which(!is_local & filt_part_count[first_rows] == 1L)
+            if (length(unsplit_idx) > 0L) {
+                plane_hits[unsplit_idx] <- collapse::fmatch(
+                    filt_plane[first_rows[unsplit_idx]],
+                    pc_planes
+                )
+            }
+        }
+        faces <- vector("list", n_faces)
+        face_nrows <- integer(n_faces)
+        for (fi in seq_len(n_faces)) {
+            ph <- plane_hits[[fi]]
+            if (!is.na(ph)) {
+                cleaned <- pc_coords[[ph]]
+                faces[[fi]] <- cleaned
+                face_nrows[[fi]] <- nrow(cleaned)
+                next
+            }
+            if (!is.null(oid_cache) && !is_local[[fi]]) {
+                cached <- oid_cache[[oid_chr[[fi]]]]
+                if (!is.null(cached)) {
+                    faces[[fi]] <- cached
+                    face_nrows[[fi]] <- nrow(cached)
+                    next
+                }
+            }
+            f_idx <- face_row_groups[[fi]]
             px <- filt_x[f_idx]
             py <- filt_y[f_idx]
             pz <- filt_z[f_idx]
-            key <- paste(px, py, pz, sep = "/", collapse = "/")
-            if (!is.null(cleanup_cache)) {
-                cached <- cleanup_cache[[key]]
+            key <- NULL
+            if (!is.null(coord_cache) && is_local[[fi]]) {
+                key <- paste(px, py, pz, sep = "/", collapse = "/")
+                cached <- coord_cache[[key]]
                 if (!is.null(cached)) {
-                    return(cached)
+                    faces[[fi]] <- cached
+                    face_nrows[[fi]] <- nrow(cached)
+                    next
                 }
             }
             coords <- cbind(px, py, pz)
@@ -66,18 +295,23 @@ surface__energyplus_unclosed_rooms <- function(
                 matrix(numeric(), nrow = 0L, ncol = 3L)
             }
             if (!is.null(cleanup_cache)) {
-                cleanup_cache[[key]] <- cleaned
+                if (!is_local[[fi]]) {
+                    oid_cache[[oid_chr[[fi]]]] <- cleaned
+                } else {
+                    coord_cache[[key]] <- cleaned
+                }
             }
-            cleaned
-        })
-        face_nrows <- vapply(faces, nrow, integer(1L))
-        if (length(faces) == 0L || any(face_nrows < 3L)) {
+            faces[[fi]] <- cleaned
+            face_nrows[[fi]] <- nrow(cleaned)
+        }
+        if (n_faces == 0L || any(face_nrows < 3L)) {
             return(list(
                 output_ids = output_ids,
                 points = do.call(rbind, faces),
                 score = Inf,
                 defects = Inf,
-                first_defects = Inf
+                first_defects = Inf,
+                strict_closed = FALSE
             ))
         }
 
@@ -95,39 +329,18 @@ surface__energyplus_unclosed_rooms <- function(
             list(all_x, all_y, all_z),
             sort = FALSE
         )
-        n_exact <- g_exact$N.groups
         ex_x <- g_exact$groups[[1L]]
         ex_y <- g_exact$groups[[2L]]
         ex_z <- g_exact$groups[[3L]]
 
-        ux <- numeric(n_exact)
-        uy <- numeric(n_exact)
-        uz <- numeric(n_exact)
-        exact_to_cluster <- integer(n_exact)
-        n_unique <- 0L
-        for (k in seq_len(n_exact)) {
-            px <- ex_x[[k]]
-            py <- ex_y[[k]]
-            pz <- ex_z[[k]]
-            if (n_unique > 0L) {
-                idx <- seq_len(n_unique)
-                close <- which(
-                    abs(ux[idx] - px) < vertex_tolerance &
-                        abs(uy[idx] - py) < vertex_tolerance &
-                        abs(uz[idx] - pz) < vertex_tolerance
-                )
-                if (length(close) > 0L) {
-                    exact_to_cluster[[k]] <- close[[1L]]
-                    next
-                }
-            }
-            n_unique <- n_unique + 1L
-            ux[[n_unique]] <- px
-            uy[[n_unique]] <- py
-            uz[[n_unique]] <- pz
-            exact_to_cluster[[k]] <- n_unique
-        }
-        all_vidx <- exact_to_cluster[g_exact$group.id]
+        clustered <- surface__cluster_vertices(
+            ex_x,
+            ex_y,
+            ex_z,
+            vertex_tolerance
+        )
+        n_unique <- clustered$n_unique
+        all_vidx <- clustered$exact_to_cluster[g_exact$group.id]
 
         # Pack undirected vertex index pairs into exact double keys (valid up to
         # ~9e7 vertices per room) to avoid per-edge string formatting and splitting.
@@ -149,18 +362,29 @@ surface__energyplus_unclosed_rooms <- function(
             integer()
         }
         if (length(first_sizes) > 0L && collapse::allv(first_sizes, 2L)) {
+            # If every edge already paired on Pass 1 and all distinct vertices
+            # are separated by > engine tolerance on at least one axis, Pass 2
+            # clustering produces identical vertex indices and closes directly.
+            strict_closed <- !is.null(check_engine_tolerance) &&
+                !surface__has_close_vertices(
+                    ex_x,
+                    ex_y,
+                    ex_z,
+                    check_engine_tolerance
+                )
             return(list(
                 output_ids = character(),
                 points = matrix(numeric(), 0L, 3L),
                 score = 0,
                 defects = 0,
-                first_defects = 0
+                first_defects = 0,
+                strict_closed = strict_closed
             ))
         }
 
-        ux_vec <- ux[seq_len(n_unique)]
-        uy_vec <- uy[seq_len(n_unique)]
-        uz_vec <- uz[seq_len(n_unique)]
+        ux_vec <- clustered$ux
+        uy_vec <- clustered$uy
+        uz_vec <- clustered$uz
         unique_vertices <- cbind(ux_vec, uy_vec, uz_vec)
         # Only a failed first pass receives every near-collinear room vertex.
         # This mirrors EnergyPlus's computationally intensive fallback and
@@ -272,7 +496,8 @@ surface__energyplus_unclosed_rooms <- function(
                 points = matrix(numeric(), 0L, 3L),
                 score = 0,
                 defects = 0,
-                first_defects = 0
+                first_defects = 0,
+                strict_closed = FALSE
             ))
         }
         bad_edge_ids <- second_grp$groups[[1L]][bad_grp_idx]
@@ -316,7 +541,8 @@ surface__energyplus_unclosed_rooms <- function(
             points = unique_vertices[vertices, , drop = FALSE],
             defects = length(bad_edge_ids),
             first_defects = length(first_bad_ids),
-            score = 1000 * length(bad_edge_ids) + length(first_bad_ids)
+            score = 1000 * length(bad_edge_ids) + length(first_bad_ids),
+            strict_closed = FALSE
         )
     }
 
@@ -341,7 +567,7 @@ surface__energyplus_unclosed_rooms <- function(
             POINT_Z = coordinate[, 3L]
         )
     }))
-    list(
+    out <- list(
         rooms = rooms[failed],
         output_ids = unlist(
             lapply(diagnostic, `[[`, "output_ids"),
@@ -361,6 +587,15 @@ surface__energyplus_unclosed_rooms <- function(
             "first_defects"
         ))
     )
+    if (!is.null(check_engine_tolerance)) {
+        out$strict_closed_rooms <- rooms[vapply(
+            diagnostic,
+            `[[`,
+            logical(1L),
+            "strict_closed"
+        )]
+    }
+    out
 }
 
 # Insert zone-local junction coordinates that lie in the interior of a polygon
@@ -445,70 +680,104 @@ surface__split_edges <- function(
 # Enumerate valid single diagonals, leaving either resulting polygon concave
 # when its consumer permits that. A local closure defect is not a requirement
 # to convex-decompose every other corner of the same source face.
+# Screens all diagonals on the 2-D projected xy matrix via O(1) prefix-sum
+# shoelace areas and vectorized ray/crossing checks, materializing data.table
+# slices only for valid cuts.
 surface__local_cuts <- function(face, profile) {
     n <- nrow(face)
     if (n < 4L) {
         return(list())
     }
-    frame <- geom__polygon_frame(face)
-    xy <- frame$xy
-    result <- list()
-    for (i in seq_len(n - 2L)) {
-        for (j in seq.int(i + 2L, n)) {
-            if (i == 1L && j == n) {
-                next
-            }
-            first <- face[seq.int(i, j)]
-            second <- face[c(seq.int(j, n), seq_len(i))]
-            area_first <- geom__polygon_area(first)
-            area_second <- geom__polygon_area(second)
-            if (area_first <= profile$area || area_second <= profile$area) {
-                next
-            }
-            # Absolute areas alone cannot certify a valid diagonal. Its middle
-            # must be inside and it must not cross another boundary segment.
-            middle <- (xy[i, ] + xy[j, ]) / 2
-            inside <- FALSE
-            crosses <- FALSE
-            for (k in seq_len(n)) {
-                following <- k %% n + 1L
-                a <- xy[k, ]
-                b <- xy[following, ]
-                if (
-                    (a[[2L]] > middle[[2L]]) != (b[[2L]] > middle[[2L]]) &&
-                        middle[[1L]] <
-                            a[[1L]] +
-                                (middle[[2L]] - a[[2L]]) *
-                                    (b[[1L]] - a[[1L]]) /
-                                    (b[[2L]] - a[[2L]])
-                ) {
-                    inside <- !inside
-                }
-                if (
-                    !k %in% c(i, j) &&
-                        !following %in% c(i, j) &&
-                        geom__segments_properly_cross(
-                            xy[i, ],
-                            xy[j, ],
-                            a,
-                            b,
-                            profile$intersection
-                        )
-                ) {
-                    crosses <- TRUE
-                }
-            }
-            if (
-                !inside ||
-                    crosses ||
-                    abs(area_first + area_second - frame$area) > profile$area
-            ) {
-                next
-            }
-            result[[length(result) + 1L]] <- list(first, second)
-        }
+    frame <- geom__polygon_frame(face, profile$normal_magnitude)
+    if (!frame$valid) {
+        return(list())
     }
-    result
+    xy <- frame$xy
+    x <- xy[, 1L]
+    y <- xy[, 2L]
+    nxt <- c(seq.int(2L, n), 1L)
+    x2 <- x[nxt]
+    y2 <- y[nxt]
+    edge_dx <- x2 - x
+    edge_dy <- y2 - y
+
+    # Build all non-adjacent diagonal index pairs (i < j, excluding (1, n)) in
+    # deterministic lexicographical (i, j) order.
+    counts <- seq.int(n - 2L, 1L)
+    counts[[1L]] <- counts[[1L]] - 1L
+    pair_i <- rep.int(seq_len(n - 2L), counts)
+    pair_j <- pair_i + sequence(counts) + 1L
+
+    # Prefix-sum 2-D shoelace cross terms yield both sub-polygon 3-D areas in
+    # O(1) per diagonal via Area_3D = |Area_2D| / |n_omitted|.
+    prefix <- c(0.0, cumsum(x * y2 - x2 * y))
+    total_signed <- prefix[[n + 1L]] / 2.0
+    omitted <- setdiff(1:3, frame$projection)
+    area_scale <- 1.0 / abs(frame$normal[[omitted]])
+    s1 <- ((prefix[pair_j] - prefix[pair_i]) +
+        (x[pair_j] * y[pair_i] - x[pair_i] * y[pair_j])) /
+        2.0
+    s2 <- total_signed - s1
+    area_first <- abs(s1) * area_scale
+    area_second <- abs(s2) * area_scale
+    cand_idx <- which(
+        area_first > profile$area &
+            area_second > profile$area &
+            abs(area_first + area_second - frame$area) <= profile$area
+    )
+    if (!length(cand_idx)) {
+        return(list())
+    }
+
+    tol_int <- profile$intersection
+    edge_seq <- seq_len(n)
+    result <- vector("list", length(cand_idx))
+    n_valid <- 0L
+    for (ci in cand_idx) {
+        i <- pair_i[[ci]]
+        j <- pair_j[[ci]]
+        xi <- x[[i]]
+        yi <- y[[i]]
+        xj <- x[[j]]
+        yj <- y[[j]]
+        # Absolute areas alone cannot certify a valid diagonal. Its middle
+        # must be inside and it must not cross another boundary segment.
+        mx <- (xi + xj) / 2.0
+        my <- (yi + yj) / 2.0
+        st <- which((y > my) != (y2 > my))
+        if (
+            !length(st) ||
+                (sum(mx < x[st] + (my - y[st]) * edge_dx[st] / edge_dy[st]) %%
+                    2L) ==
+                    0L
+        ) {
+            next
+        }
+        ni <- which(edge_seq != i & edge_seq != j & nxt != i & nxt != j)
+        if (length(ni) > 0L) {
+            dx <- xj - xi
+            dy <- yj - yi
+            c1 <- dx * (y[ni] - yi) - dy * (x[ni] - xi)
+            c2 <- dx * (y2[ni] - yi) - dy * (x2[ni] - xi)
+            cond1 <- c1 * c2 < -tol_int
+            if (any(cond1)) {
+                ni2 <- ni[cond1]
+                edx <- edge_dx[ni2]
+                edy <- edge_dy[ni2]
+                c3 <- edx * (yi - y[ni2]) - edy * (xi - x[ni2])
+                c4 <- edx * (yj - y[ni2]) - edy * (xj - x[ni2])
+                if (any(c3 * c4 < -tol_int)) {
+                    next
+                }
+            }
+        }
+        n_valid <- n_valid + 1L
+        result[[n_valid]] <- list(
+            collapse::ss(face, seq.int(i, j)),
+            collapse::ss(face, c(seq.int(j, n), seq_len(i)))
+        )
+    }
+    if (n_valid > 0L) result[seq_len(n_valid)] else list()
 }
 
 # Apply the same local cut to an explicit reciprocal pair, keeping all source
@@ -744,7 +1013,8 @@ surface__repair_source_edges <- function(
     surface,
     window,
     profile,
-    cleanup_cache = NULL
+    cleanup_cache = NULL,
+    engine_tolerance = NULL
 ) {
     value <- data.table::copy(surface)
     # Cache only identical XYZ polygons within this call; trial cuts cannot
@@ -753,22 +1023,42 @@ surface__repair_source_edges <- function(
         cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
     }
     settled <- character()
-    history <- list()
-    for (iteration in seq_len(64L)) {
+    max_iter <- 64L
+    history <- vector("list", max_iter)
+    n_history <- 0L
+    for (iteration in seq_len(max_iter)) {
         diagnostic <- surface__energyplus_unclosed_rooms(
             value,
             profile,
             details = TRUE,
-            cleanup_cache = cleanup_cache
+            cleanup_cache = cleanup_cache,
+            check_engine_tolerance = engine_tolerance
         )
         if (!length(diagnostic$rooms)) {
-            return(surface__restore_local_cuts(
+            used_history <- if (n_history > 0L) {
+                history[seq_len(n_history)]
+            } else {
+                list()
+            }
+            repaired <- surface__restore_local_cuts(
                 value,
                 surface,
-                history,
+                used_history,
                 profile,
                 cleanup_cache
-            ))
+            )
+            if (!is.null(engine_tolerance)) {
+                strict_rooms <- diagnostic$strict_closed_rooms
+                if (n_history > 0L && length(strict_rooms) > 0L) {
+                    touched_rooms <- collapse::funique(unlist(
+                        lapply(used_history, function(item) item$ROOM),
+                        use.names = FALSE
+                    ))
+                    strict_rooms <- setdiff(strict_rooms, touched_rooms)
+                }
+                cleanup_cache$strict_closed_rooms <- strict_rooms
+            }
+            return(repaired)
         }
         objects <- unique(
             value[
@@ -792,23 +1082,39 @@ surface__repair_source_edges <- function(
         ]
         accepted <- FALSE
         for (id in objects$OUTPUT_ID) {
-            face <- value[value$OUTPUT_ID == id, ]
+            face <- collapse::ss(value, collapse::whichv(value$OUTPUT_ID, id))
             # Unchanged rooms are already closed. Recheck only the failed
             # rooms and the actual reciprocal neighbour affected by this cut.
-            active_rooms <- unique(c(
-                diagnostic$rooms,
-                value$ROOM[value$NAME == face$BOUNDARY_OBJECT[[1L]]]
-            ))
+            peer_name <- face$BOUNDARY_OBJECT[[1L]]
+            peer_rooms <- if (!is.na(peer_name)) {
+                value$ROOM[collapse::whichv(value$NAME, peer_name)]
+            } else {
+                character()
+            }
+            active_rooms <- collapse::funique(c(diagnostic$rooms, peer_rooms))
+            active_value <- collapse::ss(
+                value,
+                collapse::whichNA(
+                    collapse::fmatch(value$ROOM, active_rooms),
+                    invert = TRUE
+                )
+            )
             # Reintroduce exact boundary junctions only on the candidate face.
             # These are source points, not projected or nearby replacement XYZs.
-            room_points <- unique(value[
-                value$ROOM %in% active_rooms,
-                c("POINT_X", "POINT_Y", "POINT_Z"),
-                with = FALSE
-            ])
+            room_points <- collapse::funique(collapse::ss(
+                active_value,
+                j = c("POINT_X", "POINT_Y", "POINT_Z")
+            ))
             split <- surface__split_edges(face, room_points, profile)
             choices <- surface__local_cuts(split, profile)
-            avoid <- window[window$PLANE == face$PLANE[[1L]], ]
+            avoid <- if (nrow(window) > 0L) {
+                collapse::ss(
+                    window,
+                    collapse::whichv(window$PLANE, face$PLANE[[1L]])
+                )
+            } else {
+                window[0L]
+            }
             has_junction <- nrow(split) > nrow(face) ||
                 any(surface__redundant_vertices(split, profile))
             if (has_junction && geom__polygon_is_convex(split, profile$angle)) {
@@ -855,27 +1161,43 @@ surface__repair_source_edges <- function(
                     function(part) fallback[fallback$PART == part, ]
                 )
             }
+            untouched_parts <- if (nrow(avoid) > 0L) {
+                untouched_rows <- which(
+                    active_value$ID == face$ID[[1L]] &
+                        active_value$OUTPUT_ID != id
+                )
+                if (length(untouched_rows) > 0L) {
+                    untouched <- collapse::ss(active_value, untouched_rows)
+                    split(untouched, untouched$OUTPUT_ID)
+                } else {
+                    list()
+                }
+            } else {
+                list()
+            }
             for (parts in choices) {
                 # A necessary wall repair must also preserve its openings.
                 # Check the complete source-side partition: other host pieces
                 # still carry their original share of a crossing opening.
-                untouched <- value[
-                    value$ID == face$ID[[1L]] & value$OUTPUT_ID != id,
-                ]
-                host_parts <- c(parts, split(untouched, untouched$OUTPUT_ID))
                 if (
                     nrow(avoid) &&
                         !surface__cut_preserves_openings(
-                            host_parts,
+                            c(parts, untouched_parts),
                             avoid,
                             profile
                         )
                 ) {
                     next
                 }
-                candidate <- surface__apply_local_cut(value, id, parts)
+                # Evaluate trial cuts on the affected-room subset only; commit
+                # to the full building table only when a cut is accepted.
+                trial_active <- surface__apply_local_cut(
+                    active_value,
+                    id,
+                    parts
+                )
                 check <- surface__energyplus_unclosed_rooms(
-                    candidate[candidate$ROOM %in% active_rooms, ],
+                    trial_active,
                     profile,
                     details = TRUE,
                     cleanup_cache = cleanup_cache
@@ -894,10 +1216,12 @@ surface__repair_source_edges <- function(
                     !any(check$rooms %in% settled) &&
                         (improves || transfers_to_peer)
                 ) {
-                    history[[length(history) + 1L]] <- data.table::copy(
-                        value[value$PLANE == face$PLANE[[1L]], ]
-                    )
-                    value <- candidate
+                    n_history <- n_history + 1L
+                    history[[n_history]] <- data.table::copy(collapse::ss(
+                        value,
+                        collapse::whichv(value$PLANE, face$PLANE[[1L]])
+                    ))
+                    value <- surface__apply_local_cut(value, id, parts)
                     settled <- unique(c(settled, resolved))
                     accepted <- TRUE
                     break
@@ -926,7 +1250,12 @@ surface__repair_source_edges <- function(
 
 # Preserve cleaned source shells and report wider engine-tolerance ambiguities.
 # Only a real source-tolerance failure is allowed to trigger local subdivision.
-surface__repair_local_edges <- function(surface, window, profile) {
+surface__repair_local_edges <- function(
+    surface,
+    window,
+    profile,
+    cleanup_cache = NULL
+) {
     # Engine volume diagnostics use a much wider tolerance than source polygon
     # arithmetic. Nearby distinct edges can be counted more than twice in that
     # fallback even when the cleaned source shell is closed. Splitting whole
@@ -935,18 +1264,40 @@ surface__repair_local_edges <- function(surface, window, profile) {
     source_profile$closure_vertex_distance <- profile$plane_distance
     # Polygon simplification depends on coordinate/angle/normal tolerances, not
     # closure_vertex_distance, so both passes safely share one cleanup cache.
-    cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
+    if (is.null(cleanup_cache)) {
+        cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
+    }
+    cleanup_cache$strict_closed_rooms <- NULL
     value <- surface__repair_source_edges(
         surface,
         window,
         source_profile,
-        cleanup_cache = cleanup_cache
+        cleanup_cache = cleanup_cache,
+        engine_tolerance = profile$closure_vertex_distance
     )
-    engine_open <- surface__energyplus_unclosed_rooms(
-        value,
-        profile,
-        cleanup_cache = cleanup_cache
-    )
+    # Skip Pass 2 re-evaluation on rooms already certified closed on Pass 1
+    # with minimum inter-vertex L_inf separation > closure_vertex_distance.
+    certified <- cleanup_cache$strict_closed_rooms
+    if (length(certified) > 0L) {
+        check_rows <- collapse::whichNA(
+            collapse::fmatch(value$ROOM, certified)
+        )
+        engine_open <- if (length(check_rows) > 0L) {
+            surface__energyplus_unclosed_rooms(
+                collapse::ss(value, check_rows),
+                profile,
+                cleanup_cache = cleanup_cache
+            )
+        } else {
+            character()
+        }
+    } else {
+        engine_open <- surface__energyplus_unclosed_rooms(
+            value,
+            profile,
+            cleanup_cache = cleanup_cache
+        )
+    }
     if (length(engine_open)) {
         warn(
             sprintf(

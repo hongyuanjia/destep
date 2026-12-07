@@ -397,7 +397,7 @@ test_that("electric humidity control is connected in the converted model", {
     # must precede the draw-through fan and leave the loop outlet unchanged.
     system <- paste0(
         "DeST AC_SYS ",
-        attr(model, "conversion")$hvac$air_treatment[[1L]]$system_id
+        destep_audit(model)$hvac$air_treatment[[1L]]$system_id
     )
     main <- model$object(paste(system, "Main Branch"))
     fan <- model$object(paste(system, "Supply Fan"))
@@ -418,11 +418,11 @@ test_that("electric humidity control is connected in the converted model", {
         unname(unlist(fan$value("air_outlet_node_name")))
     )
     expect_identical(
-        attr(model, "conversion")$hvac$air_treatment[[1L]]$status,
+        destep_audit(model)$hvac$air_treatment[[1L]]$status,
         "native_electric_steam"
     )
     expect_identical(
-        attr(model, "conversion")$hvac$air_treatment[[
+        destep_audit(model)$hvac$air_treatment[[
             1L
         ]]$humidity_control_status,
         "single_zone_room_range"
@@ -466,7 +466,7 @@ test_that("electric humidity control is connected in the converted model", {
         options = destep_opts(run_period = c(1, 1))
     ))
     expect_true(direct_23$is_valid())
-    expect_identical(attr(direct_23, "conversion")$versions$transition, "none")
+    expect_identical(destep_audit(direct_23)$versions$transition, "none")
     expect_length(
         direct_23$objects_in_class("Humidifier:Steam:Electric"),
         1L
@@ -491,7 +491,7 @@ test_that("electric humidity control is connected in the converted model", {
         ))),
         "TemperatureAndHumidityRatio"
     )
-    audit <- attr(without, "conversion")$hvac$air_treatment[[1L]]
+    audit <- destep_audit(without)$hvac$air_treatment[[1L]]
     expect_identical(audit$humidity_control_status, "no_source_humidifier")
     expect_equal(audit$controls$SET_RH_MIN_SCHEDULE, id)
     expect_match(
@@ -733,9 +733,10 @@ test_that("supply RH lower bounds use source schedules and existing humidifiers"
         params = list(id)
     )
     DBI::dbExecute(con, "UPDATE AHU SET HUMIDIFIER=2")
-    expect_true(id %in% hvac__supply_rh_schedule_ids(con, system_id))
     expect_equal(hvac__supply_rh_reference(con, id)$divisor, 1)
     source <- hvac__air_treatment_source(con, system_id)
+    expect_equal(source$supply_minimum_rh_schedule_id, id)
+    expect_true(id %in% hvac__prepare_sources(con)$schedule_ids)
     expect_identical(source$supply_humidity_control, "ems_minimum_rh")
     expect_identical(source$status, "native_electric_steam")
     model <- suppressWarnings(to_idf(
@@ -1087,7 +1088,7 @@ test_that("constant sensible recovery emits cleanly across target versions", {
         unname(unlist(exhaust[[1L]]$value("air_outlet_node_name")))
     )
     expect_identical(
-        attr(model, "conversion")$hvac$air_treatment[[1L]]$heat_recovery$status,
+        destep_audit(model)$hvac$air_treatment[[1L]]$heat_recovery$status,
         "constant_sensible"
     )
     upgraded <- suppressWarnings(to_idf(
@@ -1096,7 +1097,7 @@ test_that("constant sensible recovery emits cleanly across target versions", {
         options = destep_opts(run_period = c(1, 1))
     ))
     expect_true(upgraded$is_valid())
-    expect_identical(attr(upgraded, "conversion")$versions$transition, "none")
+    expect_identical(destep_audit(upgraded)$versions$transition, "none")
     expect_identical(
         unname(unlist(upgraded$objects_in_class(
             "HeatExchanger:AirToAir:SensibleAndLatent"

@@ -257,7 +257,7 @@ hvac__two_pipe_availability <- function(model, sources) {
         index = sequence(lengths(fields)),
         value = unlist(fields, use.names = FALSE)
     )
-    sched_out <- conv__load(NULL, model, records)
+    sched_out <- conv__load(model, records)
     phase_comment <- paste(
         "Derived from source two-pipe water and supply-air temperature bounds;",
         "native equivalent-stage availability, not inferred seasonal control."
@@ -270,7 +270,6 @@ hvac__two_pipe_availability <- function(model, sources) {
     )
 
     mgr_out <- conv__add(
-        NULL,
         model,
         "AvailabilityManager:Scheduled" := list(
             name = mgr_names,

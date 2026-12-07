@@ -7,7 +7,6 @@
 # People passes nominal occupant moisture; equipment passes its mass source.
 # Neither source is adjusted to reproduce DeST's humidity cap or human model.
 moisture__objects <- function(
-    dest,
     ep,
     source,
     prefix_base,
@@ -51,11 +50,10 @@ moisture__objects <- function(
         "EnergyManagementSystem:Program",
         "EnergyManagementSystem:ProgramCallingManager"
     )
-    zone_field <- conv__idd_field_name(ep, "OtherEquipment", 3L)
-    area_field <- conv__idd_field_name(ep, "OtherEquipment", 7L)
 
-    # Collect per-room specs once and let ems__build_objects() resolve program
-    # fields once and emit objects in deterministic class and row order.
+    # Collect per-room specs once and let ems__build_objects() compile all
+    # classes directly into one flat long table loaded in a single conv__load()
+    # pass in deterministic class and row order.
     bundles <- lapply(rows, function(i) {
         prefix <- paste0(prefix_base, i)
         name <- paste(source$NAME[[i]], "Moisture")
@@ -63,6 +61,7 @@ moisture__objects <- function(
         other_equipment <- list(
             name = name,
             fuel_type = "None",
+            zone_name = source$ROOM_NAME[[i]],
             schedule_name = source$SCHEDULE_NAME[[i]],
             design_level_calculation_method = source$METHOD[[i]],
             fraction_latent = 1,
@@ -70,11 +69,11 @@ moisture__objects <- function(
             fraction_lost = 0,
             end_use_subcategory = paste("DeST", label, "Moisture")
         )
-        other_equipment[[zone_field]] <- source$ROOM_NAME[[i]]
         # Nominal watts document the source size; EMS supplies actual power,
         # including nonzero minimum moisture when the source schedule is zero.
-        other_equipment[[if (per_area) area_field else "design_level"]] <-
-            max_hum[[i]] * 2500000 / 3600
+        other_equipment[[
+            if (per_area) "power_per_floor_area" else "design_level"
+        ]] <- max_hum[[i]] * 2500000 / 3600
 
         # Use a local program variable for kg/s; no zone multiplier is applied
         # here because EnergyPlus applies it in the zone demand calculation.
@@ -138,7 +137,7 @@ moisture__objects <- function(
     })
 
     specs <- unlist(bundles, recursive = FALSE)
-    out <- ems__build_objects(dest, ep, specs, class_order = classes)
+    out <- ems__build_objects(ep, specs, class_order = classes)
     if (is.null(out)) {
         return(NULL)
     }

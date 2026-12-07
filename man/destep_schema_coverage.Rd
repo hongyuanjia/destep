@@ -2,14 +2,13 @@
 % Please edit documentation in R/schema.R
 \name{destep_schema_coverage}
 \alias{destep_schema_coverage}
-\title{Summarize DeST schema coverage for a SQLite model}
+\title{Summarize DeST schema coverage for a DeST model}
 \usage{
 destep_schema_coverage(dest)
 }
 \arguments{
-\item{dest}{A DBI connection or a path to a SQLite database produced from a
-DeST model. Access \code{.accdb} and \code{.mdb} files are not read directly; convert
-them first with \code{\link[=read_dest]{read_dest()}}.}
+\item{dest}{A DBI connection, a path to a SQLite database produced by
+\code{\link[=read_dest]{read_dest()}}, or a path to a DeST Access \code{.accdb}/\code{.mdb} file.}
 }
 \value{
 A named list with two data frames:
@@ -21,8 +20,8 @@ database or \code{fields.tsv}.}
 }
 }
 \description{
-\code{destep_schema_coverage()} compares the tables and fields in a DeST SQLite
-database against the schema catalog shipped with destep. It is intended as a
+\code{destep_schema_coverage()} compares the tables and fields in a DeST database
+against the schema catalog shipped with destep. It is intended as a
 development diagnostic for tracking which DeST tables are cataloged, which
 non-empty tables are not cataloged yet, and whether cataloged fields drift
 from real models.

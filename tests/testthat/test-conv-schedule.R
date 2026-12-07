@@ -420,10 +420,10 @@ test_that("real model uses valid date-based schedules in both formats", {
         }
         expect_gt(nrow(idf$to_table(class = class)), 0L)
         expect_identical(
-            attr(idf, "conversion")$schedules$run_period,
+            destep_audit(idf)$schedules$run_period,
             c(59L, 61L)
         )
-        files <- attr(idf, "conversion")$schedules$files
+        files <- destep_audit(idf)$schedules$files
         expect_true(all(file.exists(files)))
     }
 })
@@ -580,4 +580,416 @@ test_that("schedule_store__nonhumidity_reference_ids ignores unconverted DeST ta
     expect_identical(schedule_store__nonhumidity_reference_ids(dest), 1L)
     out <- schedule__convert(dest, eplusr::empty_idf(23.1))
     expect_identical(out$facts$table$SCHEDULE_ID, 1L)
+})
+
+test_that("demand-driven schedule__convert filters unused templates and handles empty or unresolved IDs", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(1L, 2L, 3L, 4L, 5L),
+            NAME = c(
+                "Used Occ",
+                "Unused Template",
+                "RH Min",
+                "RH Max",
+                "Corrupt Unused"
+            ),
+            TYPE = c(1L, 1L, 1L, 1L, 1L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.8, 8760L)),
+                destep_test_schedule_blob(rep(0.5, 8760L)),
+                destep_test_schedule_blob(rep(0.35, 8760L)),
+                destep_test_schedule_blob(rep(0.65, 8760L)),
+                as.raw(1:4)
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, TYPE = 1L, OF_ROOM_GROUP = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 1L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = c(1L, 2L),
+            AC_SCHEDULE_ID = c(1L, 2L),
+            O_SCHEDULE = c(1L, 5L),
+            SET_RH_MIN_SCHEDULE = c(3L, 0L),
+            SET_RH_MAX_SCHEDULE = c(4L, 0L)
+        )
+    )
+
+    # Empty required_ids compiles nothing and never decodes unused/corrupt rows.
+    expect_null(schedule__convert(dest, ep, required_ids = integer()))
+
+    # Derived-only schedules still compile when required_ids is empty.
+    derived <- data.table::data.table(
+        SCHEDULE_ID = -1L,
+        NAME = "Derived Only",
+        TYPE = 1L
+    )
+    data.table::set(derived, NULL, "DATA", list(list(rep(0.25, 8760L))))
+    derived_only <- schedule__convert(
+        dest,
+        ep,
+        required_ids = integer(),
+        derived = derived
+    )
+    expect_identical(derived_only$facts$table$NAME, "Derived Only")
+
+    # Requesting only non-RH IDs ignores unused templates, corrupt blobs, and
+    # unrequested RH schedules.
+    occ_only <- schedule__convert(dest, ep, required_ids = 1L)
+    expect_identical(occ_only$facts$table$SCHEDULE_ID, 1L)
+    expect_identical(occ_only$facts$table$DATA[[1L]], rep(0.8, 8760L))
+
+    # Requesting RH IDs (explicitly via rh_ids or via include_rh = TRUE) scales them to %.
+    with_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = c(1L, 3L, 4L),
+        rh_ids = c(3L, 4L)
+    )
+    expect_identical(with_rh$facts$table$SCHEDULE_ID, c(1L, 3L, 4L))
+    expect_identical(with_rh$facts$table$DATA[[2L]], rep(35, 8760L))
+    expect_identical(with_rh$facts$table$DATA[[3L]], rep(65, 8760L))
+    expect_identical(with_rh$facts$table$TYPE, c(1L, 4L, 4L))
+
+    via_flag <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 1L,
+        include_rh = TRUE
+    )
+    expect_identical(via_flag$facts$table$SCHEDULE_ID, c(1L, 3L, 4L))
+    expect_identical(via_flag$facts$table$DATA[[2L]], rep(35, 8760L))
+    expect_identical(via_flag$facts$table$DATA[[3L]], rep(65, 8760L))
+
+    # Unresolved IDs in demand-driven mode fail immediately rather than leaving
+    # dangling IDF references.
+    expect_error(
+        schedule__convert(dest, ep, required_ids = c(1L, 999L)),
+        "Cannot resolve requested SCHEDULE_YEAR ID"
+    )
+})
+
+test_that("demand-driven schedule__convert handles shared RH and partial RH subsets", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(10L, 20L),
+            NAME = c("Shared Fraction", "RH Max"),
+            TYPE = c(1L, 1L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.4, 8760L)),
+                destep_test_schedule_blob(rep(0.6, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, TYPE = 1L, OF_ROOM_GROUP = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 1L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            AC_SCHEDULE_ID = 10L,
+            SET_RH_MIN_SCHEDULE = 10L,
+            SET_RH_MAX_SCHEDULE = 20L
+        )
+    )
+
+    # Requesting only the shared ID as an explicit RH consumer preserves its
+    # unscaled fraction and emits its percent duplicate without crashing on the
+    # absent partner ID 20.
+    partial <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        rh_ids = 10L
+    )
+    tab <- partial$facts$table
+    expect_equal(nrow(tab), 2L)
+    expect_identical(tab$DATA[[1L]], rep(0.4, 8760L))
+    expect_identical(
+        tab$NAME[[2L]],
+        "Shared Fraction [Relative Humidity Percent]"
+    )
+    expect_identical(tab$DATA[[2L]], rep(40, 8760L))
+})
+
+test_that("schedule__convert supports deferred long-table records matching eager compilation", {
+    dest <- destep_test_schedule_db(list(rep(0.25, 8760L), rep(0.75, 8760L)))
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbExecute(
+        dest,
+        "UPDATE SCHEDULE_YEAR SET TYPE = 1 WHERE SCHEDULE_ID = 1"
+    )
+
+    dir_eager <- withr::local_tempdir()
+    dir_defer <- withr::local_tempdir()
+    for (fmt in c("compact", "file")) {
+        ep_eager <- eplusr::empty_idf(23.1)
+        ep_defer <- eplusr::empty_idf(23.1)
+        eager <- schedule__convert(
+            dest,
+            ep_eager,
+            format = fmt,
+            directory = if (fmt == "file") dir_eager else NULL,
+            required_ids = c(1L, 2L),
+            compile = TRUE
+        )
+        defer <- schedule__convert(
+            dest,
+            ep_defer,
+            format = fmt,
+            directory = if (fmt == "file") dir_defer else NULL,
+            required_ids = c(1L, 2L),
+            compile = FALSE
+        )
+        expect_null(defer$objects)
+        expect_named(defer$records, c("type_limits", "schedules"))
+
+        conv__commit_outputs(ep_eager, eager)
+        conv__commit_outputs(ep_defer, defer)
+        expect_identical(ep_defer$class_name(), ep_eager$class_name())
+        expect_identical(
+            ep_defer$object_name("ScheduleTypeLimits"),
+            ep_eager$object_name("ScheduleTypeLimits")
+        )
+        cls <- if (fmt == "compact") "Schedule:Compact" else "Schedule:File"
+        expect_identical(ep_defer$object_name(cls), ep_eager$object_name(cls))
+        if (fmt == "compact") {
+            expect_identical(
+                ep_defer$to_table(class = cls)$value,
+                ep_eager$to_table(class = cls)$value
+            )
+        }
+    }
+})
+
+test_that("demand-driven schedule compilation on CoA_Chongqin_2015 drops unused templates with zero dangling references", {
+    skip_on_cran()
+    dest <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    window__restore_bindings(dest)
+    conv__update_names(dest, tables = conv__used_name_tables())
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    ep <- eplusr::empty_idf(23.1)
+    geom_profile <- eplus_geom__profile(ep$version())
+    surface <- suppressWarnings(surface__convert(
+        dest,
+        ep,
+        geom_profile,
+        "dest"
+    ))
+    window <- suppressWarnings(window__convert(
+        dest,
+        ep,
+        surface$facts$table,
+        geom_profile,
+        surface_convection = "dest"
+    ))
+    door <- door__convert(
+        dest,
+        ep,
+        surface$facts$table,
+        geom_profile,
+        surface_convection = "dest"
+    )
+    shading <- shading__convert(
+        dest,
+        ep,
+        window$facts$table,
+        geom_profile,
+        existing_names = unique(c(
+            surface$facts$table$NAME,
+            window$facts$table$NAME,
+            door$facts$table$NAME
+        ))
+    )
+    thermostat <- suppressWarnings(thermostat__convert(dest, ep))
+    ideal_loads <- suppressWarnings(ideal_loads__convert(dest, ep))
+    ventilation <- suppressWarnings(ventilation__convert(dest, ep))
+    internal_gains <- suppressWarnings(internal_gains__convert(dest, ep))
+
+    required_ids <- schedule_store__clean_ids(
+        thermostat$facts$schedule_ids,
+        ideal_loads$facts$schedule_ids,
+        ventilation$facts$schedule_ids,
+        internal_gains$facts$schedule_ids
+    )
+    derived <- ventilation__range_schedule_rows(dest)
+    fallback <- schedule__convert(dest, ep, derived = derived)
+    demand <- schedule__convert(
+        dest,
+        ep,
+        required_ids = required_ids,
+        rh_ids = ideal_loads$facts$rh_schedule_ids,
+        derived = derived,
+        compile = FALSE
+    )
+
+    expect_lt(nrow(demand$facts$table), 20L)
+    expect_gt(nrow(fallback$facts$table), 100L)
+    expect_lt(
+        nrow(demand$records$schedules),
+        sum(fallback$objects$value$class_name == "Schedule:Compact") / 4
+    )
+
+    sim_ctrl <- conv__add(
+        ep,
+        "GlobalGeometryRules" := list(
+            starting_vertex_position = "UpperLeftCorner",
+            vertex_entry_direction = "Counterclockwise",
+            coordinate_system = "Relative",
+            daylighting_reference_point_coordinate_system = "Relative"
+        ),
+        "Timestep" := list(number_of_timesteps_per_hour = 12L)
+    )
+    combined <- conv__combine_outputs(
+        list(
+            simulation_control = sim_ctrl,
+            run_period = schedule__run_period(ep, c(1L, 365L)),
+            location = site__convert_location(dest, ep),
+            ground_reflectance = site__convert_ground_reflectance(dest, ep),
+            ground_temperature = site__convert_ground_temperature(dest, ep),
+            building = building__convert(dest, ep),
+            zone = zone__convert(dest, ep),
+            furniture = furniture__convert(dest, ep),
+            surface = surface,
+            window = window,
+            door = door,
+            shading = shading,
+            const = const__convert(
+                dest,
+                ep,
+                surface_properties = surface_property__extract_specs(
+                    surface$facts$table,
+                    door$facts$table
+                )
+            ),
+            schedule = demand,
+            thermostat = thermostat,
+            outdoor_air = outdoor_air__convert(dest, ep),
+            ideal_loads = ideal_loads,
+            ventilation = ventilation,
+            internal_gains = internal_gains
+        ),
+        ep = ep
+    )
+    conv__commit_outputs(ep, combined)
+
+    validation <- ep$validate(level = "final")
+    expect_equal(nrow(validation$invalid_reference), 0L)
+    expect_true(ep$is_valid(level = "final"))
+    expect_equal(ep$object_num("Schedule:Compact"), nrow(demand$facts$table))
+})
+
+test_that("demand-driven schedule__convert scales RH only for explicit rh_ids or include_rh = TRUE", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    # Schedule 10 is referenced by ROOM_TYPE_DATA.SET_RH_MIN_SCHEDULE AND as an
+    # ordinary fraction schedule (e.g. occupancy when hvac = "none").
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(10L, 11L, 12L),
+            NAME = c("Shared Fraction", "AC Avail", "RH Max"),
+            TYPE = c(1L, 2L, 4L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.4, 8760L)),
+                destep_test_schedule_blob(rep(1, 8760L)),
+                destep_test_schedule_blob(rep(0.6, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, TYPE = 1L, OF_ROOM_GROUP = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 1L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            AC_SCHEDULE_ID = 11L,
+            SET_RH_MIN_SCHEDULE = 10L,
+            SET_RH_MAX_SCHEDULE = 12L
+        )
+    )
+
+    # Without rh_ids and with include_rh = FALSE, requesting ID 10 in a non-RH
+    # role must NOT scale it 100x or emit a [Relative Humidity Percent] copy.
+    no_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        include_rh = FALSE
+    )
+    expect_equal(nrow(no_rh$facts$table), 1L)
+    expect_equal(no_rh$facts$table$NAME, "Shared Fraction")
+    expect_equal(no_rh$facts$table$TYPE, 1L)
+    expect_equal(no_rh$facts$table$DATA[[1L]][[1L]], 0.4)
+
+    # Passing rh_ids = integer() explicitly behaves identically.
+    empty_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        rh_ids = integer(),
+        include_rh = FALSE
+    )
+    expect_equal(nrow(empty_rh$facts$table), 1L)
+    expect_equal(empty_rh$facts$table$DATA[[1L]][[1L]], 0.4)
+
+    # Passing explicit rh_ids scales the requested room-RH schedule to percent.
+    with_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = c(10L, 12L),
+        rh_ids = c(10L, 12L),
+        include_rh = FALSE
+    )
+    expect_equal(nrow(with_rh$facts$table), 2L)
+    expect_equal(with_rh$facts$table$TYPE, c(4L, 4L))
+    expect_equal(with_rh$facts$table$DATA[[1L]][[1L]], 40)
+    expect_equal(with_rh$facts$table$DATA[[2L]][[1L]], 60)
 })

@@ -89,7 +89,6 @@ building__convert <- function(dest, ep, which = NULL) {
     # which gives the equivalent rotation after a 90-degree offset.
     north_axis <- building__north_axis(dest)
     out <- conv__add(
-        dest,
         ep,
         "Building" := list(
             name = bld$NAME,

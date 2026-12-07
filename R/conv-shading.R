@@ -212,48 +212,18 @@ shading__validate_parameters <- function(shading, tolerance = 1e-7) {
     invisible(shading)
 }
 
-# Pack an N x 3 vertex matrix into EnergyPlus extensible vertex_*_coordinate
-# fields on an existing object value list.
-shading__pack_vertices <- function(value, vertices) {
-    n_verts <- nrow(vertices)
-    axes <- c("x", "y", "z")
-    for (vertex in seq_len(n_verts)) {
-        for (axis in seq_len(3L)) {
-            value[[paste0(
-                "vertex_",
-                vertex,
-                "_",
-                axes[[axis]],
-                "_coordinate"
-            )]] <- vertices[vertex, axis]
-        }
-    }
-    value
-}
-
-# Package one four-vertex shading polygon as EnergyPlus extensible fields.
-shading__object_values <- function(name, base_surface, vertices) {
-    shading__pack_vertices(
-        list(
-            name = name,
-            base_surface_name = base_surface,
-            transmittance_schedule_name = "",
-            number_of_vertices = 4L
-        ),
-        vertices
-    )
-}
-
-# Build the validated EnergyPlus overhang and symmetric side-fin polygons for
-# one final, unsplit exterior window.
+# Build the validated EnergyPlus overhang and symmetric side-fin panels for
+# one final, unsplit exterior window using the single panel representation
+# (name, base_surface, 4 x 3 vertices matrix) shared by stored-geometry checks
+# and polygon loading.
 shading__window_objects <- function(window, parameter, profile) {
     tolerance <- profile$intersection
     coordinates <- collapse::qM(
         window[, c("POINT_X", "POINT_Y", "POINT_Z"), with = FALSE]
     )
-    spreads <- apply(coordinates[, 1:2, drop = FALSE], 2L, function(x) {
-        diff(range(x))
-    })
+    xy <- coordinates[, 1:2, drop = FALSE]
+    spreads <- collapse::fmax(xy, na.rm = FALSE) -
+        collapse::fmin(xy, na.rm = FALSE)
     plane_axis <- which(spreads <= tolerance)
     frame <- geom__polygon_frame(window, profile$normal_magnitude)
     vertical <- frame$valid && abs(frame$normal[[3L]]) <= profile$angle
@@ -275,14 +245,25 @@ shading__window_objects <- function(window, parameter, profile) {
         )
     }
     plane <- coordinates[1L, plane_axis]
-    span <- range(coordinates[, span_axis])
-    top <- max(coordinates[, 3L]) + parameter$B0
-    objects <- list()
-    panels <- list()
-    provenance <- list()
+    span <- collapse::frange(coordinates[, span_axis], na.rm = FALSE)
+    top <- collapse::fmax(coordinates[, 3L], na.rm = FALSE) + parameter$B0
+
+    window_name <- window$NAME[[1L]]
+    base_surface <- window$SURFACE_NAME[[1L]]
+    has_overhang <- isTRUE(parameter$W > tolerance)
+    fin_sides <- c("low", "high")
+    fin_depths <- c(parameter$WL, parameter$WR)
+    fin_heights <- c(parameter$HL, parameter$HR)
+    active_fins <- which(fin_depths > tolerance & fin_heights > tolerance)
+    n_panels <- as.integer(has_overhang) + length(active_fins)
+
+    panels <- vector("list", n_panels)
+    shading_names <- character(n_panels)
+    kinds <- character(n_panels)
+    slot <- 0L
 
     # The overhang spans the window plus equal side extensions and projects W.
-    if (parameter$W > tolerance) {
+    if (has_overhang) {
         low <- span[[1L]] - parameter$B1
         high <- span[[2L]] + parameter$B2
         wall_low <- wall_high <- outside_low <- outside_high <- c(0, 0, top)
@@ -292,34 +273,23 @@ shading__window_objects <- function(window, parameter, profile) {
         wall_low[[span_axis]] <- outside_low[[span_axis]] <- low
         wall_high[[span_axis]] <- outside_high[[span_axis]] <- high
         vertices <- rbind(outside_low, wall_low, wall_high, outside_high)
-        name <- paste(window$NAME[[1L]], "DeST Overhang")
-        base_surface <- window$SURFACE_NAME[[1L]]
-        objects[[length(objects) + 1L]] <- shading__object_values(
-            name,
-            base_surface,
-            vertices
-        )
-        panels[[length(panels) + 1L]] <- list(
+        name <- paste(window_name, "DeST Overhang")
+        slot <- slot + 1L
+        panels[[slot]] <- list(
             name = name,
             base_surface = base_surface,
             vertices = vertices
         )
-        provenance[[length(provenance) + 1L]] <- data.table::data.table(
-            WINDOW_ID = parameter$WINDOW_ID,
-            WINDOW_NAME = window$NAME[[1L]],
-            SHADING_NAME = name,
-            KIND = "overhang"
-        )
+        shading_names[[slot]] <- name
+        kinds[[slot]] <- "overhang"
     }
 
     # Equal DeST left/right fin dimensions are emitted on both span boundaries.
-    for (side in c("low", "high")) {
-        depth <- if (side == "low") parameter$WL else parameter$WR
-        height <- if (side == "low") parameter$HL else parameter$HR
-        if (depth <= tolerance || height <= tolerance) {
-            next
-        }
-        span_value <- if (side == "low") span[[1L]] else span[[2L]]
+    for (idx in active_fins) {
+        side <- fin_sides[[idx]]
+        depth <- fin_depths[[idx]]
+        height <- fin_heights[[idx]]
+        span_value <- span[[idx]]
         bottom <- top - height
         wall_top <- wall_bottom <- outside_top <- outside_bottom <- c(0, 0, 0)
         wall_top[[plane_axis]] <- wall_bottom[[plane_axis]] <- plane
@@ -331,45 +301,54 @@ shading__window_objects <- function(window, parameter, profile) {
         wall_bottom[[3L]] <- outside_bottom[[3L]] <- bottom
         vertices <- rbind(outside_top, outside_bottom, wall_bottom, wall_top)
         label <- if (side == "low") "Low Fin" else "High Fin"
-        name <- paste(window$NAME[[1L]], "DeST", label)
-        base_surface <- window$SURFACE_NAME[[1L]]
-        objects[[length(objects) + 1L]] <- shading__object_values(
-            name,
-            base_surface,
-            vertices
-        )
-        panels[[length(panels) + 1L]] <- list(
+        name <- paste(window_name, "DeST", label)
+        slot <- slot + 1L
+        panels[[slot]] <- list(
             name = name,
             base_surface = base_surface,
             vertices = vertices
         )
-        provenance[[length(provenance) + 1L]] <- data.table::data.table(
-            WINDOW_ID = parameter$WINDOW_ID,
-            WINDOW_NAME = window$NAME[[1L]],
-            SHADING_NAME = name,
-            KIND = paste0(side, "_fin")
-        )
+        shading_names[[slot]] <- name
+        kinds[[slot]] <- paste0(side, "_fin")
     }
-    list(objects = objects, panels = panels, provenance = provenance)
+
+    provenance <- data.table::data.table(
+        WINDOW_ID = rep(parameter$WINDOW_ID, n_panels),
+        WINDOW_NAME = rep(window_name, n_panels),
+        SHADING_NAME = shading_names,
+        KIND = kinds
+    )
+    list(panels = panels, provenance = provenance)
 }
 
-# Expand a batch of shading polygons (Shading:Zone:Detailed when base_surfaces
-# is supplied, Shading:Building:Detailed otherwise) through one conv__load()
-# long-table pass, avoiding per-object extensible field expansion overhead.
-shading__load_polygons <- function(
-    dest,
-    ep,
-    class,
-    names,
-    coords_list,
-    base_surfaces = NULL
-) {
-    n_obj <- length(names)
+# Expand a batch of shading panels (each list(name, base_surface, vertices))
+# into Shading:Zone:Detailed (when base_surface is non-NULL) or
+# Shading:Building:Detailed (when base_surface is NULL) through one
+# conv__load() long-table pass, avoiding per-object extensible field expansion.
+shading__load_polygons <- function(ep, class, panels) {
+    n_obj <- length(panels)
     if (n_obj == 0L) {
         return(NULL)
     }
+    names <- vapply(panels, .subset2, character(1L), "name")
+    coords_list <- lapply(panels, .subset2, "vertices")
+    has_base_flags <- vapply(
+        panels,
+        function(panel) !is.null(panel$base_surface),
+        logical(1L)
+    )
+    if (any(has_base_flags) && !all(has_base_flags)) {
+        abort(
+            "Shading panels must either all specify base_surface or all omit it."
+        )
+    }
+    has_base <- has_base_flags[[1L]]
+    base_surfaces <- if (has_base) {
+        vapply(panels, .subset2, character(1L), "base_surface")
+    } else {
+        NULL
+    }
     n_verts <- vapply(coords_list, nrow, integer(1L))
-    has_base <- !is.null(base_surfaces)
     n_header <- if (has_base) 4L else 3L
     field_counts <- n_header + 3L * n_verts
 
@@ -399,7 +378,7 @@ shading__load_polygons <- function(
         index = sequence(field_counts),
         value = values
     )
-    conv__load(dest, ep, records)
+    conv__load(ep, records)
 }
 
 # Read standalone/neighbor shading polygons (SURFACE.TYPE = 3) whose OF_SHADING
@@ -590,7 +569,6 @@ shading__standalone_names <- function(meta, existing = character()) {
 # bounded ROU) and emit Shading:Building:Detailed objects from validated planar
 # polygons.
 shading__standalone_convert <- function(
-    dest,
     ep,
     standalone_source,
     profile,
@@ -702,7 +680,7 @@ shading__standalone_convert <- function(
     shading_names <- shading__standalone_names(meta, existing = existing_names)
     row_groups <- collapse::gsplit(seq_len(nrow(standalone)), g)
     n_surfaces <- nrow(meta)
-    coords_list <- vector("list", n_surfaces)
+    panels <- vector("list", n_surfaces)
 
     for (i in seq_len(n_surfaces)) {
         idx <- row_groups[[i]]
@@ -748,7 +726,11 @@ shading__standalone_convert <- function(
                 surface_id = surface_id
             )
         }
-        coords_list[[i]] <- coords
+        panels[[i]] <- list(
+            name = label,
+            base_surface = NULL,
+            vertices = coords
+        )
     }
 
     reflectance <- rep(NA_real_, n_surfaces)
@@ -766,11 +748,9 @@ shading__standalone_convert <- function(
     )
     list(
         geometry = shading__load_polygons(
-            dest,
             ep,
             "Shading:Building:Detailed",
-            shading_names,
-            coords_list
+            panels
         ),
         provenance = provenance
     )
@@ -779,7 +759,7 @@ shading__standalone_convert <- function(
 # Preserve the scalar reflectance of validated opaque panels as diffuse solar
 # reflectance. No glazed/specular fraction or visible reflectance is inferred;
 # reflection calculations are still selected by the Building solar method.
-shading__reflectance_objects <- function(dest, ep, provenance) {
+shading__reflectance_objects <- function(ep, provenance) {
     if (nrow(provenance) == 0L) {
         return(NULL)
     }
@@ -788,7 +768,6 @@ shading__reflectance_objects <- function(dest, ep, provenance) {
         return(NULL)
     }
     conv__add(
-        dest,
         ep,
         "ShadingProperty:Reflectance" := list(
             shading_surface_name = provenance$SHADING_NAME[has_refl],
@@ -868,7 +847,7 @@ shading__convert <- function(
                     shading,
                     collapse::fmatch(.SD$ID[[1L]], shading$WINDOW_ID)
                 )
-                objects <- shading__window_objects(
+                built_window <- shading__window_objects(
                     .SD,
                     parameter,
                     geometry_profile
@@ -876,17 +855,17 @@ shading__convert <- function(
                 shading__check_stored_geometry(
                     .SD,
                     parameter,
-                    objects$objects,
+                    built_window$panels,
                     stored_geometry,
                     geometry_profile
                 )
-                list(result = list(objects))
+                list(result = list(built_window))
             },
             by = "OUTPUT_PART_ID"
         ]$result
-        panels <- unlist(lapply(built, `[[`, "panels"), recursive = FALSE)
+        panels <- unlist(lapply(built, .subset2, "panels"), recursive = FALSE)
         window_provenance <- data.table::rbindlist(
-            unlist(lapply(built, `[[`, "provenance"), recursive = FALSE),
+            lapply(built, .subset2, "provenance"),
             fill = TRUE
         )
         assert_unique_name(window_provenance$SHADING_NAME, "window shading")
@@ -915,17 +894,9 @@ shading__convert <- function(
             shading$ROU[win_idx]
         )
         zone_geometry <- shading__load_polygons(
-            dest,
             ep,
             "Shading:Zone:Detailed",
-            names = vapply(panels, .subset2, character(1L), "name"),
-            coords_list = lapply(panels, .subset2, "vertices"),
-            base_surfaces = vapply(
-                panels,
-                .subset2,
-                character(1L),
-                "base_surface"
-            )
+            panels
         )
     }
 
@@ -957,7 +928,6 @@ shading__convert <- function(
         }
     ))
     standalone <- shading__standalone_convert(
-        dest,
         ep,
         standalone_source,
         geometry_profile,
@@ -982,7 +952,6 @@ shading__convert <- function(
             geometry = zone_geometry,
             building_geometry = if (!is.null(standalone)) standalone$geometry,
             reflectance = shading__reflectance_objects(
-                dest,
                 ep,
                 provenance
             )

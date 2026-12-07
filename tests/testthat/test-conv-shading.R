@@ -876,10 +876,17 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
 
     indexed <- shading__index_stored_geometry(combined_geom)
     expect_identical(length(indexed$row_groups), 2L)
+    expect_named(built1, c("panels", "provenance"))
+    expect_identical(length(built1$panels), 3L)
+    for (panel in built1$panels) {
+        expect_named(panel, c("name", "base_surface", "vertices"))
+        expect_true(is.matrix(panel$vertices) && is.numeric(panel$vertices))
+        expect_identical(dim(panel$vertices), c(4L, 3L))
+    }
     expect_null(shading__check_stored_geometry(
         window1,
         parameter1,
-        built1$objects,
+        built1$panels,
         indexed,
         profile
     ))
@@ -895,7 +902,7 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
     expect_null(shading__check_stored_geometry(
         window2,
         parameter2,
-        built2$objects,
+        built2$panels,
         indexed,
         profile
     ))
@@ -904,7 +911,7 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
     expect_null(shading__check_stored_geometry(
         window2,
         parameter2,
-        built2$objects,
+        built2$panels,
         combined_geom,
         profile
     ))
@@ -915,7 +922,7 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
         shading__check_stored_geometry(
             window1,
             parameter1,
-            built1$objects,
+            built1$panels,
             empty_index,
             profile
         ),
@@ -927,7 +934,7 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
         shading__check_stored_geometry(
             window1,
             parameter_missing,
-            built1$objects,
+            built1$panels,
             indexed,
             profile
         ),
@@ -940,10 +947,49 @@ test_that("pre-indexed stored shading geometry handles multiple windows and edge
         shading__check_stored_geometry(
             window1,
             parameter1,
-            built1$objects,
+            built1$panels,
             na_index,
             profile
         ),
         "Stored DeST shading geometry does not match"
+    )
+
+    # Malformed panel vertex matrices fail explicitly instead of silently.
+    bad_panels <- built1$panels
+    bad_panels[[1L]]$vertices <- bad_panels[[1L]]$vertices[1:2, , drop = FALSE]
+    expect_error(
+        shading__check_stored_geometry(
+            window1,
+            parameter1,
+            bad_panels,
+            indexed,
+            profile
+        ),
+        "finite N x 3 numeric vertex matrix"
+    )
+
+    # shading__load_polygons() handles empty panel lists and rejects mixed
+    # base_surface presence across a single batch.
+    ep <- eplusr::empty_idf("23.1")
+    expect_null(shading__load_polygons(
+        ep,
+        "Shading:Zone:Detailed",
+        list()
+    ))
+    mixed_panels <- list(
+        built1$panels[[1L]],
+        list(
+            name = "Standalone",
+            base_surface = NULL,
+            vertices = built1$panels[[2L]]$vertices
+        )
+    )
+    expect_error(
+        shading__load_polygons(
+            ep,
+            "Shading:Zone:Detailed",
+            mixed_panels
+        ),
+        "base_surface"
     )
 })
