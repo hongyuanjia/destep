@@ -359,19 +359,40 @@ to_idf <- function(
         internal_gains__convert(tmpdb, ep, options = options)
     }
 
-    # On targets > 9.0.1, build physical HVAC upfront so its objects and EMS
-    # records join the single unified model commit. On legacy <= 9.0.1 targets,
-    # prepare HVAC sources upfront to supply exact schedule IDs while deferring
-    # object emission until after base non-ASCII zone/schedule normalization.
+    # On targets > 9.0.1, build physical HVAC upfront as deferred records so
+    # all HVAC objects and EMS records join the single unified model commit
+    # with zero in-place mutation of `ep`. On legacy <= 9.0.1 targets, prepare
+    # HVAC sources upfront to supply exact schedule IDs while deferring object
+    # emission until after base non-ASCII zone/schedule normalization.
     is_legacy_target <- as.numeric_version(target_version) <=
         as.numeric_version(EP_VERSIONS$legacy_base)
     hvac_prep <- NULL
     hvac_conv <- NULL
+    hvac_simulation_control <- NULL
     hvac_schedule_ids <- integer()
     hvac_rh_schedule_ids <- integer()
     if (hvac == "physical") {
+        # Emit physical HVAC SimulationControl sizing flags from to_idf() so
+        # hvac__convert() never mutates an existing SimulationControl in place.
+        hvac_simulation_control <- conv__spec_records(
+            ep,
+            "SimulationControl",
+            list(
+                do_zone_sizing_calculation = "Yes",
+                do_system_sizing_calculation = "Yes",
+                do_plant_sizing_calculation = "Yes",
+                run_simulation_for_sizing_periods = "Yes",
+                run_simulation_for_weather_file_run_periods = "Yes"
+            )
+        )
         if (!is_legacy_target) {
-            hvac_conv <- hvac__convert(tmpdb, ep, hvac_options)
+            hvac_conv <- hvac__convert(
+                tmpdb,
+                ep,
+                hvac_options,
+                include_simulation_control = FALSE,
+                compile = FALSE
+            )
             hvac_schedule_ids <- hvac_conv$facts$schedule_ids
             hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
         } else {
@@ -460,6 +481,7 @@ to_idf <- function(
         ventilation = ventilation,
         internal_gains = internal_gains,
         state_controls = state_controls,
+        hvac_simulation_control = hvac_simulation_control,
         hvac = hvac_conv
     )
 
@@ -476,7 +498,9 @@ to_idf <- function(
             tmpdb,
             ep,
             hvac_options,
-            prepared = hvac_prep
+            prepared = hvac_prep,
+            include_simulation_control = FALSE,
+            compile = FALSE
         )
         conv__commit_outputs(ep, hvac_conv)
     } else if (hvac != "physical") {
