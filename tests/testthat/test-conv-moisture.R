@@ -85,3 +85,43 @@ test_that("moisture__objects returns NULL for zero moisture and guards legacy 9.
         "9.1.0 or newer"
     )
 })
+
+test_that("moisture__objects(compile = FALSE) defers conv__load() identically to eager compilation", {
+    source_dt <- data.table::data.table(
+        NAME = c("Room1 People", "Room2 People"),
+        ROOM_NAME = c("Zone1", "Zone2"),
+        SCHEDULE_NAME = c("Sch1", "Sch2"),
+        METHOD = c("Watts/Area", "EquipmentLevel"),
+        CALCULATION_BASIS = c(1L, 0L),
+        MAX_HUM = c(0.36, 1.44),
+        MIN_HUM = c(0.036, 0)
+    )
+    ep_eager <- suppressMessages(eplusr::empty_idf("23.1.0"))
+    ep_defer <- suppressMessages(eplusr::empty_idf("23.1.0"))
+
+    res_eager <- moisture__objects(
+        ep_eager,
+        source_dt,
+        prefix_base = "DeST_People_Moist_",
+        label = "People",
+        compile = TRUE
+    )
+    res_defer <- moisture__objects(
+        ep_defer,
+        source_dt,
+        prefix_base = "DeST_People_Moist_",
+        label = "People",
+        compile = FALSE
+    )
+    expect_true(conv__is_result(res_defer))
+    expect_null(res_defer$objects)
+    expect_true(is.data.frame(res_defer$records))
+    expect_identical(
+        res_defer$audit$ems_provenance,
+        res_eager$audit$ems_provenance
+    )
+
+    conv__commit_outputs(ep_eager, res_eager)
+    conv__commit_outputs(ep_defer, res_defer)
+    expect_identical(ep_eager$to_table(), ep_defer$to_table())
+})

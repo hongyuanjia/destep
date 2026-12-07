@@ -13,9 +13,11 @@
 ventilation__convert <- function(
     dest,
     ep,
-    options = destep_opts()
+    options = destep_opts(),
+    compile = TRUE
 ) {
     options <- conv__resolve_options(options)
+    checkmate::assert_flag(compile)
     if (!db_has_rows(dest, "ROOM_RELATION")) {
         return(NULL)
     }
@@ -394,8 +396,8 @@ ventilation__convert <- function(
         return(NULL)
     }
 
-    base_out <- NULL
-    range_out <- NULL
+    base_rec <- NULL
+    range_rec <- NULL
     supplement <- ventilation[0L]
     if (nrow(ventilation) > 0L) {
         zone_field_name <- ventilation__zone_field_name(ep)
@@ -410,9 +412,10 @@ ventilation__convert <- function(
             base_fields$density_basis <- density_field
         }
         base_fields[[zone_field_name]] <- ventilation$ROOM_NAME
-        base_out <- conv__add(
+        base_rec <- conv__spec_records(
             ep,
-            "ZoneVentilation:DesignFlowRate" := base_fields
+            "ZoneVentilation:DesignFlowRate",
+            base_fields
         )
 
         supplement <- ventilation[
@@ -446,14 +449,15 @@ ventilation__convert <- function(
                 range_fields$density_basis <- density_field
             }
             range_fields[[zone_field_name]] <- supplement$ROOM_NAME
-            range_out <- conv__add(
+            range_rec <- conv__spec_records(
                 ep,
-                "ZoneVentilation:DesignFlowRate" := range_fields
+                "ZoneVentilation:DesignFlowRate",
+                range_fields
             )
         }
     }
 
-    mixing_out <- NULL
+    mixing_rec <- NULL
     if (nrow(mixing) > 0L) {
         mixing_fields <- ventilation__mixing_field_names(ep)
         # Leaving Delta Temperature at its EnergyPlus default (0) applies
@@ -466,15 +470,13 @@ ventilation__convert <- function(
         )
         mix_spec[[mixing_fields$zone]] <- mixing$ROOM_NAME
         mix_spec[[mixing_fields$source_zone]] <- mixing$RELA_ROOM_NAME
-        mixing_out <- conv__add(ep, "ZoneMixing" := mix_spec)
+        mixing_rec <- conv__spec_records(ep, "ZoneMixing", mix_spec)
     }
 
-    objects <- conv__combine_outputs(
-        list(
-            base = base_out,
-            range = range_out,
-            mixing = mixing_out
-        )
+    record_list <- list(
+        base = base_rec,
+        range = range_rec,
+        mixing = mixing_rec
     )
 
     base_records <- data.table::data.table(
@@ -584,17 +586,27 @@ ventilation__convert <- function(
         supp_cool_ids
     )
 
+    facts <- list(
+        table = relation,
+        ventilation_records = ventilation_records,
+        range_controls = range_controls,
+        schedule_ids = schedule_ids
+    )
+    audit <- list(
+        mixing_records = mixing_records
+    )
+
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = facts,
+            audit = audit
+        ))
+    }
     conv__result(
-        objects = objects,
-        facts = list(
-            table = relation,
-            ventilation_records = ventilation_records,
-            range_controls = range_controls,
-            schedule_ids = schedule_ids
-        ),
-        audit = list(
-            mixing_records = mixing_records
-        )
+        objects = conv__compile_records(ep, record_list),
+        facts = facts,
+        audit = audit
     )
 }
 

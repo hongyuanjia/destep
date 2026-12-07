@@ -347,7 +347,8 @@ schedule__write_csv <- function(schedule, directory) {
 # Map optional one-based DeST simulation days to a fixed non-leap calendar.
 # The inspected database does not establish a saved simulation range, so the
 # default is explicitly annual. Neither format depends on the weekday label.
-schedule__run_period <- function(ep, days) {
+schedule__run_period <- function(ep, days, compile = TRUE) {
+    checkmate::assert_flag(compile)
     dates <- DEST_REF_YEAR_START + days - 1L
     weekdays <- c(
         "Monday",
@@ -380,8 +381,12 @@ schedule__run_period <- function(ep, days) {
         values$begin_year <- ref_year
         values$end_year <- ref_year
     }
+    records <- conv__spec_records(ep, "RunPeriod", values)
+    if (!compile) {
+        return(conv__result(records = records))
+    }
     conv__result(
-        objects = conv__add(ep, "RunPeriod" := values)
+        objects = conv__compile_records(ep, records)
     )
 }
 
