@@ -382,7 +382,7 @@ test_that("returns a stable aggregate window type schema without windows", {
 
     type <- window__type_performance(dest)
     expect_equal(nrow(type), 0L)
-    expect_equal(nrow(window__diagnostics(dest, type)), 0L)
+    expect_equal(nrow(window__diagnostics(type)), 0L)
     expect_true(all(
         c(
             "TYPE_DATA_VALID",

@@ -195,15 +195,17 @@ window__restore_bindings <- function(dest) {
     DBI::dbWriteTable(dest, temporary, audit, temporary = TRUE)
     on.exit(DBI::dbRemoveTable(dest, temporary), add = TRUE)
     DBI::dbWithTransaction(dest, {
+        # Single-pass UPDATE ... FROM (SQLite 3.33+, guaranteed by RSQLite >= 2.2.1)
+        # avoids O(U^2) correlated subqueries against the unindexed temp table.
         affected <- DBI::dbExecute(
             dest,
             sprintf(
-                "UPDATE SURFACE SET OF_ROOM =
-                (SELECT restored_of_room FROM %s WHERE surface_id = SURFACE.SURFACE_ID),
-                TYPE = (SELECT restored_type FROM %s WHERE surface_id = SURFACE.SURFACE_ID)
-             WHERE SURFACE_ID IN (SELECT surface_id FROM %s) AND OF_ROOM = %d",
-                quoted,
-                quoted,
+                "UPDATE SURFACE
+                 SET OF_ROOM = tmp.restored_of_room,
+                     TYPE = tmp.restored_type
+                 FROM %s AS tmp
+                 WHERE SURFACE.SURFACE_ID = tmp.surface_id
+                   AND SURFACE.OF_ROOM = %d",
                 quoted,
                 DEST_UNBOUND_ROOM_ID
             )

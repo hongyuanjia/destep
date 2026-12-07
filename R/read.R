@@ -492,6 +492,8 @@ read__dump_mdb_schemas <- function(mdb_schema, mdb_schema_args, accdb) {
 # Combine consecutive single-row INSERT statements sharing the same table/column
 # header into multi-row VALUES batches so SQLite avoids per-row statement setup.
 # Already-batched multi-row statements from modern mdbtools are kept untouched.
+# Uses byte-mode matching and slicing (useBytes = TRUE / "bytes" encoding) to
+# avoid scanning multi-megabyte hex BLOB payloads as UTF-8 characters.
 read__batch_mdb_inserts <- function(stmts, batch_size = 500L) {
     n <- length(stmts)
     if (n <= 1L || batch_size <= 1L) {
@@ -504,28 +506,49 @@ read__batch_mdb_inserts <- function(stmts, batch_size = 500L) {
         return(stmts)
     }
 
-    val_pos <- regexpr(" VALUES (", first, fixed = TRUE)
+    first_bytes <- first
+    Encoding(first_bytes) <- "bytes"
+    val_pos <- regexpr(" VALUES (", first_bytes, fixed = TRUE, useBytes = TRUE)
     if (val_pos < 1L) {
         return(stmts)
     }
 
     # Prefix includes " VALUES " so each extracted value begins with "(".
-    prefix_len <- as.integer(val_pos) + 7L
-    prefix <- substr(first, 1L, prefix_len)
-    if (!all(startsWith(stmts, prefix))) {
+    prefix_bytes <- as.integer(val_pos) + 7L
+    prefix <- substr(first_bytes, 1L, prefix_bytes)
+    Encoding(prefix) <- "UTF-8"
+    trimmed <- stmts
+    Encoding(trimmed) <- "UTF-8"
+    if (!all(startsWith(trimmed, prefix))) {
         return(stmts)
     }
 
-    trimmed <- sub("[ \t\r\n]+$", "", stmts)
+    # Trim trailing whitespace only on statements not already ending with ";",
+    # avoiding full-vector regex copies across large BLOB tables.
+    needs_trim <- !endsWith(trimmed, ";")
+    if (any(needs_trim)) {
+        trimmed[needs_trim] <- sub(
+            "[ \t\r\n]+$",
+            "",
+            trimmed[needs_trim],
+            perl = TRUE,
+            useBytes = TRUE
+        )
+        Encoding(trimmed) <- "UTF-8"
+    }
     if (!all(endsWith(trimmed, ";"))) {
         return(stmts)
     }
 
+    trimmed_bytes <- trimmed
+    Encoding(trimmed_bytes) <- "bytes"
     tuples <- substr(
-        trimmed,
-        prefix_len + 1L,
-        nchar(trimmed) - 1L
+        trimmed_bytes,
+        prefix_bytes + 1L,
+        nchar(trimmed_bytes, type = "bytes") - 1L
     )
+    Encoding(tuples) <- "UTF-8"
+
     n_batches <- as.integer(ceiling(n / batch_size))
     batched <- character(n_batches)
     for (b in seq_len(n_batches)) {
@@ -537,55 +560,179 @@ read__batch_mdb_inserts <- function(stmts, batch_size = 500L) {
             ";"
         )
     }
+    Encoding(batched) <- "UTF-8"
     batched
 }
 
 # Split `mdb-export -I sqlite` SQL output into executable SQLite statements
 # without stripping embedded newlines inside text literals (e.g. ROOM_TYPE_DATA).
+# Slices statements directly from PCRE2 delimiter positions in byte mode so each
+# statement retains its leading "INSERT INTO " and trailing ";" in one pass
+# without strsplit() plus two full-size paste0() restoration copies.
 read__split_mdb_inserts <- function(sql, batch_size = 500L) {
-    if (length(sql) == 0L || !nzchar(sql[[1L]])) {
+    if (length(sql) == 0L) {
         return(character())
     }
     if (length(sql) > 1L) {
         sql <- paste(sql, collapse = "\n")
     }
-    if (nchar(sql, type = "bytes") < 16L && !nzchar(trimws(sql))) {
+    if (
+        !nzchar(sql) ||
+            (nchar(sql, type = "bytes") < 16L && !nzchar(trimws(sql)))
+    ) {
         return(character())
     }
 
-    # Scan once with a single PCRE2 pattern covering all three mdb-export
-    # statement delimiters so large single-statement dumps (e.g., 40+ MB
-    # SCHEDULE_YEAR) are never scanned three separate times.
-    delim_match <- regexpr(
+    sql_bytes <- sql
+    Encoding(sql_bytes) <- "bytes"
+    matches <- gregexpr(
         ";(?:\r?\n)?INSERT INTO ",
-        sql,
+        sql_bytes,
         perl = TRUE,
         useBytes = TRUE
-    )
-    if (delim_match[[1L]] < 1L) {
+    )[[1L]]
+    if (matches[[1L]] < 1L) {
         return(sql)
     }
 
-    delim_len <- attr(delim_match, "match.length")[[1L]]
-    sep <- if (delim_len == 14L) {
-        ";\nINSERT INTO "
-    } else if (delim_len == 15L) {
-        ";\r\nINSERT INTO "
-    } else {
-        ";INSERT INTO "
+    # "INSERT INTO " is 12 ASCII bytes; slice directly from each statement's
+    # start byte to its terminating ";" byte in one pass.
+    match_lens <- attr(matches, "match.length")
+    n_m <- length(matches)
+    insert_prefix_bytes <- 12L
+    starts <- c(1L, matches + match_lens - insert_prefix_bytes)
+    ends <- c(matches, nchar(sql_bytes, type = "bytes"))
+    stmts <- substr(rep.int(sql_bytes, n_m + 1L), starts, ends)
+    rm(sql, sql_bytes)
+    Encoding(stmts) <- "UTF-8"
+
+    read__batch_mdb_inserts(stmts, batch_size = batch_size)
+}
+
+# Execute an `mdb-export -I sqlite` SQL dump file into `conn` in pure R.
+# Files at or below `chunk_bytes` are loaded in one readChar() syscall; larger
+# multi-statement BLOB dumps stream chunk-by-chunk at statement boundaries so
+# peak RAM stays bounded by chunk size plus the largest single statement.
+read__execute_mdb_sql_file <- function(
+    conn,
+    sql_file,
+    batch_size = 500L,
+    chunk_bytes = 8L * 1024L * 1024L
+) {
+    sz <- file.info(sql_file)$size
+    if (is.na(sz) || sz == 0) {
+        return(invisible(0L))
     }
 
-    stmts <- strsplit(sql, sep, fixed = TRUE, useBytes = TRUE)[[1L]]
-    len <- length(stmts)
-    if (len > 1L) {
-        stmts[[1L]] <- paste0(stmts[[1L]], ";")
-        stmts[-1L] <- paste0("INSERT INTO ", stmts[-1L])
-        if (len > 2L) {
-            stmts[2L:(len - 1L)] <- paste0(stmts[2L:(len - 1L)], ";")
+    if (sz <= chunk_bytes) {
+        txt <- readChar(sql_file, sz, useBytes = TRUE)
+        Encoding(txt) <- "UTF-8"
+        stmts <- read__split_mdb_inserts(txt, batch_size = batch_size)
+        for (stmt in stmts) {
+            DBI::dbExecute(conn, stmt)
+        }
+        return(invisible(length(stmts)))
+    }
+
+    con <- file(sql_file, open = "rb")
+    on.exit(close(con), add = TRUE)
+
+    carry_parts <- list()
+    prev_tail <- ""
+    Encoding(prev_tail) <- "bytes"
+    insert_prefix_bytes <- 12L
+    # Longest delimiter (";\r\nINSERT INTO ") is 15 bytes; keeping a 15-byte
+    # tail overlap catches delimiters split across adjacent chunks without
+    # re-scanning earlier chunks.
+    overlap_bytes <- 15L
+    executed <- 0L
+
+    repeat {
+        chunk <- readChar(con, nchars = chunk_bytes, useBytes = TRUE)
+        if (length(chunk) == 0L || !nzchar(chunk)) {
+            break
+        }
+        Encoding(chunk) <- "bytes"
+        probe <- if (nzchar(prev_tail)) paste0(prev_tail, chunk) else chunk
+        Encoding(probe) <- "bytes"
+        if (
+            regexpr(
+                ";(?:\r?\n)?INSERT INTO ",
+                probe,
+                perl = TRUE,
+                useBytes = TRUE
+            )[[1L]] <
+                1L
+        ) {
+            carry_parts[[length(carry_parts) + 1L]] <- chunk
+            probe_len <- nchar(probe, type = "bytes")
+            prev_tail <- substr(
+                probe,
+                max(1L, probe_len - overlap_bytes + 1L),
+                probe_len
+            )
+            Encoding(prev_tail) <- "bytes"
+            next
+        }
+
+        buf <- if (length(carry_parts) > 0L) {
+            paste(
+                c(unlist(carry_parts, use.names = FALSE), chunk),
+                collapse = ""
+            )
+        } else {
+            chunk
+        }
+        Encoding(buf) <- "bytes"
+        matches <- gregexpr(
+            ";(?:\r?\n)?INSERT INTO ",
+            buf,
+            perl = TRUE,
+            useBytes = TRUE
+        )[[1L]]
+        match_lens <- attr(matches, "match.length")
+        n_m <- length(matches)
+        starts <- c(1L, matches[-n_m] + match_lens[-n_m] - insert_prefix_bytes)
+        complete <- substr(rep.int(buf, n_m), starts, matches)
+        Encoding(complete) <- "UTF-8"
+
+        buf_len <- nchar(buf, type = "bytes")
+        tail_start <- matches[[n_m]] + match_lens[[n_m]] - insert_prefix_bytes
+        tail_part <- substr(buf, tail_start, buf_len)
+        Encoding(tail_part) <- "bytes"
+        carry_parts <- list(tail_part)
+        tail_len <- nchar(tail_part, type = "bytes")
+        prev_tail <- substr(
+            tail_part,
+            max(1L, tail_len - overlap_bytes + 1L),
+            tail_len
+        )
+        Encoding(prev_tail) <- "bytes"
+        rm(buf)
+
+        batched <- read__batch_mdb_inserts(complete, batch_size = batch_size)
+        for (stmt in batched) {
+            DBI::dbExecute(conn, stmt)
+            executed <- executed + 1L
         }
     }
 
-    read__batch_mdb_inserts(stmts, batch_size = batch_size)
+    if (length(carry_parts) > 0L) {
+        last <- if (length(carry_parts) == 1L) {
+            carry_parts[[1L]]
+        } else {
+            paste(unlist(carry_parts, use.names = FALSE), collapse = "")
+        }
+        Encoding(last) <- "UTF-8"
+        if (
+            nzchar(last) &&
+                grepl("[^ \t\r\n]", last, perl = TRUE, useBytes = TRUE)
+        ) {
+            DBI::dbExecute(conn, last)
+            executed <- executed + 1L
+        }
+    }
+    invisible(executed)
 }
 
 # Export one Access table to `sql_file` via pure R system2() without invoking
@@ -811,17 +958,7 @@ read__access_to_sqlite_mdbtools <- function(
                     sql_file,
                     err_file
                 )
-                sz <- file.info(sql_file)$size
-                if (is.na(sz) || sz == 0) {
-                    next()
-                }
-
-                txt <- readChar(sql_file, sz, useBytes = TRUE)
-                Encoding(txt) <- "UTF-8"
-                stmts <- read__split_mdb_inserts(txt)
-                for (stmt in stmts) {
-                    DBI::dbExecute(conn, stmt)
-                }
+                read__execute_mdb_sql_file(conn, sql_file)
             }
         })
     })
