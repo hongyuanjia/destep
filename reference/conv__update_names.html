@@ -38,7 +38,7 @@
 
     <div class="section level2">
     <h2 id="ref-usage">Usage<a class="anchor" aria-label="anchor" href="#ref-usage"></a></h2>
-    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">conv__update_names</span><span class="op">(</span><span class="va">dest</span>, tables <span class="op">=</span> <span class="cn">NULL</span><span class="op">)</span></span></code></pre></div>
+    <div class="sourceCode"><pre class="sourceCode r"><code><span><span class="fu">conv__update_names</span><span class="op">(</span><span class="va">dest</span>, tables <span class="op">=</span> <span class="cn">NULL</span>, ascii_only <span class="op">=</span> <span class="cn">FALSE</span><span class="op">)</span></span></code></pre></div>
     </div>
 
     <div class="section level2">
@@ -53,6 +53,12 @@
 <dd><p>[character] Vector of table names to update. If <code>NULL</code>, which
 is the default, all tables will be updated.</p></dd>
 
+
+<dt id="arg-ascii-only">ascii_only<a class="anchor" aria-label="anchor" href="#arg-ascii-only"></a></dt>
+<dd><p>[logical] When <code>TRUE</code>, replace non-ASCII names in source
+tables with deterministic pure-ASCII identifiers for EnergyPlus
+&lt;= 9.0.1 targets. Default is <code>FALSE</code>.</p></dd>
+
 </dl></div>
     <div class="section level2">
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
@@ -64,10 +70,15 @@ is the default, all tables will be updated.</p></dd>
 class. However, in DeST, 'NAME' column is likely empty or '.' for most table.
 This function can be called before actual conversion starts to update the
 values in 'NAME' column and make sure they follow EnergyPlus requirements.</p>
-<p>The updating process consists of three steps:</p><ol><li><p>Fill empty name column with a prefix if the name is empty or '.'. The
+<p>The updating process consists of three steps (plus optional ASCII
+sanitization for EnergyPlus &lt;= 9.0.1 targets):</p><ol><li><p>Fill empty name column with a prefix if the name is empty or '.'. The
 prefix is based on the table name.</p></li>
-<li><p>Add contextual parent prefixes for dependent tables (such as storey
-prefixes on rooms and room prefixes on surfaces).</p></li>
+<li><p>When <code>ascii_only = TRUE</code>, replace non-ASCII names with deterministic
+pure-ASCII identifiers (<code>DeST &lt;prefix&gt; &lt;id&gt;</code>) so all downstream converters
+and EMS references emit consistent ASCII names without post-commit
+renaming.</p></li>
+<li><p>Add contextual parent prefixes for dependent tables (such as building
+prefixes on rooms/storeys and room prefixes on surfaces).</p></li>
 <li><p>Add suffix to the names if there are duplicated names.</p></li>
 </ol></div>
 
