@@ -208,18 +208,21 @@ hvac__two_pipe_phase <- function(dest, system_id, water) {
     list(cooling = as.integer(cold), heating = as.integer(hot))
 }
 
-# Pre-compute shared two-pipe availability schedules and managers as pure
-# conv__load()/conv__add() object tables before assembling air loops and plant
-# loops, so coils and PlantLoops bind their final availability references at
-# birth without post-hoc model$object()$set() patching.
-hvac__two_pipe_availability <- function(model, sources) {
+# Pre-compute shared two-pipe availability schedules and managers as deferred
+# long-table record fragments (or one batched conv__compile_records() pass when
+# compile = TRUE) before assembling air loops and plant loops, so coils and
+# PlantLoops bind their final availability references at birth without post-hoc
+# model$object()$set() patching.
+hvac__two_pipe_availability <- function(model, sources, compile = TRUE) {
+    checkmate::assert_flag(compile)
     phases <- lapply(sources, `[[`, "water_phase")
     if (all(vapply(phases, is.null, logical(1L)))) {
         return(list(
             active = FALSE,
             coil_schedule = list(cooling = NULL, heating = NULL),
             loop_manager_list = list(cooling = NULL, heating = NULL),
-            objects = NULL
+            objects = NULL,
+            records = NULL
         ))
     }
     if (!all(vapply(phases, identical, logical(1L), phases[[1L]]))) {
@@ -236,8 +239,9 @@ hvac__two_pipe_availability <- function(model, sources) {
     mgr_names <- paste(sched_names, "Manager")
     list_names <- paste(mgr_names, "List")
 
-    # Expand both Schedule:Compact objects in one conv__load() batch instead of
-    # per-field IDD queries that scale poorly with frequent hourly transitions.
+    # Emit both Schedule:Compact objects with (id, class)-keyed comments and
+    # both availability-manager classes as unified deferred record fragments so
+    # callers can join one single batched conv__load() pass.
     fields <- list(
         schedule__compact_values(
             phases[[1L]]$cooling,
@@ -250,37 +254,45 @@ hvac__two_pipe_availability <- function(model, sources) {
             ""
         )
     )
-    records <- data.table::data.table(
-        id = rep(seq_along(fields), lengths(fields)),
-        class = "Schedule:Compact",
-        name = rep(sched_names, lengths(fields)),
-        index = sequence(lengths(fields)),
-        value = unlist(fields, use.names = FALSE)
-    )
-    sched_out <- conv__load(model, records)
     phase_comment <- paste(
         "Derived from source two-pipe water and supply-air temperature bounds;",
         "native equivalent-stage availability, not inferred seasonal control."
     )
-    data.table::set(
-        sched_out$object,
-        NULL,
-        "comment",
-        rep(list(phase_comment), nrow(sched_out$object))
-    )
-
-    mgr_out <- conv__add(
-        model,
-        "AvailabilityManager:Scheduled" := list(
-            name = mgr_names,
-            schedule_name = sched_names
+    sched_bundle <- list(
+        records = data.table::data.table(
+            id = rep(seq_along(fields), lengths(fields)),
+            class = "Schedule:Compact",
+            index = sequence(lengths(fields)),
+            value = unlist(fields, use.names = FALSE)
         ),
-        "AvailabilityManagerAssignmentList" := list(
-            name = list_names,
-            availability_manager_1_object_type = "AvailabilityManager:Scheduled",
-            availability_manager_1_name = mgr_names
+        comments = data.table::data.table(
+            id = seq_along(fields),
+            class = "Schedule:Compact",
+            comment = rep(list(phase_comment), length(fields))
         )
     )
+
+    mgr_records <- conv__records_from_specs(
+        model,
+        list(
+            "AvailabilityManager:Scheduled" = list(
+                name = mgr_names,
+                schedule_name = sched_names
+            ),
+            "AvailabilityManagerAssignmentList" = list(
+                name = list_names,
+                availability_manager_1_object_type = "AvailabilityManager:Scheduled",
+                availability_manager_1_name = mgr_names
+            )
+        )
+    )
+
+    record_entries <- list(sched_bundle, mgr_records)
+    objects <- if (isTRUE(compile)) {
+        conv__compile_records(model, record_entries)
+    } else {
+        NULL
+    }
 
     list(
         active = TRUE,
@@ -292,8 +304,7 @@ hvac__two_pipe_availability <- function(model, sources) {
             cooling = list_names[[1L]],
             heating = list_names[[2L]]
         ),
-        objects = conv__combine_outputs(
-            list(sched_out, mgr_out)
-        )
+        objects = objects,
+        records = if (isTRUE(compile)) NULL else record_entries
     )
 }

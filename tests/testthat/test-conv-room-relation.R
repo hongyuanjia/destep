@@ -954,7 +954,7 @@ test_that("ventilation emits standard density and target-prediction metadata upf
 
     expect_identical(
         names(formals(ventilation__convert)),
-        c("dest", "ep", "options")
+        c("dest", "ep", "options", "compile")
     )
     expect_error(
         ventilation__convert(dest, ep, "target_prediction"),

@@ -321,11 +321,12 @@ shading__window_objects <- function(window, parameter, profile) {
     list(panels = panels, provenance = provenance)
 }
 
-# Expand a batch of shading panels (each list(name, base_surface, vertices))
-# into Shading:Zone:Detailed (when base_surface is non-NULL) or
-# Shading:Building:Detailed (when base_surface is NULL) through one
-# conv__load() long-table pass, avoiding per-object extensible field expansion.
-shading__load_polygons <- function(ep, class, panels) {
+# Build long-table records for a batch of shading panels (each list(name,
+# base_surface, vertices)) as Shading:Zone:Detailed (when base_surface is
+# non-NULL) or Shading:Building:Detailed (when base_surface is NULL), expanding
+# via conv__load() only when compile = TRUE.
+shading__load_polygons <- function(ep, class, panels, compile = TRUE) {
+    checkmate::assert_flag(compile)
     n_obj <- length(panels)
     if (n_obj == 0L) {
         return(NULL)
@@ -378,6 +379,9 @@ shading__load_polygons <- function(ep, class, panels) {
         index = sequence(field_counts),
         value = values
     )
+    if (!compile) {
+        return(records)
+    }
     conv__load(ep, records)
 }
 
@@ -573,8 +577,10 @@ shading__standalone_convert <- function(
     standalone_source,
     profile,
     existing_names = character(),
-    tolerance = 1e-7
+    tolerance = 1e-7,
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     standalone <- standalone_source$data
     if (nrow(standalone) == 0L) {
         return(NULL)
@@ -750,7 +756,8 @@ shading__standalone_convert <- function(
         geometry = shading__load_polygons(
             ep,
             "Shading:Building:Detailed",
-            panels
+            panels,
+            compile = compile
         ),
         provenance = provenance
     )
@@ -759,7 +766,8 @@ shading__standalone_convert <- function(
 # Preserve the scalar reflectance of validated opaque panels as diffuse solar
 # reflectance. No glazed/specular fraction or visible reflectance is inferred;
 # reflection calculations are still selected by the Building solar method.
-shading__reflectance_objects <- function(ep, provenance) {
+shading__reflectance_objects <- function(ep, provenance, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (nrow(provenance) == 0L) {
         return(NULL)
     }
@@ -767,15 +775,17 @@ shading__reflectance_objects <- function(ep, provenance) {
     if (length(has_refl) == 0L) {
         return(NULL)
     }
-    conv__add(
+    conv__spec_records(
         ep,
-        "ShadingProperty:Reflectance" := list(
+        "ShadingProperty:Reflectance",
+        list(
             shading_surface_name = provenance$SHADING_NAME[has_refl],
             diffuse_solar_reflectance_of_unglazed_part_of_shading_surface = provenance$SOLAR_REFLECTANCE[
                 has_refl
             ],
             fraction_of_shading_surface_that_is_glazed = 0.0
-        )
+        ),
+        compile = compile
     )
 }
 
@@ -787,8 +797,10 @@ shading__convert <- function(
     ep,
     window = NULL,
     geometry_profile = eplus_geom__profile(ep$version()),
-    existing_names = character()
+    existing_names = character(),
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     shading <- shading__source_table(dest)
     standalone_source <- shading__standalone_source_table(dest)
     if (nrow(shading) == 0L && nrow(standalone_source$data) == 0L) {
@@ -896,7 +908,8 @@ shading__convert <- function(
         zone_geometry <- shading__load_polygons(
             ep,
             "Shading:Zone:Detailed",
-            panels
+            panels,
+            compile = FALSE
         )
     }
 
@@ -931,7 +944,8 @@ shading__convert <- function(
         ep,
         standalone_source,
         geometry_profile,
-        existing_names = reserved_names
+        existing_names = reserved_names,
+        compile = FALSE
     )
 
     provenance <- data.table::rbindlist(
@@ -947,18 +961,23 @@ shading__convert <- function(
     )
     assert_unique_name(provenance$SHADING_NAME, "shading")
 
-    out <- conv__combine_outputs(
-        list(
-            geometry = zone_geometry,
-            building_geometry = if (!is.null(standalone)) standalone$geometry,
-            reflectance = shading__reflectance_objects(
-                ep,
-                provenance
-            )
+    record_list <- list(
+        geometry = zone_geometry,
+        building_geometry = if (!is.null(standalone)) standalone$geometry,
+        reflectance = shading__reflectance_objects(
+            ep,
+            provenance,
+            compile = FALSE
         )
     )
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = provenance)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, record_list),
         facts = list(table = provenance)
     )
 }

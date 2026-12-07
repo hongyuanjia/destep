@@ -971,12 +971,26 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
     expect_true(conv__is_result(conv_res))
     expect_true(is.list(conv_res$objects))
     expect_true(nrow(conv_res$objects$object) > 0L)
-    expect_true(data.table::is.data.table(conv_res$records))
-    expect_true(nrow(conv_res$records) > 0L)
+    expect_null(conv_res$records)
 
     # Pure builder does not commit HVAC loops onto `base` before explicit commit.
     expect_identical(base$class_name(), before_classes)
     expect_false("AirLoopHVAC" %in% base$class_name())
+
+    # Deferred mode (compile = FALSE) emits unified unexpanded $records (all
+    # HVAC objects + supply-RH EMS) with $objects = NULL and zero model edits.
+    base_def <- hvac_test__base_idf(con, "23.1.0")
+    conv_res_def <- suppressWarnings(hvac__convert(
+        con,
+        base_def,
+        compile = FALSE
+    ))
+    expect_true(conv__is_result(conv_res_def))
+    expect_null(conv_res_def$objects)
+    expect_true(
+        is.list(conv_res_def$records) && length(conv_res_def$records) > 0L
+    )
+    expect_identical(base_def$class_name(), before_classes)
 
     # facts$schedule_ids includes exact active two-pipe water (8) + EMS supply
     # RH (11) + room control IDs without unused four-pipe water (9, 10) or
@@ -996,13 +1010,18 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
     )
     expect_equal(nrow(conv_res$facts$ems_provenance), 2L)
 
-    # Committing the conv__result() bundle yields a valid final EnergyPlus IDF.
+    # Committing either the eager or deferred conv__result() bundle yields the
+    # same valid final EnergyPlus IDF including EMS programs.
     conv__commit_outputs(base, conv_res)
+    conv__commit_outputs(base_def, conv_res_def)
     expect_true(base$is_valid("final"))
+    expect_true(base_def$is_valid("final"))
     expect_equal(base$object_num(class = "AirLoopHVAC"), 1L)
     expect_equal(base$object_num(class = "EnergyManagementSystem:Program"), 2L)
+    expect_identical(base_def$to_table(), base$to_table())
 
-    # Without supply-RH EMS, $records is NULL while schedule_ids covers multizone
+    # Without supply-RH EMS, eager compile = TRUE still returns compiled
+    # $objects with $records = NULL while schedule_ids covers multizone
     # supply-temperature and room control schedules.
     con_mz <- hvac_test__synthetic_dest(
         ac_sys_type = 1L,
@@ -1015,6 +1034,7 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
     base_mz <- hvac_test__base_idf(con_mz, "23.1.0")
     res_mz <- suppressWarnings(hvac__convert(con_mz, base_mz))
     expect_true(conv__is_result(res_mz))
+    expect_true(nrow(res_mz$objects$object) > 0L)
     expect_null(res_mz$records)
     expect_equal(nrow(res_mz$facts$ems_provenance), 0L)
     expect_setequal(res_mz$facts$schedule_ids, c(1L, 2L, 3L, 6L, 9L, 10L))

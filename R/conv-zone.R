@@ -1,7 +1,8 @@
 # ROOM -> Zone
 # ROOM$OF_STOREY -> STOREY$ID + MULTIPLE
 # ROOM$OF_STORY -> ZoneList
-zone__convert <- function(dest, ep) {
+zone__convert <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     # Floor area scales both sensible and moisture gains. Keep source precision
     # so small rooms do not acquire a systematic per-area source bias.
     room <- DBI::dbGetQuery(
@@ -48,9 +49,10 @@ zone__convert <- function(dest, ep) {
         use.g.names = FALSE
     )
 
-    zone <- conv__add(
+    zone_records <- conv__spec_records(
         ep,
-        "Zone" := list(
+        "Zone",
+        list(
             name = room$NAME,
             # All DeST POINT values already use the common drawing origin;
             # explicit zero transforms prevent accidental double translation.
@@ -71,22 +73,29 @@ zone__convert <- function(dest, ep) {
             floor_area = room$AREA
         )
     )
-    zonelist <- conv__load(ep, zonelist_records)
-    zonegroup <- conv__add(
+    zonegroup_records <- conv__spec_records(
         ep,
-        "ZoneGroup" := list(
+        "ZoneGroup",
+        list(
             name = storey_names,
             zone_list_name = storey_names,
             zone_list_multiplier = storey_multiplier
         )
     )
-
-    out <- conv__combine_outputs(
-        list(zone = zone, zonelist = zonelist, zonegroup = zonegroup)
+    record_list <- list(
+        zone = zone_records,
+        zonelist = zonelist_records,
+        zonegroup = zonegroup_records
     )
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = room)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, record_list),
         facts = list(table = room)
     )
 }

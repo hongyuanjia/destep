@@ -525,28 +525,31 @@ const__object_tables <- function(source, window_construction = NULL) {
 const__convert <- function(
     dest,
     ep,
-    surface_properties = NULL
+    surface_properties = NULL,
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     if (!db_has_rows(dest, "MAIN_ENCLOSURE")) {
         return(NULL)
     }
 
     source <- const__prepare_layers(dest)
-    window_const <- window__convert_constructions(dest, ep)
+    window_const <- window__convert_constructions(dest, ep, compile = FALSE)
     object <- const__object_tables(source, window_const$construction)
     specs <- surface_property__extract_specs(surface_properties)
     object <- surface_property__apply_constructions(object, specs)
-    out <- const__assemble_objects(
+    const_records <- const__assemble_objects(
         ep,
         object$material,
         object$glazing,
         object$air,
-        object$construction
+        object$construction,
+        compile = FALSE
     )
-    out <- conv__combine_outputs(list(
-        out,
-        window_const$glazing
-    ))
+    record_list <- list(
+        const = const_records,
+        window_glazing = window_const$glazing
+    )
 
     opening_schedules <- const__opening_schedule_audit(dest)
     if (nrow(opening_schedules) > 0L) {
@@ -582,8 +585,19 @@ const__convert <- function(
         fill = TRUE
     )
 
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = source_table),
+            audit = list(
+                windows = window_const$diagnostics,
+                opening_schedules = opening_schedules
+            )
+        ))
+    }
+
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, record_list),
         facts = list(table = source_table),
         audit = list(
             windows = window_const$diagnostics,
@@ -794,8 +808,10 @@ const__assemble_objects <- function(
     dt_mat,
     dt_glaze,
     dt_air,
-    dt_const
+    dt_const,
+    compile = TRUE
 ) {
+    checkmate::assert_flag(compile)
     no_mass_row <- const__is_no_mass_material(dt_mat)
     no_mass <- dt_mat[no_mass_row]
     dt_mat <- dt_mat[!no_mass_row]
@@ -825,10 +841,11 @@ const__assemble_objects <- function(
         )
     }
 
-    material_output <- if (nrow(dt_mat) > 0L) {
-        conv__add(
+    material_records <- if (nrow(dt_mat) > 0L) {
+        conv__spec_records(
             ep,
-            "Material" := list(
+            "Material",
+            list(
                 name = dt_mat$MATERIAL_NAME,
                 # NOTE: here we use "MediumSmooth" for roughness
                 roughness = "MediumSmooth",
@@ -846,10 +863,11 @@ const__assemble_objects <- function(
         )
     }
 
-    refraction_output <- if (nrow(refraction_glazing) > 0L) {
-        conv__add(
+    refraction_records <- if (nrow(refraction_glazing) > 0L) {
+        conv__spec_records(
             ep,
-            "WindowMaterial:Glazing:RefractionExtinctionMethod" := list(
+            "WindowMaterial:Glazing:RefractionExtinctionMethod",
+            list(
                 name = refraction_glazing$MATERIAL_NAME,
                 thickness = refraction_glazing$LENGTH / 1000,
                 solar_index_of_refraction = refraction_glazing$MATERIAL_REFRACTIVE_INDEX,
@@ -867,10 +885,11 @@ const__assemble_objects <- function(
         )
     }
 
-    air_output <- if (nrow(dt_air) > 0L) {
-        conv__add(
+    air_records <- if (nrow(dt_air) > 0L) {
+        conv__spec_records(
             ep,
-            "WindowMaterial:Gas" := list(
+            "WindowMaterial:Gas",
+            list(
                 name = dt_air$MATERIAL_NAME,
                 gas_type = "Air",
                 thickness = round(dt_air$LENGTH / 1000, 4L)
@@ -878,25 +897,26 @@ const__assemble_objects <- function(
         )
     }
 
-    # Expand variable-length Construction layer stacks in one long-table load.
-    construction_output <- if (nrow(dt_const) > 0L) {
+    # Build variable-length Construction layer stacks directly as long-table
+    # records so compilation is deferred to the caller's single batched load.
+    construction_records <- if (nrow(dt_const) > 0L) {
         const_values <- dt_const$value
         const_lengths <- lengths(const_values)
-        const_records <- data.table::data.table(
+        data.table::data.table(
             id = rep.int(seq_along(const_values), const_lengths),
             class = "Construction",
             index = sequence(const_lengths),
             value = unlist(const_values, use.names = FALSE)
         )
-        conv__load(ep, const_records)
     }
 
     # Material:NoMass objects remain after Construction so mixed
     # Material/NoMass constructions retain deterministic object identifiers.
-    no_mass_output <- if (nrow(no_mass) > 0L) {
-        conv__add(
+    no_mass_records <- if (nrow(no_mass) > 0L) {
+        conv__spec_records(
             ep,
-            "Material:NoMass" := list(
+            "Material:NoMass",
+            list(
                 name = no_mass$MATERIAL_NAME,
                 roughness = "MediumSmooth",
                 # DeST stores the R-only layer as ordinary thickness and
@@ -911,11 +931,15 @@ const__assemble_objects <- function(
         )
     }
 
-    conv__combine_outputs(list(
-        material = material_output,
-        refraction_glazing = refraction_output,
-        air = air_output,
-        construction = construction_output,
-        no_mass = no_mass_output
-    ))
+    record_list <- list(
+        material = material_records,
+        refraction_glazing = refraction_records,
+        air = air_records,
+        construction = construction_records,
+        no_mass = no_mass_records
+    )
+    if (!compile) {
+        return(record_list)
+    }
+    conv__compile_records(ep, record_list)
 }

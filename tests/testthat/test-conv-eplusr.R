@@ -323,3 +323,502 @@ test_that("conv__read_epw_lines builds a detached in-memory Epw and cleans up te
         before
     )
 })
+
+test_that("conv__spec_records and conv__records_from_specs match eager conv__add", {
+    ep <- eplusr::empty_idf("23.1")
+
+    # Empty / NULL / zero-row specs return NULL cleanly.
+    expect_null(conv__spec_records(ep, "Zone", NULL))
+    expect_null(conv__spec_records(ep, "Zone", data.table::data.table()))
+    expect_null(
+        conv__spec_records(
+            ep,
+            "Zone",
+            list(name = character(), direction_of_relative_north = 0)
+        )
+    )
+    expect_null(conv__records_from_specs(ep, NULL))
+    expect_null(conv__records_from_specs(ep, list()))
+    expect_null(
+        conv__records_from_specs(
+            ep,
+            list(
+                "Zone" = NULL,
+                "Schedule:Constant" = list(
+                    name = character(),
+                    hourly_value = 1
+                )
+            )
+        )
+    )
+
+    # Single-class vectorized spec with scalar recycling, interior NULL fields,
+    # and trailing NULL field preserves exact field span & values of conv__add.
+    zone_fields <- list(
+        name = c("Zone A", "Zone B"),
+        direction_of_relative_north = 0,
+        x_origin = 0,
+        y_origin = 0,
+        z_origin = 0,
+        type = NULL,
+        multiplier = NULL,
+        ceiling_height = c(3, 3.5),
+        volume = c(30, 42),
+        floor_area = NULL
+    )
+    eager_zone <- conv__add(ep, "Zone" := zone_fields)
+    deferred_zone <- conv__spec_records(ep, "Zone", zone_fields)
+    expect_s3_class(deferred_zone, "data.table")
+    expect_identical(names(deferred_zone), c("id", "class", "index", "value"))
+    compiled_zone <- conv__compile_records(ep, deferred_zone)
+    expect_identical(compiled_zone$object, eager_zone$object)
+    expect_identical(compiled_zone$value, eager_zone$value)
+    expect_identical(
+        conv__spec_records(ep, "Zone", zone_fields, compile = TRUE),
+        compiled_zone
+    )
+
+    # Empty list() spec emits one default-filled object matching conv__add.
+    eager_sim <- conv__add(ep, "SimulationControl" := list())
+    compiled_sim <- conv__spec_records(
+        ep,
+        "SimulationControl",
+        list(),
+        compile = TRUE
+    )
+    expect_identical(compiled_sim$object, eager_sim$object)
+    expect_identical(compiled_sim$value, eager_sim$value)
+
+    # Exact IDD field names (from conv__idd_field_name), underscored names,
+    # positional unnamed fields, and ..N fields all resolve cleanly.
+    zone_field <- conv__idd_field_name(ep, "InternalMass", 3L)
+    mass_fields <- c(
+        list(name = c("M1", "M2"), construction_name = "C1"),
+        stats::setNames(list(c("Zone A", "Zone B")), zone_field),
+        list(surface_area = c(10, 20))
+    )
+    eager_mass <- conv__add(ep, "InternalMass" := mass_fields)
+    compiled_mass <- conv__spec_records(
+        ep,
+        "InternalMass",
+        mass_fields,
+        compile = TRUE
+    )
+    expect_identical(compiled_mass$object, eager_mass$object)
+    expect_identical(compiled_mass$value, eager_mass$value)
+
+    pos_compiled <- conv__spec_records(
+        ep,
+        "Schedule:Constant",
+        list("PosSched", ..3 = 42),
+        compile = TRUE
+    )
+    pos_eager <- conv__add(
+        ep,
+        "Schedule:Constant" := list("PosSched", ..3 = 42)
+    )
+    expect_identical(pos_compiled$object, pos_eager$object)
+    expect_identical(pos_compiled$value, pos_eager$value)
+
+    # Multi-class specs with skipped NULL entries and duplicate class names
+    # across distinct field schemas match eager conv__add() object-for-object.
+    branch_short <- list(
+        name = "Short Branch",
+        component_1_object_type = "Pipe:Adiabatic",
+        component_1_name = "Pipe 1",
+        component_1_inlet_node_name = "N1",
+        component_1_outlet_node_name = "N2"
+    )
+    branch_long <- list(
+        name = "Long Branch",
+        component_1_object_type = "Pipe:Adiabatic",
+        component_1_name = "Pipe 2",
+        component_1_inlet_node_name = "N3",
+        component_1_outlet_node_name = "N4",
+        component_2_object_type = "Pipe:Adiabatic",
+        component_2_name = "Pipe 3",
+        component_2_inlet_node_name = "N4",
+        component_2_outlet_node_name = "N5"
+    )
+    sched_fields <- list(
+        name = c("AlwaysOn", "AlwaysOff"),
+        hourly_value = c(1, 0)
+    )
+    eager_multi <- conv__add(
+        ep,
+        "Schedule:Constant" := sched_fields,
+        "Branch" := branch_short,
+        "Branch" := branch_long
+    )
+    deferred_multi <- conv__records_from_specs(
+        ep,
+        list(
+            "Schedule:Constant" = sched_fields,
+            "Zone" = NULL,
+            "Branch" = branch_short,
+            "Branch" = branch_long
+        )
+    )
+    compiled_multi <- conv__compile_records(ep, deferred_multi)
+    expect_identical(compiled_multi$object, eager_multi$object)
+    expect_identical(compiled_multi$value, eager_multi$value)
+
+    # Validation errors on malformed specs.
+    expect_error(
+        conv__spec_records(
+            ep,
+            "Schedule:Constant",
+            list(name = c("A", "B"), hourly_value = c(1, 2, 3))
+        ),
+        "Incompatible field vector lengths"
+    )
+    expect_error(
+        conv__spec_records(
+            ep,
+            "Schedule:Constant",
+            list(name = "A", Name = "B")
+        ),
+        "Duplicate field index"
+    )
+    expect_error(
+        conv__spec_records(
+            ep,
+            "Schedule:Constant",
+            list(name = list("A"))
+        ),
+        "atomic vector or NULL"
+    )
+    expect_error(
+        conv__records_from_specs(ep, list(list(name = "A"))),
+        "named list keyed by EnergyPlus class name"
+    )
+})
+
+test_that("deferred spec and record comments isolate cross-class same-name objects by (id, class)", {
+    ep <- eplusr::empty_idf("23.1")
+
+    # Two distinct classes share the exact same object Name ("Shared Name").
+    # Comment on Coil:Heating:Electric must never leak onto Branch or Zone.
+    bundle <- conv__records_from_specs(
+        ep,
+        list(
+            "Branch" = list(
+                name = c("Shared Name", "Other Branch"),
+                component_1_object_type = "Pipe:Adiabatic",
+                component_1_name = c("P1", "P2"),
+                component_1_inlet_node_name = c("In1", "In2"),
+                component_1_outlet_node_name = c("Out1", "Out2")
+            ),
+            "Coil:Heating:Electric" = list(
+                name = "Shared Name",
+                availability_schedule_name = NULL,
+                efficiency = 1,
+                nominal_capacity = 5000,
+                air_inlet_node_name = "CoilIn",
+                air_outlet_node_name = "CoilOut"
+            ),
+            "Schedule:Constant" = list(
+                name = "Shared Name",
+                hourly_value = 1
+            )
+        ),
+        comments = list(
+            c("Branch comment only", NA_character_),
+            list(c("Coil line 1", "Coil line 2")),
+            NULL
+        )
+    )
+
+    expect_true(conv__is_record_bundle(bundle))
+    expect_identical(names(bundle$comments), c("id", "class", "comment"))
+    expect_identical(bundle$comments$id, c(1L, 3L))
+    expect_identical(
+        bundle$comments$class,
+        c("Branch", "Coil:Heating:Electric")
+    )
+
+    ep_commit <- eplusr::empty_idf("23.1")
+    conv__commit_outputs(ep_commit, conv__result(records = bundle))
+    expect_identical(
+        ep_commit$object("Shared Name", class = "Branch")$comment(),
+        "Branch comment only"
+    )
+    expect_null(ep_commit$object("Other Branch", class = "Branch")$comment())
+    expect_identical(
+        ep_commit$object(
+            "Shared Name",
+            class = "Coil:Heating:Electric"
+        )$comment(),
+        c("Coil line 1", "Coil line 2")
+    )
+    expect_null(
+        ep_commit$object("Shared Name", class = "Schedule:Constant")$comment()
+    )
+
+    # Explicit data.frame(id, class, comment) with shared local id = 1L across
+    # two classes in raw records isolates strictly by (id, class).
+    raw_shared_id <- data.table::data.table(
+        id = c(1L, 1L, 1L),
+        class = c("Zone", "Schedule:Constant", "Schedule:Constant"),
+        index = c(1L, 1L, 3L),
+        value = c("SameName", "SameName", "1")
+    )
+    raw_bundle <- list(
+        records = raw_shared_id,
+        comments = data.table::data.table(
+            id = c(1L, 1L),
+            class = c("Zone", "Schedule:Constant"),
+            comment = list("Zone note", "Schedule note")
+        )
+    )
+    compiled_raw <- conv__compile_records(ep, raw_bundle)
+    expect_identical(compiled_raw$object$comment[[1L]], "Zone note")
+    expect_identical(compiled_raw$object$comment[[2L]], "Schedule note")
+
+    # Missing class when multiple classes share an id errors clearly.
+    expect_error(
+        conv__compile_records(
+            ep,
+            list(
+                records = raw_shared_id,
+                comments = data.table::data.table(id = 1L, comment = "ambig")
+            )
+        ),
+        "must include 'class'"
+    )
+
+    # Wrong class for a valid object id in conv__records_from_specs errors.
+    expect_error(
+        conv__records_from_specs(
+            ep,
+            list(
+                "Zone" = list(name = "SameName"),
+                "Schedule:Constant" = list(name = "SameName", hourly_value = 1)
+            ),
+            comments = data.table::data.table(
+                id = 1L,
+                class = "Schedule:Constant",
+                comment = "wrong class"
+            )
+        ),
+        "not present"
+    )
+
+    # Duplicate (id, class) comment keys error in both seams.
+    expect_error(
+        conv__compile_records(
+            ep,
+            list(
+                records = raw_shared_id,
+                comments = data.table::data.table(
+                    id = c(1L, 1L),
+                    class = c("Zone", "Zone"),
+                    comment = c("A", "B")
+                )
+            )
+        ),
+        "duplicate object comment"
+    )
+    expect_error(
+        conv__spec_records(
+            ep,
+            "Zone",
+            list(name = "Z1"),
+            comments = "bad\ncomment"
+        ),
+        "line breaks"
+    )
+})
+
+test_that("conv__idd_field_name(s) caches per IDD version and supports extensible fields", {
+    ep9 <- eplusr::empty_idf("9.0.1")
+    ep23 <- eplusr::empty_idf("23.1")
+
+    # Snapshot and isolate package cache for deterministic hit counting.
+    old_keys <- ls(conv__idd_cache, all.names = TRUE)
+    old_vals <- mget(old_keys, envir = conv__idd_cache)
+    rm(list = old_keys, envir = conv__idd_cache)
+    on.exit(
+        {
+            rm(
+                list = ls(conv__idd_cache, all.names = TRUE),
+                envir = conv__idd_cache
+            )
+            for (k in names(old_vals)) {
+                conv__idd_cache[[k]] <- old_vals[[k]]
+            }
+        },
+        add = TRUE
+    )
+
+    read_calls <- 0L
+    orig_read <- conv__idd_read_class_schema
+    testthat::local_mocked_bindings(
+        conv__idd_read_class_schema = function(ep, class) {
+            read_calls <<- read_calls + 1L
+            orig_read(ep, class)
+        }
+    )
+
+    # Cross-version lookups resolve version-specific names and cache per version.
+    f9_a <- conv__idd_field_name(ep9, "InternalMass", 3L)
+    f9_b <- conv__idd_field_name(ep9, "InternalMass", 3L)
+    f9_multi <- conv__idd_field_names(ep9, "InternalMass", c(1L, 3L, 4L))
+    expect_identical(f9_a, "Zone Name")
+    expect_identical(f9_b, "Zone Name")
+    expect_identical(
+        f9_multi,
+        c("Name", "Construction Name", "Zone Name", "Surface Area")[c(
+            1L,
+            3L,
+            4L
+        )]
+    )
+    expect_identical(read_calls, 1L)
+
+    f23_a <- conv__idd_field_name(ep23, "InternalMass", 3L)
+    f23_b <- conv__idd_field_names(ep23, "InternalMass", c(3L, 1L))
+    expect_identical(f23_a, "Zone or ZoneList Name")
+    expect_identical(f23_b, c("Zone or ZoneList Name", "Name"))
+    expect_identical(read_calls, 2L)
+
+    # Deferred spec assembly reuses the cached class schema without re-reading.
+    rec23 <- conv__spec_records(
+        ep23,
+        "InternalMass",
+        list(
+            name = "M1",
+            construction_name = "C1",
+            zone_or_zonelist_name = "Z1",
+            surface_area = 10
+        )
+    )
+    expect_s3_class(rec23, "data.table")
+    expect_identical(read_calls, 2L)
+
+    # Extensible field beyond initial IDD group count expands & refreshes cache.
+    ext_name <- conv__idd_field_name(ep23, "Branch", 50L)
+    expect_identical(ext_name, "Component 12 Outlet Node Name")
+    calls_after_ext <- read_calls
+    expect_identical(conv__idd_field_name(ep23, "Branch", 50L), ext_name)
+    expect_identical(read_calls, calls_after_ext)
+})
+
+test_that("conv__combine_outputs Fast Path 1 compiles mixed spec and raw records in one load without full-model reorder", {
+    ep <- eplusr::empty_idf("23.1")
+
+    res_spec <- conv__result(
+        records = conv__spec_records(
+            ep,
+            "Zone",
+            list(name = c("Z1", "Z2"), ceiling_height = c(3, 3.2)),
+            comments = c("Zone 1 note", NA_character_)
+        ),
+        facts = list(n = 2L)
+    )
+    raw_sched <- data.table::data.table(
+        id = c(1L, 1L),
+        class = "Schedule:Constant",
+        index = c(1L, 3L),
+        value = c("RawSched", "1")
+    )
+    res_multi <- conv__result(
+        records = list(
+            raw = raw_sched,
+            specs = conv__records_from_specs(
+                ep,
+                list(
+                    "Schedule:Constant" = list(
+                        name = "SpecSched",
+                        hourly_value = 0.5
+                    ),
+                    "Building" = list(
+                        name = "MainBldg",
+                        north_axis = 15,
+                        minimum_number_of_warmup_days = 6L
+                    )
+                ),
+                comments = list(
+                    NULL,
+                    list(c("Building note 1", "Building note 2"))
+                )
+            )
+        )
+    )
+
+    load_calls <- 0L
+    in_load <- FALSE
+    setorderv_outside_load <- 0L
+    orig_load <- conv__load
+    orig_setorderv <- data.table::setorderv
+    testthat::local_mocked_bindings(
+        conv__load = function(ep, ..., .env = parent.frame()) {
+            load_calls <<- load_calls + 1L
+            in_load <<- TRUE
+            on.exit(in_load <<- FALSE, add = TRUE)
+            orig_load(ep, ..., .env = .env)
+        }
+    )
+    testthat::local_mocked_bindings(
+        setorderv = function(
+            x,
+            cols = colnames(x),
+            order = 1L,
+            na.last = FALSE
+        ) {
+            if (!in_load) {
+                setorderv_outside_load <<- setorderv_outside_load + 1L
+            }
+            orig_setorderv(x, cols = cols, order = order, na.last = na.last)
+        },
+        .package = "data.table"
+    )
+
+    # All inputs are deferred records (plus nested record list & NULL) ->
+    # Fast Path 1 executes exactly 1 conv__load() pass with zero full-model
+    # setorderv() in conv__combine_outputs(), in exact input order.
+    combined <- conv__combine_outputs(
+        list(
+            ZONES = res_spec,
+            EMPTY = NULL,
+            EXTRA = list(
+                conv__spec_records(
+                    ep,
+                    "Schedule:Constant",
+                    list(name = "NestedSched", hourly_value = 2)
+                )
+            ),
+            MULTI = res_multi
+        ),
+        ep = ep
+    )
+
+    expect_identical(load_calls, 1L)
+    expect_identical(setorderv_outside_load, 0L)
+    expect_equal(nrow(combined$object), 6L)
+    expect_identical(combined$object$rleid, 1:6)
+    expect_identical(
+        combined$object$class_name,
+        c(
+            "Zone",
+            "Zone",
+            "Schedule:Constant",
+            "Schedule:Constant",
+            "Schedule:Constant",
+            "Building"
+        )
+    )
+    expect_identical(
+        combined$value[field_index == 1L, value_chr],
+        c("Z1", "Z2", "NestedSched", "RawSched", "SpecSched", "MainBldg")
+    )
+    expect_identical(combined$object$comment[[1L]], "Zone 1 note")
+    expect_null(combined$object$comment[[2L]])
+    expect_null(combined$object$comment[[3L]])
+    expect_null(combined$object$comment[[4L]])
+    expect_null(combined$object$comment[[5L]])
+    expect_identical(
+        combined$object$comment[[6L]],
+        c("Building note 1", "Building note 2")
+    )
+})

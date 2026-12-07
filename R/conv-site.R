@@ -91,8 +91,14 @@ site__read_environment <- function(dest) {
 # When keep_site_location is TRUE (target_prediction), emit EnergyPlus's
 # Keep Site Location Information = "Yes" directly so reference density stays
 # bound to the source elevation without post-commit IDF mutation.
-site__convert_location <- function(dest, ep, keep_site_location = FALSE) {
+site__convert_location <- function(
+    dest,
+    ep,
+    keep_site_location = FALSE,
+    compile = TRUE
+) {
     checkmate::assert_flag(keep_site_location)
+    checkmate::assert_flag(compile)
     env <- site__read_environment(dest)
     if (is.null(env)) {
         return(NULL)
@@ -139,33 +145,38 @@ site__convert_location <- function(dest, ep, keep_site_location = FALSE) {
         fields$keep_site_location_information <- "Yes"
     }
 
-    out <- conv__add(
-        ep,
-        "Site:Location" := fields
-    )
+    records <- conv__spec_records(ep, "Site:Location", fields)
 
     # Return structured elevation/pressure facts for downstream state controls
     # alongside the full ENVIRONMENT snapshot.
     elevation <- loc$ELEVATION[[1L]]
-    conv__result(
-        objects = out,
-        facts = list(
-            table = loc,
-            location = list(
-                name = loc$NAME[[1L]],
-                elevation = elevation,
-                standard_pressure = 101325 *
-                    (1 - 2.25577e-5 * elevation)^5.2559,
-                keep_site_location = isTRUE(keep_site_location)
-            )
+    facts <- list(
+        table = loc,
+        location = list(
+            name = loc$NAME[[1L]],
+            elevation = elevation,
+            standard_pressure = 101325 *
+                (1 - 2.25577e-5 * elevation)^5.2559,
+            keep_site_location = isTRUE(keep_site_location)
         )
+    )
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = facts
+        ))
+    }
+    conv__result(
+        objects = conv__compile_records(ep, records),
+        facts = facts
     )
 }
 
 # ENVIRONMENT.GROUND_REFLECT_COEF -> Site:GroundReflectance.
 # DeST stores one annual ground-albedo value, while EnergyPlus exposes twelve
 # monthly fields, so the source value is repeated without seasonal inference.
-site__convert_ground_reflectance <- function(dest, ep) {
+site__convert_ground_reflectance <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     env <- site__read_environment(dest)
     if (is.null(env) || !"GROUND_REFLECT_COEF" %in% names(env)) {
         return(NULL)
@@ -186,12 +197,19 @@ site__convert_ground_reflectance <- function(dest, ep) {
     }
 
     reflectance <- data.table::data.table(GROUND_REFLECTANCE = value)
-    out <- conv__add(
+    records <- conv__spec_records(
         ep,
-        "Site:GroundReflectance" := site__ground_reflectance_fields(value)
+        "Site:GroundReflectance",
+        site__ground_reflectance_fields(value)
     )
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = list(table = reflectance)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, records),
         facts = list(table = reflectance)
     )
 }
@@ -210,7 +228,8 @@ site__ground_reflectance_fields <- function(reflectance) {
 # EnergyPlus uses this object for building surfaces whose outside boundary
 # condition is Ground, so DeST's hourly user-defined ground temperatures are
 # reduced to the 12 monthly values required by the IDD.
-site__convert_ground_temperature <- function(dest, ep) {
+site__convert_ground_temperature <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (!db_has_rows(dest, "GROUND_DATA")) {
         return(NULL)
     }
@@ -221,27 +240,27 @@ site__convert_ground_temperature <- function(dest, ep) {
     }
     monthly <- site__monthly_ground_temperature(ground)
 
-    out <- conv__add(
-        ep,
-        "Site:GroundTemperature:BuildingSurface" := site__ground_temperature_fields(
-            monthly
-        )
-    )
     # The source series has no verified depth metadata. Do not infer that its
     # reference plane matches the restored 1.2 m soil layer from temperatures.
-    data.table::set(
-        out$object,
-        NULL,
-        "comment",
-        list(c(
+    records <- conv__spec_records(
+        ep,
+        "Site:GroundTemperature:BuildingSurface",
+        site__ground_temperature_fields(monthly),
+        comments = list(c(
             "Monthly means of the selected DeST GROUND_DATA hourly series.",
             "The automatic soil thickness is 1.2 m; GROUND_DATA reference depth is not independently established.",
             "Monthly averaging does not preserve the hourly ground-temperature boundary."
         ))
     )
 
+    if (!compile) {
+        return(conv__result(
+            records = records,
+            facts = list(table = monthly)
+        ))
+    }
     conv__result(
-        objects = out,
+        objects = conv__compile_records(ep, records),
         facts = list(table = monthly)
     )
 }

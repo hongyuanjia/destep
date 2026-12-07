@@ -112,12 +112,14 @@ window__angle_generation_version <- function(dest, target) {
     minimum
 }
 
-# Emit 91-angle grey equivalents at two wavelengths for one or more distinct
-# SC values in a single batched conv__load() pass. EnergyPlus table ordering
-# makes the last dimension vary fastest, so every angle repeats at .1 and 4 um.
-# The source is not spectral: the wavelength copies and reciprocal back curve
-# are declared approximations, independent of native fixed-60-degree diffuse.
-window__angle_objects <- function(ep, name, sc) {
+# Build 91-angle grey equivalent long-table records at two wavelengths for one
+# or more distinct SC values, expanding via conv__load() only when compile = TRUE.
+# EnergyPlus table ordering makes the last dimension vary fastest, so every
+# angle repeats at .1 and 4 um. The source is not spectral: the wavelength
+# copies and reciprocal back curve are declared approximations, independent of
+# native fixed-60-degree diffuse.
+window__angle_objects <- function(ep, name, sc, compile = TRUE) {
+    checkmate::assert_flag(compile)
     n_sc <- length(sc)
     if (n_sc == 0L) {
         return(list(output = NULL, names = character()))
@@ -264,7 +266,7 @@ window__angle_objects <- function(ep, name, sc) {
         index = sequence(field_counts),
         value = unlist(values_chunks, use.names = FALSE)
     )
-    output <- conv__load(ep, records)
+    output <- if (compile) conv__load(ep, records) else records
     list(
         output = output,
         names = if (n_sc == 1L) lookup_names[1L, ] else lookup_names
@@ -930,7 +932,8 @@ window__effective_performance <- function(dest, value, preloaded = NULL) {
 # Variants sharing the same SC share one deduplicated set of 91-point angular
 # tables while retaining distinct WindowMaterial:Glazing objects for distinct
 # conductivity or ordered emissivities.
-window__equivalent_objects <- function(ep, windows) {
+window__equivalent_objects <- function(ep, windows, compile = TRUE) {
+    checkmate::assert_flag(compile)
     n_win <- nrow(windows)
     if (!n_win) {
         return(NULL)
@@ -954,7 +957,8 @@ window__equivalent_objects <- function(ep, windows) {
     optical <- window__angle_objects(
         ep,
         paste0(windows$SIMPLE_GLAZING_NAME[first_idx], " Source Optics"),
-        windows$SC[first_idx]
+        windows$SC[first_idx],
+        compile = FALSE
     )
     table_names <- if (length(first_idx) == 1L) {
         matrix(optical$names, nrow = 1L, ncol = 3L)
@@ -963,7 +967,7 @@ window__equivalent_objects <- function(ep, windows) {
     }
 
     # Emit all normal and reciprocal WindowMaterial:Glazing objects together in
-    # a single vectorized conv__add() pass while preserving exact pair order.
+    # a single deferred spec pass while preserving exact pair order and comments.
     base_names <- windows$SIMPLE_GLAZING_NAME
     rev_names <- surface_property__reverse_construction_name(base_names)
     side1 <- windows$SIDE1_BLACKNESS
@@ -976,9 +980,39 @@ window__equivalent_objects <- function(ep, windows) {
     conductivity <- EP_WINDOW_OPTICS$equiv_thickness_m /
         windows$GLASS_RESISTANCE[pair_idx]
 
-    glazing_output <- conv__add(
+    comments <- vector("list", 2L * n_win)
+    for (i in seq_len(n_win)) {
+        glazing_comment <- c(
+            sprintf(
+                "Equivalent positive-TYPE N%d glass; not the SYS_WINDOW physical stack.",
+                windows$LAYER_NUM[[i]]
+            ),
+            sprintf(
+                "DeST TYPE=%s; row K=%.9g; glass R=%.12g m2 K/W; source side1/side2 BLACKNESS=%.9g/%.9g.",
+                windows$TYPE_ID[[i]],
+                windows$ROW_K[[i]],
+                windows$GLASS_RESISTANCE[[i]],
+                side1[[i]],
+                side2[[i]]
+            ),
+            "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
+            sprintf(
+                "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N2 branch; retained as source metadata.",
+                windows$SOURCE_LIGHT_TRANS_RATIO[[i]],
+                windows$SOURCE_LIGHT_REFLECT_RATIO[[i]]
+            ),
+            "Visible reflectance uses the recovered stack as a declared grey equivalent; native daylighting room reflection uses separate area weights.",
+            "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
+            "Native solar absorption node placement and glass heat capacity are not represented."
+        )
+        comments[[2L * i - 1L]] <- glazing_comment
+        comments[[2L * i]] <- glazing_comment
+    }
+
+    glazing_records <- conv__spec_records(
         ep,
-        "WindowMaterial:Glazing" := list(
+        "WindowMaterial:Glazing",
+        list(
             name = glazing_names,
             optical_data_type = "SpectralAndAngle",
             thickness = EP_WINDOW_OPTICS$equiv_thickness_m,
@@ -1018,39 +1052,15 @@ window__equivalent_objects <- function(ep, windows) {
                 sc_pair,
                 3L
             ]
-        )
+        ),
+        comments = comments
     )
 
-    comments <- vector("list", 2L * n_win)
-    for (i in seq_len(n_win)) {
-        glazing_comment <- c(
-            sprintf(
-                "Equivalent positive-TYPE N%d glass; not the SYS_WINDOW physical stack.",
-                windows$LAYER_NUM[[i]]
-            ),
-            sprintf(
-                "DeST TYPE=%s; row K=%.9g; glass R=%.12g m2 K/W; source side1/side2 BLACKNESS=%.9g/%.9g.",
-                windows$TYPE_ID[[i]],
-                windows$ROW_K[[i]],
-                windows$GLASS_RESISTANCE[[i]],
-                side1[[i]],
-                side2[[i]]
-            ),
-            "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
-            sprintf(
-                "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N2 branch; retained as source metadata.",
-                windows$SOURCE_LIGHT_TRANS_RATIO[[i]],
-                windows$SOURCE_LIGHT_REFLECT_RATIO[[i]]
-            ),
-            "Visible reflectance uses the recovered stack as a declared grey equivalent; native daylighting room reflection uses separate area weights.",
-            "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
-            "Native solar absorption node placement and glass heat capacity are not represented."
-        )
-        comments[[2L * i - 1L]] <- glazing_comment
-        comments[[2L * i]] <- glazing_comment
+    record_list <- list(optical = optical$output, glazing = glazing_records)
+    if (!compile) {
+        return(record_list)
     }
-    data.table::set(glazing_output$object, NULL, "comment", comments)
-    conv__combine_outputs(list(optical$output, glazing_output))
+    conv__compile_records(ep, record_list)
 }
 
 # Convert the DeST whole-window K value to an EnergyPlus simple-glazing U value
@@ -1435,7 +1445,8 @@ window__warn_approximate <- function(windows) {
 # Convert all active DeST window types into EnergyPlus glazing material objects
 # (SimpleGlazingSystem or EquivalentGlazing + source-angle Lookup tables),
 # reciprocal construction definitions, per-window diagnostics, and IDF comments.
-window__convert_constructions <- function(dest, ep) {
+window__convert_constructions <- function(dest, ep, compile = TRUE) {
+    checkmate::assert_flag(compile)
     if (!"WINDOW" %in% db_list_tables(dest)) {
         empty <- data.table::data.table()
         return(list(
@@ -1460,7 +1471,12 @@ window__convert_constructions <- function(dest, ep) {
 
     # WINDOW_TYPE_DATA describes whole-window performance rather than
     # individual panes. Emit one equivalent simple glazing system per type.
-    simple_glazing_output <- if (nrow(simple_glazing) > 0L) {
+    simple_glazing_records <- if (nrow(simple_glazing) > 0L) {
+        if (nrow(simple_glazing) != length(comments)) {
+            stop(
+                "SimpleGlazing object count differs from source window types."
+            )
+        }
         sg_vt <- simple_glazing$LIGHT_TRANS_RATIO
         has_vt <- collapse::whichNA(sg_vt, invert = TRUE)
         no_vt <- collapse::whichNA(sg_vt)
@@ -1473,39 +1489,42 @@ window__convert_constructions <- function(dest, ep) {
             if (include_vt) {
                 fields$visible_transmittance <- sg_vt[pos]
             }
-            conv__add(ep, "WindowMaterial:SimpleGlazingSystem" := fields)
+            conv__spec_records(
+                ep,
+                "WindowMaterial:SimpleGlazingSystem",
+                fields,
+                comments = comments[pos]
+            )
         }
         if (length(has_vt) > 0L && length(no_vt) > 0L) {
             order_idx <- c(has_vt, no_vt)
-            out <- conv__combine_outputs(
-                list(
-                    build_sg_batch(has_vt, TRUE),
-                    build_sg_batch(no_vt, FALSE)
-                )
+            out <- list(
+                build_sg_batch(has_vt, TRUE),
+                build_sg_batch(no_vt, FALSE)
             )
             comments <- comments[order_idx]
+            out
         } else if (length(has_vt) > 0L) {
-            out <- build_sg_batch(has_vt, TRUE)
+            build_sg_batch(has_vt, TRUE)
         } else {
-            out <- build_sg_batch(no_vt, FALSE)
+            build_sg_batch(no_vt, FALSE)
         }
-        if (nrow(out$object) != length(comments)) {
-            stop(
-                "SimpleGlazing object count differs from source window types."
-            )
-        }
-        data.table::set(out$object, NULL, "comment", comments)
-        out
     }
 
-    equivalent_output <- window__equivalent_objects(
+    equivalent_records <- window__equivalent_objects(
         ep,
-        effective_glazing
+        effective_glazing,
+        compile = FALSE
     )
-    glazing_output <- conv__combine_outputs(list(
-        simple_glazing = simple_glazing_output,
-        equivalent = equivalent_output
-    ))
+    glazing_records <- list(
+        simple_glazing = simple_glazing_records,
+        equivalent = equivalent_records
+    )
+    glazing_output <- if (compile) {
+        conv__compile_records(ep, glazing_records)
+    } else {
+        glazing_records
+    }
 
     list(
         glazing = glazing_output,
