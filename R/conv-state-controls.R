@@ -18,7 +18,7 @@ state_controls__apply <- function(model, options, facts, compile = TRUE) {
     }
 
     people_res <- if (options$occupant_sensible == "temperature_feedback") {
-        state_controls__people(model, facts$people)
+        state_controls__people(facts$people)
     } else {
         list(
             records = NULL,
@@ -92,7 +92,7 @@ state_controls__apply <- function(model, options, facts, compile = TRUE) {
 # from structured people_records, sharing a single loop between minimum and
 # scheduled People objects in the same physical room. People objects already
 # bind to these schedule names upfront during internal_gains__convert().
-state_controls__people <- function(model, people_records) {
+state_controls__people <- function(people_records) {
     if (is.null(people_records) || nrow(people_records) == 0L) {
         return(list(
             records = NULL,

@@ -21,9 +21,12 @@ SCHEDULE_UNTIL_HOURS <- sprintf("Until: %02d:00", 1:24)
 # - Demand-driven mode (`required_ids` non-NULL, e.g. the union of active
 #   consumer `facts$schedule_ids`, possibly `integer()`): compile only those
 #   requested IDs unioned with `extra_ids` (plus effective room RH IDs only
-#   when `include_rh = TRUE`). Callers aggregating optional converters should
-#   use `schedule_store__clean_ids(...)` so empty demand stays `integer()`
-#   rather than collapsing to `NULL` fallback mode.
+#   when `include_rh = TRUE`). Room-RH percent scaling (0-1 -> 0-100) is
+#   applied strictly to `rh_ids` when supplied, or to `schedule_store__rh_ids()`
+#   only when `include_rh = TRUE`; it is never inferred from raw room tables
+#   when `include_rh = FALSE` and `rh_ids = NULL`. Callers aggregating optional
+#   converters should use `schedule_store__clean_ids(...)` so empty demand stays
+#   `integer()` rather than collapsing to `NULL` fallback mode.
 # - Fallback mode (`required_ids` is NULL): scan consumed DeST tables plus
 #   `extra_ids` and effective room RH IDs for standalone tests/legacy callers.
 # - Compilation mode: `compile = TRUE` (default) compiles type limits and
@@ -38,6 +41,7 @@ schedule__convert <- function(
     extra_ids = integer(),
     derived = NULL,
     required_ids = NULL,
+    rh_ids = NULL,
     include_rh = FALSE,
     compile = TRUE
 ) {
@@ -97,7 +101,9 @@ schedule__convert <- function(
     }
     active_rh_ids <- if (!demand_driven) {
         schedule_store__rh_ids(dest)
-    } else if (length(ids_ref) > 0L) {
+    } else if (!is.null(rh_ids)) {
+        intersect(schedule_store__clean_ids(rh_ids), ids_ref)
+    } else if (isTRUE(include_rh) && length(ids_ref) > 0L) {
         intersect(schedule_store__rh_ids(dest), ids_ref)
     } else {
         integer()

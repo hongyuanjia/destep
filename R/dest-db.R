@@ -118,7 +118,7 @@ db_list_tables <- function(dest) {
 
 # Check whether a table exists in any visible schema of a DeST connection
 # (main, temp, or attached read-only source), using the active cache if present.
-db_table_exists <- function(dest, table) {
+db__table_exists <- function(dest, table) {
     is_string(table) && nzchar(table) && table %in% db_list_tables(dest)
 }
 
@@ -170,7 +170,7 @@ db_has_rows <- function(dest, table) {
         assign(table, has_rows, envir = cache$db_has_rows)
         return(has_rows)
     }
-    if (!db_table_exists(dest, table)) {
+    if (!db__table_exists(dest, table)) {
         return(FALSE)
     }
     query_has_rows(dest, table)
@@ -289,7 +289,7 @@ db__create_attach_working_copy <- function(path, mutable_tables) {
         )
     )
 
-    mutable_tables <- unique(mutable_tables)
+    mutable_tables <- collapse::funique(mutable_tables)
     if (length(mutable_tables) > 0L) {
         src_tables <- DBI::dbGetQuery(
             work_conn,
@@ -366,7 +366,7 @@ db_open_source <- function(
                 class = "destep_invalid_table_names"
             )
         }
-        tables <- unique(tables)
+        tables <- collapse::funique(tables)
     }
 
     if (inherits(path, "DBIConnection")) {
@@ -462,7 +462,7 @@ db_open_source <- function(
 #   into TEMP tables (`own = TRUE`, `strategy = "attach_temp"`).
 # - copy = TRUE on a caller-owned DBIConnection (or unspecified `mutable_tables`):
 #   clone with RSQLite::sqliteCopyDatabase() (`own = TRUE`, `strategy = "sqlite_copy"`).
-db_prepare_working_copy <- function(
+db__prepare_working_copy <- function(
     source,
     copy = TRUE,
     mutable_tables = NULL

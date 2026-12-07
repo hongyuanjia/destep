@@ -597,8 +597,16 @@ geom__orient_polygons_by_group <- function(
 # Prepare reusable convex-host geometry once per host part so subsurface
 # clipping and interior-rectangle fast paths share the exact same frame,
 # winding, and edge equations without exposing internal frame fields to callers.
-geom__prepare_convex_host <- function(host, profile = eplus_geom__profile()) {
-    frame <- geom__polygon_frame(host, profile$normal_magnitude)
+geom__prepare_convex_host <- function(
+    host,
+    profile = eplus_geom__profile(),
+    host_frame = NULL
+) {
+    frame <- if (is.null(host_frame)) {
+        geom__polygon_frame(host, profile$normal_magnitude)
+    } else {
+        host_frame
+    }
     valid_convex <- frame$valid &&
         frame$planarity_error <= profile$planarity_distance &&
         geom__polygon_is_convex(host, profile$angle, frame = frame)
@@ -718,59 +726,33 @@ geom__clip_polygon <- function(
     tolerance <- profile$intersection
     distance_tolerance <- profile$coordinate_distance
     boundary_inset <- profile$boundary_inset_distance
-    if (!is.null(prepared_host)) {
-        frame <- prepared_host$frame
-        if (!isTRUE(prepared_host$valid_convex)) {
-            if (!frame$valid) {
-                geom__unit_normal(host, profile$normal_magnitude)
-            }
-            stop(
-                "A converted EnergyPlus subsurface host must be planar and convex."
-            )
-        }
-        normal <- prepared_host$normal
-        projection <- prepared_host$projection
-        host_xy <- prepared_host$host_xy
-        origin_dot_normal <- prepared_host$origin_dot_normal
-        host_centroid <- prepared_host$host_centroid
-        hx <- prepared_host$hx
-        hy <- prepared_host$hy
-        hdx <- prepared_host$hdx
-        hdy <- prepared_host$hdy
-        hlen <- prepared_host$hlen
-        host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
-    } else {
-        frame <- if (is.null(host_frame)) {
-            geom__polygon_frame(host, profile$normal_magnitude)
-        } else {
-            host_frame
-        }
+    if (is.null(prepared_host)) {
+        prepared_host <- geom__prepare_convex_host(
+            host,
+            profile = profile,
+            host_frame = host_frame
+        )
+    }
+    frame <- prepared_host$frame
+    if (!isTRUE(prepared_host$valid_convex)) {
         if (!frame$valid) {
             geom__unit_normal(host, profile$normal_magnitude)
         }
-        if (
-            frame$planarity_error > profile$planarity_distance ||
-                !geom__polygon_is_convex(host, profile$angle, frame = frame)
-        ) {
-            stop(
-                "A converted EnergyPlus subsurface host must be planar and convex."
-            )
-        }
-        normal <- frame$normal
-        projection <- frame$projection
-        host_xy <- frame$xy
-        if (frame$signed_area < 0.0) {
-            host_xy <- host_xy[nrow(host_xy):1L, , drop = FALSE]
-        }
-        origin_dot_normal <- sum(frame$coordinates[1L, ] * normal)
-        host_centroid <- colMeans(frame$coordinates)
-        host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
-        hx <- host_xy[, 1L]
-        hy <- host_xy[, 2L]
-        hdx <- hx[host_next] - hx
-        hdy <- hy[host_next] - hy
-        hlen <- sqrt(hdx * hdx + hdy * hdy)
+        stop(
+            "A converted EnergyPlus subsurface host must be planar and convex."
+        )
     }
+    normal <- prepared_host$normal
+    projection <- prepared_host$projection
+    host_xy <- prepared_host$host_xy
+    origin_dot_normal <- prepared_host$origin_dot_normal
+    host_centroid <- prepared_host$host_centroid
+    hx <- prepared_host$hx
+    hy <- prepared_host$hy
+    hdx <- prepared_host$hdx
+    hdy <- prepared_host$hdy
+    hlen <- prepared_host$hlen
+    host_next <- c(seq.int(2L, nrow(host_xy)), 1L)
 
     xyz <- geom__coordinates(subsurface)
     plane_error <- abs(

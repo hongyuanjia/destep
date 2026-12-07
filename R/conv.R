@@ -187,7 +187,7 @@ to_idf <- function(
     # copy, while file-backed SQLite sources use read-only ATTACH + TEMP tables
     # only for mutated tables (omitting SCHEDULE_YEAR BLOBs when already clean).
     mutable_tables <- conv__mutable_tables(dest)
-    work <- db_prepare_working_copy(
+    work <- db__prepare_working_copy(
         source,
         copy = copy,
         mutable_tables = mutable_tables
@@ -360,24 +360,32 @@ to_idf <- function(
     hvac_prep <- NULL
     hvac_conv <- NULL
     hvac_schedule_ids <- integer()
+    hvac_rh_schedule_ids <- integer()
     if (hvac == "physical") {
         if (!is_legacy_target) {
             hvac_conv <- hvac__convert(tmpdb, ep, hvac_options)
             hvac_schedule_ids <- hvac_conv$facts$schedule_ids
+            hvac_rh_schedule_ids <- hvac_conv$facts$rh_schedule_ids
         } else {
             hvac_prep <- hvac__prepare_sources(tmpdb, hvac_options)
             hvac_schedule_ids <- hvac_prep$schedule_ids
+            hvac_rh_schedule_ids <- hvac_prep$rh_schedule_ids
         }
     }
 
     # Compile only the exact union of SCHEDULE_YEAR IDs consumed by active
-    # converters (plus any derived variable-ventilation increment schedules).
+    # converters (plus any derived variable-ventilation increment schedules),
+    # scaling to 0-100 percent only IDs explicitly consumed as room RH limits.
     required_schedule_ids <- schedule_store__clean_ids(
         if (!is.null(thermostat)) thermostat$facts$schedule_ids,
         if (!is.null(ideal_loads)) ideal_loads$facts$schedule_ids,
         if (!is.null(ventilation)) ventilation$facts$schedule_ids,
         if (!is.null(internal_gains)) internal_gains$facts$schedule_ids,
         hvac_schedule_ids
+    )
+    required_rh_ids <- schedule_store__clean_ids(
+        if (!is.null(ideal_loads)) ideal_loads$facts$rh_schedule_ids,
+        hvac_rh_schedule_ids
     )
     schedule <- schedule__convert(
         tmpdb,
@@ -386,6 +394,7 @@ to_idf <- function(
         options$schedule_directory,
         derived = ventilation__range_schedule_rows(tmpdb),
         required_ids = required_schedule_ids,
+        rh_ids = required_rh_ids,
         include_rh = FALSE,
         compile = FALSE
     )
@@ -632,7 +641,7 @@ conv__source_tables <- function() {
 # copying ~20 MB of read-only schedule BLOBs whenever names are already clean.
 conv__schedule_year_needs_name_update <- function(dest) {
     if (
-        !db_table_exists(dest, "SCHEDULE_YEAR") ||
+        !db__table_exists(dest, "SCHEDULE_YEAR") ||
             !db_has_fields(dest, "SCHEDULE_YEAR", "NAME")
     ) {
         return(FALSE)

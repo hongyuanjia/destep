@@ -13,7 +13,7 @@ window__restore_bindings <- function(dest) {
         restored_of_room = integer(),
         restored_type = integer()
     )
-    if (!db_table_exists(dest, "WINDOW")) {
+    if (!db__table_exists(dest, "WINDOW")) {
         return(audit)
     }
     if (DBI::dbGetQuery(dest, "SELECT COUNT(*) AS N FROM WINDOW")$N == 0L) {
@@ -123,7 +123,7 @@ window__restore_bindings <- function(dest) {
     # A window face may not double as an enclosure or door face. Updating such
     # a record would change a different object even with a unique window owner.
     other_faces <- c(enclosures$SIDE1, enclosures$SIDE2)
-    if (db_table_exists(dest, "DOOR")) {
+    if (db__table_exists(dest, "DOOR")) {
         doors <- window__binding_source(dest, "DOOR", c("SIDE1", "SIDE2"))
         other_faces <- c(other_faces, doors$SIDE1, doors$SIDE2)
     }

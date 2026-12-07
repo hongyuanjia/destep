@@ -655,8 +655,13 @@ test_that("demand-driven schedule__convert filters unused templates and handles 
     expect_identical(occ_only$facts$table$SCHEDULE_ID, 1L)
     expect_identical(occ_only$facts$table$DATA[[1L]], rep(0.8, 8760L))
 
-    # Requesting RH IDs (explicitly or via include_rh = TRUE) scales them to %.
-    with_rh <- schedule__convert(dest, ep, required_ids = c(1L, 3L, 4L))
+    # Requesting RH IDs (explicitly via rh_ids or via include_rh = TRUE) scales them to %.
+    with_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = c(1L, 3L, 4L),
+        rh_ids = c(3L, 4L)
+    )
     expect_identical(with_rh$facts$table$SCHEDULE_ID, c(1L, 3L, 4L))
     expect_identical(with_rh$facts$table$DATA[[2L]], rep(35, 8760L))
     expect_identical(with_rh$facts$table$DATA[[3L]], rep(65, 8760L))
@@ -669,6 +674,8 @@ test_that("demand-driven schedule__convert filters unused templates and handles 
         include_rh = TRUE
     )
     expect_identical(via_flag$facts$table$SCHEDULE_ID, c(1L, 3L, 4L))
+    expect_identical(via_flag$facts$table$DATA[[2L]], rep(35, 8760L))
+    expect_identical(via_flag$facts$table$DATA[[3L]], rep(65, 8760L))
 
     # Unresolved IDs in demand-driven mode fail immediately rather than leaving
     # dangling IDF references.
@@ -717,9 +724,15 @@ test_that("demand-driven schedule__convert handles shared RH and partial RH subs
         )
     )
 
-    # Requesting only the shared ID preserves its unscaled fraction and emits
-    # its percent duplicate without crashing on the absent partner ID 20.
-    partial <- schedule__convert(dest, ep, required_ids = 10L)
+    # Requesting only the shared ID as an explicit RH consumer preserves its
+    # unscaled fraction and emits its percent duplicate without crashing on the
+    # absent partner ID 20.
+    partial <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        rh_ids = 10L
+    )
     tab <- partial$facts$table
     expect_equal(nrow(tab), 2L)
     expect_identical(tab$DATA[[1L]], rep(0.4, 8760L))
@@ -840,6 +853,7 @@ test_that("demand-driven schedule compilation on CoA_Chongqin_2015 drops unused 
         dest,
         ep,
         required_ids = required_ids,
+        rh_ids = ideal_loads$facts$rh_schedule_ids,
         derived = derived,
         compile = FALSE
     )
@@ -898,4 +912,84 @@ test_that("demand-driven schedule compilation on CoA_Chongqin_2015 drops unused 
     expect_equal(nrow(validation$invalid_reference), 0L)
     expect_true(ep$is_valid(level = "final"))
     expect_equal(ep$object_num("Schedule:Compact"), nrow(demand$facts$table))
+})
+
+test_that("demand-driven schedule__convert scales RH only for explicit rh_ids or include_rh = TRUE", {
+    ep <- eplusr::empty_idf(23.1)
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    # Schedule 10 is referenced by ROOM_TYPE_DATA.SET_RH_MIN_SCHEDULE AND as an
+    # ordinary fraction schedule (e.g. occupancy when hvac = "none").
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = c(10L, 11L, 12L),
+            NAME = c("Shared Fraction", "AC Avail", "RH Max"),
+            TYPE = c(1L, 2L, 4L),
+            DATA = I(list(
+                destep_test_schedule_blob(rep(0.4, 8760L)),
+                destep_test_schedule_blob(rep(1, 8760L)),
+                destep_test_schedule_blob(rep(0.6, 8760L))
+            ))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, TYPE = 1L, OF_ROOM_GROUP = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(ROOM_GROUP_ID = 1L, IS_AC_ROOM = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            AC_SCHEDULE_ID = 11L,
+            SET_RH_MIN_SCHEDULE = 10L,
+            SET_RH_MAX_SCHEDULE = 12L
+        )
+    )
+
+    # Without rh_ids and with include_rh = FALSE, requesting ID 10 in a non-RH
+    # role must NOT scale it 100x or emit a [Relative Humidity Percent] copy.
+    no_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        include_rh = FALSE
+    )
+    expect_equal(nrow(no_rh$facts$table), 1L)
+    expect_equal(no_rh$facts$table$NAME, "Shared Fraction")
+    expect_equal(no_rh$facts$table$TYPE, 1L)
+    expect_equal(no_rh$facts$table$DATA[[1L]][[1L]], 0.4)
+
+    # Passing rh_ids = integer() explicitly behaves identically.
+    empty_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = 10L,
+        rh_ids = integer(),
+        include_rh = FALSE
+    )
+    expect_equal(nrow(empty_rh$facts$table), 1L)
+    expect_equal(empty_rh$facts$table$DATA[[1L]][[1L]], 0.4)
+
+    # Passing explicit rh_ids scales the requested room-RH schedule to percent.
+    with_rh <- schedule__convert(
+        dest,
+        ep,
+        required_ids = c(10L, 12L),
+        rh_ids = c(10L, 12L),
+        include_rh = FALSE
+    )
+    expect_equal(nrow(with_rh$facts$table), 2L)
+    expect_equal(with_rh$facts$table$TYPE, c(4L, 4L))
+    expect_equal(with_rh$facts$table$DATA[[1L]][[1L]], 40)
+    expect_equal(with_rh$facts$table$DATA[[2L]][[1L]], 60)
 })

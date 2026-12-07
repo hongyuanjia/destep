@@ -28,6 +28,9 @@ they already exist. Default is \code{TRUE}.}
 
 \item{verbose}{[logical] Whether to print information about the conversion
 process. Default is \code{FALSE}.}
+
+\item{allow_missing}{If \code{TRUE}, silently omit requested \code{tables} that do not
+exist in the Access source rather than erroring.}
 }
 \description{
 Connect to Microsoft Access database using ODBC

@@ -794,20 +794,17 @@ hvac__normalize_legacy_names <- function(model, sources, water) {
     )
 }
 
-# Collect all SCHEDULE_YEAR IDs referenced by converted physical HVAC systems:
-# AHU water and AC_SYS supply-RH extended-property schedules plus active room
-# availability, temperature, humidity, and multizone supply-temperature IDs.
-hvac__referenced_schedule_ids <- function(dest, sources, water) {
-    system_ids <- as.integer(vapply(
-        sources,
-        `[[`,
-        numeric(1L),
-        "system_id"
-    ))
+# Collect the exact SCHEDULE_YEAR IDs referenced by converted physical HVAC
+# systems: active AHU water schedules, active EMS supply minimum-RH schedules
+# (omitting inactive AC_SYS_MINF_SCH and unmapped AC_SYS_MAXF_SCH), multizone
+# supply-temperature schedules, and active room availability, temperature, and
+# humidity schedules. Separately returns `rh_schedule_ids` for ZoneControl:Humidistat
+# so schedule__convert() scales only true room-RH consumers to 0-100 percent.
+hvac__referenced_schedule_ids <- function(sources, water) {
     n_sys <- length(sources)
-    parts <- vector("list", n_sys + 2L)
-    parts[[1L]] <- hvac__required_schedule_ids(dest, system_ids)
-    parts[[2L]] <- if (!is.null(water) && "schedule_id" %in% names(water)) {
+    parts <- vector("list", n_sys + 1L)
+    rh_parts <- vector("list", n_sys)
+    parts[[1L]] <- if (!is.null(water) && "schedule_id" %in% names(water)) {
         as.integer(water$schedule_id)
     } else {
         integer()
@@ -819,28 +816,47 @@ hvac__referenced_schedule_ids <- function(dest, sources, water) {
         controls <- treatment$controls
         has_humidity <- !identical(treatment$target_type, "None") ||
             identical(treatment$dehumidification, "native_cooling_coil")
+        room_rh_ids <- if (has_humidity && !is.null(controls)) {
+            c(controls$SET_RH_MIN_SCHEDULE, controls$SET_RH_MAX_SCHEDULE)
+        } else {
+            integer()
+        }
+        supply_rh_id <- if (
+            identical(treatment$supply_humidity_control, "ems_minimum_rh")
+        ) {
+            treatment$supply_minimum_rh_schedule_id
+        } else {
+            integer()
+        }
         sys_ids <- c(
             if ("supply_temperature_schedule_id" %in% names(system)) {
                 system$supply_temperature_schedule_id
             },
+            supply_rh_id,
             if (!is.null(controls)) {
                 c(
                     controls$AC_SCHEDULE_ID,
                     controls$SET_T_MIN_SCHEDULE,
-                    controls$SET_T_MAX_SCHEDULE,
-                    if (has_humidity) {
-                        c(
-                            controls$SET_RH_MIN_SCHEDULE,
-                            controls$SET_RH_MAX_SCHEDULE
-                        )
-                    }
+                    controls$SET_T_MAX_SCHEDULE
                 )
-            }
+            },
+            room_rh_ids
         )
-        parts[[i + 2L]] <- as.integer(sys_ids)
+        parts[[i + 1L]] <- as.integer(sys_ids)
+        rh_parts[[i]] <- as.integer(room_rh_ids)
     }
-    ids <- collapse::na_rm(unlist(parts, recursive = FALSE, use.names = FALSE))
-    collapse::funique(ids[ids > 0L])
+    list(
+        schedule_ids = schedule_store__clean_ids(unlist(
+            parts,
+            recursive = FALSE,
+            use.names = FALSE
+        )),
+        rh_schedule_ids = schedule_store__clean_ids(unlist(
+            rh_parts,
+            recursive = FALSE,
+            use.names = FALSE
+        ))
+    )
 }
 
 # Resolve and validate physical HVAC system descriptors, shared water-loop
@@ -873,12 +889,13 @@ hvac__prepare_sources <- function(dest, options = NULL) {
         )
     }
     water <- water[!collapse::fduplicated(water$role)]
-    schedule_ids <- hvac__referenced_schedule_ids(dest, sources, water)
+    referenced <- hvac__referenced_schedule_ids(sources, water)
     list(
         boundary = boundary,
         sources = sources,
         water = water,
-        schedule_ids = schedule_ids
+        schedule_ids = referenced$schedule_ids,
+        rh_schedule_ids = referenced$rh_schedule_ids
     )
 }
 
@@ -895,6 +912,7 @@ hvac__convert <- function(dest, model, options = NULL, prepared = NULL) {
     sources <- prepared$sources
     water <- prepared$water
     schedule_ids <- prepared$schedule_ids
+    rh_schedule_ids <- prepared$rh_schedule_ids
     target_profile <- hvac_direct__target_profile(model, sources)
 
     # Guard <= 9.0.1 ASCII normalization behind the legacy version gate so
@@ -970,6 +988,7 @@ hvac__convert <- function(dest, model, options = NULL, prepared = NULL) {
             terminals = terminals,
             water = water,
             schedule_ids = schedule_ids,
+            rh_schedule_ids = rh_schedule_ids,
             ems_provenance = ems_provenance
         ),
         audit = list(

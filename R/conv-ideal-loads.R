@@ -85,10 +85,13 @@ ideal_loads__convert <- function(dest, ep) {
         object_name = converted$ENERGYPLUS_IDEAL_LOADS_NAME,
         availability_schedule = converted$AC_SCHEDULE_NAME
     )
-    schedule_ids <- schedule_store__clean_ids(
-        converted$AC_SCHEDULE_ID,
+    rh_schedule_ids <- schedule_store__clean_ids(
         humidistat_rows$SET_RH_MIN_SCHEDULE,
         humidistat_rows$SET_RH_MAX_SCHEDULE
+    )
+    schedule_ids <- schedule_store__clean_ids(
+        converted$AC_SCHEDULE_ID,
+        rh_schedule_ids
     )
 
     conv__result(
@@ -96,7 +99,8 @@ ideal_loads__convert <- function(dest, ep) {
         facts = list(
             table = ideal,
             ideal_loads_records = ideal_loads_records,
-            schedule_ids = schedule_ids
+            schedule_ids = schedule_ids,
+            rh_schedule_ids = rh_schedule_ids
         )
     )
 }

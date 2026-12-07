@@ -721,9 +721,12 @@ test_that("hvac__convert assembles single-zone CAV with reheat, recovery, and hu
     conv__cache_init(con)
     on.exit(conv__cache_clear(con), add = TRUE)
 
-    # Required schedule IDs collect AHU water and AC_SYS supply-RH references.
-    req_ids <- hvac__required_schedule_ids(con)
-    expect_setequal(req_ids, c(8L, 9L, 10L, 11L, 12L))
+    # Prepared schedule IDs collect active two-pipe water (8), active EMS supply
+    # minimum RH (11), and active room control IDs without over-reporting unused
+    # four-pipe water (9, 10) or unmapped supply maximum RH (12).
+    prep <- hvac__prepare_sources(con)
+    expect_setequal(prep$schedule_ids, c(1L, 2L, 3L, 4L, 5L, 8L, 11L))
+    expect_setequal(prep$rh_schedule_ids, c(4L, 5L))
 
     base <- hvac_test__base_idf(con, "9.1.0")
     expect_warning(
@@ -964,11 +967,14 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
     expect_identical(base$class_name(), before_classes)
     expect_false("AirLoopHVAC" %in% base$class_name())
 
-    # facts$schedule_ids includes required AHU water + supply RH + room control IDs.
-    expect_true(all(
-        hvac__required_schedule_ids(con) %in% conv_res$facts$schedule_ids
-    ))
-    expect_true(all(c(1L, 2L, 3L, 4L, 5L) %in% conv_res$facts$schedule_ids))
+    # facts$schedule_ids includes exact active two-pipe water (8) + EMS supply
+    # RH (11) + room control IDs without unused four-pipe water (9, 10) or
+    # unmapped max RH (12).
+    expect_setequal(
+        conv_res$facts$schedule_ids,
+        c(1L, 2L, 3L, 4L, 5L, 8L, 11L)
+    )
+    expect_setequal(conv_res$facts$rh_schedule_ids, c(4L, 5L))
     expect_false(anyNA(conv_res$facts$schedule_ids))
     expect_false(anyDuplicated(conv_res$facts$schedule_ids) > 0L)
 
@@ -1000,9 +1006,8 @@ test_that("hvac__convert returns a pure conv__result bundle with schedule_ids an
     expect_true(conv__is_result(res_mz))
     expect_null(res_mz$records)
     expect_equal(nrow(res_mz$facts$ems_provenance), 0L)
-    expect_true(all(
-        hvac__required_schedule_ids(con_mz) %in% res_mz$facts$schedule_ids
-    ))
+    expect_setequal(res_mz$facts$schedule_ids, c(1L, 2L, 3L, 6L, 9L, 10L))
+    expect_identical(res_mz$facts$rh_schedule_ids, integer())
     expect_true(
         res_mz$facts$systems[[1L]]$system$supply_temperature_schedule_id[[
             1L

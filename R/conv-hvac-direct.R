@@ -2154,7 +2154,6 @@ hvac_direct__air_system_objects <- function(
 # system's cooling/heating coil on the demand side through the shared
 # preallocated vectorized batch collector.
 hvac_direct__plant_loop_objects <- function(
-    model,
     sources,
     water,
     coil_links,
@@ -2630,7 +2629,6 @@ hvac_direct__build <- function(
         target_profile = target_profile
     )
     plant_specs <- hvac_direct__plant_loop_objects(
-        model = model,
         sources = sources,
         water = water,
         coil_links = air_built$coil_links,

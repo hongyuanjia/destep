@@ -326,7 +326,7 @@ test_that("destep_schema_coverage summarizes ad hoc SQLite databases", {
         },
         add = TRUE
     )
-    work <- db_prepare_working_copy(
+    work <- db__prepare_working_copy(
         src,
         copy = TRUE,
         mutable_tables = "BUILDING"

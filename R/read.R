@@ -231,6 +231,8 @@ read__dest_tables <- function(
 #' Connect to Microsoft Access database using ODBC
 #'
 #' @inheritParams read_dest
+#' @param allow_missing If `TRUE`, silently omit requested `tables` that do not
+#'   exist in the Access source rather than erroring.
 #'
 #' @keywords internal
 read__access_to_sqlite_odbc <- function(
@@ -628,6 +630,8 @@ read__export_mdb_table <- function(mdb_export, accdb, tbl, sql_file, err_file) {
 #' Convert Microsoft Access database to SQLite using mdbtools
 #'
 #' @inheritParams read_dest
+#' @param allow_missing If `TRUE`, silently omit requested `tables` that do not
+#'   exist in the Access source rather than erroring.
 #'
 #' @note This function requires 'mdbtools' installed and can be found in PATH,
 #'       which means that it only works on macOS and Linux. For Windows, use

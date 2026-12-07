@@ -1091,7 +1091,7 @@ surface__repair_source_edges <- function(
             } else {
                 character()
             }
-            active_rooms <- unique(c(diagnostic$rooms, peer_rooms))
+            active_rooms <- collapse::funique(c(diagnostic$rooms, peer_rooms))
             active_value <- collapse::ss(
                 value,
                 collapse::whichNA(

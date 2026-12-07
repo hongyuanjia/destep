@@ -76,7 +76,7 @@ test_that("db_open_source validates inputs and tracks source provenance", {
     expect_equal(src_file$source_type, "sqlite")
 })
 
-test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATTACH and TEMP overlays", {
+test_that("db__prepare_working_copy isolates file-backed SQLite via read-only ATTACH and TEMP overlays", {
     sqlite_path <- tempfile("destep space #1 %20-", fileext = ".sqlite")
     on.exit(unlink(sqlite_path), add = TRUE)
 
@@ -112,7 +112,7 @@ test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATT
         add = TRUE
     )
 
-    work <- db_prepare_working_copy(
+    work <- db__prepare_working_copy(
         source,
         copy = TRUE,
         mutable_tables = c("ROOM", "EMPTY_TBL", "OPTIONAL_MISSING_TBL")
@@ -133,10 +133,10 @@ test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATT
     expected_tables <- c("BUILDING", "ROOM", "EMPTY_TBL", "SCHEDULE_YEAR")
     expect_setequal(db_list_tables(work$conn), expected_tables)
     expect_equal(length(db_list_tables(work$conn)), length(expected_tables))
-    expect_true(db_table_exists(work$conn, "ROOM"))
-    expect_true(db_table_exists(work$conn, "SCHEDULE_YEAR"))
-    expect_false(db_table_exists(work$conn, "OPTIONAL_MISSING_TBL"))
-    expect_false(db_table_exists(work$conn, ""))
+    expect_true(db__table_exists(work$conn, "ROOM"))
+    expect_true(db__table_exists(work$conn, "SCHEDULE_YEAR"))
+    expect_false(db__table_exists(work$conn, "OPTIONAL_MISSING_TBL"))
+    expect_false(db__table_exists(work$conn, ""))
     expect_true(db_has_rows(work$conn, "ROOM"))
     expect_true(db_has_rows(work$conn, "SCHEDULE_YEAR"))
     expect_false(db_has_rows(work$conn, "EMPTY_TBL"))
@@ -197,7 +197,7 @@ test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATT
     conv__cache_init(work$conn)
     on.exit(conv__cache_clear(work$conn), add = TRUE, after = FALSE)
     expect_setequal(db_list_tables(work$conn), expected_tables)
-    expect_true(db_table_exists(work$conn, "SCHEDULE_YEAR"))
+    expect_true(db__table_exists(work$conn, "SCHEDULE_YEAR"))
     expect_true(db_has_rows(work$conn, "SCHEDULE_YEAR"))
     expect_false(db_has_rows(work$conn, "EMPTY_TBL"))
     expect_equal(
@@ -218,7 +218,7 @@ test_that("db_prepare_working_copy isolates file-backed SQLite via read-only ATT
     expect_identical(unname(tools::md5sum(sqlite_path)), md5_before)
 })
 
-test_that("db_prepare_working_copy handles direct, zero_copy, sqlite_copy, and empty mutable_tables", {
+test_that("db__prepare_working_copy handles direct, zero_copy, sqlite_copy, and empty mutable_tables", {
     # Ephemeral owned :memory: source uses zero-copy path
     ephemeral_conn <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(
@@ -237,7 +237,7 @@ test_that("db_prepare_working_copy handles direct, zero_copy, sqlite_copy, and e
         path = NULL,
         source_type = "access"
     )
-    work_zero <- db_prepare_working_copy(
+    work_zero <- db__prepare_working_copy(
         ephemeral_src,
         copy = TRUE,
         mutable_tables = "ROOM"
@@ -247,14 +247,14 @@ test_that("db_prepare_working_copy handles direct, zero_copy, sqlite_copy, and e
     expect_equal(work_zero$strategy, "zero_copy")
 
     # copy = FALSE always uses direct strategy without owning a new connection
-    work_direct <- db_prepare_working_copy(ephemeral_src, copy = FALSE)
+    work_direct <- db__prepare_working_copy(ephemeral_src, copy = FALSE)
     expect_identical(work_direct$conn, ephemeral_conn)
     expect_false(work_direct$own)
     expect_equal(work_direct$strategy, "direct")
 
     # Caller-owned DBIConnection keeps full sqliteCopyDatabase() isolation
     caller_src <- db_open_source(ephemeral_conn)
-    work_copy <- db_prepare_working_copy(
+    work_copy <- db__prepare_working_copy(
         caller_src,
         copy = TRUE,
         mutable_tables = "ROOM"
@@ -286,7 +286,7 @@ test_that("db_prepare_working_copy handles direct, zero_copy, sqlite_copy, and e
         },
         add = TRUE
     )
-    work_ro <- db_prepare_working_copy(
+    work_ro <- db__prepare_working_copy(
         file_src,
         copy = TRUE,
         mutable_tables = character()
@@ -303,7 +303,7 @@ test_that("db_prepare_working_copy handles direct, zero_copy, sqlite_copy, and e
     expect_equal(DBI::dbGetQuery(work_ro$conn, "SELECT ID FROM T")$ID, 42L)
 
     # File-backed SQLite with mutable_tables = NULL falls back to sqlite_copy
-    work_full <- db_prepare_working_copy(file_src, copy = TRUE)
+    work_full <- db__prepare_working_copy(file_src, copy = TRUE)
     on.exit(
         if (DBI::dbIsValid(work_full$conn)) {
             DBI::dbDisconnect(work_full$conn)
@@ -355,7 +355,7 @@ test_that("db_open_source scopes Access tables and prepares zero-copy working co
     )
 
     # Ephemeral Access source reuses connection with zero copy
-    work <- db_prepare_working_copy(
+    work <- db__prepare_working_copy(
         source,
         copy = TRUE,
         mutable_tables = c("ENVIRONMENT")
@@ -376,7 +376,7 @@ test_that("db_open_source scopes Access tables and prepares zero-copy working co
     )
 })
 
-test_that("db_prepare_working_copy works on the real SQLite fixture without touching disk", {
+test_that("db__prepare_working_copy works on the real SQLite fixture without touching disk", {
     skip_on_cran()
     path_sql <- destep_test_fixture_file(
         "CoA_Chongqin_2015.sql",
@@ -396,7 +396,7 @@ test_that("db_prepare_working_copy works on the real SQLite fixture without touc
     )
 
     mutable <- setdiff(conv__used_name_tables(), "SCHEDULE_YEAR")
-    work <- db_prepare_working_copy(
+    work <- db__prepare_working_copy(
         source,
         copy = TRUE,
         mutable_tables = mutable

@@ -733,9 +733,10 @@ test_that("supply RH lower bounds use source schedules and existing humidifiers"
         params = list(id)
     )
     DBI::dbExecute(con, "UPDATE AHU SET HUMIDIFIER=2")
-    expect_true(id %in% hvac__supply_rh_schedule_ids(con, system_id))
     expect_equal(hvac__supply_rh_reference(con, id)$divisor, 1)
     source <- hvac__air_treatment_source(con, system_id)
+    expect_equal(source$supply_minimum_rh_schedule_id, id)
+    expect_true(id %in% hvac__prepare_sources(con)$schedule_ids)
     expect_identical(source$supply_humidity_control, "ems_minimum_rh")
     expect_identical(source$status, "native_electric_steam")
     model <- suppressWarnings(to_idf(
