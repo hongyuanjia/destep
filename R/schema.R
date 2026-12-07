@@ -18,7 +18,7 @@
 #' }
 #' @export
 destep_schema_coverage <- function(dest) {
-    source <- db_open_source(dest, allow_access = TRUE, allow_sqlite = TRUE)
+    source <- db_open_source(dest)
     con <- source$conn
     if (isTRUE(source$own)) {
         on.exit(DBI::dbDisconnect(con), add = TRUE)

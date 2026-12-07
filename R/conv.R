@@ -2,8 +2,9 @@
 
 #' Convert a DeST model to EnergyPlus model
 #'
-#' @param dest A \[string or DBIConnection\] path to a DeST model file or a
-#'        DBIConnection object.
+#' @param dest \[string or DBIConnection\] A DBI connection, a path to a SQLite
+#'        database produced by [read_dest()], or a path to a DeST Access
+#'        `.accdb`/`.mdb` file.
 #'
 #' @param ver \[string\] A character string specifying the EnergyPlus version.
 #'        It can be `"latest"`, which is the default, to indicate using the
@@ -173,9 +174,8 @@ to_idf <- function(
 
     source <- db_open_source(
         dest,
-        allow_access = TRUE,
-        allow_sqlite = TRUE,
-        tables = conv__source_tables()
+        tables = conv__source_tables(),
+        verbose = verbose
     )
     dest <- source$conn
     if (isTRUE(source$own)) {

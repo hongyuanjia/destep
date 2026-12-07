@@ -882,16 +882,14 @@ test_that("to_epw() scopes db_open_source() to climate, environment, and city ta
     local_mocked_bindings(
         db_open_source = function(
             path,
-            allow_access = TRUE,
-            allow_sqlite = TRUE,
-            tables = NULL
+            tables = NULL,
+            verbose = FALSE
         ) {
             captured_tables <<- tables
             orig_open(
                 path,
-                allow_access = allow_access,
-                allow_sqlite = allow_sqlite,
-                tables = tables
+                tables = tables,
+                verbose = verbose
             )
         }
     )

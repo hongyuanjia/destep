@@ -47,8 +47,6 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
     )
     source <- db_open_source(
         dest,
-        allow_access = TRUE,
-        allow_sqlite = TRUE,
         tables = c("CLIMATE_DATA", "ENVIRONMENT", "SYS_CITY")
     )
     con <- source$conn
