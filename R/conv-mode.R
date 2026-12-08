@@ -165,6 +165,21 @@
 #'       the supported subsets. Target defaults never override selected source
 #'       equipment that has no implemented mapping.
 #'
+#' @param storey_multiplier \[string\] How `STOREY.MULTIPLE` is represented in
+#'       the EnergyPlus model. `"group"` (default) keeps one representative zone
+#'       per room and maps `STOREY.MULTIPLE` to `ZoneGroup`, matching native DeST
+#'       `bshell` coupling; unequal multipliers across interzone boundaries
+#'       retain their `destep_unequal_storey_multipliers` audit warning.
+#'       `"expand"` physically stacks each storey with `STOREY.MULTIPLE > 1`
+#'       along the Z axis by `STOREY.HEIGHT` into `MULTIPLE` independent zones
+#'       with deterministic `::L<k>` suffixes, clones surfaces, openings,
+#'       attached shading, internal mass, internal gains, moisture EMS,
+#'       ventilation, same-storey `ZoneMixing`, thermostats, `IdealLoads`, and
+#'       state-control EMS, sets all `ZoneGroup` multipliers to `1`, and
+#'       rewires internal `k <-> k+1` horizontal interfaces across Topologies
+#'       A, B, and C. Non-prismatic rooms (`|fl_area - cl_area| > 0.01 m2`),
+#'       multi-storey voids, repeated ground contacts, and multiplied physical
+#'       HVAC loops fail closed with `destep_storey_expand_unsupported`.
 #' @param surface_convection \[string\] `"dest"` (default)
 #'       retains fixed source coefficients on walls, floors, roofs, windows and
 #'       doors using ordinary EnergyPlus surface-property objects. `"energyplus"`
@@ -191,6 +206,18 @@
 #'       This option retains Site:Location (including elevation) when weather
 #'       headers differ, keeping the predictor and standard-density flow on
 #'       the same site reference. It does not read external simulation results.
+#' @param thermostat_tolerance \[string\] `"none"` (default) ignores DeST
+#'       `ROOM_TYPE_DATA.AC_T_MIN_SCHEDULE` and `AC_T_MAX_SCHEDULE`, matching
+#'       default `bshell.exe` without `-ea`. `"dest_startup"` emits standalone
+#'       EMS per controlled zone reproducing DeST `-ea` startup-tolerance latch
+#'       control: a single cooling/heating boolean latch (`P_AcOn`, initialized
+#'       to `1`) resets to `0` only when `AC_SCHEDULE == 0`, triggers back to `1`
+#'       when the predicted free-floating zone temperature `tbz(t)` exits
+#'       `[AC_T_MIN, AC_T_MAX]`, and gates IdealLoads availability while keeping
+#'       `[SET_T_MIN, SET_T_MAX]` regulation. It requires `hvac = "ideal_loads"`
+#'       (or `"auto"` resolving to `"ideal_loads"`) and EnergyPlus 26.1 or
+#'       newer. Zones whose active `AC_T` bounds match or are non-widening
+#'       relative to `SET_T` are skipped and recorded in [destep_audit()].
 #'
 #' @return An object of class `destep_options`, accepted by `to_idf(options = )`.
 #' @seealso [to_idf()], [destep_hvac_opts()], [destep_audit()]
@@ -233,10 +260,12 @@ destep_opts <- function(
     run_period = c(1L, 365L),
     hvac = "auto",
     hvac_options = NULL,
+    storey_multiplier = "group",
     surface_convection = "dest",
     ventilation_density = "outdoor",
     occupant_sensible = "nominal",
-    ventilation_control = "outdoor_band"
+    ventilation_control = "outdoor_band",
+    thermostat_tolerance = "none"
 ) {
     if (length(list(...))) {
         abort(
@@ -296,6 +325,10 @@ destep_opts <- function(
         "hvac"
     )
     assert_option(
+        checkmate::check_choice(storey_multiplier, c("group", "expand")),
+        "storey_multiplier"
+    )
+    assert_option(
         checkmate::check_choice(surface_convection, c("dest", "energyplus")),
         "surface_convection"
     )
@@ -317,6 +350,13 @@ destep_opts <- function(
         ),
         "ventilation_control"
     )
+    assert_option(
+        checkmate::check_choice(
+            thermostat_tolerance,
+            c("none", "dest_startup")
+        ),
+        "thermostat_tolerance"
+    )
     if (
         ventilation_control == "target_prediction" &&
             ventilation_density != "standard"
@@ -332,6 +372,15 @@ destep_opts <- function(
     ) {
         abort(
             "target_prediction requires hvac = 'ideal_loads' (or 'auto' resolving to 'ideal_loads').",
+            class = "destep_invalid_options"
+        )
+    }
+    if (
+        thermostat_tolerance == "dest_startup" &&
+            !hvac %in% c("auto", "ideal_loads")
+    ) {
+        abort(
+            "dest_startup thermostat tolerance requires hvac = 'ideal_loads' (or 'auto' resolving to 'ideal_loads').",
             class = "destep_invalid_options"
         )
     }
@@ -365,10 +414,12 @@ destep_opts <- function(
             run_period = run_period,
             hvac = hvac,
             hvac_options = hvac_options,
+            storey_multiplier = storey_multiplier,
             surface_convection = surface_convection,
             ventilation_density = ventilation_density,
             occupant_sensible = occupant_sensible,
-            ventilation_control = ventilation_control
+            ventilation_control = ventilation_control,
+            thermostat_tolerance = thermostat_tolerance
         ),
         class = "destep_options"
     )
@@ -407,6 +458,7 @@ print.destep_options <- function(x, ...) {
             )
         }
     ))
+    cat(sprintf("  storey_multiplier: %s\n", x$storey_multiplier))
     cat(sprintf("  surface_convection: %s\n", x$surface_convection))
     cat(sprintf(
         "  ventilation: density=%s, control=%s\n",
@@ -414,6 +466,7 @@ print.destep_options <- function(x, ...) {
         x$ventilation_control
     ))
     cat(sprintf("  occupant_sensible: %s\n", x$occupant_sensible))
+    cat(sprintf("  thermostat_tolerance: %s\n", x$thermostat_tolerance))
     invisible(x)
 }
 
@@ -501,11 +554,12 @@ conv__validate_target_version <- function(
     }
     if (
         (options$ventilation_density == "standard" ||
-            options$ventilation_control == "target_prediction") &&
+            options$ventilation_control == "target_prediction" ||
+            options$thermostat_tolerance == "dest_startup") &&
             target < state_control_min
     ) {
         abort(
-            "Standard-density ventilation and target_prediction currently require EnergyPlus 26.1 or newer.",
+            "Standard-density ventilation, target_prediction, and dest_startup thermostat tolerance currently require EnergyPlus 26.1 or newer.",
             class = "destep_unsupported_target_version"
         )
     }

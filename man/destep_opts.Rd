@@ -12,10 +12,12 @@ destep_opts(
   run_period = c(1L, 365L),
   hvac = "auto",
   hvac_options = NULL,
+  storey_multiplier = "group",
   surface_convection = "dest",
   ventilation_density = "outdoor",
   occupant_sensible = "nominal",
-  ventilation_control = "outdoor_band"
+  ventilation_control = "outdoor_band",
+  thermostat_tolerance = "none"
 )
 
 \method{print}{destep_options}(x, ...)
@@ -125,6 +127,22 @@ override, subject to the same total and terminal flow bounds.
 Effective values and origins are recorded per system in
 \code{destep_audit(model)$hvac$effective_options} and IDF comments.}
 
+\item{storey_multiplier}{[string] How \code{STOREY.MULTIPLE} is represented in
+the EnergyPlus model. \code{"group"} (default) keeps one representative zone
+per room and maps \code{STOREY.MULTIPLE} to \code{ZoneGroup}, matching native DeST
+\code{bshell} coupling; unequal multipliers across interzone boundaries
+retain their \code{destep_unequal_storey_multipliers} audit warning.
+\code{"expand"} physically stacks each storey with \code{STOREY.MULTIPLE > 1}
+along the Z axis by \code{STOREY.HEIGHT} into \code{MULTIPLE} independent zones
+with deterministic \verb{::L<k>} suffixes, clones surfaces, openings,
+attached shading, internal mass, internal gains, moisture EMS,
+ventilation, same-storey \code{ZoneMixing}, thermostats, \code{IdealLoads}, and
+state-control EMS, sets all \code{ZoneGroup} multipliers to \code{1}, and
+rewires internal \verb{k <-> k+1} horizontal interfaces across Topologies
+A, B, and C. Non-prismatic rooms (\verb{|fl_area - cl_area| > 0.01 m2}),
+multi-storey voids, repeated ground contacts, and multiplied physical
+HVAC loops fail closed with \code{destep_storey_expand_unsupported}.}
+
 \item{surface_convection}{[string] \code{"dest"} (default)
 retains fixed source coefficients on walls, floors, roofs, windows and
 doors using ordinary EnergyPlus surface-property objects. \code{"energyplus"}
@@ -154,6 +172,19 @@ reproduce the DeST coupled solver or guarantee improved annual loads.
 This option retains Site:Location (including elevation) when weather
 headers differ, keeping the predictor and standard-density flow on
 the same site reference. It does not read external simulation results.}
+
+\item{thermostat_tolerance}{[string] \code{"none"} (default) ignores DeST
+\code{ROOM_TYPE_DATA.AC_T_MIN_SCHEDULE} and \code{AC_T_MAX_SCHEDULE}, matching
+default \code{bshell.exe} without \code{-ea}. \code{"dest_startup"} emits standalone
+EMS per controlled zone reproducing DeST \code{-ea} startup-tolerance latch
+control: a single cooling/heating boolean latch (\code{P_AcOn}, initialized
+to \code{1}) resets to \code{0} only when \code{AC_SCHEDULE == 0}, triggers back to \code{1}
+when the predicted free-floating zone temperature \code{tbz(t)} exits
+\verb{[AC_T_MIN, AC_T_MAX]}, and gates IdealLoads availability while keeping
+\verb{[SET_T_MIN, SET_T_MAX]} regulation. It requires \code{hvac = "ideal_loads"}
+(or \code{"auto"} resolving to \code{"ideal_loads"}) and EnergyPlus 26.1 or
+newer. Zones whose active \code{AC_T} bounds match or are non-widening
+relative to \code{SET_T} are skipped and recorded in \code{\link[=destep_audit]{destep_audit()}}.}
 
 \item{x}{A \code{destep_options} object returned by \code{\link[=destep_opts]{destep_opts()}}.}
 }

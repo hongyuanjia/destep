@@ -278,3 +278,160 @@ test_that("state_controls__people consumes people_records$activity_schedule_name
         class = "destep_unsupported_state_control"
     )
 })
+
+test_that("state_controls__apply generates valid EMS for standalone, coupled ventilation, joint people feedback, and long zone names", {
+    long_zone <- paste(rep("LongZone测试房间", 5L), collapse = "_")
+    facts <- list(
+        hvac = "ideal_loads",
+        location = list(elevation = 43.5, standard_pressure = 100802),
+        zones = data.table::data.table(
+            zone_name = c("ZoneA", long_zone, "ZoneSkipped"),
+            volume = c(100, 120, 80)
+        ),
+        ideal_loads = data.table::data.table(
+            zone_name = c("ZoneA", long_zone, "ZoneSkipped"),
+            object_name = c(
+                "ZoneA Ideal Loads",
+                paste(long_zone, "Ideal Loads"),
+                "ZoneSkipped Ideal Loads"
+            ),
+            availability_schedule = c("Sch_AC", "Sch_AC", "Sch_AC")
+        ),
+        thermostats = data.table::data.table(
+            zone_name = c("ZoneA", long_zone, "ZoneSkipped"),
+            heating_schedule = rep("Sch_SetMin", 3L),
+            cooling_schedule = rep("Sch_SetMax", 3L),
+            control_name = c(
+                "ZoneA Thermostat",
+                paste(long_zone, "Thermostat"),
+                "ZoneSkipped Thermostat"
+            )
+        ),
+        thermostat_tolerance = data.table::data.table(
+            room_id = c(1L, 2L, 3L),
+            zone_name = c("ZoneA", long_zone, "ZoneSkipped"),
+            ac_schedule = c("Sch_AC", "Sch_AC", "Sch_AC"),
+            heating_schedule = rep("Sch_SetMin", 3L),
+            cooling_schedule = rep("Sch_SetMax", 3L),
+            ac_t_min_schedule = c("Sch_TolMin", "Sch_TolMin", "Sch_InvMin"),
+            ac_t_max_schedule = c("Sch_TolMax", "Sch_TolMax", "Sch_InvMax"),
+            tolerance_status = c("active", "active", "skipped_inverted"),
+            tolerance_reason = c(NA_character_, NA_character_, "inverted")
+        ),
+        ventilation = data.table::data.table(
+            role = c("base", "range_supplement", "base"),
+            zone_name = c("ZoneA", "ZoneA", long_zone),
+            object_name = c("ZoneA Base", "ZoneA Pred", "Long Base"),
+            schedule_name = c("Sch_BaseVent", "Sch_TLower", "Sch_BaseVent"),
+            design_flow_rate_calculation_method = c(
+                "AirChanges/Hour",
+                "AirChanges/Hour",
+                "AirChanges/Hour"
+            ),
+            air_changes_per_hour = c(0.5, 5.0, 0.5)
+        ),
+        people = data.table::data.table(
+            zone_name = "ZoneA",
+            people_name = "ZoneA People",
+            activity_schedule_name = "DeST_People_Feedback_1_Activity",
+            activity_level = 61,
+            sensible_heat_fraction = 1,
+            temperature_feedback = TRUE
+        )
+    )
+
+    # 1. Standalone dest_startup without ventilation_control
+    ep_sa <- eplusr::empty_idf(26.1)
+    opts_sa <- destep_opts(thermostat_tolerance = "dest_startup")
+    res_sa <- state_controls__apply(
+        ep_sa,
+        opts_sa,
+        facts = facts,
+        compile = FALSE
+    )
+    expect_identical(
+        res_sa$audit$thermostat_tolerance$status,
+        c("active", "active", "skipped_inverted")
+    )
+    expect_identical(
+        res_sa$audit$thermostat_tolerance$coupled_ventilation,
+        c(FALSE, FALSE, FALSE)
+    )
+    expect_identical(nrow(res_sa$facts$ideal_loads_availability), 2L)
+
+    # Verify IdealLoads availability patching helper
+    il_mock <- list(
+        records = list(
+            ideal_loads = data.table::data.table(
+                id = c(1L, 1L, 2L, 2L, 3L, 3L),
+                class = "ZoneHVAC:IdealLoadsAirSystem",
+                index = c(1L, 2L, 1L, 2L, 1L, 2L),
+                value = c(
+                    "ZoneA Ideal Loads",
+                    "Sch_AC",
+                    paste(long_zone, "Ideal Loads"),
+                    "Sch_AC",
+                    "ZoneSkipped Ideal Loads",
+                    "Sch_AC"
+                )
+            )
+        )
+    )
+    il_patched <- state_controls__patch_ideal_loads(il_mock, res_sa)
+    expect_identical(
+        il_patched$records$ideal_loads[index == 2L]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail", "Sch_AC")
+    )
+
+    # 2. Joint dest_startup + target_prediction + temperature_feedback
+    ep_joint <- eplusr::empty_idf(26.1)
+    opts_joint <- destep_opts(
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction",
+        occupant_sensible = "temperature_feedback",
+        thermostat_tolerance = "dest_startup"
+    )
+    expect_warning(
+        res_joint <- state_controls__apply(
+            ep_joint,
+            opts_joint,
+            facts = facts,
+            compile = FALSE
+        ),
+        class = "destep_approximate_ventilation_control"
+    )
+    expect_identical(
+        res_joint$audit$thermostat_tolerance$coupled_ventilation,
+        c(TRUE, FALSE, FALSE)
+    )
+
+    rec <- data.table::rbindlist(
+        res_joint$records,
+        use.names = TRUE,
+        fill = TRUE
+    )
+    # Ensure placeholder substitution never corrupted DeST_Vent_Predict_1_* tokens
+    expect_false(any(grepl("DESDeST_", rec$value, fixed = TRUE)))
+    expect_false(any(grepl("TOL_", rec$value, fixed = TRUE)))
+    expect_false(any(grepl("VENT_", rec$value, fixed = TRUE)))
+
+    # Coupled ZoneA programs and shared P_AcOn latch exist
+    prog_names <- rec[
+        class == "EnergyManagementSystem:Program" & index == 1L
+    ]$value
+    expect_true("DeST_AC_Startup_1_Begin" %in% prog_names)
+    expect_true("DeST_Vent_Predict_1_Begin" %in% prog_names)
+    expect_true(any(grepl(
+        "DeST_AC_Startup_1_AcOn > 0.5",
+        rec$value,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "SET DeST_AC_Startup_1_AvailAct = DeST_AC_Startup_1_AcOn",
+        rec$value,
+        fixed = TRUE
+    )))
+    # EMS program names and object names stay valid ASCII <= 100 chars even for long non-ASCII zones
+    expect_true(all(nchar(prog_names, type = "bytes") <= 100L))
+    expect_true(anyDuplicated(prog_names) == 0L)
+})
