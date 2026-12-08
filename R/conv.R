@@ -541,6 +541,9 @@ to_idf <- function(
             conv$surface$audit$boundary_diagnostics
         },
         surface_geometry = surface__geometry_audit(surface_table),
+        surface_geometry_repairs = if (!is.null(conv$surface)) {
+            conv$surface$audit$geometry_repairs
+        },
         hvac = list(
             requested = requested_hvac,
             resolved = hvac,
@@ -574,6 +577,7 @@ to_idf <- function(
                 audit$versions$transition
             ),
             conv__mode_comments(audit),
+            surface__geometry_repair_comments(audit$surface_geometry_repairs),
             window__binding_comments(audit$window_bindings),
             hvac__air_treatment_comments(audit$hvac$air_treatment),
             hvac__terminal_comments(audit$hvac$terminals),

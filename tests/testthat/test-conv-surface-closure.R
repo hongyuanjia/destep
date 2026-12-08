@@ -740,3 +740,150 @@ test_that("surface__repair_source_edges scopes trials to 1-2 touched rooms and u
         closed_box
     )
 })
+
+test_that("sliver_adjusted_rooms and pre-existing raw_surface open shells behave cleanly", {
+    prof <- eplus_geom__profile()
+    make_box <- function(room, y_shift_wall = 0.0) {
+        faces <- list(
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Floor",
+                OUTPUT_ID = paste0(room, "-f"),
+                PLANE = 1L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_f"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 1L,
+                ORIGINAL_NAME = paste0(room, "_f"),
+                POINT_NO = 0:3,
+                POINT_X = c(0, 0, 4, 4),
+                POINT_Y = c(0, 3, 3, 0),
+                POINT_Z = 0
+            ),
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Ceiling",
+                OUTPUT_ID = paste0(room, "-c"),
+                PLANE = 2L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_c"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 2L,
+                ORIGINAL_NAME = paste0(room, "_c"),
+                POINT_NO = 0:3,
+                POINT_X = c(0, 4, 4, 0),
+                POINT_Y = c(0, 0, 3, 3),
+                POINT_Z = 3
+            ),
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Wall",
+                OUTPUT_ID = paste0(room, "-w1"),
+                PLANE = 3L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_w1"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 3L,
+                ORIGINAL_NAME = paste0(room, "_w1"),
+                POINT_NO = 0:3,
+                POINT_X = c(0, 4, 4, 0),
+                POINT_Y = rep(y_shift_wall, 4L),
+                POINT_Z = c(0, 0, 3, 3)
+            ),
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Wall",
+                OUTPUT_ID = paste0(room, "-w2"),
+                PLANE = 4L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_w2"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 4L,
+                ORIGINAL_NAME = paste0(room, "_w2"),
+                POINT_NO = 0:3,
+                POINT_X = c(4, 4, 4, 4),
+                POINT_Y = c(0, 3, 3, 0),
+                POINT_Z = c(0, 0, 3, 3)
+            ),
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Wall",
+                OUTPUT_ID = paste0(room, "-w3"),
+                PLANE = 5L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_w3"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 5L,
+                ORIGINAL_NAME = paste0(room, "_w3"),
+                POINT_NO = 0:3,
+                POINT_X = c(4, 0, 0, 4),
+                POINT_Y = c(3, 3, 3, 3),
+                POINT_Z = c(0, 0, 3, 3)
+            ),
+            data.table::data.table(
+                ROOM = room,
+                TYPE = "Wall",
+                OUTPUT_ID = paste0(room, "-w4"),
+                PLANE = 6L,
+                PART_COUNT = 1L,
+                NAME = paste0(room, "_w4"),
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                ID = 6L,
+                ORIGINAL_NAME = paste0(room, "_w4"),
+                POINT_NO = 0:3,
+                POINT_X = c(0, 0, 0, 0),
+                POINT_Y = c(3, 0, 0, 3),
+                POINT_Z = c(0, 0, 3, 3)
+            )
+        )
+        data.table::rbindlist(faces)
+    }
+
+    # 4 mm gap due to omitted sub-cm sliver: closes at 0.01 m when listed in sliver_adjusted_rooms
+    gap_4mm <- make_box("SlivRoom", y_shift_wall = 0.004)
+    expect_error(
+        surface__repair_local_edges(gap_4mm, data.table::data.table(), prof),
+        "Could not preserve a closed EnergyPlus shell"
+    )
+    expect_no_warning(
+        fixed_4mm <- surface__repair_local_edges(
+            gap_4mm,
+            data.table::data.table(),
+            prof,
+            sliver_adjusted_rooms = "SlivRoom"
+        )
+    )
+    expect_equal(nrow(fixed_4mm), nrow(gap_4mm))
+
+    # 20 mm gap (> 0.01 m): pre-existing in raw_surface emits destep_source_unclosed_shell;
+    # converter-induced 20 mm gap on closed raw_surface still hard-aborts.
+    gap_20mm <- make_box("RawOpenRoom", y_shift_wall = 0.02)
+    cache_raw <- new.env(hash = TRUE, parent = emptyenv())
+    expect_warning(
+        out_raw <- surface__repair_local_edges(
+            gap_20mm,
+            data.table::data.table(),
+            prof,
+            cleanup_cache = cache_raw,
+            raw_surface = gap_20mm
+        ),
+        class = "destep_source_unclosed_shell"
+    )
+    expect_equal(cache_raw$source_unclosed_rooms$room, "RawOpenRoom")
+    closed_raw <- make_box("RawOpenRoom", y_shift_wall = 0.0)
+    expect_error(
+        surface__repair_local_edges(
+            gap_20mm,
+            data.table::data.table(),
+            prof,
+            raw_surface = closed_raw
+        ),
+        "Could not preserve a closed EnergyPlus shell"
+    )
+})

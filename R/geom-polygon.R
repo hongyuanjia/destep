@@ -28,6 +28,8 @@ eplus_geom__profile <- function(version = EP_VERSIONS$geom_default) {
         validated = validated,
         coordinate_distance = 0.01,
         closure_vertex_distance = 0.01,
+        source_closure_distance = 1e-3,
+        mild_warp_distance = 0.002,
         plane_distance = 1e-8,
         planarity_distance = 1e-6,
         boundary_inset_distance = 1e-8,
@@ -983,4 +985,42 @@ geom__clip_polygon <- function(
         return(NULL)
     }
     out
+}
+
+# Return the shortest 3-D edge length of one closed polygon coordinate matrix.
+# Distinguishes collinear-only vertex removal from sub-cm notch simplification.
+geom__polygon_min_edge <- function(coords) {
+    coords <- geom__coordinates(coords)
+    n <- nrow(coords)
+    if (n < 2L) {
+        return(0.0)
+    }
+    following <- seq_len(n) %% n + 1L
+    edges <- coords[following, , drop = FALSE] - coords
+    min(sqrt(rowSums(edges^2)))
+}
+
+# Compute the perpendicular caliper width of one planar polygon relative to its
+# longest projected edge. Used to confirm a degenerate sliver is genuinely
+# narrower than EnergyPlus's coordinate cleanup distance.
+geom__polygon_caliper_width <- function(coords, frame = NULL) {
+    if (is.null(frame)) {
+        frame <- geom__polygon_frame(coords)
+    }
+    if (!frame$valid || nrow(frame$xy) < 3L) {
+        return(0.0)
+    }
+    xy <- frame$xy
+    n <- nrow(xy)
+    following <- seq_len(n) %% n + 1L
+    edges <- xy[following, , drop = FALSE] - xy
+    lengths <- sqrt(rowSums(edges^2))
+    longest <- which.max(lengths)
+    if (lengths[[longest]] <= 0.0) {
+        return(0.0)
+    }
+    dir_vec <- edges[longest, ] / lengths[[longest]]
+    perp_vec <- c(-dir_vec[[2L]], dir_vec[[1L]])
+    proj <- as.vector(xy %*% perp_vec)
+    max(proj) - min(proj)
 }
