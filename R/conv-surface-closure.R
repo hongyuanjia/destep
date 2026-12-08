@@ -53,9 +53,9 @@ surface__cluster_vertices <- function(ex_x, ex_y, ex_z, tol) {
         ))
     }
     # Exact 1 mm-rounded distinct triples differ by >= 1e-3 m on at least one
-    # axis, so no pair can lie within tol <= 1e-6.
+    # axis, so no pair can lie within tol <= 1e-4.
     if (
-        tol <= 1e-6 &&
+        tol <= 1e-4 &&
             all(ex_x == round(ex_x, 3L)) &&
             all(ex_y == round(ex_y, 3L)) &&
             all(ex_z == round(ex_z, 3L))
@@ -181,7 +181,8 @@ surface__energyplus_unclosed_rooms <- function(
     cleanup_cache = NULL,
     check_engine_tolerance = NULL,
     per_room = FALSE,
-    include_points = TRUE
+    include_points = TRUE,
+    simplify = TRUE
 ) {
     vertex_tolerance <- profile$closure_vertex_distance
     rooms <- collapse::funique(surface$ROOM)
@@ -193,7 +194,8 @@ surface__energyplus_unclosed_rooms <- function(
     filt_x <- filtered$POINT_X
     filt_y <- filtered$POINT_Y
     filt_z <- filtered$POINT_Z
-    has_plane_cache <- !is.null(cleanup_cache) &&
+    has_plane_cache <- isTRUE(simplify) &&
+        !is.null(cleanup_cache) &&
         !is.null(cleanup_cache$plane_cleaned) &&
         all(c("PLANE", "PART_COUNT") %in% names(filtered))
     if (has_plane_cache) {
@@ -204,7 +206,7 @@ surface__energyplus_unclosed_rooms <- function(
     }
     oid_cache <- NULL
     coord_cache <- NULL
-    if (!is.null(cleanup_cache)) {
+    if (isTRUE(simplify) && !is.null(cleanup_cache)) {
         oid_cache <- cleanup_cache$oid
         if (is.null(oid_cache)) {
             oid_cache <- new.env(hash = TRUE, parent = emptyenv())
@@ -290,13 +292,17 @@ surface__energyplus_unclosed_rooms <- function(
                 }
             }
             coords <- cbind(px, py, pz)
-            keep <- surface__simplify_coordinates(coords, profile)
-            cleaned <- if (length(keep) > 0L) {
-                coords[keep, , drop = FALSE]
+            cleaned <- if (isTRUE(simplify)) {
+                keep <- surface__simplify_coordinates(coords, profile)
+                if (length(keep) > 0L) {
+                    coords[keep, , drop = FALSE]
+                } else {
+                    matrix(numeric(), nrow = 0L, ncol = 3L)
+                }
             } else {
-                matrix(numeric(), nrow = 0L, ncol = 3L)
+                coords
             }
-            if (!is.null(cleanup_cache)) {
+            if (isTRUE(simplify) && !is.null(cleanup_cache)) {
                 if (!is_local[[fi]]) {
                     oid_cache[[oid_chr[[fi]]]] <- cleaned
                 } else {
@@ -723,7 +729,12 @@ surface__split_edges <- function(
     all_coordinates,
     profile = eplus_geom__profile()
 ) {
-    tolerance <- profile$plane_distance
+    source_tol <- if (!is.null(profile$source_closure_distance)) {
+        profile$source_closure_distance
+    } else {
+        profile$plane_distance
+    }
+    tolerance <- min(profile$closure_vertex_distance, source_tol)
     distance_tolerance <- profile$coordinate_distance
     coordinates <- geom__coordinates(surface)
     nr <- nrow(coordinates)
@@ -1306,7 +1317,9 @@ surface__repair_source_edges <- function(
     window,
     profile,
     cleanup_cache = NULL,
-    engine_tolerance = NULL
+    engine_tolerance = NULL,
+    sliver_adjusted_rooms = character(),
+    raw_surface = NULL
 ) {
     value <- data.table::copy(surface)
     # Cache only identical XYZ polygons within this call; trial cuts cannot
@@ -1314,6 +1327,11 @@ surface__repair_source_edges <- function(
     if (is.null(cleanup_cache)) {
         cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
     }
+    cleanup_cache$source_unclosed_rooms <- data.table::data.table(
+        room = character(),
+        defects_source = integer(),
+        defects_engine = integer()
+    )
     # Check the entire building once up front, then maintain per-room closure
     # diagnostics incrementally by updating only the 1-2 rooms touched by each
     # accepted local cut.
@@ -1330,6 +1348,112 @@ surface__repair_source_edges <- function(
     room_diag <- init_diag$by_room
     room_failed <- lengths(lapply(room_diag, `[[`, "output_ids")) > 0L
     initial_strict_closed <- init_diag$strict_closed_rooms
+
+    # Rooms whose only source-tolerance gap comes from an omitted sub-cm sliver
+    # or simplified sub-cm notch close cleanly at EnergyPlus's 0.01 m tolerance.
+    # Only those explicit sliver_adjusted_rooms are checked at 0.01 m here.
+    if (!is.null(engine_tolerance) && length(sliver_adjusted_rooms) > 0L) {
+        cand_sliver <- intersect(all_rooms[room_failed], sliver_adjusted_rooms)
+        if (length(cand_sliver) > 0L) {
+            eng_profile <- profile
+            eng_profile$closure_vertex_distance <- engine_tolerance
+            check_rows <- collapse::whichNA(
+                collapse::fmatch(value$ROOM, cand_sliver),
+                invert = TRUE
+            )
+            still_open_eng <- if (length(check_rows) > 0L) {
+                surface__energyplus_unclosed_rooms(
+                    collapse::ss(value, check_rows),
+                    eng_profile,
+                    cleanup_cache = cleanup_cache
+                )
+            } else {
+                character()
+            }
+            welded <- setdiff(cand_sliver, still_open_eng)
+            if (length(welded) > 0L) {
+                welded_slots <- collapse::fmatch(welded, all_rooms)
+                for (ws in welded_slots) {
+                    room_diag[[ws]] <- list(
+                        output_ids = character(),
+                        bad_output_ids = character(),
+                        points = matrix(numeric(), 0L, 3L),
+                        score = 0,
+                        defects = 0,
+                        first_defects = 0,
+                        strict_closed = TRUE
+                    )
+                }
+                room_failed[welded_slots] <- FALSE
+                initial_strict_closed <- unique(c(
+                    initial_strict_closed,
+                    welded
+                ))
+            }
+        }
+    }
+
+    # Rooms that already fail 0.01 m closure on unsimplified source geometry are
+    # pre-existing DeST CAD shell defects, not converter-induced breaks. Retain
+    # their source geometry untouched with an explicit diagnostic rather than
+    # burning local-cut iterations or aborting conversion.
+    if (
+        any(room_failed) && !is.null(raw_surface) && !is.null(engine_tolerance)
+    ) {
+        cand_raw <- all_rooms[room_failed]
+        raw_rows <- collapse::whichNA(
+            collapse::fmatch(raw_surface$ROOM, cand_raw),
+            invert = TRUE
+        )
+        if (length(raw_rows) > 0L) {
+            eng_profile <- profile
+            eng_profile$closure_vertex_distance <- engine_tolerance
+            raw_diag <- surface__energyplus_unclosed_rooms(
+                collapse::ss(raw_surface, raw_rows),
+                eng_profile,
+                details = TRUE,
+                per_room = TRUE,
+                include_points = FALSE,
+                simplify = FALSE
+            )
+            src_open <- raw_diag$rooms
+            if (length(src_open) > 0L) {
+                open_slots <- collapse::fmatch(src_open, all_rooms)
+                raw_slots <- collapse::fmatch(src_open, raw_diag$room_names)
+                def_src <- vapply(
+                    open_slots,
+                    function(s) as.integer(room_diag[[s]]$defects),
+                    integer(1L)
+                )
+                def_eng <- vapply(
+                    raw_slots,
+                    function(s) as.integer(raw_diag$by_room[[s]]$defects),
+                    integer(1L)
+                )
+                cleanup_cache$source_unclosed_rooms <- data.table::data.table(
+                    room = as.character(src_open),
+                    defects_source = def_src,
+                    defects_engine = def_eng
+                )
+                for (ws in open_slots) {
+                    room_diag[[ws]] <- list(
+                        output_ids = character(),
+                        bad_output_ids = character(),
+                        points = matrix(numeric(), 0L, 3L),
+                        score = 0,
+                        defects = 0,
+                        first_defects = 0,
+                        strict_closed = TRUE
+                    )
+                }
+                room_failed[open_slots] <- FALSE
+                initial_strict_closed <- unique(c(
+                    initial_strict_closed,
+                    src_open
+                ))
+            }
+        }
+    }
 
     has_plane_cols <- all(c("PLANE", "PART_COUNT") %in% names(value))
     geom_cols <- if (has_plane_cols) {
@@ -1674,14 +1798,21 @@ surface__repair_local_edges <- function(
     surface,
     window,
     profile,
-    cleanup_cache = NULL
+    cleanup_cache = NULL,
+    sliver_adjusted_rooms = character(),
+    raw_surface = NULL
 ) {
     # Engine volume diagnostics use a much wider tolerance than source polygon
     # arithmetic. Nearby distinct edges can be counted more than twice in that
     # fallback even when the cleaned source shell is closed. Splitting whole
     # rooms to suppress this diagnostic would change valid source discretization.
+    source_tol <- if (!is.null(profile$source_closure_distance)) {
+        profile$source_closure_distance
+    } else {
+        profile$plane_distance
+    }
     source_profile <- profile
-    source_profile$closure_vertex_distance <- profile$plane_distance
+    source_profile$closure_vertex_distance <- source_tol
     # Polygon simplification depends on coordinate/angle/normal tolerances, not
     # closure_vertex_distance, so both passes safely share one cleanup cache.
     if (is.null(cleanup_cache)) {
@@ -1693,8 +1824,26 @@ surface__repair_local_edges <- function(
         window,
         source_profile,
         cleanup_cache = cleanup_cache,
-        engine_tolerance = profile$closure_vertex_distance
+        engine_tolerance = profile$closure_vertex_distance,
+        sliver_adjusted_rooms = sliver_adjusted_rooms,
+        raw_surface = raw_surface
     )
+    src_unclosed <- cleanup_cache$source_unclosed_rooms
+    if (!is.null(src_unclosed) && nrow(src_unclosed) > 0L) {
+        warn(
+            sprintf(
+                paste0(
+                    "Room shell(s) %s are already unclosed at the EnergyPlus ",
+                    "0.01 m tolerance in the source DeST database. Source ",
+                    "outlines and ROOM.VOLUME are preserved; see ",
+                    "destep_audit(idf)$surface_geometry_repairs$unclosed_source_rooms."
+                ),
+                paste(src_unclosed$room, collapse = ", ")
+            ),
+            class = "destep_source_unclosed_shell",
+            rooms = data.table::copy(src_unclosed)
+        )
+    }
     # Skip Pass 2 re-evaluation on rooms already certified closed on Pass 1
     # with minimum inter-vertex L_inf separation > closure_vertex_distance.
     certified <- cleanup_cache$strict_closed_rooms
@@ -1718,6 +1867,9 @@ surface__repair_local_edges <- function(
             cleanup_cache = cleanup_cache
         )
     }
+    if (!is.null(src_unclosed) && nrow(src_unclosed) > 0L) {
+        engine_open <- setdiff(engine_open, src_unclosed$room)
+    }
     if (length(engine_open)) {
         warn(
             sprintf(
@@ -1731,7 +1883,7 @@ surface__repair_local_edges <- function(
             ),
             class = "destep_geometry_closure_tolerance",
             rooms = engine_open,
-            source_tolerance_m = profile$plane_distance,
+            source_tolerance_m = source_tol,
             engine_tolerance_m = profile$closure_vertex_distance
         )
     }

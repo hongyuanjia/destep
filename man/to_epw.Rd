@@ -4,7 +4,11 @@
 \alias{to_epw}
 \title{Convert DeST climate data to an EnergyPlus weather object}
 \usage{
-to_epw(dest, radiation_time = c("centered", "hour_start", "auto"))
+to_epw(
+  dest,
+  radiation_time = c("centered", "hour_start", "hour_end", "auto"),
+  weather_repair = c("strict", "dest_compat")
+)
 }
 \arguments{
 \item{dest}{A DBI connection, a path to a SQLite database produced by
@@ -14,10 +18,21 @@ to_epw(dest, radiation_time = c("centered", "hour_start", "auto"))
 record. \code{"centered"} (the existing default approximation) uses
 \verb{[HOUR - 0.5, HOUR + 0.5]}. \code{"hour_start"} uses \verb{[HOUR, HOUR + 1]},
 for hourly interval data imported with zero-based hour indices, such as
-the ASHRAE 140 TF models prepared from TMY3. \code{"auto"} evaluates both
-intervals and selects one only when it alone passes the sunlight and DNI
-checks. If both pass or both fail, conversion stops with both diagnostics.
-Explicit choices should follow source provenance.}
+the ASHRAE 140 TF models prepared from TMY3. \code{"hour_end"} uses
+\verb{[HOUR - 1, HOUR]}, matching CMA/CSWD hour-ending observations. \code{"auto"}
+evaluates \code{"centered"} and \code{"hour_start"} and selects one only when it
+alone passes the sunlight and DNI checks. If both pass or both fail,
+conversion stops with both diagnostics. Explicit choices should follow
+source provenance.}
+
+\item{weather_repair}{Error handling mode for inconsistent source radiation.
+\code{"strict"} (default) keeps fail-closed behavior and stops on \code{DHI > GHI + 1},
+positive horizontal beam without sunlight, or derived \verb{DNI > 1500 W/m2}.
+\code{"dest_compat"} reproduces verified native DeST (\code{bshell.exe}) behavior
+non-silently: clamping \code{DHI <- min(DHI, GHI)}, zeroing non-daylight
+horizontal beam (\code{DNI = 0}, \code{GHI = DHI}), and capping \verb{DNI <= 1500 W/m2}
+while issuing structured warnings and recording all repaired hours in
+\code{\link[=destep_audit]{destep_audit()}}.}
 }
 \value{
 An \code{eplusr::Epw} object. Use \code{\link[=destep_audit]{destep_audit()}} to read the attached

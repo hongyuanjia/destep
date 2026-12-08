@@ -441,8 +441,8 @@ test_that("can convert windows from a real DeST model", {
     raw <- data.table::as.data.table(DBI::dbGetQuery(
         dest,
         "
-        SELECT W.ID, L.POINT_NO, ROUND(P.X, 3) AS POINT_X,
-            ROUND(P.Y, 3) AS POINT_Y, ROUND(P.Z, 3) AS POINT_Z
+        SELECT W.ID, L.POINT_NO, P.X AS POINT_X,
+            P.Y AS POINT_Y, P.Z AS POINT_Z
         FROM WINDOW W
         INNER JOIN PLANE PL ON W.MIDDLE_PLANE = PL.PLANE_ID
         INNER JOIN GEOMETRY G ON PL.GEOMETRY = G.GEOMETRY_ID
