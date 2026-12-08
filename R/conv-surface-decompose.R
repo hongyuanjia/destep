@@ -841,6 +841,702 @@ surface__partition_polygon <- function(
     surface__triangulate_polygon(surface, avoid_points, profile, frame = frame)
 }
 
+# Compute CCW angle in [0, 2*pi) from 2-D vector `u` to `v`.
+surface__ccw_angle_2d <- function(u, v) {
+    ang <- atan2(
+        u[[1L]] * v[[2L]] - u[[2L]] * v[[1L]],
+        u[[1L]] * v[[1L]] + u[[2L]] * v[[2L]]
+    )
+    if (ang < 0.0) {
+        ang <- ang + 2.0 * pi
+    }
+    ang
+}
+
+# Bridge all CW inner hole loops onto a CCW outer polygon using Eberly's
+# rightmost-vertex horizontal ray visibility rule with fallback visibility
+# scan across remaining unmerged holes. Returns list(xy, xyz).
+surface__bridge_holes_2d <- function(
+    outer_xy,
+    outer_xyz,
+    holes_xy,
+    holes_xyz,
+    profile
+) {
+    tol <- profile$intersection
+    coord_tol <- 1e-10
+    dist_min <- profile$coordinate_distance
+
+    # Rotate each hole so its rightmost (tie-break lowest Y) vertex is first,
+    # then process holes from largest max-X down to smallest max-X.
+    n_holes <- length(holes_xy)
+    hole_order <- vector("list", n_holes)
+    max_x <- numeric(n_holes)
+    min_y <- numeric(n_holes)
+    for (k in seq_len(n_holes)) {
+        hxy <- holes_xy[[k]]
+        hxyz <- holes_xyz[[k]]
+        m_idx <- order(-hxy[, 1L], hxy[, 2L])[[1L]]
+        nh <- nrow(hxy)
+        rot <- c(seq.int(m_idx, nh), seq_len(m_idx - 1L))
+        holes_xy[[k]] <- hxy[rot, , drop = FALSE]
+        holes_xyz[[k]] <- hxyz[rot, , drop = FALSE]
+        max_x[[k]] <- holes_xy[[k]][1L, 1L]
+        min_y[[k]] <- holes_xy[[k]][1L, 2L]
+    }
+    h_ord <- order(-max_x, min_y)
+    holes_xy <- holes_xy[h_ord]
+    holes_xyz <- holes_xyz[h_ord]
+
+    segment_clear <- function(m_pt, p_pt, edge_list) {
+        seg_dx <- p_pt[[1L]] - m_pt[[1L]]
+        seg_dy <- p_pt[[2L]] - m_pt[[2L]]
+        seg_len_sq <- seg_dx * seg_dx + seg_dy * seg_dy
+        if (seg_len_sq <= coord_tol * coord_tol) {
+            return(FALSE)
+        }
+        seg_len <- sqrt(seg_len_sq)
+        for (poly in edge_list) {
+            np <- nrow(poly)
+            nxt <- c(seq.int(2L, np), 1L)
+            # Reject if any non-endpoint vertex lies collinearly on interior of M->P.
+            rel_x <- poly[, 1L] - m_pt[[1L]]
+            rel_y <- poly[, 2L] - m_pt[[2L]]
+            along <- (rel_x * seg_dx + rel_y * seg_dy) / seg_len_sq
+            perp <- abs(rel_x * seg_dy - rel_y * seg_dx) / seg_len
+            is_end <- (abs(poly[, 1L] - m_pt[[1L]]) <= coord_tol &
+                abs(poly[, 2L] - m_pt[[2L]]) <= coord_tol) |
+                (abs(poly[, 1L] - p_pt[[1L]]) <= coord_tol &
+                    abs(poly[, 2L] - p_pt[[2L]]) <= coord_tol)
+            if (any(!is_end & along > tol & along < 1.0 - tol & perp <= tol)) {
+                return(FALSE)
+            }
+            for (ei in seq_len(np)) {
+                a <- poly[ei, ]
+                b <- poly[nxt[[ei]], ]
+                a_is_end <- (max(abs(a - m_pt)) <= coord_tol) ||
+                    (max(abs(a - p_pt)) <= coord_tol)
+                b_is_end <- (max(abs(b - m_pt)) <= coord_tol) ||
+                    (max(abs(b - p_pt)) <= coord_tol)
+                if (a_is_end || b_is_end) {
+                    next
+                }
+                if (geom__segments_properly_cross(m_pt, p_pt, a, b, tol)) {
+                    return(FALSE)
+                }
+            }
+        }
+        TRUE
+    }
+
+    pick_occurrence <- function(cur_xy, cand_indices, m_pt, p_pt) {
+        if (length(cand_indices) == 1L) {
+            return(cand_indices[[1L]])
+        }
+        n <- nrow(cur_xy)
+        target <- m_pt - p_pt
+        best <- cand_indices[[1L]]
+        best_score <- -Inf
+        for (idx in cand_indices) {
+            prev_i <- if (idx == 1L) n else idx - 1L
+            next_i <- if (idx == n) 1L else idx + 1L
+            d_out <- cur_xy[next_i, ] - p_pt
+            d_back <- cur_xy[prev_i, ] - p_pt
+            sector <- surface__ccw_angle_2d(d_out, d_back)
+            if (sector <= tol) {
+                sector <- 2.0 * pi
+            }
+            ang <- surface__ccw_angle_2d(d_out, target)
+            if (ang > tol && ang < sector - tol) {
+                margin <- min(ang, sector - ang)
+                if (margin > best_score) {
+                    best_score <- margin
+                    best <- idx
+                }
+            }
+        }
+        best
+    }
+
+    cur_xy <- outer_xy
+    cur_xyz <- outer_xyz
+
+    for (hi in seq_len(n_holes)) {
+        h_xy <- holes_xy[[hi]]
+        h_xyz <- holes_xyz[[hi]]
+        m_pt <- h_xy[1L, ]
+        nc <- nrow(cur_xy)
+        c_nxt <- c(seq.int(2L, nc), 1L)
+
+        # Horizontal ray +X from M: collect crossing edges and exact-Y vertices.
+        best_ix <- Inf
+        hit_edge <- NA_integer_
+        hit_vertex <- NA_integer_
+        for (ei in seq_len(nc)) {
+            a <- cur_xy[ei, ]
+            b <- cur_xy[c_nxt[[ei]], ]
+            if (
+                abs(a[[2L]] - m_pt[[2L]]) <= coord_tol &&
+                    a[[1L]] > m_pt[[1L]] + coord_tol
+            ) {
+                if (a[[1L]] < best_ix) {
+                    best_ix <- a[[1L]]
+                    hit_edge <- NA_integer_
+                    hit_vertex <- ei
+                }
+            }
+            if ((a[[2L]] > m_pt[[2L]]) != (b[[2L]] > m_pt[[2L]])) {
+                t_val <- (m_pt[[2L]] - a[[2L]]) / (b[[2L]] - a[[2L]])
+                ix <- a[[1L]] + t_val * (b[[1L]] - a[[1L]])
+                if (ix > m_pt[[1L]] - coord_tol && ix < best_ix) {
+                    best_ix <- ix
+                    hit_edge <- ei
+                    hit_vertex <- NA_integer_
+                }
+            }
+        }
+
+        primary_candidates <- integer()
+        if (!is.na(hit_vertex)) {
+            primary_candidates <- hit_vertex
+        } else if (!is.na(hit_edge)) {
+            a_i <- hit_edge
+            b_i <- c_nxt[[hit_edge]]
+            p0_i <- if (cur_xy[a_i, 1L] >= cur_xy[b_i, 1L]) a_i else b_i
+            p0_pt <- cur_xy[p0_i, ]
+            i_pt <- c(best_ix, m_pt[[2L]])
+            # Collect reflex vertices of cur_xy strictly inside/on M-I-P0 triangle.
+            prev_c <- c(nc, seq_len(nc - 1L))
+            v_in <- cur_xy - cur_xy[prev_c, , drop = FALSE]
+            v_out <- cur_xy[c_nxt, , drop = FALSE] - cur_xy
+            is_reflex <- (v_in[, 1L] * v_out[, 2L] - v_in[, 2L] * v_out[, 1L]) <
+                -tol
+            sgn <- geom__cross_2d(m_pt, i_pt, p0_pt)
+            ref_idx <- integer()
+            ref_ang <- numeric()
+            ref_dist <- numeric()
+            if (abs(sgn) > tol) {
+                for (vi in which(is_reflex)) {
+                    if (vi == p0_i) {
+                        next
+                    }
+                    r_pt <- cur_xy[vi, ]
+                    c1 <- geom__cross_2d(m_pt, i_pt, r_pt)
+                    c2 <- geom__cross_2d(i_pt, p0_pt, r_pt)
+                    c3 <- geom__cross_2d(p0_pt, m_pt, r_pt)
+                    inside_t <- if (sgn > 0) {
+                        c1 >= -tol && c2 >= -tol && c3 >= -tol
+                    } else {
+                        c1 <= tol && c2 <= tol && c3 <= tol
+                    }
+                    if (inside_t) {
+                        ref_idx <- c(ref_idx, vi)
+                        ref_ang <- c(
+                            ref_ang,
+                            abs(atan2(
+                                r_pt[[2L]] - m_pt[[2L]],
+                                r_pt[[1L]] - m_pt[[1L]]
+                            ))
+                        )
+                        ref_dist <- c(
+                            ref_dist,
+                            sqrt(sum((r_pt - m_pt)^2))
+                        )
+                    }
+                }
+            }
+            if (length(ref_idx) > 0L) {
+                ord_r <- order(ref_ang, ref_dist)
+                primary_candidates <- c(ref_idx[ord_r], p0_i)
+            } else {
+                primary_candidates <- p0_i
+            }
+        }
+
+        dists <- sqrt(
+            (cur_xy[, 1L] - m_pt[[1L]])^2 + (cur_xy[, 2L] - m_pt[[2L]])^2
+        )
+        all_ord <- order(dists < dist_min, dists)
+        cand_seq <- unique(c(primary_candidates, all_ord))
+
+        edge_polys <- c(list(cur_xy), holes_xy[seq.int(hi, n_holes)])
+        chosen <- NA_integer_
+        for (vi in cand_seq) {
+            p_pt <- cur_xy[vi, ]
+            if (dists[[vi]] <= coord_tol) {
+                next
+            }
+            if (segment_clear(m_pt, p_pt, edge_polys)) {
+                chosen <- vi
+                break
+            }
+        }
+        if (is.na(chosen)) {
+            stop(
+                "Could not bridge structural inner hole to outer boundary without edge crossing.",
+                call. = FALSE
+            )
+        }
+        p_pt <- cur_xy[chosen, ]
+        same_p <- which(
+            abs(cur_xy[, 1L] - p_pt[[1L]]) <= coord_tol &
+                abs(cur_xy[, 2L] - p_pt[[2L]]) <= coord_tol
+        )
+        p_occ <- pick_occurrence(cur_xy, same_p, m_pt, p_pt)
+
+        # Splice closed hole loop H (M -> ... -> M) at p_occ.
+        bridge_xy <- rbind(h_xy, h_xy[1L, , drop = FALSE])
+        bridge_xyz <- rbind(h_xyz, h_xyz[1L, , drop = FALSE])
+        pre <- seq_len(p_occ)
+        post <- seq.int(p_occ, nc)
+        cur_xy <- rbind(
+            cur_xy[pre, , drop = FALSE],
+            bridge_xy,
+            cur_xy[post, , drop = FALSE]
+        )
+        cur_xyz <- rbind(
+            cur_xyz[pre, , drop = FALSE],
+            bridge_xyz,
+            cur_xyz[post, , drop = FALSE]
+        )
+    }
+
+    list(xy = cur_xy, xyz = cur_xyz)
+}
+
+# Ear-clip a hole-bridged CCW 2-D polygon into valid 3-D triangles. Explicitly
+# handles repeated bridge vertices by collapsing zero-length spikes and excluding
+# coincident copies of an ear's own vertices from interior point checks.
+surface__ear_clip_bridged_xy <- function(xy, xyz, profile) {
+    tol <- profile$intersection
+    coord_tol <- 1e-10
+    dist_tol <- profile$coordinate_distance
+
+    # Collapse any back-to-back coincident or A->B->A spike vertices left by
+    # splicing or clipping across a bridge.
+    collapse_spikes <- function(pxy, pxyz) {
+        repeat {
+            n <- nrow(pxy)
+            if (n < 3L) {
+                return(list(xy = pxy, xyz = pxyz))
+            }
+            nxt <- c(seq.int(2L, n), 1L)
+            dup <- abs(pxy[, 1L] - pxy[nxt, 1L]) <= coord_tol &
+                abs(pxy[, 2L] - pxy[nxt, 2L]) <= coord_tol
+            if (any(dup)) {
+                drop_pos <- which(dup)[[1L]]
+                pxy <- pxy[-drop_pos, , drop = FALSE]
+                pxyz <- pxyz[-drop_pos, , drop = FALSE]
+                next
+            }
+            prv <- c(n, seq_len(n - 1L))
+            spike <- abs(pxy[prv, 1L] - pxy[nxt, 1L]) <= coord_tol &
+                abs(pxy[prv, 2L] - pxy[nxt, 2L]) <= coord_tol
+            if (any(spike)) {
+                mid <- which(spike)[[1L]]
+                drop_set <- unique(c(mid, nxt[[mid]]))
+                pxy <- pxy[-drop_set, , drop = FALSE]
+                pxyz <- pxyz[-drop_set, , drop = FALSE]
+                next
+            }
+            return(list(xy = pxy, xyz = pxyz))
+        }
+    }
+
+    cur <- collapse_spikes(xy, xyz)
+    cur_xy <- cur$xy
+    cur_xyz <- cur$xyz
+    triangles <- vector("list", max(1L, nrow(cur_xy)))
+    n_tri <- 0L
+
+    while (nrow(cur_xy) > 3L) {
+        n <- nrow(cur_xy)
+        prv <- c(n, seq_len(n - 1L))
+        nxt <- c(seq.int(2L, n), 1L)
+
+        # Vectorized convex turn and edge lengths around current cycle.
+        ax <- cur_xy[prv, 1L]
+        ay <- cur_xy[prv, 2L]
+        bx <- cur_xy[, 1L]
+        by <- cur_xy[, 2L]
+        cx <- cur_xy[nxt, 1L]
+        cy <- cur_xy[nxt, 2L]
+        cross_b <- (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        ear_candidates <- which(cross_b > tol)
+        if (!length(ear_candidates)) {
+            stop(
+                "Could not find a convex ear while triangulating a polygon with holes.",
+                call. = FALSE
+            )
+        }
+
+        chosen <- NA_integer_
+        fallback <- NA_integer_
+        ex1 <- ax
+        ey1 <- ay
+        ex2 <- bx
+        ey2 <- by
+        # Also edge endpoints for crossing checks (cur_xy[i] -> cur_xy[nxt[i]]).
+        sx <- cur_xy[, 1L]
+        sy <- cur_xy[, 2L]
+        ex <- cur_xy[nxt, 1L]
+        ey <- cur_xy[nxt, 2L]
+
+        for (pos in ear_candidates) {
+            pa <- cur_xy[prv[[pos]], ]
+            pb <- cur_xy[pos, ]
+            pc <- cur_xy[nxt[[pos]], ]
+
+            # Skip vertices equal in XY to pa, pb, or pc (e.g. second copy along
+            # a bridge slit), then verify no remaining vertex lies inside/on ear.
+            distinct <- !((abs(sx - pa[[1L]]) <= coord_tol &
+                abs(sy - pa[[2L]]) <= coord_tol) |
+                (abs(sx - pb[[1L]]) <= coord_tol &
+                    abs(sy - pb[[2L]]) <= coord_tol) |
+                (abs(sx - pc[[1L]]) <= coord_tol &
+                    abs(sy - pc[[2L]]) <= coord_tol))
+            if (any(distinct)) {
+                vx <- sx[distinct]
+                vy <- sy[distinct]
+                c1 <- (pb[[1L]] - pa[[1L]]) *
+                    (vy - pa[[2L]]) -
+                    (pb[[2L]] - pa[[2L]]) * (vx - pa[[1L]])
+                c2 <- (pc[[1L]] - pb[[1L]]) *
+                    (vy - pb[[2L]]) -
+                    (pc[[2L]] - pb[[2L]]) * (vx - pb[[1L]])
+                c3 <- (pa[[1L]] - pc[[1L]]) *
+                    (vy - pc[[2L]]) -
+                    (pa[[2L]] - pc[[2L]]) * (vx - pc[[1L]])
+                if (any(c1 >= -tol & c2 >= -tol & c3 >= -tol)) {
+                    next
+                }
+            }
+
+            # Verify closing diagonal (pa -> pc) crosses no non-incident edge.
+            diag_dx <- pc[[1L]] - pa[[1L]]
+            diag_dy <- pc[[2L]] - pa[[2L]]
+            edge_cross <- FALSE
+            end_pa <- (abs(sx - pa[[1L]]) <= coord_tol &
+                abs(sy - pa[[2L]]) <= coord_tol) |
+                (abs(ex - pa[[1L]]) <= coord_tol &
+                    abs(ey - pa[[2L]]) <= coord_tol)
+            end_pc <- (abs(sx - pc[[1L]]) <= coord_tol &
+                abs(sy - pc[[2L]]) <= coord_tol) |
+                (abs(ex - pc[[1L]]) <= coord_tol &
+                    abs(ey - pc[[2L]]) <= coord_tol)
+            ni <- which(!end_pa & !end_pc)
+            if (length(ni) > 0L) {
+                s_ni_x <- sx[ni]
+                s_ni_y <- sy[ni]
+                e_ni_x <- ex[ni]
+                e_ni_y <- ey[ni]
+                d1 <- diag_dx *
+                    (s_ni_y - pa[[2L]]) -
+                    diag_dy * (s_ni_x - pa[[1L]])
+                d2 <- diag_dx *
+                    (e_ni_y - pa[[2L]]) -
+                    diag_dy * (e_ni_x - pa[[1L]])
+                hit <- which(d1 * d2 < -tol)
+                if (length(hit) > 0L) {
+                    edx <- e_ni_x[hit] - s_ni_x[hit]
+                    edy <- e_ni_y[hit] - s_ni_y[hit]
+                    d3 <- edx *
+                        (pa[[2L]] - s_ni_y[hit]) -
+                        edy * (pa[[1L]] - s_ni_x[hit])
+                    d4 <- edx *
+                        (pc[[2L]] - s_ni_y[hit]) -
+                        edy * (pc[[1L]] - s_ni_x[hit])
+                    if (any(d3 * d4 < -tol)) {
+                        edge_cross <- TRUE
+                    }
+                }
+            }
+            if (edge_cross) {
+                next
+            }
+
+            tri_xyz <- cur_xyz[c(prv[[pos]], pos, nxt[[pos]]), , drop = FALSE]
+            min_e <- geom__polygon_min_edge(tri_xyz)
+            if (min_e >= dist_tol) {
+                chosen <- pos
+                break
+            } else if (is.na(fallback)) {
+                fallback <- pos
+            }
+        }
+
+        pick <- if (!is.na(chosen)) chosen else fallback
+        if (is.na(pick)) {
+            stop(
+                "Could not triangulate a DeST polygon with structural inner holes.",
+                call. = FALSE
+            )
+        }
+        tri_xyz <- cur_xyz[c(prv[[pick]], pick, nxt[[pick]]), , drop = FALSE]
+        if (
+            sqrt(sum(geom__newell_vector(tri_xyz)^2)) > profile$normal_magnitude
+        ) {
+            n_tri <- n_tri + 1L
+            triangles[[n_tri]] <- tri_xyz
+        }
+        cur <- collapse_spikes(
+            cur_xy[-pick, , drop = FALSE],
+            cur_xyz[-pick, , drop = FALSE]
+        )
+        cur_xy <- cur$xy
+        cur_xyz <- cur$xyz
+    }
+
+    if (
+        nrow(cur_xy) == 3L &&
+            sqrt(sum(geom__newell_vector(cur_xyz)^2)) > profile$normal_magnitude
+    ) {
+        n_tri <- n_tri + 1L
+        triangles[[n_tri]] <- cur_xyz
+    }
+
+    triangles[seq_len(n_tri)]
+}
+
+# Partition one planar middle plane with one or more structural inner holes into
+# simple convex EnergyPlus parts with zero holes, strictly conserving net area
+# (outer_area - sum(hole_areas)). Used only for non-opening structural cutouts.
+surface__partition_polygon_with_holes <- function(
+    outer_coords,
+    hole_coords_list,
+    plane_id,
+    profile = eplus_geom__profile(),
+    outer_frame = NULL
+) {
+    if (is.null(outer_frame)) {
+        outer_frame <- geom__polygon_frame(
+            outer_coords,
+            profile$normal_magnitude
+        )
+    }
+    if (
+        !outer_frame$valid ||
+            outer_frame$planarity_error > profile$planarity_distance
+    ) {
+        abort(
+            sprintf(
+                "DeST middle plane %s has an invalid outer boundary for hole partitioning.",
+                plane_id
+            ),
+            class = "destep_hole_partition_error"
+        )
+    }
+    outer_coords <- outer_frame$coordinates
+    outer_xy <- outer_frame$xy
+    if (outer_frame$signed_area < 0.0) {
+        outer_coords <- outer_coords[nrow(outer_coords):1L, , drop = FALSE]
+        outer_xy <- outer_xy[nrow(outer_xy):1L, , drop = FALSE]
+    }
+    origin_dot_normal <- sum(outer_coords[1L, ] * outer_frame$normal)
+
+    n_holes <- length(hole_coords_list)
+    holes_xy <- vector("list", n_holes)
+    holes_xyz <- vector("list", n_holes)
+    hole_areas <- numeric(n_holes)
+    for (k in seq_len(n_holes)) {
+        hc <- geom__coordinates(hole_coords_list[[k]])
+        hf <- geom__polygon_frame(hc, profile$normal_magnitude)
+        if (!hf$valid || hf$area <= profile$area) {
+            abort(
+                sprintf(
+                    "DeST middle plane %s has a degenerate structural inner hole.",
+                    plane_id
+                ),
+                class = "destep_hole_partition_error"
+            )
+        }
+        plane_err <- max(abs(
+            as.vector(hc %*% outer_frame$normal) - origin_dot_normal
+        ))
+        if (!is.finite(plane_err) || plane_err > profile$planarity_distance) {
+            abort(
+                sprintf(
+                    "DeST middle plane %s has a non-coplanar structural inner hole.",
+                    plane_id
+                ),
+                class = "destep_hole_partition_error"
+            )
+        }
+        # Normalize every hole to clockwise (signed_area < 0) in outer projection.
+        hxy <- hc[, outer_frame$projection, drop = FALSE]
+        if (geom__signed_area_2d(hxy) > 0.0) {
+            hc <- hc[nrow(hc):1L, , drop = FALSE]
+            hxy <- hxy[nrow(hxy):1L, , drop = FALSE]
+        }
+        holes_xy[[k]] <- hxy
+        holes_xyz[[k]] <- hc
+        hole_areas[[k]] <- hf$area
+    }
+
+    expected_net <- outer_frame$area - sum(hole_areas)
+    if (!is.finite(expected_net) || expected_net <= profile$area) {
+        abort(
+            sprintf(
+                "DeST middle plane %s net area after hole subtraction is non-positive.",
+                plane_id
+            ),
+            class = "destep_hole_partition_error"
+        )
+    }
+
+    bridged <- tryCatch(
+        surface__bridge_holes_2d(
+            outer_xy,
+            outer_coords,
+            holes_xy,
+            holes_xyz,
+            profile
+        ),
+        error = function(e) {
+            abort(
+                sprintf(
+                    "Failed to bridge structural holes on plane %s: %s",
+                    plane_id,
+                    conditionMessage(e)
+                ),
+                class = "destep_hole_partition_error"
+            )
+        }
+    )
+    tris <- tryCatch(
+        surface__ear_clip_bridged_xy(bridged$xy, bridged$xyz, profile),
+        error = function(e) {
+            abort(
+                sprintf(
+                    "Failed to triangulate bridged plane %s: %s",
+                    plane_id,
+                    conditionMessage(e)
+                ),
+                class = "destep_hole_partition_error"
+            )
+        }
+    )
+    if (length(tris) == 0L) {
+        abort(
+            sprintf(
+                "DeST middle plane %s produced zero triangles after hole partitioning.",
+                plane_id
+            ),
+            class = "destep_hole_partition_error"
+        )
+    }
+
+    tri_dt <- data.table::rbindlist(lapply(seq_along(tris), function(part_i) {
+        m <- tris[[part_i]]
+        data.table::data.table(
+            PLANE = plane_id,
+            POINT_NO = 0:2,
+            POINT_X = m[, 1L],
+            POINT_Y = m[, 2L],
+            POINT_Z = m[, 3L],
+            PART = part_i
+        )
+    }))
+    merged <- surface__merge_convex_parts(tri_dt, profile)
+
+    # Verify strict net area preservation and EnergyPlus minimum edge length.
+    g_part <- collapse::GRP(merged$PART, sort = FALSE)
+    newell <- geom__newell_by_group(
+        merged$POINT_X,
+        merged$POINT_Y,
+        merged$POINT_Z,
+        g_part
+    )
+    total_area <- sum(newell$area)
+    area_tol <- max(profile$area, outer_frame$area * 1e-5)
+    if (abs(total_area - expected_net) > area_tol) {
+        abort(
+            sprintf(
+                "DeST middle plane %s hole partitioning area mismatch (expected %.6f m2, got %.6f m2).",
+                plane_id,
+                expected_net,
+                total_area
+            ),
+            class = "destep_hole_partition_error"
+        )
+    }
+    part_rows <- collapse::gsplit(seq_len(nrow(merged)), g_part)
+    part_min_edges <- vapply(
+        part_rows,
+        function(idx) {
+            geom__polygon_min_edge(cbind(
+                merged$POINT_X[idx],
+                merged$POINT_Y[idx],
+                merged$POINT_Z[idx]
+            ))
+        },
+        numeric(1L)
+    )
+    if (any(part_min_edges < profile$coordinate_distance)) {
+        abort(
+            sprintf(
+                "DeST middle plane %s hole partitioning produced a sub-centimetre edge (min %.6f m).",
+                plane_id,
+                min(part_min_edges)
+            ),
+            class = "destep_hole_partition_error"
+        )
+    }
+
+    list(
+        points = merged,
+        audit = list(
+            source_plane = as.integer(plane_id),
+            hole_count = as.integer(n_holes),
+            outer_area = outer_frame$area,
+            hole_area = sum(hole_areas),
+            net_area = total_area,
+            part_count = length(g_part$groups[[1L]])
+        )
+    )
+}
+
+# Decompose a concave single-loop middle plane into convex sub-parts using raw
+# uncollapsed vertex spacing so mixed sub-cm / super-cm L-ribbons preserve any
+# valid super-cm leg while isolating only genuine sub-cm sliver legs.
+surface__partition_raw_concave <- function(
+    coords,
+    profile = eplus_geom__profile(),
+    frame = NULL
+) {
+    coords <- geom__coordinates(coords)
+    raw_profile <- profile
+    raw_profile$coordinate_distance <- profile$zero_distance
+    dt <- data.table::data.table(
+        PLANE = 1L,
+        POINT_NO = seq_len(nrow(coords)) - 1L,
+        POINT_X = coords[, 1L],
+        POINT_Y = coords[, 2L],
+        POINT_Z = coords[, 3L]
+    )
+    parts_dt <- surface__partition_polygon(
+        dt,
+        profile = raw_profile,
+        frame = frame
+    )
+    parts_dt <- surface__merge_convex_parts(
+        parts_dt,
+        raw_profile,
+        angle_tolerance = raw_profile$angle,
+        distance_tolerance = raw_profile$zero_distance,
+        planarity_tolerance = raw_profile$planarity_distance
+    )
+    g_part <- collapse::GRP(parts_dt$PART, sort = FALSE)
+    part_rows <- collapse::gsplit(seq_len(nrow(parts_dt)), g_part)
+    lapply(part_rows, function(idx) {
+        cbind(
+            parts_dt$POINT_X[idx],
+            parts_dt$POINT_Y[idx],
+            parts_dt$POINT_Z[idx]
+        )
+    })
+}
+
 # Merge adjacent triangulation parts with a deterministic greedy policy whenever
 # deleting their common diagonal leaves one planar convex polygon. Retained
 # collinear junctions prevent a merge from reopening a zone edge.
@@ -1038,32 +1734,44 @@ surface__merge_convex_parts <- function(
 # merge redundant triangulation diagonals back into maximal convex regions, and
 # attach deterministic PART / PART_COUNT columns to the plane point table.
 # Optional `plane_frames` (list(planes, frames)) avoids rebuilding frames for
-# planes already validated in surface__normalize_topology().
+# planes already validated in surface__normalize_topology(). Optional
+# `pre_split_planes` marks planes already split (e.g. hole-punched or L-ribbon
+# split) that must keep their assigned PART values without re-decomposition.
 surface__decompose_planes <- function(
     point,
     surface,
     window = data.table::data.table(),
     profile = eplus_geom__profile(),
-    plane_frames = NULL
+    plane_frames = NULL,
+    pre_split_planes = integer()
 ) {
     coordinate_columns <- geom__coordinate_columns()
     point <- data.table::copy(point)
     convex_planes <- surface__convex_planes(surface, window, profile)
 
     # Non-candidate planes never require convexity tests or decomposition; mark
-    # PART = 1L in place and test convexity only on explicit convex_planes.
+    # PART = 1L in place unless PART is already populated for pre-split planes.
     data.table::setalloccol(point)
-    data.table::set(
-        point,
-        NULL,
-        "PART",
-        if (nrow(point) > 0L) 1L else integer()
-    )
+    has_pre_split <- length(pre_split_planes) > 0L && "PART" %in% names(point)
+    if (!"PART" %in% names(point)) {
+        data.table::set(
+            point,
+            NULL,
+            "PART",
+            if (nrow(point) > 0L) 1L else integer()
+        )
+    }
     if (nrow(point) > 0L && length(convex_planes) > 0L) {
         cand_rows <- collapse::whichNA(
             collapse::fmatch(point$PLANE, convex_planes),
             invert = TRUE
         )
+        if (has_pre_split && length(cand_rows) > 0L) {
+            cand_rows <- cand_rows[is.na(collapse::fmatch(
+                point$PLANE[cand_rows],
+                pre_split_planes
+            ))]
+        }
         if (length(cand_rows) > 0L) {
             g_cand <- collapse::GRP(point$PLANE[cand_rows], sort = FALSE)
             cand_planes <- g_cand$groups[[1L]]
@@ -1173,6 +1881,13 @@ surface__decompose_planes <- function(
             use.g.names = FALSE
         )
         multi_idx <- which(part_counts > 1L)
+        if (has_pre_split && length(multi_idx) > 0L) {
+            keep_multi <- is.na(collapse::fmatch(
+                g_plane$groups[[1L]][multi_idx],
+                pre_split_planes
+            ))
+            multi_idx <- multi_idx[keep_multi]
+        }
         if (length(multi_idx) > 0L) {
             multi_planes <- g_plane$groups[[1L]][multi_idx]
             is_multi <- !is.na(collapse::fmatch(point$PLANE, multi_planes))

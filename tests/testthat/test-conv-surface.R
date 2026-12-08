@@ -829,7 +829,7 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
     # The 3 mm source edge separation is closed at source tolerance. Preserve
     # the two native volume-check warnings rather than cutting whole rooms.
     source_profile <- eplus_geom__profile()
-    source_profile$closure_vertex_distance <- source_profile$plane_distance
+    source_profile$closure_vertex_distance <- source_profile$source_closure_distance
     expect_length(
         surface__energyplus_unclosed_rooms(surface, source_profile),
         0L
@@ -843,8 +843,8 @@ test_that("unmultiplied fixture preserves source boundaries, geometry, and closu
         dest,
         "
         SELECT P.PLANE_ID AS PLANE, L.POINT_NO,
-            ROUND(PT.X, 3) AS POINT_X, ROUND(PT.Y, 3) AS POINT_Y,
-            ROUND(PT.Z, 3) AS POINT_Z
+            PT.X AS POINT_X, PT.Y AS POINT_Y,
+            PT.Z AS POINT_Z
         FROM PLANE P
         INNER JOIN GEOMETRY G ON P.GEOMETRY = G.GEOMETRY_ID
         INNER JOIN LOOP_POINT L ON G.BOUNDARY_LOOP_ID = L.LOOP_ID
@@ -1501,5 +1501,349 @@ test_that("surface__opening_table and window__source_table share one cached open
     expect_setequal(
         paste0("WINDOW/", unique(win$ID)),
         unique(openings$OPENING_ID[grepl("^WINDOW/", openings$OPENING_ID)])
+    )
+})
+
+test_that("full-precision loading preserves oblique window coplanarity beyond 1 mm rounding", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    th <- pi / 4
+    w_pts <- matrix(
+        c(
+            0.0,
+            0.0,
+            0.0,
+            6.0,
+            6.0,
+            0.0,
+            6.0,
+            6.0,
+            3.0,
+            0.0,
+            0.0,
+            3.0
+        ),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    # 45-deg oblique coordinates where ROUND(..., 3) would shift > 1e-6 off plane
+    # Shift window off integer-millimetre grid while keeping exact plane x = y
+    win_pts <- matrix(
+        c(
+            1.0004,
+            1.0004,
+            0.5,
+            3.0006,
+            3.0006,
+            0.5,
+            3.0006,
+            3.0006,
+            2.5,
+            1.0004,
+            1.0004,
+            2.5
+        ),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    pts <- data.frame(
+        POINT_ID = 1:8,
+        X = c(w_pts[, 1L], win_pts[, 1L]),
+        Y = c(w_pts[, 2L], win_pts[, 2L]),
+        Z = c(w_pts[, 3L], win_pts[, 3L])
+    )
+    DBI::dbWriteTable(dest, "POINT", pts)
+    DBI::dbWriteTable(
+        dest,
+        "LOOP_POINT",
+        data.frame(
+            LOOP_ID = c(rep(1L, 4L), rep(2L, 4L)),
+            POINT = 1:8,
+            POINT_NO = rep(0:3, 2L),
+            OF_GEOMETRY = c(rep(1L, 4L), rep(2L, 4L))
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "GEOMETRY",
+        data.frame(GEOMETRY_ID = 1:2, BOUNDARY_LOOP_ID = 1:2)
+    )
+    DBI::dbWriteTable(dest, "PLANE", data.frame(PLANE_ID = 1:2, GEOMETRY = 1:2))
+    DBI::dbWriteTable(
+        dest,
+        "MAIN_ENCLOSURE",
+        data.frame(
+            ID = 10L,
+            SIDE1 = 1L,
+            SIDE2 = 2L,
+            KIND = 1L,
+            CONSTRUCTION = 1L,
+            MIDDLE_PLANE = 1L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = c(1L, 2L, 3L, 4L),
+            NAME = c("W1", "Out", "Win1", "Win2"),
+            TYPE = c(0L, 1L, 0L, 1L),
+            OF_ROOM = c(1L, 1L, 1L, 1L),
+            AZIMUTH = c(45.0, 225.0, 45.0, 225.0),
+            TILT = 90.0,
+            ABSORB_COEF = 0.6,
+            BLACKNESS = 0.9,
+            VENTILATION_COEF = 3.5
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(ID = 1L, NAME = "R1", OF_STOREY = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "STOREY",
+        data.frame(ID = 1L, NAME = "S1", MULTIPLE = 1L)
+    )
+    DBI::dbWriteTable(
+        dest,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 1L, NAME = "Outside")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "GROUND",
+        data.frame(GROUND_ID = integer(), NAME = character())
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SYS_OUTWALL",
+        data.frame(STRUCT_ID = 1L, CNAME = "WallC")
+    )
+    for (tbl in c(
+        "SYS_INWALL",
+        "SYS_ROOF",
+        "SYS_GROUNDFLOOR",
+        "SYS_MIDDLEFLOOR",
+        "SYS_AIRFLOOR"
+    )) {
+        df <- data.frame(STRUCT_ID = integer(), CNAME = character())
+        DBI::dbWriteTable(dest, tbl, df)
+    }
+    DBI::dbWriteTable(
+        dest,
+        "SYS_OUTWALL_MATERIAL",
+        data.frame(OUTWALL_ID = integer(), MATERIAL_ID = integer())
+    )
+    DBI::dbWriteTable(
+        dest,
+        "DEFAULT_SETTING",
+        data.frame(
+            TABLE_NAME = character(),
+            FIELD_NAME = character(),
+            TYPE = integer(),
+            LONG = integer()
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SYS_WINDOW",
+        data.frame(WINDOW_ID = 1L, CNAME = "WinC")
+    )
+    DBI::dbWriteTable(
+        dest,
+        "WINDOW",
+        data.frame(
+            ID = 20L,
+            NAME = "Win",
+            TYPE = 1L,
+            WINDOW_CONSTRUCTION = 1L,
+            OF_ENCLOSURE = 10L,
+            SIDE1 = 3L,
+            SIDE2 = 4L,
+            MIDDLE_PLANE = 2L
+        )
+    )
+    src_surf <- surface__source_table(dest, eplus_geom__profile())
+    expect_equal(src_surf$POINT_X[1:4], w_pts[, 1L])
+    op <- surface__opening_table(dest)
+    expect_equal(op$POINT_X[1L], 1.0004, tolerance = 1e-12)
+    host_prep <- geom__prepare_convex_host(w_pts, eplus_geom__profile())
+    expect_identical(
+        geom__interior_rectangle_order(
+            win_pts,
+            host_prep,
+            eplus_geom__profile(),
+            canonical = FALSE
+        ),
+        1:4
+    )
+})
+
+test_that("mildly warped quads triangulate into planar facets while large warps still fail", {
+    prof <- eplus_geom__profile()
+    # 0.3 mm warp (< 2 mm) on a non-opening floor should triangulate cleanly into 2 planar triangles
+    warped_ok <- data.table::data.table(
+        ENCLOSURE_ID = 1L,
+        ID = 1L,
+        PLANE = 10L,
+        NAME = "F1",
+        KIND_ENCLOSURE = 4L,
+        TYPE_SURFACE = 0L,
+        TYPE = "Floor",
+        SIDE = 1L,
+        CONSTRUCTION = "FloorC",
+        ROOM = "R1",
+        BOUNDARY = "Ground",
+        BOUNDARY_OBJECT = NA_character_,
+        STOREY_ID = 1L,
+        STOREY_NAME = "S1",
+        STOREY_MULTIPLIER = 1L,
+        AZIMUTH = 999.0,
+        TILT = 0.0,
+        POINT_NO = 0:3,
+        POINT_X = c(0, 4, 4, 0),
+        POINT_Y = c(0, 0, 3, 3),
+        POINT_Z = c(0, 0, 0.0003, 0)
+    )
+    norm_ok <- surface__normalize_topology(
+        warped_ok,
+        profile = prof,
+        return_diagnostics = TRUE
+    )
+    expect_equal(data.table::uniqueN(norm_ok$surface$OUTPUT_ID), 2L)
+    for (oid in unique(norm_ok$surface$OUTPUT_ID)) {
+        fr <- geom__polygon_frame(norm_ok$surface[OUTPUT_ID == oid])
+        expect_lte(fr$planarity_error, prof$planarity_distance)
+    }
+
+    # 5 mm warp (> 2 mm) must still fail non-planar rejection
+    warped_bad <- data.table::copy(warped_ok)
+    data.table::set(warped_bad, 3L, "POINT_Z", 0.005)
+    expect_error(
+        surface__normalize_topology(warped_bad, profile = prof),
+        "non-planar polygon"
+    )
+})
+
+test_that("bounded sliver omission, rejection guards, and notch cleanup behave cleanly", {
+    prof <- eplus_geom__profile()
+    make_slab <- function(
+        id,
+        plane,
+        name,
+        kind,
+        x,
+        y,
+        room = "R1",
+        peer = NA_character_,
+        boundary = "Outdoors",
+        side = 1L,
+        type_surf = 0L
+    ) {
+        data.table::data.table(
+            ENCLOSURE_ID = id,
+            ID = id,
+            PLANE = plane,
+            NAME = name,
+            KIND_ENCLOSURE = kind,
+            TYPE_SURFACE = type_surf,
+            TYPE = "Floor",
+            SIDE = side,
+            CONSTRUCTION = "SlabC",
+            ROOM = room,
+            BOUNDARY = boundary,
+            BOUNDARY_OBJECT = peer,
+            STOREY_ID = 1L,
+            STOREY_NAME = "S1",
+            STOREY_MULTIPLIER = 1L,
+            AZIMUTH = 999.0,
+            TILT = 0.0,
+            POINT_NO = seq_along(x) - 1L,
+            POINT_X = x,
+            POINT_Y = y,
+            POINT_Z = 0.0
+        )
+    }
+    main_floor <- make_slab(
+        1L,
+        1L,
+        "MainFloor",
+        4L,
+        c(0, 10, 10, 0),
+        c(0, 0, 10, 10)
+    )
+    sliver <- make_slab(
+        2L,
+        2L,
+        "TinySliver",
+        5L,
+        c(0, 2, 2, 0),
+        c(10, 10, 10.004, 10.004)
+    )
+    both <- data.table::rbindlist(list(main_floor, sliver))
+
+    # Eligible sub-cm sliver is omitted and audited
+    norm_sliv <- surface__normalize_topology(
+        both,
+        profile = prof,
+        return_diagnostics = TRUE
+    )
+    expect_equal(nrow(norm_sliv$repairs$omitted_slivers), 1L)
+    expect_identical(norm_sliv$repairs$omitted_slivers$source_plane, 2L)
+    expect_equal(unique(norm_sliv$surface$PLANE), 1L)
+
+    # Opening host sliver must abort rather than silently omit
+    win_tbl <- data.table::data.table(
+        OPENING_ID = "WINDOW/1",
+        PLANE = 2L,
+        POINT_NO = 0:3,
+        POINT_X = c(0.5, 1.5, 1.5, 0.5),
+        POINT_Y = c(10, 10, 10.004, 10.004),
+        POINT_Z = 0.0
+    )
+    expect_error(
+        surface__normalize_topology(both, window = win_tbl, profile = prof),
+        "collapses under EnergyPlus vertex cleanup"
+    )
+
+    # Oversized sliver (width 0.006 m * length 50 m = 0.30 m2 >= 0.25 m2) must abort
+    big_sliv <- make_slab(
+        3L,
+        3L,
+        "BigSliver",
+        5L,
+        c(0, 50, 50, 0),
+        c(10, 10, 10.006, 10.006)
+    )
+    expect_error(
+        surface__normalize_topology(
+            data.table::rbindlist(list(main_floor, big_sliv)),
+            profile = prof
+        ),
+        "collapses under EnergyPlus vertex cleanup"
+    )
+
+    # Tiny sub-cm step notch on large slab is simplified and audited
+    notch_slab <- make_slab(
+        4L,
+        4L,
+        "NotchSlab",
+        5L,
+        c(0, 10, 10, 5, 5, 0),
+        c(0, 0, 10, 10, 9.996, 9.996)
+    )
+    norm_notch <- surface__normalize_topology(
+        notch_slab,
+        profile = prof,
+        return_diagnostics = TRUE
+    )
+    expect_equal(nrow(norm_notch$repairs$simplified_notches), 1L)
+    expect_equal(
+        norm_notch$repairs$simplified_notches$area_delta,
+        0.01,
+        tolerance = 1e-4
     )
 })

@@ -38,6 +38,14 @@
 #'         geometry (`output_id`, `source_surface`, `source_plane`,
 #'         `target_name`, `room`, `type`, `construction`, `boundary`, `peer`,
 #'         `area`, `vertices`).}
+#'       \item{`surface_geometry_repairs`}{Named list containing three typed
+#'         `data.table`s: `structural_holes` (`source_plane`, `hole_count`,
+#'         `outer_area`, `hole_area`, `net_area`, `part_count`), `omitted_slivers`
+#'         (`source_plane`, `enclosure_ids`, `rooms`, `kind_enclosure`,
+#'         `part_index`, `raw_area`, `sliver_width`, `reason`), and
+#'         `simplified_notches` (`source_plane`, `raw_area`, `kept_area`,
+#'         `area_delta`, `relative_delta`), and `unclosed_source_rooms` (`room`,
+#'         `defects_source`, `defects_engine`).}
 #'       \item{`hvac`}{Named list with `requested`, `resolved`, `source`
 #'         (source inventory), `terminals` (typed `data.table`), `water`
 #'         (typed `data.table`), `air_treatment` (list), and
@@ -76,15 +84,20 @@
 #'     adjustments (`supersaturation_hours`,
 #'     `maximum_raw_relative_humidity_percent`, `maximum_dew_point_excess_c`,
 #'     `maximum_humidity_ratio_adjustment_g_kg`), and radiation-time selection
-#'     and diagnostics (`dhi_above_ghi_rounding_hours`,
-#'     `maximum_dhi_above_ghi_w_m2`,
+#'     and diagnostics (`weather_repair`, `dhi_above_ghi_rounding_hours`,
+#'     `maximum_dhi_above_ghi_w_m2`, `dhi_clamped_to_ghi_hours`,
+#'     `dhi_clamped_to_ghi_hour_sample`, `maximum_dhi_clamped_w_m2`,
 #'     `positive_beam_horizontal_at_nonpositive_solar_altitude_hours`,
-#'     `maximum_discarded_beam_horizontal_w_m2`, `maximum_derived_dni_w_m2`,
+#'     `maximum_discarded_beam_horizontal_w_m2`, `night_beam_zeroed_hours`,
+#'     `night_beam_zeroed_hour_sample`, `discarded_night_beam_wh_m2`,
+#'     `dni_capped_hours`, `dni_capped_hour_sample`, `maximum_uncapped_dni_w_m2`,
+#'     `maximum_derived_dni_w_m2`,
 #'     `radiation_time`, `radiation_time_requested`,
 #'     `radiation_time_selection_reason`, `radiation_time_candidates`,
 #'     `solar_interval_start_offset_hours`, `solar_interval_end_offset_hours`,
 #'     `solar_representative_time`, `solar_interval_samples`,
-#'     `partial_sunlight_hours`).
+#'     `partial_sunlight_hours`, `ghi_solar_noon_offset_minutes`,
+#'     `cma_001mj_quantized_fraction`).
 #'
 #' @seealso [to_idf()], [to_epw()], [destep_opts()], [destep_schema_coverage()]
 #' @examples
@@ -128,6 +141,51 @@ print.destep_idf_audit <- function(x, ...) {
         nrow(x$surface_boundaries)
     } else {
         0L
+    }
+    n_holes <- if (
+        is.list(x$surface_geometry_repairs) &&
+            is.data.frame(x$surface_geometry_repairs$structural_holes)
+    ) {
+        sum(x$surface_geometry_repairs$structural_holes$hole_count)
+    } else {
+        0L
+    }
+    n_slivers <- if (
+        is.list(x$surface_geometry_repairs) &&
+            is.data.frame(x$surface_geometry_repairs$omitted_slivers)
+    ) {
+        nrow(x$surface_geometry_repairs$omitted_slivers)
+    } else {
+        0L
+    }
+    n_notches <- if (
+        is.list(x$surface_geometry_repairs) &&
+            is.data.frame(x$surface_geometry_repairs$simplified_notches)
+    ) {
+        nrow(x$surface_geometry_repairs$simplified_notches)
+    } else {
+        0L
+    }
+    n_src_unclosed <- if (
+        is.list(x$surface_geometry_repairs) &&
+            is.data.frame(x$surface_geometry_repairs$unclosed_source_rooms)
+    ) {
+        nrow(x$surface_geometry_repairs$unclosed_source_rooms)
+    } else {
+        0L
+    }
+    geom_extra <- if (
+        n_holes > 0L || n_slivers > 0L || n_notches > 0L || n_src_unclosed > 0L
+    ) {
+        sprintf(
+            ", %d holes, %d omitted slivers, %d notches, %d source-open rooms",
+            as.integer(n_holes),
+            as.integer(n_slivers),
+            as.integer(n_notches),
+            as.integer(n_src_unclosed)
+        )
+    } else {
+        ""
     }
     n_win <- if (is.data.frame(x$windows)) nrow(x$windows) else 0L
     n_wbind <- if (is.data.frame(x$window_bindings)) {
@@ -216,9 +274,10 @@ print.destep_idf_audit <- function(x, ...) {
             n_water
         ),
         sprintf(
-            "  Geometry:     %d surfaces (%d unequal-multiplier boundary pairs)",
+            "  Geometry:     %d surfaces (%d unequal-multiplier boundary pairs%s)",
             n_surf,
-            n_bound
+            n_bound,
+            geom_extra
         ),
         sprintf(
             "  Windows:      %d windows (%d restored bindings, %d unconverted opening schedules)",
@@ -287,10 +346,14 @@ print.destep_epw_audit <- function(x, ...) {
             as.integer(x$partial_sunlight_hours)
         ),
         sprintf(
-            "  Repairs:      wind filled (WS=%d h, WD=%d h) | supersaturation capped: %d h",
+            "  Repairs:      mode=%s | wind (WS=%d h, WD=%d h) | supersat=%d h | dhi_clamp=%d h | night_beam=%d h | dni_cap=%d h",
+            as.character(x$weather_repair),
             as.integer(x$wind_speed_filled_hours),
             as.integer(x$wind_direction_filled_hours),
-            as.integer(x$supersaturation_hours)
+            as.integer(x$supersaturation_hours),
+            as.integer(x$dhi_clamped_to_ghi_hours),
+            as.integer(x$night_beam_zeroed_hours),
+            as.integer(x$dni_capped_hours)
         )
     )
     cat(paste(lines, collapse = "\n"), "\n", sep = "")
@@ -308,9 +371,51 @@ summary.destep_audit <- function(object, ...) {
             0L
         }
         n_vent_skip <- as.integer(n_vent - n_vent_conv)
+        n_holes <- if (
+            is.list(object$surface_geometry_repairs) &&
+                is.data.frame(object$surface_geometry_repairs$structural_holes)
+        ) {
+            as.integer(sum(
+                object$surface_geometry_repairs$structural_holes$hole_count
+            ))
+        } else {
+            0L
+        }
+        n_slivers <- if (
+            is.list(object$surface_geometry_repairs) &&
+                is.data.frame(object$surface_geometry_repairs$omitted_slivers)
+        ) {
+            nrow(object$surface_geometry_repairs$omitted_slivers)
+        } else {
+            0L
+        }
+        n_notches <- if (
+            is.list(object$surface_geometry_repairs) &&
+                is.data.frame(
+                    object$surface_geometry_repairs$simplified_notches
+                )
+        ) {
+            nrow(object$surface_geometry_repairs$simplified_notches)
+        } else {
+            0L
+        }
+        n_src_unclosed <- if (
+            is.list(object$surface_geometry_repairs) &&
+                is.data.frame(
+                    object$surface_geometry_repairs$unclosed_source_rooms
+                )
+        ) {
+            nrow(object$surface_geometry_repairs$unclosed_source_rooms)
+        } else {
+            0L
+        }
         counts <- c(
             surfaces = nrow(object$surface_geometry),
             surface_boundaries = nrow(object$surface_boundaries),
+            structural_holes = n_holes,
+            omitted_slivers = n_slivers,
+            simplified_notches = n_notches,
+            unclosed_source_rooms = n_src_unclosed,
             windows = nrow(object$windows),
             window_bindings = nrow(object$window_bindings),
             opening_schedules = nrow(object$opening_schedules),
@@ -341,6 +446,10 @@ summary.destep_audit <- function(object, ...) {
         flags <- c(
             has_ems = nrow(object$ems) > 0L,
             has_unequal_multipliers = nrow(object$surface_boundaries) > 0L,
+            has_structural_holes = n_holes > 0L,
+            has_omitted_slivers = n_slivers > 0L,
+            has_simplified_notches = n_notches > 0L,
+            has_unclosed_source_rooms = n_src_unclosed > 0L,
             has_restored_window_bindings = nrow(object$window_bindings) > 0L,
             has_unconverted_opening_schedules = nrow(object$opening_schedules) >
                 0L,
@@ -373,6 +482,21 @@ summary.destep_audit <- function(object, ...) {
     }
 
     if (inherits(object, "destep_epw_audit")) {
+        n_dhi_clamp <- if (is.null(object$dhi_clamped_to_ghi_hours)) {
+            0L
+        } else {
+            as.integer(object$dhi_clamped_to_ghi_hours)
+        }
+        n_night_zero <- if (is.null(object$night_beam_zeroed_hours)) {
+            0L
+        } else {
+            as.integer(object$night_beam_zeroed_hours)
+        }
+        n_dni_cap <- if (is.null(object$dni_capped_hours)) {
+            0L
+        } else {
+            as.integer(object$dni_capped_hours)
+        }
         counts <- c(
             hours = as.integer(object$hour_count),
             wind_speed_filled_hours = as.integer(
@@ -385,6 +509,9 @@ summary.destep_audit <- function(object, ...) {
             dhi_above_ghi_rounding_hours = as.integer(
                 object$dhi_above_ghi_rounding_hours
             ),
+            dhi_clamped_to_ghi_hours = n_dhi_clamp,
+            night_beam_zeroed_hours = n_night_zero,
+            dni_capped_hours = n_dni_cap,
             partial_sunlight_hours = as.integer(object$partial_sunlight_hours)
         )
         flags <- c(
@@ -392,7 +519,8 @@ summary.destep_audit <- function(object, ...) {
                 object$wind_direction_filled_hours) >
                 0L,
             has_supersaturation_repairs = object$supersaturation_hours > 0L,
-            has_dhi_rounding = object$dhi_above_ghi_rounding_hours > 0L
+            has_dhi_rounding = object$dhi_above_ghi_rounding_hours > 0L,
+            has_weather_repairs = (n_dhi_clamp + n_night_zero + n_dni_cap) > 0L
         )
         return(structure(
             list(
@@ -549,6 +677,41 @@ audit__empty_surface_geometry <- function() {
         peer = character(),
         area = numeric(),
         vertices = integer()
+    )
+}
+
+audit__empty_surface_geometry_repairs <- function() {
+    list(
+        structural_holes = data.table::data.table(
+            source_plane = integer(),
+            hole_count = integer(),
+            outer_area = numeric(),
+            hole_area = numeric(),
+            net_area = numeric(),
+            part_count = integer()
+        ),
+        omitted_slivers = data.table::data.table(
+            source_plane = integer(),
+            enclosure_ids = character(),
+            rooms = character(),
+            kind_enclosure = integer(),
+            part_index = integer(),
+            raw_area = numeric(),
+            sliver_width = numeric(),
+            reason = character()
+        ),
+        simplified_notches = data.table::data.table(
+            source_plane = integer(),
+            raw_area = numeric(),
+            kept_area = numeric(),
+            area_delta = numeric(),
+            relative_delta = numeric()
+        ),
+        unclosed_source_rooms = data.table::data.table(
+            room = character(),
+            defects_source = integer(),
+            defects_engine = integer()
+        )
     )
 }
 
@@ -792,6 +955,7 @@ conv__build_idf_audit <- function(
     window_bindings = NULL,
     surface_boundaries = NULL,
     surface_geometry = NULL,
+    surface_geometry_repairs = NULL,
     hvac = NULL,
     windows = NULL,
     opening_schedules = NULL,
@@ -875,6 +1039,34 @@ conv__build_idf_audit <- function(
         )
     }
 
+    empty_repairs <- audit__empty_surface_geometry_repairs()
+    geom_repairs_slot <- list(
+        structural_holes = audit__or_empty(
+            if (is.list(surface_geometry_repairs)) {
+                surface_geometry_repairs$structural_holes
+            },
+            function() empty_repairs$structural_holes
+        ),
+        omitted_slivers = audit__or_empty(
+            if (is.list(surface_geometry_repairs)) {
+                surface_geometry_repairs$omitted_slivers
+            },
+            function() empty_repairs$omitted_slivers
+        ),
+        simplified_notches = audit__or_empty(
+            if (is.list(surface_geometry_repairs)) {
+                surface_geometry_repairs$simplified_notches
+            },
+            function() empty_repairs$simplified_notches
+        ),
+        unclosed_source_rooms = audit__or_empty(
+            if (is.list(surface_geometry_repairs)) {
+                surface_geometry_repairs$unclosed_source_rooms
+            },
+            function() empty_repairs$unclosed_source_rooms
+        )
+    )
+
     structure(
         list(
             versions = list(
@@ -898,6 +1090,7 @@ conv__build_idf_audit <- function(
                 surface_geometry,
                 audit__empty_surface_geometry
             ),
+            surface_geometry_repairs = geom_repairs_slot,
             hvac = hvac_slot,
             windows = audit__or_empty(windows, audit__empty_windows),
             opening_schedules = audit__or_empty(

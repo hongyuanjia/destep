@@ -451,6 +451,20 @@ test_that("real fixture conversions preserve invariant typed audit across window
     expect_equal(nrow(aud_empty$solar$bindings), 0L)
     expect_gt(ncol(aud_empty$windows), 0L)
 
+    expect_named(
+        aud_win$surface_geometry_repairs,
+        c(
+            "structural_holes",
+            "omitted_slivers",
+            "simplified_notches",
+            "unclosed_source_rooms"
+        )
+    )
+    expect_identical(
+        names(aud_empty$surface_geometry_repairs$structural_holes),
+        names(aud_win$surface_geometry_repairs$structural_holes)
+    )
+
     # Compact print output even on a real multi-room building.
     out_lines <- capture.output(print(aud_win))
     expect_lte(length(out_lines), 15L)

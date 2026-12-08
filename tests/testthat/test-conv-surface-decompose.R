@@ -435,3 +435,98 @@ test_that("surface__simplify_coordinates skips Newell only when input_valid = TR
     )
     expect_identical(newell_calls, 2L)
 })
+
+test_that("surface__partition_polygon_with_holes handles single, multi-hole, and rejects invalid holes", {
+    prof <- eplus_geom__profile()
+    outer <- matrix(
+        c(0, 0, 0, 12, 0, 0, 12, 10, 0, 0, 10, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    hole1 <- matrix(
+        c(2, 2, 0, 4, 2, 0, 4, 4, 0, 2, 4, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    single <- surface__partition_polygon_with_holes(
+        outer,
+        list(hole1),
+        101L,
+        prof
+    )
+    expect_equal(single$audit$hole_count, 1L)
+    expect_equal(single$audit$outer_area, 120.0)
+    expect_equal(single$audit$hole_area, 4.0)
+    expect_equal(single$audit$net_area, 116.0, tolerance = 1e-8)
+    expect_true(
+        single$audit$part_count >= 4L && single$audit$part_count <= 8L
+    )
+
+    # Multiple holes including shared max-X aligned shafts
+    hole2 <- matrix(
+        c(2, 6, 0, 4, 6, 0, 4, 8, 0, 2, 8, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    hole3 <- matrix(
+        c(7, 3, 0, 10, 3, 0, 10, 7, 0, 7, 7, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    multi <- surface__partition_polygon_with_holes(
+        outer,
+        list(hole1, hole2, hole3),
+        102L,
+        prof
+    )
+    expect_equal(multi$audit$hole_count, 3L)
+    expect_equal(multi$audit$hole_area, 20.0)
+    expect_equal(multi$audit$net_area, 100.0, tolerance = 1e-8)
+
+    # Non-coplanar or degenerate hole must fail explicitly
+    bad_hole <- hole1
+    bad_hole[, 3L] <- 0.5
+    expect_error(
+        surface__partition_polygon_with_holes(
+            outer,
+            list(bad_hole),
+            103L,
+            prof
+        ),
+        class = "destep_hole_partition_error"
+    )
+})
+
+test_that("surface__partition_raw_concave isolates sub-cm leg while preserving valid leg of L-ribbon", {
+    prof <- eplus_geom__profile()
+    # 6-vertex L-ribbon with one 0.00438 m sub-cm leg and one 0.01386 m valid leg
+    l_ribbon <- matrix(
+        c(
+            0.00438,
+            0.01386,
+            5.8,
+            0.00438,
+            2.25372,
+            5.8,
+            0.00000,
+            2.25372,
+            5.8,
+            0.00000,
+            0.00000,
+            5.8,
+            2.00912,
+            0.00000,
+            5.8,
+            2.00912,
+            0.01386,
+            5.8
+        ),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    parts <- surface__partition_raw_concave(l_ribbon, prof)
+    expect_equal(length(parts), 2L)
+    min_edges <- vapply(parts, geom__polygon_min_edge, numeric(1L))
+    expect_true(any(min_edges > prof$coordinate_distance))
+    expect_true(any(min_edges < prof$coordinate_distance))
+})

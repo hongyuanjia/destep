@@ -919,3 +919,115 @@ test_that("to_epw() on real Access fixture matches SQLite with 3-table scoped in
         destep_audit(epw_sql)
     )
 })
+
+test_that("to_epw() supports hour_end convention, extreme-cold quantization, and weather_repair='dest_compat'", {
+    # 1. Explicit hour_end interval uses offset -0.5 h and records provenance
+    dest <- epw_test__database()
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    w_end <- to_epw(dest, radiation_time = "hour_end")
+    aud_end <- destep_audit(w_end)
+    expect_identical(aud_end$radiation_time, "hour_end")
+    expect_identical(aud_end$solar_interval_start_offset_hours, -1.0)
+    expect_identical(aud_end$solar_interval_end_offset_hours, 0.0)
+    expect_true(is.numeric(aud_end$ghi_solar_noon_offset_minutes))
+    expect_true(is.numeric(aud_end$cma_001mj_quantized_fraction))
+
+    # Clean models remain bit-for-bit identical between strict and dest_compat
+    w_strict <- to_epw(
+        dest,
+        radiation_time = "centered",
+        weather_repair = "strict"
+    )
+    expect_no_warning(
+        w_compat <- to_epw(
+            dest,
+            radiation_time = "centered",
+            weather_repair = "dest_compat"
+        )
+    )
+    # Only the weather_repair label in COMMENTS 2 differs; data rows are bit-for-bit equal
+    expect_equal(w_compat$data(), w_strict$data(), tolerance = 0)
+    expect_match(
+        w_compat$comment2(),
+        "weather_repair=dest_compat",
+        fixed = TRUE
+    )
+
+    # 2. Extreme-cold 0.01 g/kg DAMP quantization (-39.6 C, 97290 Pa, DAMP = 0.13 g/kg)
+    cold <- epw_test__database()
+    on.exit(DBI::dbDisconnect(cold), add = TRUE)
+    DBI::dbExecute(
+        cold,
+        "UPDATE CLIMATE_DATA SET DRY_BULB_T = -39.6, B = 97290, DAMP = 0.13 WHERE HOUR = 1"
+    )
+    epw_cold <- to_epw(cold)
+    expect_equal(epw_cold$data()$relative_humidity[[2L]], 100)
+    expect_equal(epw_cold$data()$dew_point_temperature[[2L]], -39.6)
+    expect_equal(destep_audit(epw_cold)$supersaturation_hours, 1L)
+
+    # Real excess above 0.0055 g/kg in extreme cold still aborts
+    DBI::dbExecute(cold, "UPDATE CLIMATE_DATA SET DAMP = 0.25 WHERE HOUR = 1")
+    expect_error(
+        to_epw(cold),
+        class = "destep_invalid_climate_data"
+    )
+
+    # 3. weather_repair='dest_compat' performs all 3 repairs with structured warnings
+    rep_db <- epw_test__database()
+    on.exit(DBI::dbDisconnect(rep_db), add = TRUE)
+    DBI::dbExecute(
+        rep_db,
+        "UPDATE CLIMATE_DATA SET HORI_TOTAL_RAD = 100, HORI_SCATTER_RAD = 350 WHERE HOUR = 12"
+    )
+    DBI::dbExecute(
+        rep_db,
+        "UPDATE CLIMATE_DATA SET HORI_TOTAL_RAD = 5, HORI_SCATTER_RAD = 0 WHERE HOUR = 0"
+    )
+    DBI::dbExecute(
+        rep_db,
+        "UPDATE CLIMATE_DATA SET HORI_TOTAL_RAD = 2000, HORI_SCATTER_RAD = 0 WHERE HOUR = 13"
+    )
+
+    expect_error(
+        to_epw(rep_db, weather_repair = "strict"),
+        class = "destep_invalid_climate_data"
+    )
+
+    warn_classes <- character()
+    w_rep <- withCallingHandlers(
+        to_epw(
+            rep_db,
+            radiation_time = "centered",
+            weather_repair = "dest_compat"
+        ),
+        warning = function(w) {
+            warn_classes <<- c(warn_classes, class(w)[1L])
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_true(all(
+        c(
+            "destep_epw_dhi_clamped_to_ghi",
+            "destep_epw_night_beam_zeroed",
+            "destep_epw_dni_capped"
+        ) %in%
+            warn_classes
+    ))
+    rep_data <- w_rep$data()
+    # HOUR 12 -> row 13: DHI clamped to min(DHI, GHI) = 100, DNI = 0
+    expect_equal(rep_data$global_horizontal_radiation[[13L]], 100)
+    expect_equal(rep_data$diffuse_horizontal_radiation[[13L]], 100)
+    expect_equal(rep_data$direct_normal_radiation[[13L]], 0)
+    # HOUR 0 -> row 1: night beam zeroed (GHI = DHI = 0, DNI = 0)
+    expect_equal(rep_data$global_horizontal_radiation[[1L]], 0)
+    expect_equal(rep_data$direct_normal_radiation[[1L]], 0)
+    # HOUR 13 -> row 14: DNI capped at 1500 while conserving GHI = 2000
+    expect_equal(rep_data$direct_normal_radiation[[14L]], 1500)
+    expect_equal(rep_data$global_horizontal_radiation[[14L]], 2000)
+
+    aud_rep <- destep_audit(w_rep)
+    expect_identical(aud_rep$weather_repair, "dest_compat")
+    expect_identical(aud_rep$dhi_clamped_to_ghi_hours, 1L)
+    expect_identical(aud_rep$night_beam_zeroed_hours, 1L)
+    expect_identical(aud_rep$dni_capped_hours, 1L)
+})

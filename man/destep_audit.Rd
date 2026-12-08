@@ -56,6 +56,14 @@ interzone surface pairs (\code{source_surface}, \code{peer_source_surface},
 geometry (\code{output_id}, \code{source_surface}, \code{source_plane},
 \code{target_name}, \code{room}, \code{type}, \code{construction}, \code{boundary}, \code{peer},
 \code{area}, \code{vertices}).}
+\item{\code{surface_geometry_repairs}}{Named list containing three typed
+\code{data.table}s: \code{structural_holes} (\code{source_plane}, \code{hole_count},
+\code{outer_area}, \code{hole_area}, \code{net_area}, \code{part_count}), \code{omitted_slivers}
+(\code{source_plane}, \code{enclosure_ids}, \code{rooms}, \code{kind_enclosure},
+\code{part_index}, \code{raw_area}, \code{sliver_width}, \code{reason}), and
+\code{simplified_notches} (\code{source_plane}, \code{raw_area}, \code{kept_area},
+\code{area_delta}, \code{relative_delta}), and \code{unclosed_source_rooms} (\code{room},
+\code{defects_source}, \code{defects_engine}).}
 \item{\code{hvac}}{Named list with \code{requested}, \code{resolved}, \code{source}
 (source inventory), \code{terminals} (typed \code{data.table}), \code{water}
 (typed \code{data.table}), \code{air_treatment} (list), and
@@ -94,15 +102,20 @@ identification (\code{climate_id}, \code{hour_count}, \code{hour_minimum},
 adjustments (\code{supersaturation_hours},
 \code{maximum_raw_relative_humidity_percent}, \code{maximum_dew_point_excess_c},
 \code{maximum_humidity_ratio_adjustment_g_kg}), and radiation-time selection
-and diagnostics (\code{dhi_above_ghi_rounding_hours},
-\code{maximum_dhi_above_ghi_w_m2},
+and diagnostics (\code{weather_repair}, \code{dhi_above_ghi_rounding_hours},
+\code{maximum_dhi_above_ghi_w_m2}, \code{dhi_clamped_to_ghi_hours},
+\code{dhi_clamped_to_ghi_hour_sample}, \code{maximum_dhi_clamped_w_m2},
 \code{positive_beam_horizontal_at_nonpositive_solar_altitude_hours},
-\code{maximum_discarded_beam_horizontal_w_m2}, \code{maximum_derived_dni_w_m2},
+\code{maximum_discarded_beam_horizontal_w_m2}, \code{night_beam_zeroed_hours},
+\code{night_beam_zeroed_hour_sample}, \code{discarded_night_beam_wh_m2},
+\code{dni_capped_hours}, \code{dni_capped_hour_sample}, \code{maximum_uncapped_dni_w_m2},
+\code{maximum_derived_dni_w_m2},
 \code{radiation_time}, \code{radiation_time_requested},
 \code{radiation_time_selection_reason}, \code{radiation_time_candidates},
 \code{solar_interval_start_offset_hours}, \code{solar_interval_end_offset_hours},
 \code{solar_representative_time}, \code{solar_interval_samples},
-\code{partial_sunlight_hours}).
+\code{partial_sunlight_hours}, \code{ghi_solar_noon_offset_minutes},
+\code{cma_001mj_quantized_fraction}).
 }
 }
 \description{

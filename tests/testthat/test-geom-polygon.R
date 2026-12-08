@@ -559,3 +559,26 @@ test_that("geom__interior_rectangle_order fast path reuses precomputed normal/ar
     expect_equal(nrow(empty_res$table), 0L)
     expect_length(empty_res$geometry$area, 0L)
 })
+
+test_that("profile closure/warp tolerances and edge/caliper helpers behave as specified", {
+    prof <- eplus_geom__profile()
+    expect_identical(prof$source_closure_distance, 1e-3)
+    expect_identical(prof$mild_warp_distance, 0.002)
+
+    rect <- matrix(
+        c(0, 0, 0, 10, 0, 0, 10, 0.004, 0, 0, 0.004, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_equal(geom__polygon_min_edge(rect), 0.004, tolerance = 1e-12)
+    expect_equal(geom__polygon_caliper_width(rect), 0.004, tolerance = 1e-12)
+    expect_identical(geom__polygon_min_edge(rect[1L, , drop = FALSE]), 0.0)
+    expect_identical(
+        geom__polygon_caliper_width(matrix(
+            c(0, 0, 0, 1, 0, 0, 2, 0, 0),
+            ncol = 3L,
+            byrow = TRUE
+        )),
+        0.0
+    )
+})

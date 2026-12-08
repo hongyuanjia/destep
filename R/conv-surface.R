@@ -89,7 +89,12 @@ surface__canonical_source_vertices <- function(
 
 # Reject nonplanar or self-intersecting outlines before a normal or a fan can
 # turn invalid source input into an apparently valid set of unrelated facets.
-surface__validate_outline <- function(value, profile, plane) {
+surface__validate_outline <- function(
+    value,
+    profile,
+    plane,
+    max_planarity = profile$planarity_distance
+) {
     frame <- geom__polygon_frame(value, profile$normal_magnitude)
     fail <- function(reason) {
         stop(
@@ -104,7 +109,7 @@ surface__validate_outline <- function(value, profile, plane) {
     ) {
         fail("invalid polygon coordinates")
     }
-    if (frame$planarity_error > profile$planarity_distance) {
+    if (frame$planarity_error > max_planarity) {
         fail("a non-planar polygon")
     }
     xy <- frame$xy
@@ -170,7 +175,9 @@ surface__preserve_boundaries <- function(
     surface,
     window = data.table::data.table(),
     profile = eplus_geom__profile(),
-    cleanup_cache = NULL
+    cleanup_cache = NULL,
+    sliver_adjusted_rooms = character(),
+    raw_surface = NULL
 ) {
     surface <- data.table::copy(surface)
     for (field in c(
@@ -188,7 +195,18 @@ surface__preserve_boundaries <- function(
     }
     data.table::set(surface, j = "BOUNDARY_MODE", value = "source")
     surface__validate_peer_references(surface)
-    surface <- if (is.null(cleanup_cache)) {
+    surface <- if (
+        length(sliver_adjusted_rooms) > 0L || !is.null(raw_surface)
+    ) {
+        surface__repair_local_edges(
+            surface,
+            window,
+            profile,
+            cleanup_cache = cleanup_cache,
+            sliver_adjusted_rooms = sliver_adjusted_rooms,
+            raw_surface = raw_surface
+        )
+    } else if (is.null(cleanup_cache)) {
         surface__repair_local_edges(surface, window, profile)
     } else {
         surface__repair_local_edges(
@@ -342,9 +360,9 @@ surface__source_table <- function(dest, geometry_profile) {
             PEER.BLACKNESS                                 AS OUTSIDE_THERMAL_ABSORPTANCE,
             PEER.VENTILATION_COEF                          AS OUTSIDE_CONVECTION_COEFFICIENT,
             L.POINT_NO                                     AS POINT_NO,
-            ROUND(P.X, 3)                                  AS POINT_X,
-            ROUND(P.Y, 3)                                  AS POINT_Y,
-            ROUND(P.Z, 3)                                  AS POINT_Z
+            P.X                                            AS POINT_X,
+            P.Y                                            AS POINT_Y,
+            P.Z                                            AS POINT_Z
         FROM (
             SELECT
                 ENCLOSURE_ID, SURFACE_ID, PEER_ID, S.KIND, SIDE,
@@ -543,9 +561,9 @@ surface__opening_source_table <- function(dest, table) {
             S2.TILT        AS SIDE2_TILT,
             S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
             L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z,
+            P.X            AS POINT_X,
+            P.Y            AS POINT_Y,
+            P.Z            AS POINT_Z,
             E.ID           AS ENCLOSURE_ID,
             %s             AS ENCLOSURE_PLANE,
             P.POINT_ID     AS POINT_ID
@@ -618,9 +636,9 @@ surface__opening_source_table <- function(dest, table) {
             S2.BLACKNESS   AS SIDE2_THERMAL_ABSORPTANCE,
             S2.VENTILATION_COEF AS SIDE2_CONVECTION_COEFFICIENT,
             L.POINT_NO     AS POINT_NO,
-            ROUND(P.X, 3)  AS POINT_X,
-            ROUND(P.Y, 3)  AS POINT_Y,
-            ROUND(P.Z, 3)  AS POINT_Z,
+            P.X            AS POINT_X,
+            P.Y            AS POINT_Y,
+            P.Z            AS POINT_Z,
             E.ID           AS ENCLOSURE_ID,
             %s             AS ENCLOSURE_PLANE,
             P.POINT_ID     AS POINT_ID
@@ -692,9 +710,9 @@ surface__opening_table <- function(dest) {
             '%s/' || W.ID AS OPENING_ID,
             E.MIDDLE_PLANE AS PLANE,
             L.POINT_NO,
-            ROUND(P.X, 3) AS POINT_X,
-            ROUND(P.Y, 3) AS POINT_Y,
-            ROUND(P.Z, 3) AS POINT_Z
+            P.X AS POINT_X,
+            P.Y AS POINT_Y,
+            P.Z AS POINT_Z
         FROM %s W
         INNER JOIN MAIN_ENCLOSURE E ON W.OF_ENCLOSURE = E.ID
         %s
@@ -707,6 +725,219 @@ surface__opening_table <- function(dest) {
         ))
     })
     data.table::rbindlist(rows)
+}
+
+# Canonical sorted 3-D coordinate signature for matching inner LOOP_POINT loops
+# against converted WINDOW / DOOR opening outlines on the same middle plane.
+surface__polygon_matches_opening <- function(
+    hole_coords,
+    opening_coords,
+    profile
+) {
+    match_tol <- max(
+        if (!is.null(profile$source_closure_distance)) {
+            profile$source_closure_distance
+        } else {
+            1e-5
+        },
+        1e-4
+    )
+    sort_coords <- function(m) {
+        ord <- order(m[, 1L], m[, 2L], m[, 3L])
+        m[ord, , drop = FALSE]
+    }
+    if (nrow(hole_coords) == nrow(opening_coords)) {
+        hs <- sort_coords(hole_coords)
+        os <- sort_coords(opening_coords)
+        if (max(abs(hs - os)) <= match_tol) {
+            return(TRUE)
+        }
+    }
+    hk <- surface__simplify_coordinates(hole_coords, profile)
+    ok <- surface__simplify_coordinates(opening_coords, profile)
+    if (length(hk) == 0L || length(hk) != length(ok)) {
+        return(FALSE)
+    }
+    hs <- sort_coords(hole_coords[hk, , drop = FALSE])
+    os <- sort_coords(opening_coords[ok, , drop = FALSE])
+    max(abs(hs - os)) <= match_tol
+}
+
+# Read structural inner hole loops from LOOP_POINT.OF_GEOMETRY (loops whose
+# LOOP_ID differs from GEOMETRY.BOUNDARY_LOOP_ID), excluding inner loops that
+# correspond to WINDOW or DOOR openings (which EnergyPlus subtracts directly).
+surface__hole_table <- function(
+    dest,
+    window = data.table::data.table(),
+    profile = eplus_geom__profile()
+) {
+    empty_holes <- data.table::data.table(
+        PLANE = integer(),
+        LOOP_ID = integer(),
+        POINT_NO = integer(),
+        POINT_X = numeric(),
+        POINT_Y = numeric(),
+        POINT_Z = numeric()
+    )
+    if (!inherits(dest, "DBIConnection")) {
+        return(empty_holes)
+    }
+    required <- list(
+        MAIN_ENCLOSURE = c("ID", "KIND", "MIDDLE_PLANE"),
+        PLANE = c("PLANE_ID", "GEOMETRY"),
+        GEOMETRY = c("GEOMETRY_ID", "BOUNDARY_LOOP_ID"),
+        LOOP_POINT = c("LOOP_ID", "POINT", "POINT_NO", "OF_GEOMETRY"),
+        POINT = c("POINT_ID", "X", "Y", "Z")
+    )
+    if (!db_has_schema(dest, required)) {
+        return(empty_holes)
+    }
+    holes <- DBI::dbGetQuery(
+        dest,
+        sprintf(
+            "
+        SELECT DISTINCT
+            E.MIDDLE_PLANE AS PLANE,
+            L.LOOP_ID      AS LOOP_ID,
+            L.POINT_NO     AS POINT_NO,
+            P.X            AS POINT_X,
+            P.Y            AS POINT_Y,
+            P.Z            AS POINT_Z
+        FROM MAIN_ENCLOSURE E
+        INNER JOIN PLANE PL ON E.MIDDLE_PLANE = PL.PLANE_ID
+        INNER JOIN GEOMETRY G ON PL.GEOMETRY = G.GEOMETRY_ID
+        INNER JOIN LOOP_POINT L
+            ON L.OF_GEOMETRY = G.GEOMETRY_ID
+            AND L.LOOP_ID != G.BOUNDARY_LOOP_ID
+        INNER JOIN POINT P ON L.POINT = P.POINT_ID
+        WHERE E.KIND IN (%d, %d, %d, %d)
+        ORDER BY E.MIDDLE_PLANE, L.LOOP_ID, L.POINT_NO
+        ",
+            DEST_ENCLOSURE_KIND$roof,
+            DEST_ENCLOSURE_KIND$ground_floor,
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_ENCLOSURE_KIND$air_floor
+        )
+    )
+    if (nrow(holes) == 0L) {
+        return(empty_holes)
+    }
+    data.table::setDT(holes)
+    dt_force_numeric(holes, c("POINT_X", "POINT_Y", "POINT_Z"))
+    if (is.null(window) || nrow(window) == 0L) {
+        return(holes)
+    }
+
+    shared_planes <- intersect(unique(holes$PLANE), unique(window$PLANE))
+    if (length(shared_planes) == 0L) {
+        return(holes)
+    }
+
+    keep_mask <- rep(TRUE, nrow(holes))
+    for (p in shared_planes) {
+        win_rows <- collapse::whichv(window$PLANE, p)
+        w_sub <- collapse::ss(window, win_rows)
+        g_w <- collapse::GRP(w_sub$OPENING_ID, sort = FALSE)
+        w_groups <- collapse::gsplit(seq_len(nrow(w_sub)), g_w)
+        w_mats <- lapply(w_groups, function(idx) {
+            cbind(
+                w_sub$POINT_X[idx],
+                w_sub$POINT_Y[idx],
+                w_sub$POINT_Z[idx]
+            )
+        })
+
+        h_rows <- collapse::whichv(holes$PLANE, p)
+        h_sub <- collapse::ss(holes, h_rows)
+        g_h <- collapse::GRP(h_sub$LOOP_ID, sort = FALSE)
+        h_groups <- collapse::gsplit(seq_len(nrow(h_sub)), g_h)
+        for (hg in h_groups) {
+            h_mat <- cbind(
+                h_sub$POINT_X[hg],
+                h_sub$POINT_Y[hg],
+                h_sub$POINT_Z[hg]
+            )
+            matched <- any(vapply(
+                w_mats,
+                function(wm) {
+                    surface__polygon_matches_opening(h_mat, wm, profile)
+                },
+                logical(1L)
+            ))
+            if (matched) {
+                keep_mask[h_rows[hg]] <- FALSE
+            }
+        }
+    }
+    collapse::ss(holes, which(keep_mask))
+}
+
+# Build concise IDF Version comments summarizing applied structural hole cuts,
+# bounded sub-cm notch simplifications, and omitted degenerate slivers.
+surface__geometry_repair_comments <- function(repairs) {
+    if (is.null(repairs) || !is.list(repairs)) {
+        return(character())
+    }
+    out <- character()
+    if (
+        !is.null(repairs$structural_holes) &&
+            nrow(repairs$structural_holes) > 0L
+    ) {
+        sh <- repairs$structural_holes
+        out <- c(
+            out,
+            sprintf(
+                "destep structural holes: punched %d hole(s) across %d slab plane(s) into %d convex part(s) (total hole area %.2f m2)",
+                sum(sh$hole_count),
+                nrow(sh),
+                sum(sh$part_count),
+                sum(sh$hole_area)
+            )
+        )
+    }
+    if (
+        !is.null(repairs$simplified_notches) &&
+            nrow(repairs$simplified_notches) > 0L
+    ) {
+        sn <- repairs$simplified_notches
+        out <- c(
+            out,
+            sprintf(
+                "destep sub-cm notch cleanup: simplified %d plane(s) (max area delta %.6f m2)",
+                nrow(sn),
+                max(sn$area_delta)
+            )
+        )
+    }
+    if (
+        !is.null(repairs$omitted_slivers) && nrow(repairs$omitted_slivers) > 0L
+    ) {
+        os <- repairs$omitted_slivers
+        out <- c(
+            out,
+            sprintf(
+                "destep omitted sub-cm slivers: %d degenerate piece(s) across plane(s) %s (total area %.5f m2)",
+                nrow(os),
+                paste(unique(os$source_plane), collapse = ","),
+                sum(os$raw_area)
+            )
+        )
+    }
+    if (
+        !is.null(repairs$unclosed_source_rooms) &&
+            nrow(repairs$unclosed_source_rooms) > 0L
+    ) {
+        ur <- repairs$unclosed_source_rooms
+        out <- c(
+            out,
+            sprintf(
+                "destep pre-existing unclosed source shells: %d room(s) (%s); source outlines and ROOM.VOLUME preserved",
+                nrow(ur),
+                paste(ur$room, collapse = ", ")
+            )
+        )
+    }
+    out
 }
 
 # Build the long field table expected by conv__load() for all normalized
@@ -813,17 +1044,81 @@ surface__convert <- function(
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
     surface <- surface__source_table(dest, geometry_profile)
     window <- surface__opening_table(dest)
+    holes <- surface__hole_table(dest, window, geometry_profile)
 
     # Normalize shared middle planes once, preferring complete source polygons.
     # Reuse precomputed plane cleanup results across closure repair so untouched
     # single-part planes avoid repeated vertex simplification and key hashing.
     cleanup_cache <- new.env(hash = TRUE, parent = emptyenv())
-    surface <- surface__normalize_topology(
+    norm <- surface__normalize_topology(
         surface,
         window,
         geometry_profile,
-        cleanup_cache = cleanup_cache
+        cleanup_cache = cleanup_cache,
+        holes = holes,
+        return_diagnostics = TRUE
     )
+    if (data.table::is.data.table(norm)) {
+        surface <- norm
+        repairs <- list(
+            structural_holes = data.table::data.table(
+                source_plane = integer(),
+                hole_count = integer(),
+                outer_area = numeric(),
+                hole_area = numeric(),
+                net_area = numeric(),
+                part_count = integer()
+            ),
+            omitted_slivers = data.table::data.table(
+                source_plane = integer(),
+                enclosure_ids = character(),
+                rooms = character(),
+                kind_enclosure = integer(),
+                part_index = integer(),
+                raw_area = numeric(),
+                sliver_width = numeric(),
+                reason = character()
+            ),
+            simplified_notches = data.table::data.table(
+                source_plane = integer(),
+                raw_area = numeric(),
+                kept_area = numeric(),
+                area_delta = numeric(),
+                relative_delta = numeric()
+            ),
+            unclosed_source_rooms = data.table::data.table(
+                room = character(),
+                defects_source = integer(),
+                defects_engine = integer()
+            )
+        )
+        sliver_adjusted_rooms <- character()
+        raw_real_surface <- NULL
+    } else {
+        surface <- norm$surface
+        repairs <- norm$repairs
+        sliver_adjusted_rooms <- norm$sliver_adjusted_rooms
+        raw_real_surface <- norm$raw_real_surface
+    }
+    if (nrow(repairs$omitted_slivers) > 0L) {
+        os <- repairs$omitted_slivers
+        warn(
+            sprintf(
+                paste(
+                    "Omitted %d degenerate sub-centimetre middle-plane sliver(s)",
+                    "(plane(s) %s; total raw area %.5f m2; max width %.2f mm)",
+                    "that collapse under EnergyPlus 0.01 m vertex cleanup.",
+                    "See destep_audit(idf)$surface_geometry_repairs$omitted_slivers."
+                ),
+                nrow(os),
+                paste(unique(os$source_plane), collapse = ", "),
+                sum(os$raw_area),
+                1000 * max(os$sliver_width)
+            ),
+            class = "destep_omitted_degenerate_sliver",
+            slivers = data.table::copy(os)
+        )
+    }
     # remove the surface indicating outside environment and grounds
     surface <- collapse::ss(
         surface,
@@ -833,8 +1128,16 @@ surface__convert <- function(
         surface,
         window,
         geometry_profile,
-        cleanup_cache = cleanup_cache
+        cleanup_cache = cleanup_cache,
+        sliver_adjusted_rooms = sliver_adjusted_rooms,
+        raw_surface = raw_real_surface
     )
+    if (
+        !is.null(cleanup_cache$source_unclosed_rooms) &&
+            nrow(cleanup_cache$source_unclosed_rooms) > 0L
+    ) {
+        repairs$unclosed_source_rooms <- cleanup_cache$source_unclosed_rooms
+    }
     # Construction names depend on the final boundary role because only an
     # outdoor face has an exposed exterior absorptance.
     surface <- surface_property__assign_constructions(surface)
@@ -888,7 +1191,10 @@ surface__convert <- function(
         return(conv__result(
             records = record_list,
             facts = list(table = surface),
-            audit = list(boundary_diagnostics = pairs)
+            audit = list(
+                boundary_diagnostics = pairs,
+                geometry_repairs = repairs
+            )
         ))
     }
 
@@ -896,20 +1202,119 @@ surface__convert <- function(
     conv__result(
         objects = out,
         facts = list(table = surface),
-        audit = list(boundary_diagnostics = pairs)
+        audit = list(
+            boundary_diagnostics = pairs,
+            geometry_repairs = repairs
+        )
+    )
+}
+
+# Clean up one single-loop coordinate matrix under EnergyPlus's vertex rules
+# with principled area-preservation checks: collinear-only cleanup allows
+# angle-induced floating-point drift up to 1e-6 * area, while non-opening slabs
+# allow bounded sub-cm step notch simplification (<= 0.5% relative and <= 0.05 m2).
+surface__cleanup_single_loop <- function(
+    coords,
+    plane_id,
+    is_opening_host,
+    profile,
+    frame = NULL
+) {
+    if (is.null(frame)) {
+        frame <- surface__validate_outline(coords, profile, plane_id)
+    }
+    has_short_edge <- geom__polygon_min_edge(coords) <
+        profile$coordinate_distance
+    keep <- surface__simplify_coordinates(coords, profile, input_valid = TRUE)
+    if (length(keep) < 3L) {
+        return(list(
+            status = "collapsed",
+            coords = coords[integer(), , drop = FALSE],
+            frame = frame,
+            has_short_edge = has_short_edge,
+            area_delta = frame$area
+        ))
+    }
+    if (length(keep) == nrow(coords)) {
+        return(list(
+            status = "clean",
+            coords = coords,
+            frame = frame,
+            has_short_edge = has_short_edge,
+            area_delta = 0.0
+        ))
+    }
+    kept_coords <- coords[keep, , drop = FALSE]
+    kept_frame <- geom__polygon_frame(kept_coords, profile$normal_magnitude)
+    area_delta <- abs(kept_frame$area - frame$area)
+    if (!has_short_edge) {
+        collinear_tol <- max(profile$area, frame$area * 1e-6)
+        if (kept_frame$valid && area_delta <= collinear_tol) {
+            return(list(
+                status = "clean",
+                coords = kept_coords,
+                frame = kept_frame,
+                has_short_edge = FALSE,
+                area_delta = area_delta
+            ))
+        }
+        return(list(
+            status = "area_loss",
+            coords = kept_coords,
+            frame = kept_frame,
+            has_short_edge = FALSE,
+            area_delta = area_delta
+        ))
+    }
+    if (kept_frame$valid && area_delta <= profile$area) {
+        return(list(
+            status = "clean",
+            coords = kept_coords,
+            frame = kept_frame,
+            has_short_edge = TRUE,
+            area_delta = area_delta
+        ))
+    }
+    rel_delta <- if (frame$area > 0.0) area_delta / frame$area else Inf
+    if (
+        !isTRUE(is_opening_host) &&
+            kept_frame$valid &&
+            kept_frame$area > profile$area &&
+            area_delta <= 0.05 &&
+            rel_delta <= 0.005
+    ) {
+        return(list(
+            status = "notch_simplified",
+            coords = kept_coords,
+            frame = kept_frame,
+            has_short_edge = TRUE,
+            raw_area = frame$area,
+            kept_area = kept_frame$area,
+            area_delta = area_delta,
+            relative_delta = rel_delta
+        ))
+    }
+    list(
+        status = "area_loss",
+        coords = kept_coords,
+        frame = kept_frame,
+        has_short_edge = TRUE,
+        area_delta = area_delta
     )
 }
 
 # Build one canonical polygon per source middle plane. Concavity alone does
-# not require decomposition; only explicit clipping consumers select parts.
-# A failed room shell is handled later by individual, verified local cuts.
+# not require decomposition; only explicit clipping consumers, structural inner
+# hole slabs, and mixed sub-cm L-ribbons are pre-split here.
 # When `cleanup_cache` is supplied, untouched post-normalization plane matrices
 # are seeded for integer PLANE lookup in downstream closure checks.
 surface__normalize_topology <- function(
     surface,
     window = data.table::data.table(),
     profile = eplus_geom__profile(),
-    cleanup_cache = NULL
+    cleanup_cache = NULL,
+    holes = NULL,
+    return_diagnostics = FALSE
 ) {
     coordinate_columns <- geom__coordinate_columns()
     # Separate per-surface metadata from middle-plane coordinates so a shared
@@ -918,19 +1323,54 @@ surface__normalize_topology <- function(
         surface[, setdiff(names(surface), coordinate_columns), with = FALSE],
         by = "ID"
     )
-    # Window parents need a stable unsuffixed part name because every
-    # FenestrationSurface:Detailed object references exactly one base surface.
     window_plane <- unique(window$PLANE)
     point <- unique(
         surface[, c("PLANE", coordinate_columns), with = FALSE],
         by = c("PLANE", "POINT_NO")
     )
-    # Canonical source planes already share their boundary vertices. EnergyPlus
-    # accepts harmless T-junctions in its second closure pass; do not insert or
-    # protect points from every other face in the room before any failure exists.
+
+    empty_repairs <- list(
+        structural_holes = data.table::data.table(
+            source_plane = integer(),
+            hole_count = integer(),
+            outer_area = numeric(),
+            hole_area = numeric(),
+            net_area = numeric(),
+            part_count = integer()
+        ),
+        omitted_slivers = data.table::data.table(
+            source_plane = integer(),
+            enclosure_ids = character(),
+            rooms = character(),
+            kind_enclosure = integer(),
+            part_index = integer(),
+            raw_area = numeric(),
+            sliver_width = numeric(),
+            reason = character()
+        ),
+        simplified_notches = data.table::data.table(
+            source_plane = integer(),
+            raw_area = numeric(),
+            kept_area = numeric(),
+            area_delta = numeric(),
+            relative_delta = numeric()
+        ),
+        unclosed_source_rooms = data.table::data.table(
+            room = character(),
+            defects_source = integer(),
+            defects_engine = integer()
+        )
+    )
+
     plane_frames <- NULL
     pt_planes <- point$PLANE[0L]
     plane_cleaned <- list()
+    pre_split_planes <- integer()
+    hole_audit_rows <- list()
+    sliver_audit_rows <- list()
+    notch_audit_rows <- list()
+    sliver_adjusted_rooms <- character()
+
     if (nrow(point) > 0L) {
         g_pt <- collapse::GRP(point$PLANE, sort = FALSE)
         pt_planes <- g_pt$groups[[1L]]
@@ -939,21 +1379,410 @@ surface__normalize_topology <- function(
         pt_y <- as.double(point$POINT_Y)
         pt_z <- as.double(point$POINT_Z)
         n_planes <- length(pt_planes)
-        kept_rows <- vector("list", n_planes)
-        kept_sizes <- integer(n_planes)
-        frame_list <- vector("list", n_planes)
-        plane_cleaned <- vector("list", n_planes)
+
+        # Index structural inner holes by plane once.
+        hole_by_plane <- list()
+        if (!is.null(holes) && nrow(holes) > 0L) {
+            g_hp <- collapse::GRP(holes$PLANE, sort = FALSE)
+            hp_planes <- g_hp$groups[[1L]]
+            hp_groups <- collapse::gsplit(seq_len(nrow(holes)), g_hp)
+            for (hi in seq_along(hp_planes)) {
+                h_dt <- collapse::ss(holes, hp_groups[[hi]])
+                g_hl <- collapse::GRP(h_dt$LOOP_ID, sort = FALSE)
+                hl_groups <- collapse::gsplit(seq_len(nrow(h_dt)), g_hl)
+                hole_by_plane[[as.character(hp_planes[[hi]])]] <- lapply(
+                    hl_groups,
+                    function(hidx) {
+                        cbind(
+                            h_dt$POINT_X[hidx],
+                            h_dt$POINT_Y[hidx],
+                            h_dt$POINT_Z[hidx]
+                        )
+                    }
+                )
+            }
+        }
+
+        # Validate outer frames and estimate per-room floor/envelope area for
+        # relative sliver bounds before per-plane cleanup.
+        raw_frames <- vector("list", n_planes)
+        raw_coords_list <- vector("list", n_planes)
+        plane_areas <- numeric(n_planes)
+        mild_warp_lim <- if (!is.null(profile$mild_warp_distance)) {
+            profile$mild_warp_distance
+        } else {
+            profile$planarity_distance
+        }
         for (i in seq_len(n_planes)) {
-            idx <- pt_rows[[i]]
             plane_id <- pt_planes[[i]]
+            idx <- pt_rows[[i]]
             coords <- cbind(pt_x[idx], pt_y[idx], pt_z[idx])
-            frame <- surface__validate_outline(coords, profile, plane_id)
-            keep <- surface__simplify_coordinates(
+            raw_coords_list[[i]] <- coords
+            is_open_or_holed <- (plane_id %in% window_plane) ||
+                !is.null(hole_by_plane[[as.character(plane_id)]])
+            max_plan <- if (is_open_or_holed) {
+                profile$planarity_distance
+            } else {
+                mild_warp_lim
+            }
+            raw_frames[[i]] <- surface__validate_outline(
                 coords,
                 profile,
-                input_valid = TRUE
+                plane_id,
+                max_planarity = max_plan
             )
-            if (length(keep) < 3L) {
+            plane_areas[[i]] <- raw_frames[[i]]$area
+        }
+
+        # Precompute each real room's floor area (fallback: total face area) and
+        # map plane -> incident metadata for bounded sliver checks.
+        real_mask <- if ("TYPE_SURFACE" %in% names(metadata)) {
+            !metadata$TYPE_SURFACE %in% DEST_SURFACE_TYPE$exterior_exposed
+        } else {
+            rep(TRUE, nrow(metadata))
+        }
+        meta_real <- collapse::ss(metadata, which(real_mask))
+        room_area_map <- numeric()
+        if (nrow(meta_real) > 0L) {
+            p_area <- plane_areas[collapse::fmatch(meta_real$PLANE, pt_planes)]
+            floor_mask <- meta_real$TYPE == "Floor"
+            use_floor <- if (any(floor_mask)) {
+                collapse::fsum(
+                    p_area[floor_mask],
+                    meta_real$ROOM[floor_mask],
+                    na.rm = TRUE
+                )
+            } else {
+                numeric()
+            }
+            all_room_areas <- collapse::fsum(
+                p_area,
+                meta_real$ROOM,
+                na.rm = TRUE
+            )
+            room_area_map <- all_room_areas
+            if (length(use_floor) > 0L) {
+                hit_r <- intersect(names(use_floor), names(room_area_map))
+                room_area_map[hit_r] <- use_floor[hit_r]
+            }
+        }
+
+        can_omit_sliver <- function(
+            part_coords,
+            part_frame,
+            is_opening_host,
+            inc_rooms
+        ) {
+            if (isTRUE(is_opening_host) || length(inc_rooms) == 0L) {
+                return(list(ok = FALSE, width = Inf, area = Inf))
+            }
+            width <- geom__polygon_caliper_width(part_coords, part_frame)
+            p_area <- if (isTRUE(part_frame$valid)) {
+                part_frame$area
+            } else {
+                geom__polygon_area(part_coords)
+            }
+            room_areas <- unname(room_area_map[inc_rooms])
+            room_areas <- room_areas[!is.na(room_areas) & room_areas > 0.0]
+            if (length(room_areas) == 0L) {
+                return(list(ok = FALSE, width = width, area = p_area))
+            }
+            min_room <- min(room_areas)
+            ok <- width < profile$coordinate_distance &&
+                p_area < 0.25 &&
+                p_area < 0.01 * min_room
+            list(ok = ok, width = width, area = p_area)
+        }
+
+        point_chunks <- vector("list", n_planes)
+        raw_point_chunks <- if (isTRUE(return_diagnostics)) {
+            vector("list", n_planes)
+        }
+        frame_planes <- integer()
+        frame_list <- list()
+        clean_planes <- integer()
+        clean_coords <- list()
+        sliver_rooms_acc <- character()
+
+        for (i in seq_len(n_planes)) {
+            plane_id <- pt_planes[[i]]
+            coords <- raw_coords_list[[i]]
+            frame <- raw_frames[[i]]
+            is_opening_host <- plane_id %in% window_plane
+            meta_rows <- collapse::whichv(metadata$PLANE, plane_id)
+            inc_rooms <- unique(metadata$ROOM[
+                meta_rows[
+                    if ("TYPE_SURFACE" %in% names(metadata)) {
+                        !metadata$TYPE_SURFACE[meta_rows] %in%
+                            DEST_SURFACE_TYPE$exterior_exposed
+                    } else {
+                        seq_along(meta_rows)
+                    }
+                ]
+            ])
+            encl_str <- paste(
+                unique(metadata$ENCLOSURE_ID[meta_rows]),
+                collapse = ","
+            )
+            room_str <- paste(inc_rooms, collapse = ", ")
+            kind_val <- if (
+                "KIND_ENCLOSURE" %in% names(metadata) && length(meta_rows) > 0L
+            ) {
+                as.integer(metadata$KIND_ENCLOSURE[[meta_rows[[1L]]]])
+            } else {
+                NA_integer_
+            }
+
+            if (!is.null(raw_point_chunks)) {
+                raw_point_chunks[[i]] <- data.table::data.table(
+                    PLANE = plane_id,
+                    POINT_NO = seq_len(nrow(coords)) - 1L,
+                    POINT_X = coords[, 1L],
+                    POINT_Y = coords[, 2L],
+                    POINT_Z = coords[, 3L],
+                    PART = 1L
+                )
+            }
+            plane_holes <- hole_by_plane[[as.character(plane_id)]]
+            if (!is.null(plane_holes) && length(plane_holes) > 0L) {
+                outer_res <- surface__cleanup_single_loop(
+                    coords,
+                    plane_id,
+                    is_opening_host,
+                    profile,
+                    frame = frame
+                )
+                if (!outer_res$status %in% c("clean", "notch_simplified")) {
+                    stop(
+                        sprintf(
+                            "DeST middle plane %s collapses or loses area under vertex cleanup before hole partitioning.",
+                            plane_id
+                        ),
+                        call. = FALSE
+                    )
+                }
+                if (identical(outer_res$status, "notch_simplified")) {
+                    notch_audit_rows[[length(notch_audit_rows) + 1L]] <- list(
+                        source_plane = as.integer(plane_id),
+                        raw_area = outer_res$raw_area,
+                        kept_area = outer_res$kept_area,
+                        area_delta = outer_res$area_delta,
+                        relative_delta = outer_res$relative_delta
+                    )
+                    sliver_rooms_acc <- c(sliver_rooms_acc, inc_rooms)
+                }
+                clean_holes <- lapply(seq_along(plane_holes), function(hk) {
+                    hc <- plane_holes[[hk]]
+                    hf <- geom__polygon_frame(hc, profile$normal_magnitude)
+                    hr <- surface__cleanup_single_loop(
+                        hc,
+                        plane_id,
+                        FALSE,
+                        profile,
+                        frame = hf
+                    )
+                    if (!hr$status %in% c("clean", "notch_simplified")) {
+                        stop(
+                            sprintf(
+                                "DeST middle plane %s structural inner hole %d fails vertex cleanup.",
+                                plane_id,
+                                hk
+                            ),
+                            call. = FALSE
+                        )
+                    }
+                    hr$coords
+                })
+                hp <- surface__partition_polygon_with_holes(
+                    outer_res$coords,
+                    clean_holes,
+                    plane_id,
+                    profile,
+                    outer_frame = outer_res$frame
+                )
+                point_chunks[[i]] <- hp$points
+                if (!is.null(raw_point_chunks)) {
+                    raw_point_chunks[[i]] <- hp$points
+                }
+                pre_split_planes <- c(pre_split_planes, plane_id)
+                hole_audit_rows[[length(hole_audit_rows) + 1L]] <- hp$audit
+                next
+            }
+
+            res <- surface__cleanup_single_loop(
+                coords,
+                plane_id,
+                is_opening_host,
+                profile,
+                frame = frame
+            )
+            if (res$status %in% c("clean", "notch_simplified")) {
+                kc <- res$coords
+                if (identical(res$status, "notch_simplified")) {
+                    notch_audit_rows[[length(notch_audit_rows) + 1L]] <- list(
+                        source_plane = as.integer(plane_id),
+                        raw_area = res$raw_area,
+                        kept_area = res$kept_area,
+                        area_delta = res$area_delta,
+                        relative_delta = res$relative_delta
+                    )
+                    sliver_rooms_acc <- c(sliver_rooms_acc, inc_rooms)
+                }
+                if (res$frame$planarity_error > profile$planarity_distance) {
+                    tri_input <- data.table::data.table(
+                        PLANE = plane_id,
+                        POINT_NO = seq_len(nrow(kc)) - 1L,
+                        POINT_X = kc[, 1L],
+                        POINT_Y = kc[, 2L],
+                        POINT_Z = kc[, 3L]
+                    )
+                    tri_parts <- surface__triangulate_polygon(
+                        tri_input,
+                        profile = profile,
+                        frame = res$frame
+                    )
+                    point_chunks[[i]] <- collapse::ss(
+                        tri_parts,
+                        j = c("PLANE", coordinate_columns, "PART")
+                    )
+                    pre_split_planes <- c(pre_split_planes, plane_id)
+                } else {
+                    point_chunks[[i]] <- data.table::data.table(
+                        PLANE = plane_id,
+                        POINT_NO = seq_len(nrow(kc)) - 1L,
+                        POINT_X = kc[, 1L],
+                        POINT_Y = kc[, 2L],
+                        POINT_Z = kc[, 3L],
+                        PART = 1L
+                    )
+                    frame_planes <- c(frame_planes, plane_id)
+                    frame_list[[length(frame_list) + 1L]] <- res$frame
+                    clean_planes <- c(clean_planes, plane_id)
+                    clean_coords[[length(clean_coords) + 1L]] <- kc
+                }
+                next
+            }
+
+            # Single-loop failure: split mixed concave L-ribbons before cleanup,
+            # or omit bounded non-opening sub-cm slivers with full audit trail.
+            if (
+                res$has_short_edge &&
+                    !is_opening_host &&
+                    !geom__polygon_is_convex(
+                        coords,
+                        profile$angle,
+                        frame = frame
+                    )
+            ) {
+                raw_parts <- surface__partition_raw_concave(
+                    coords,
+                    profile,
+                    frame
+                )
+                surviving <- list()
+                for (pi in seq_along(raw_parts)) {
+                    pc <- raw_parts[[pi]]
+                    pf <- geom__polygon_frame(pc, profile$normal_magnitude)
+                    pr <- surface__cleanup_single_loop(
+                        pc,
+                        plane_id,
+                        FALSE,
+                        profile,
+                        frame = pf
+                    )
+                    if (pr$status %in% c("clean", "notch_simplified")) {
+                        surviving[[length(surviving) + 1L]] <- pr$coords
+                        if (identical(pr$status, "notch_simplified")) {
+                            notch_audit_rows[[
+                                length(notch_audit_rows) + 1L
+                            ]] <- list(
+                                source_plane = as.integer(plane_id),
+                                raw_area = pr$raw_area,
+                                kept_area = pr$kept_area,
+                                area_delta = pr$area_delta,
+                                relative_delta = pr$relative_delta
+                            )
+                            sliver_rooms_acc <- c(sliver_rooms_acc, inc_rooms)
+                        }
+                    } else {
+                        chk <- can_omit_sliver(
+                            pc,
+                            pf,
+                            is_opening_host,
+                            inc_rooms
+                        )
+                        if (!chk$ok) {
+                            stop(
+                                sprintf(
+                                    "DeST middle plane %s loses area during vertex cleanup.",
+                                    plane_id
+                                ),
+                                call. = FALSE
+                            )
+                        }
+                        sliver_audit_rows[[
+                            length(sliver_audit_rows) + 1L
+                        ]] <- list(
+                            source_plane = as.integer(plane_id),
+                            enclosure_ids = encl_str,
+                            rooms = room_str,
+                            kind_enclosure = kind_val,
+                            part_index = as.integer(pi),
+                            raw_area = chk$area,
+                            sliver_width = chk$width,
+                            reason = "concave_ribbon_sub_cm_part"
+                        )
+                        sliver_rooms_acc <- c(sliver_rooms_acc, inc_rooms)
+                    }
+                }
+                if (length(surviving) > 0L) {
+                    point_chunks[[i]] <- data.table::rbindlist(lapply(
+                        seq_along(surviving),
+                        function(sp_i) {
+                            sc <- surviving[[sp_i]]
+                            data.table::data.table(
+                                PLANE = plane_id,
+                                POINT_NO = seq_len(nrow(sc)) - 1L,
+                                POINT_X = sc[, 1L],
+                                POINT_Y = sc[, 2L],
+                                POINT_Z = sc[, 3L],
+                                PART = sp_i
+                            )
+                        }
+                    ))
+                    pre_split_planes <- c(pre_split_planes, plane_id)
+                }
+                next
+            }
+
+            if (res$has_short_edge) {
+                chk <- can_omit_sliver(
+                    coords,
+                    frame,
+                    is_opening_host,
+                    inc_rooms
+                )
+                if (chk$ok) {
+                    sliver_audit_rows[[length(sliver_audit_rows) + 1L]] <- list(
+                        source_plane = as.integer(plane_id),
+                        enclosure_ids = encl_str,
+                        rooms = room_str,
+                        kind_enclosure = kind_val,
+                        part_index = 1L,
+                        raw_area = chk$area,
+                        sliver_width = chk$width,
+                        reason = if (identical(res$status, "collapsed")) {
+                            "sub_cm_sliver_collapsed"
+                        } else {
+                            "sub_cm_sliver_area_loss"
+                        }
+                    )
+                    sliver_rooms_acc <- c(sliver_rooms_acc, inc_rooms)
+                    next
+                }
+            }
+
+            if (identical(res$status, "collapsed")) {
                 stop(
                     sprintf(
                         "DeST middle plane %s collapses under EnergyPlus vertex cleanup; the source face cannot be silently omitted.",
@@ -962,33 +1791,32 @@ surface__normalize_topology <- function(
                     call. = FALSE
                 )
             }
-            if (length(keep) < nrow(coords)) {
-                kept_coords <- coords[keep, , drop = FALSE]
-                kept_frame <- geom__polygon_frame(
-                    kept_coords,
-                    profile$normal_magnitude
-                )
-                if (abs(kept_frame$area - frame$area) > profile$area) {
-                    stop(
-                        sprintf(
-                            "DeST middle plane %s loses area during vertex cleanup.",
-                            plane_id
-                        ),
-                        call. = FALSE
-                    )
-                }
-            } else {
-                kept_coords <- coords
-                kept_frame <- frame
-            }
-            frame_list[[i]] <- kept_frame
-            plane_cleaned[[i]] <- kept_coords
-            kept_rows[[i]] <- idx[keep]
-            kept_sizes[[i]] <- length(keep)
+            stop(
+                sprintf(
+                    "DeST middle plane %s loses area during vertex cleanup.",
+                    plane_id
+                ),
+                call. = FALSE
+            )
         }
-        point <- collapse::ss(point, unlist(kept_rows, use.names = FALSE))
-        data.table::set(point, NULL, "POINT_NO", sequence(kept_sizes) - 1L)
-        plane_frames <- list(planes = pt_planes, frames = frame_list)
+
+        non_empty <- Filter(Negate(is.null), point_chunks)
+        point <- if (length(non_empty) > 0L) {
+            data.table::rbindlist(non_empty, use.names = TRUE)
+        } else {
+            data.table::data.table(
+                PLANE = pt_planes[0L],
+                POINT_NO = integer(),
+                POINT_X = numeric(),
+                POINT_Y = numeric(),
+                POINT_Z = numeric(),
+                PART = integer()
+            )
+        }
+        pt_planes <- clean_planes
+        plane_cleaned <- clean_coords
+        plane_frames <- list(planes = frame_planes, frames = frame_list)
+        sliver_adjusted_rooms <- unique(sliver_rooms_acc)
     }
 
     point <- surface__decompose_planes(
@@ -996,7 +1824,8 @@ surface__normalize_topology <- function(
         surface,
         window,
         profile,
-        plane_frames = plane_frames
+        plane_frames = plane_frames,
+        pre_split_planes = pre_split_planes
     )
     if (!is.null(cleanup_cache) && nrow(point) > 0L && length(pt_planes) > 0L) {
         # Only planes left unsplit (PART_COUNT == 1L) still match their
@@ -1006,10 +1835,13 @@ surface__normalize_topology <- function(
         if (any(unsplit)) {
             unsplit_planes <- g_post$groups[[1L]][unsplit]
             hit <- collapse::fmatch(unsplit_planes, pt_planes)
-            cleanup_cache$plane_cleaned <- list(
-                planes = pt_planes[hit],
-                coords = plane_cleaned[hit]
-            )
+            keep_hit <- which(!is.na(hit))
+            if (length(keep_hit) > 0L) {
+                cleanup_cache$plane_cleaned <- list(
+                    planes = pt_planes[hit[keep_hit]],
+                    coords = plane_cleaned[hit[keep_hit]]
+                )
+            }
         }
     }
 
@@ -1068,5 +1900,61 @@ surface__normalize_topology <- function(
         sprintf("%s-%d", surface$ID, surface$PART)
     )
     data.table::setorderv(surface, c("ID", "PART", "POINT_NO"))
-    surface
+
+    if (!isTRUE(return_diagnostics)) {
+        return(surface)
+    }
+
+    repairs <- list(
+        structural_holes = if (length(hole_audit_rows) > 0L) {
+            data.table::rbindlist(hole_audit_rows)
+        } else {
+            empty_repairs$structural_holes
+        },
+        omitted_slivers = if (length(sliver_audit_rows) > 0L) {
+            data.table::rbindlist(sliver_audit_rows)
+        } else {
+            empty_repairs$omitted_slivers
+        },
+        simplified_notches = if (length(notch_audit_rows) > 0L) {
+            data.table::rbindlist(notch_audit_rows)
+        } else {
+            empty_repairs$simplified_notches
+        }
+    )
+    raw_real_surface <- if (isTRUE(return_diagnostics) && nrow(point) > 0L) {
+        raw_pt <- data.table::rbindlist(raw_point_chunks, use.names = TRUE)
+        raw_surf <- collapse::join(
+            collapse::ss(
+                metadata,
+                which(
+                    !metadata$TYPE_SURFACE %in%
+                        DEST_SURFACE_TYPE$exterior_exposed
+                )
+            ),
+            raw_pt,
+            on = "PLANE",
+            how = "inner",
+            multiple = TRUE,
+            verbose = 0L
+        )
+        data.table::set(
+            raw_surf,
+            NULL,
+            "OUTPUT_ID",
+            sprintf("%s-%d", raw_surf$ID, raw_surf$PART)
+        )
+        collapse::ss(
+            raw_surf,
+            j = c("ROOM", "TYPE", "OUTPUT_ID", "POINT_X", "POINT_Y", "POINT_Z")
+        )
+    } else {
+        NULL
+    }
+    list(
+        surface = surface,
+        repairs = repairs,
+        sliver_adjusted_rooms = sliver_adjusted_rooms,
+        raw_real_surface = raw_real_surface
+    )
 }

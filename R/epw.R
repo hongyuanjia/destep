@@ -10,10 +10,20 @@
 #'   record. `"centered"` (the existing default approximation) uses
 #'   `[HOUR - 0.5, HOUR + 0.5]`. `"hour_start"` uses `[HOUR, HOUR + 1]`,
 #'   for hourly interval data imported with zero-based hour indices, such as
-#'   the ASHRAE 140 TF models prepared from TMY3. `"auto"` evaluates both
-#'   intervals and selects one only when it alone passes the sunlight and DNI
-#'   checks. If both pass or both fail, conversion stops with both diagnostics.
-#'   Explicit choices should follow source provenance.
+#'   the ASHRAE 140 TF models prepared from TMY3. `"hour_end"` uses
+#'   `[HOUR - 1, HOUR]`, matching CMA/CSWD hour-ending observations. `"auto"`
+#'   evaluates `"centered"` and `"hour_start"` and selects one only when it
+#'   alone passes the sunlight and DNI checks. If both pass or both fail,
+#'   conversion stops with both diagnostics. Explicit choices should follow
+#'   source provenance.
+#' @param weather_repair Error handling mode for inconsistent source radiation.
+#'   `"strict"` (default) keeps fail-closed behavior and stops on `DHI > GHI + 1`,
+#'   positive horizontal beam without sunlight, or derived `DNI > 1500 W/m2`.
+#'   `"dest_compat"` reproduces verified native DeST (`bshell.exe`) behavior
+#'   non-silently: clamping `DHI <- min(DHI, GHI)`, zeroing non-daylight
+#'   horizontal beam (`DNI = 0`, `GHI = DHI`), and capping `DNI <= 1500 W/m2`
+#'   while issuing structured warnings and recording all repaired hours in
+#'   [destep_audit()].
 #'
 #' @details
 #' DNI is estimated from horizontal beam radiation and the mean positive sine
@@ -39,11 +49,20 @@
 #'
 #' @seealso [destep_audit()], [to_idf()]
 #' @export
-to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
+to_epw <- function(
+    dest,
+    radiation_time = c("centered", "hour_start", "hour_end", "auto"),
+    weather_repair = c("strict", "dest_compat")
+) {
     radiation_time <- match_choice(
         radiation_time,
-        c("centered", "hour_start", "auto"),
+        c("centered", "hour_start", "hour_end", "auto"),
         name = "radiation_time"
+    )
+    weather_repair <- match_choice(
+        weather_repair,
+        c("strict", "dest_compat"),
+        name = "weather_repair"
     )
     source <- db_open_source(
         dest,
@@ -61,7 +80,8 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
         climate_src$climate,
         environment,
         radiation_time,
-        wind_audit = climate_src$wind_audit
+        wind_audit = climate_src$wind_audit,
+        weather_repair = weather_repair
     )
 
     lines <- epw__format_lines(
@@ -69,7 +89,8 @@ to_epw <- function(dest, radiation_time = c("centered", "hour_start", "auto")) {
         environment,
         missing,
         converted$audit$radiation_time,
-        radiation_time
+        radiation_time,
+        weather_repair
     )
     epw <- conv__read_epw_lines(lines)
     attr(epw, "destep_audit") <- epw__build_audit(converted$audit)
@@ -422,7 +443,15 @@ epw__humidity <- function(dry_bulb, humidity_ratio_g_kg, pressure) {
     gamma <- log(pmax(vapor_pressure, 1e-6) / 611.2)
     raw_dew_point <- 243.5 * gamma / (17.67 - gamma)
     supersaturated <- raw_rh > 100 | raw_dew_point > dry_bulb
-    excessive <- raw_rh > 101.5 | raw_dew_point - dry_bulb > 0.25
+    # DeST stores humidity ratio at 0.01 g/kg resolution. In extreme cold (e.g.
+    # -40 C where w_sat ~ 0.13 g/kg), one half-step (+/-0.005 g/kg) shifts RH by
+    # ~4%; require both conventional excess AND > 0.0055 g/kg above saturation.
+    sat_humidity_ratio_g_kg <- 1000 *
+        0.621945 *
+        saturation_pressure /
+        pmax(pressure - saturation_pressure, 1e-6)
+    excessive <- (raw_rh > 101.5 | raw_dew_point - dry_bulb > 0.25) &
+        ((humidity_ratio_g_kg - sat_humidity_ratio_g_kg) > 0.0055)
     if (any(excessive)) {
         abort(
             sprintf(
@@ -733,7 +762,16 @@ epw__radiation_candidate <- function(
     radiation_time,
     interval = NULL
 ) {
-    offset <- if (radiation_time == "hour_start") 0.5 else 0
+    offset <- switch(
+        radiation_time,
+        centered = 0,
+        hour_start = 0.5,
+        hour_end = -0.5,
+        abort(
+            sprintf("Unsupported radiation_time '%s'.", radiation_time),
+            class = "destep_invalid_argument"
+        )
+    )
     if (is.null(interval)) {
         interval <- epw__solar_interval_sine(
             climate$HOUR + offset,
@@ -815,42 +853,109 @@ epw__radiation_selection_error <- function(diagnostics, ambiguous) {
     )
 }
 
+epw__radiation_provenance_diagnostics <- function(
+    climate,
+    environment
+) {
+    ghi <- as.double(climate$HORI_TOTAL_RAD)
+    pos <- which(!is.na(ghi) & ghi > 0)
+    cma_frac <- if (length(pos) > 0L) {
+        step_w_m2 <- 10000 / 3600
+        residual <- abs(ghi[pos] - round(ghi[pos] / step_w_m2) * step_w_m2)
+        mean(residual <= 0.02)
+    } else {
+        NA_real_
+    }
+    noon_offset_min <- if (nrow(climate) >= 24L && length(pos) > 0L) {
+        hr <- as.double(climate$HOUR[pos])
+        day <- hr %/% 24 + 1
+        local_hour <- hr %% 24
+        gamma <- 2 * pi / 365 * (day - 1)
+        eot_min <- 229.18 *
+            (0.000075 +
+                0.001868 * cos(gamma) -
+                0.032077 * sin(gamma) -
+                0.014615 * cos(2 * gamma) -
+                0.040849 * sin(2 * gamma))
+        tz <- epw__time_zone(environment)
+        lon <- as.double(environment$LONGITUDE[[1L]])
+        local_noon <- 12 + (60 * tz - 4 * lon - eot_min) / 60
+        diff_h <- ((local_hour - local_noon + 12) %% 24) - 12
+        60 * sum(ghi[pos] * diff_h) / sum(ghi[pos])
+    } else {
+        NA_real_
+    }
+    list(
+        ghi_solar_noon_offset_minutes = noon_offset_min,
+        cma_001mj_quantized_fraction = cma_frac
+    )
+}
+
 # Derive hourly DNI using an explicit or uniquely passing interval. Dividing by
 # the mean sunlit sine estimates full-hour normal radiation under constant
 # sunlit DNI; it cannot recover the within-hour irradiance distribution.
 epw__radiation <- function(
     climate,
     environment,
-    radiation_time = c("centered", "hour_start", "auto")
+    radiation_time = c("centered", "hour_start", "hour_end", "auto"),
+    weather_repair = c("strict", "dest_compat")
 ) {
     radiation_time <- match.arg(radiation_time)
-    discrepancy <- climate$HORI_SCATTER_RAD - climate$HORI_TOTAL_RAD
-    if (any(discrepancy > 1)) {
-        abort(
+    weather_repair <- match.arg(weather_repair)
+    provenance <- epw__radiation_provenance_diagnostics(climate, environment)
+    global_raw <- as.double(climate$HORI_TOTAL_RAD)
+    diffuse <- as.double(climate$HORI_SCATTER_RAD)
+    discrepancy <- diffuse - global_raw
+    big_inv <- discrepancy > 1
+    dhi_clamped_hours <- integer()
+    max_dhi_clamped <- 0
+    if (any(big_inv)) {
+        if (identical(weather_repair, "strict")) {
+            abort(
+                sprintf(
+                    paste(
+                        "Source weather data error:",
+                        "HORI_SCATTER_RAD exceeds HORI_TOTAL_RAD by more than 1 W/m2",
+                        "at %i hour(s); maximum excess is %.6f W/m2.",
+                        "This field inconsistency is independent of radiation_time;",
+                        "check the original radiation values and units."
+                    ),
+                    sum(big_inv),
+                    max(discrepancy)
+                ),
+                class = "destep_invalid_climate_data"
+            )
+        }
+        dhi_clamped_hours <- as.integer(climate$HOUR[big_inv])
+        max_dhi_clamped <- max(discrepancy[big_inv])
+        # Match verified native DeST bshell.exe behavior: DHI <- min(DHI, GHI).
+        diffuse[big_inv] <- global_raw[big_inv]
+        warn(
             sprintf(
                 paste(
-                    "Source weather data error:",
-                    "HORI_SCATTER_RAD exceeds HORI_TOTAL_RAD by more than 1 W/m2",
-                    "at %i hour(s); maximum excess is %.6f W/m2.",
-                    "This field inconsistency is independent of radiation_time;",
-                    "check the original radiation values and units."
+                    "weather_repair='dest_compat': clamped HORI_SCATTER_RAD > HORI_TOTAL_RAD + 1",
+                    "using DHI <- min(DHI, GHI) at %i hour(s), including HOUR %s",
+                    "(max excess %.2f W/m2)."
                 ),
-                sum(discrepancy > 1),
-                max(discrepancy)
+                length(dhi_clamped_hours),
+                fmt_integer_sample(dhi_clamped_hours),
+                max_dhi_clamped
             ),
-            class = "destep_invalid_climate_data"
+            class = "destep_epw_dhi_clamped_to_ghi",
+            hours = dhi_clamped_hours,
+            max_excess_w_m2 = max_dhi_clamped
         )
     }
-    global <- pmax(climate$HORI_TOTAL_RAD, climate$HORI_SCATTER_RAD)
-    beam_horizontal <- pmax(global - climate$HORI_SCATTER_RAD, 0)
+    global <- pmax(global_raw, diffuse)
+    beam_horizontal <- pmax(global - diffuse, 0)
     requested <- radiation_time
     choices <- if (requested == "auto") {
         c("centered", "hour_start")
     } else {
         requested
     }
-    # Only two fixed candidates are evaluated. Explicit requests are evaluated
-    # once and never retried under a different interpretation on failure.
+    # Only centered and hour_start participate in automatic selection; explicit
+    # requests (including "hour_end") evaluate once without fallback.
     auto_intervals <- if (requested == "auto") {
         epw__solar_auto_intervals(
             climate$HOUR,
@@ -881,53 +986,122 @@ epw__radiation <- function(
     solar_interval <- selected$interval
     solar_offset <- selected$offset
     daylight <- solar_interval$daylight
-    unrepresented <- beam_horizontal > 0 & !daylight
-    if (any(unrepresented)) {
-        abort(
-            sprintf(
-                paste(
-                    "Positive horizontal beam radiation without sunlight at",
-                    "%i hour(s), including HOUR %s; radiation_time='%s'.",
-                    "The source radiation, site metadata and selected hour interpretation",
-                    "are inconsistent; this check alone does not identify which is wrong.",
-                    "Verify the original values and source hour definition.",
-                    "No source radiation values were shifted or clipped."
-                ),
-                sum(unrepresented),
-                fmt_integer_sample(climate$HOUR[unrepresented]),
-                radiation_time
-            ),
-            class = "destep_invalid_radiation"
-        )
-    }
     direct_normal <- selected$direct_normal
-    if (any(direct_normal > 1500)) {
-        abort(
+
+    unrepresented <- beam_horizontal > 0 & !daylight
+    night_beam_hours <- integer()
+    discarded_night_beam <- 0
+    if (any(unrepresented)) {
+        if (identical(weather_repair, "strict")) {
+            abort(
+                sprintf(
+                    paste(
+                        "Positive horizontal beam radiation without sunlight at",
+                        "%i hour(s), including HOUR %s; radiation_time='%s'.",
+                        "The source radiation, site metadata and selected hour interpretation",
+                        "are inconsistent; this check alone does not identify which is wrong.",
+                        "Verify the original values and source hour definition.",
+                        "No source radiation values were shifted or clipped."
+                    ),
+                    sum(unrepresented),
+                    fmt_integer_sample(climate$HOUR[unrepresented]),
+                    radiation_time
+                ),
+                class = "destep_invalid_radiation"
+            )
+        }
+        night_beam_hours <- as.integer(climate$HOUR[unrepresented])
+        discarded_vec <- beam_horizontal[unrepresented]
+        discarded_night_beam <- sum(discarded_vec)
+        direct_normal[unrepresented] <- 0
+        global[unrepresented] <- diffuse[unrepresented]
+        warn(
             sprintf(
                 paste(
-                    "Derived direct normal radiation exceeds 1500 W/m2;",
-                    "maximum is %.6f W/m2 at HOUR %s; radiation_time='%s'.",
-                    "The source radiation, site metadata and selected hour interpretation",
-                    "are inconsistent; this check alone does not identify which is wrong.",
-                    "Verify the original values and source hour definition.",
-                    "No source radiation values were shifted or clipped."
+                    "weather_repair='dest_compat': zeroed positive horizontal beam",
+                    "without sunlight (DNI=0, GHI=DHI) at %i hour(s), including HOUR %s",
+                    "(total %.2f Wh/m2; max %.2f W/m2); radiation_time='%s'."
                 ),
-                max(direct_normal),
-                climate$HOUR[[which.max(direct_normal)]],
+                length(night_beam_hours),
+                fmt_integer_sample(night_beam_hours),
+                discarded_night_beam,
+                max(discarded_vec),
                 radiation_time
             ),
-            class = "destep_invalid_radiation"
+            class = "destep_epw_night_beam_zeroed",
+            hours = night_beam_hours,
+            discarded_beam_wh_m2 = discarded_night_beam,
+            max_beam_w_m2 = max(discarded_vec)
         )
     }
+
+    above_limit <- direct_normal > 1500
+    dni_capped_hours <- integer()
+    max_uncapped_dni <- max(direct_normal, 0)
+    if (any(above_limit)) {
+        if (identical(weather_repair, "strict")) {
+            abort(
+                sprintf(
+                    paste(
+                        "Derived direct normal radiation exceeds 1500 W/m2;",
+                        "maximum is %.6f W/m2 at HOUR %s; radiation_time='%s'.",
+                        "The source radiation, site metadata and selected hour interpretation",
+                        "are inconsistent; this check alone does not identify which is wrong.",
+                        "Verify the original values and source hour definition.",
+                        "No source radiation values were shifted or clipped."
+                    ),
+                    max(direct_normal),
+                    climate$HOUR[[which.max(direct_normal)]],
+                    radiation_time
+                ),
+                class = "destep_invalid_radiation"
+            )
+        }
+        dni_capped_hours <- as.integer(climate$HOUR[above_limit])
+        max_uncapped_dni <- max(direct_normal[above_limit])
+        direct_normal[above_limit] <- 1500
+        capped_beam <- 1500 * solar_interval$mean_sunlit_sine[above_limit]
+        diffuse[above_limit] <- pmax(global[above_limit] - capped_beam, 0)
+        warn(
+            sprintf(
+                paste(
+                    "weather_repair='dest_compat': capped derived DNI to 1500 W/m2",
+                    "(conserving GHI = DHI + beam) at %i hour(s), including HOUR %s",
+                    "(max uncapped %.2f W/m2); radiation_time='%s'."
+                ),
+                length(dni_capped_hours),
+                fmt_integer_sample(dni_capped_hours),
+                max_uncapped_dni,
+                radiation_time
+            ),
+            class = "destep_epw_dni_capped",
+            hours = dni_capped_hours,
+            max_uncapped_dni_w_m2 = max_uncapped_dni
+        )
+    }
+
+    rep_time <- switch(
+        radiation_time,
+        centered = "hourly interval centered on DeST HOUR timestamp",
+        hour_start = "hourly interval from DeST HOUR to HOUR + 1",
+        hour_end = "hourly interval from DeST HOUR - 1 to HOUR"
+    )
 
     list(
         global_horizontal = global,
         direct_normal = direct_normal,
-        diffuse_horizontal = climate$HORI_SCATTER_RAD,
+        diffuse_horizontal = diffuse,
         daylight = daylight,
         audit = list(
-            dhi_above_ghi_rounding_hours = sum(discrepancy > 0),
-            maximum_dhi_above_ghi_w_m2 = max(discrepancy, 0),
+            weather_repair = weather_repair,
+            dhi_above_ghi_rounding_hours = sum(discrepancy > 0 & !big_inv),
+            maximum_dhi_above_ghi_w_m2 = max(discrepancy[!big_inv], 0),
+            dhi_clamped_to_ghi_hours = length(dhi_clamped_hours),
+            dhi_clamped_to_ghi_hour_sample = utils::head(
+                dhi_clamped_hours,
+                10L
+            ),
+            maximum_dhi_clamped_w_m2 = max_dhi_clamped,
             positive_beam_horizontal_at_nonpositive_solar_altitude_hours = sum(
                 beam_horizontal > 0 & !daylight
             ),
@@ -935,7 +1109,13 @@ epw__radiation <- function(
                 beam_horizontal[!daylight],
                 0
             ),
-            maximum_derived_dni_w_m2 = max(direct_normal),
+            night_beam_zeroed_hours = length(night_beam_hours),
+            night_beam_zeroed_hour_sample = utils::head(night_beam_hours, 10L),
+            discarded_night_beam_wh_m2 = discarded_night_beam,
+            dni_capped_hours = length(dni_capped_hours),
+            dni_capped_hour_sample = utils::head(dni_capped_hours, 10L),
+            maximum_uncapped_dni_w_m2 = max_uncapped_dni,
+            maximum_derived_dni_w_m2 = max(direct_normal, 0),
             radiation_time = radiation_time,
             radiation_time_requested = requested,
             radiation_time_selection_reason = if (requested == "auto") {
@@ -946,16 +1126,14 @@ epw__radiation <- function(
             radiation_time_candidates = diagnostics,
             solar_interval_start_offset_hours = solar_offset - 0.5,
             solar_interval_end_offset_hours = solar_offset + 0.5,
-            solar_representative_time = if (radiation_time == "centered") {
-                "hourly interval centered on DeST HOUR timestamp"
-            } else {
-                "hourly interval from DeST HOUR to HOUR + 1"
-            },
+            solar_representative_time = rep_time,
             solar_interval_samples = solar_interval$samples,
             partial_sunlight_hours = sum(
                 solar_interval$sunlit_fraction > 0 &
                     solar_interval$sunlit_fraction < 1
-            )
+            ),
+            ghi_solar_noon_offset_minutes = provenance$ghi_solar_noon_offset_minutes,
+            cma_001mj_quantized_fraction = provenance$cma_001mj_quantized_fraction
         )
     )
 }
@@ -983,14 +1161,20 @@ epw__data <- function(
     climate,
     environment,
     radiation_time = "centered",
-    wind_audit = NULL
+    wind_audit = NULL,
+    weather_repair = "strict"
 ) {
     humidity <- epw__humidity(
         climate$DRY_BULB_T,
         climate$DAMP,
         climate$B
     )
-    radiation <- epw__radiation(climate, environment, radiation_time)
+    radiation <- epw__radiation(
+        climate,
+        environment,
+        radiation_time,
+        weather_repair = weather_repair
+    )
     ref_year <- as.integer(format(DEST_REF_YEAR_START, "%Y"))
     data <- data.table::data.table(
         data_source = epw__source_flags(radiation$daylight),
@@ -1154,7 +1338,8 @@ epw__format_lines <- function(
     environment,
     missing,
     radiation_time = "centered",
-    radiation_time_requested = radiation_time
+    radiation_time_requested = radiation_time,
+    weather_repair = "strict"
 ) {
     header <- epw__format_header(
         sprintf(
@@ -1172,10 +1357,12 @@ epw__format_lines <- function(
         sprintf(
             paste(
                 "DNI estimated from GHI and DHI; radiation_time=%s;",
-                "requested=%s; mild supersaturation capped within supported bounds"
+                "requested=%s; weather_repair=%s;",
+                "mild supersaturation capped within supported bounds"
             ),
             radiation_time,
-            radiation_time_requested
+            radiation_time_requested,
+            weather_repair
         )
     )
     data <- sprintf(
