@@ -122,6 +122,16 @@ geometry (<code>output_id</code>, <code>source_surface</code>, <code>source_plan
 <code>target_name</code>, <code>room</code>, <code>type</code>, <code>construction</code>, <code>boundary</code>, <code>peer</code>,
 <code>area</code>, <code>vertices</code>).</p></dd>
 
+<dt><code>surface_geometry_repairs</code></dt>
+<dd><p>Named list containing three typed
+<code>data.table</code>s: <code>structural_holes</code> (<code>source_plane</code>, <code>hole_count</code>,
+<code>outer_area</code>, <code>hole_area</code>, <code>net_area</code>, <code>part_count</code>), <code>omitted_slivers</code>
+(<code>source_plane</code>, <code>enclosure_ids</code>, <code>rooms</code>, <code>kind_enclosure</code>,
+<code>part_index</code>, <code>raw_area</code>, <code>sliver_width</code>, <code>reason</code>), and
+<code>simplified_notches</code> (<code>source_plane</code>, <code>raw_area</code>, <code>kept_area</code>,
+<code>area_delta</code>, <code>relative_delta</code>), and <code>unclosed_source_rooms</code> (<code>room</code>,
+<code>defects_source</code>, <code>defects_engine</code>).</p></dd>
+
 <dt><code>hvac</code></dt>
 <dd><p>Named list with <code>requested</code>, <code>resolved</code>, <code>source</code>
 (source inventory), <code>terminals</code> (typed <code>data.table</code>), <code>water</code>
@@ -177,15 +187,20 @@ identification (<code>climate_id</code>, <code>hour_count</code>, <code>hour_min
 adjustments (<code>supersaturation_hours</code>,
 <code>maximum_raw_relative_humidity_percent</code>, <code>maximum_dew_point_excess_c</code>,
 <code>maximum_humidity_ratio_adjustment_g_kg</code>), and radiation-time selection
-and diagnostics (<code>dhi_above_ghi_rounding_hours</code>,
-<code>maximum_dhi_above_ghi_w_m2</code>,
+and diagnostics (<code>weather_repair</code>, <code>dhi_above_ghi_rounding_hours</code>,
+<code>maximum_dhi_above_ghi_w_m2</code>, <code>dhi_clamped_to_ghi_hours</code>,
+<code>dhi_clamped_to_ghi_hour_sample</code>, <code>maximum_dhi_clamped_w_m2</code>,
 <code>positive_beam_horizontal_at_nonpositive_solar_altitude_hours</code>,
-<code>maximum_discarded_beam_horizontal_w_m2</code>, <code>maximum_derived_dni_w_m2</code>,
+<code>maximum_discarded_beam_horizontal_w_m2</code>, <code>night_beam_zeroed_hours</code>,
+<code>night_beam_zeroed_hour_sample</code>, <code>discarded_night_beam_wh_m2</code>,
+<code>dni_capped_hours</code>, <code>dni_capped_hour_sample</code>, <code>maximum_uncapped_dni_w_m2</code>,
+<code>maximum_derived_dni_w_m2</code>,
 <code>radiation_time</code>, <code>radiation_time_requested</code>,
 <code>radiation_time_selection_reason</code>, <code>radiation_time_candidates</code>,
 <code>solar_interval_start_offset_hours</code>, <code>solar_interval_end_offset_hours</code>,
 <code>solar_representative_time</code>, <code>solar_interval_samples</code>,
-<code>partial_sunlight_hours</code>).</p></li>
+<code>partial_sunlight_hours</code>, <code>ghi_solar_noon_offset_minutes</code>,
+<code>cma_001mj_quantized_fraction</code>).</p></li>
 </ul></div>
     <div class="section level2">
     <h2 id="see-also">See also<a class="anchor" aria-label="anchor" href="#see-also"></a></h2>

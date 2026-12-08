@@ -7,7 +7,11 @@ call its `$save()` method to write an EPW file.
 ## Usage
 
 ``` r
-to_epw(dest, radiation_time = c("centered", "hour_start", "auto"))
+to_epw(
+  dest,
+  radiation_time = c("centered", "hour_start", "hour_end", "auto"),
+  weather_repair = c("strict", "dest_compat")
+)
 ```
 
 ## Arguments
@@ -24,10 +28,23 @@ to_epw(dest, radiation_time = c("centered", "hour_start", "auto"))
   `"centered"` (the existing default approximation) uses
   `[HOUR - 0.5, HOUR + 0.5]`. `"hour_start"` uses `[HOUR, HOUR + 1]`,
   for hourly interval data imported with zero-based hour indices, such
-  as the ASHRAE 140 TF models prepared from TMY3. `"auto"` evaluates
-  both intervals and selects one only when it alone passes the sunlight
-  and DNI checks. If both pass or both fail, conversion stops with both
-  diagnostics. Explicit choices should follow source provenance.
+  as the ASHRAE 140 TF models prepared from TMY3. `"hour_end"` uses
+  `[HOUR - 1, HOUR]`, matching CMA/CSWD hour-ending observations.
+  `"auto"` evaluates `"centered"` and `"hour_start"` and selects one
+  only when it alone passes the sunlight and DNI checks. If both pass or
+  both fail, conversion stops with both diagnostics. Explicit choices
+  should follow source provenance.
+
+- weather_repair:
+
+  Error handling mode for inconsistent source radiation. `"strict"`
+  (default) keeps fail-closed behavior and stops on `DHI > GHI + 1`,
+  positive horizontal beam without sunlight, or derived
+  `DNI > 1500 W/m2`. `"dest_compat"` reproduces verified native DeST
+  (`bshell.exe`) behavior non-silently: clamping `DHI <- min(DHI, GHI)`,
+  zeroing non-daylight horizontal beam (`DNI = 0`, `GHI = DHI`), and
+  capping `DNI <= 1500 W/m2` while issuing structured warnings and
+  recording all repaired hours in [`destep_audit()`](destep_audit.md).
 
 ## Value
 

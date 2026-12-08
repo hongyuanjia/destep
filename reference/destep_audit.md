@@ -97,6 +97,17 @@ A classed list inheriting from `"destep_audit"`:
     `source_surface`, `source_plane`, `target_name`, `room`, `type`,
     `construction`, `boundary`, `peer`, `area`, `vertices`).
 
+  - `surface_geometry_repairs`:
+
+    Named list containing three typed `data.table`s: `structural_holes`
+    (`source_plane`, `hole_count`, `outer_area`, `hole_area`,
+    `net_area`, `part_count`), `omitted_slivers` (`source_plane`,
+    `enclosure_ids`, `rooms`, `kind_enclosure`, `part_index`,
+    `raw_area`, `sliver_width`, `reason`), and `simplified_notches`
+    (`source_plane`, `raw_area`, `kept_area`, `area_delta`,
+    `relative_delta`), and `unclosed_source_rooms` (`room`,
+    `defects_source`, `defects_engine`).
+
   - `hvac`:
 
     Named list with `requested`, `resolved`, `source` (source
@@ -157,15 +168,21 @@ A classed list inheriting from `"destep_audit"`:
   adjustments (`supersaturation_hours`,
   `maximum_raw_relative_humidity_percent`, `maximum_dew_point_excess_c`,
   `maximum_humidity_ratio_adjustment_g_kg`), and radiation-time
-  selection and diagnostics (`dhi_above_ghi_rounding_hours`,
-  `maximum_dhi_above_ghi_w_m2`,
+  selection and diagnostics (`weather_repair`,
+  `dhi_above_ghi_rounding_hours`, `maximum_dhi_above_ghi_w_m2`,
+  `dhi_clamped_to_ghi_hours`, `dhi_clamped_to_ghi_hour_sample`,
+  `maximum_dhi_clamped_w_m2`,
   `positive_beam_horizontal_at_nonpositive_solar_altitude_hours`,
-  `maximum_discarded_beam_horizontal_w_m2`, `maximum_derived_dni_w_m2`,
+  `maximum_discarded_beam_horizontal_w_m2`, `night_beam_zeroed_hours`,
+  `night_beam_zeroed_hour_sample`, `discarded_night_beam_wh_m2`,
+  `dni_capped_hours`, `dni_capped_hour_sample`,
+  `maximum_uncapped_dni_w_m2`, `maximum_derived_dni_w_m2`,
   `radiation_time`, `radiation_time_requested`,
   `radiation_time_selection_reason`, `radiation_time_candidates`,
   `solar_interval_start_offset_hours`,
   `solar_interval_end_offset_hours`, `solar_representative_time`,
-  `solar_interval_samples`, `partial_sunlight_hours`).
+  `solar_interval_samples`, `partial_sunlight_hours`,
+  `ghi_solar_noon_offset_minutes`, `cma_001mj_quantized_fraction`).
 
 ## See also
 
