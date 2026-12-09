@@ -122,15 +122,20 @@ warning carries the affected records in its `bindings` field. This
 restores redundant input relationships, not missing geometry or DeST
 solver behavior.
 
-Storey multipliers are mapped to ZoneGroup independently of source
-surface boundaries. Outdoor, ground and interzone relationships are
+Storey multipliers default (`"group"`) maps `STOREY.MULTIPLE` to
+`ZoneGroup` independently of source surface boundaries, matching native
+DeST `bshell` behavior. Outdoor, ground and interzone relationships are
 retained. Interzone pairs with unequal multipliers produce a warning and
 are listed in `destep_audit(idf)$surface_boundaries`: weighted outputs
 must not be interpreted as a physically balanced whole-building model.
-Successful conversion does not establish DeST thermal equivalence.
-Missing enclosure-side or middle-plane references produce a
-`destep_invalid_surface_references` error whose `references` table
-identifies the source enclosure, field and saved reference.
+Setting `storey_multiplier = "expand"` in
+[`destep_opts()`](destep_opts.md) physically stacks
+`STOREY.MULTIPLE > 1` storeys along Z, clones zones and dependent
+objects, and rewires internal `k <-> k+1` interfaces so all `ZoneGroup`
+multipliers become `1`. Successful conversion does not establish DeST
+thermal equivalence. Missing enclosure-side or middle-plane references
+produce a `destep_invalid_surface_references` error whose `references`
+table identifies the source enclosure, field and saved reference.
 
 ## Conversion scope
 

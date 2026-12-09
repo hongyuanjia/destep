@@ -18,10 +18,12 @@ destep_opts(
   run_period = c(1L, 365L),
   hvac = "auto",
   hvac_options = NULL,
+  storey_multiplier = "group",
   surface_convection = "dest",
   ventilation_density = "outdoor",
   occupant_sensible = "nominal",
-  ventilation_control = "outdoor_band"
+  ventilation_control = "outdoor_band",
+  thermostat_tolerance = "none"
 )
 
 # S3 method for class 'destep_options'
@@ -148,6 +150,24 @@ print(x, ...)
   and origins are recorded per system in
   `destep_audit(model)$hvac$effective_options` and IDF comments.
 
+- storey_multiplier:
+
+  \[string\] How `STOREY.MULTIPLE` is represented in the EnergyPlus
+  model. `"group"` (default) keeps one representative zone per room and
+  maps `STOREY.MULTIPLE` to `ZoneGroup`, matching native DeST `bshell`
+  coupling; unequal multipliers across interzone boundaries retain their
+  `destep_unequal_storey_multipliers` audit warning. `"expand"`
+  physically stacks each storey with `STOREY.MULTIPLE > 1` along the Z
+  axis by `STOREY.HEIGHT` into `MULTIPLE` independent zones with
+  deterministic `::L<k>` suffixes, clones surfaces, openings, attached
+  shading, internal mass, internal gains, moisture EMS, ventilation,
+  same-storey `ZoneMixing`, thermostats, `IdealLoads`, and state-control
+  EMS, sets all `ZoneGroup` multipliers to `1`, and rewires internal
+  `k <-> k+1` horizontal interfaces across Topologies A, B, and C.
+  Non-prismatic rooms (`|fl_area - cl_area| > 0.01 m2`), multi-storey
+  voids, repeated ground contacts, and multiplied physical HVAC loops
+  fail closed with `destep_storey_expand_unsupported`.
+
 - surface_convection:
 
   \[string\] `"dest"` (default) retains fixed source coefficients on
@@ -185,6 +205,22 @@ print(x, ...)
   Site:Location (including elevation) when weather headers differ,
   keeping the predictor and standard-density flow on the same site
   reference. It does not read external simulation results.
+
+- thermostat_tolerance:
+
+  \[string\] `"none"` (default) ignores DeST
+  `ROOM_TYPE_DATA.AC_T_MIN_SCHEDULE` and `AC_T_MAX_SCHEDULE`, matching
+  default `bshell.exe` without `-ea`. `"dest_startup"` emits standalone
+  EMS per controlled zone reproducing DeST `-ea` startup-tolerance latch
+  control: a single cooling/heating boolean latch (`P_AcOn`, initialized
+  to `1`) resets to `0` only when `AC_SCHEDULE == 0`, triggers back to
+  `1` when the predicted free-floating zone temperature `tbz(t)` exits
+  `[AC_T_MIN, AC_T_MAX]`, and gates IdealLoads availability while
+  keeping `[SET_T_MIN, SET_T_MAX]` regulation. It requires
+  `hvac = "ideal_loads"` (or `"auto"` resolving to `"ideal_loads"`) and
+  EnergyPlus 26.1 or newer. Zones whose active `AC_T` bounds match or
+  are non-widening relative to `SET_T` are skipped and recorded in
+  [`destep_audit()`](destep_audit.md).
 
 - x:
 
@@ -288,9 +324,11 @@ destep_opts()
 #>   schedule: compact
 #>   run_period: day 1 to 365
 #>   hvac: auto
+#>   storey_multiplier: group
 #>   surface_convection: dest
 #>   ventilation: density=outdoor, control=outdoor_band
 #>   occupant_sensible: nominal
+#>   thermostat_tolerance: none
 # File schedules remain annual even when simulating days 59 through 61.
 destep_opts(schedule_format = "file", schedule_directory = "schedules",
     run_period = c(59L, 61L))
@@ -298,9 +336,11 @@ destep_opts(schedule_format = "file", schedule_directory = "schedules",
 #>   schedule: file (directory: schedules)
 #>   run_period: day 59 to 61
 #>   hvac: auto
+#>   storey_multiplier: group
 #>   surface_convection: dest
 #>   ventilation: density=outdoor, control=outdoor_band
 #>   occupant_sensible: nominal
+#>   thermostat_tolerance: none
 opts <- destep_opts(
     surface_convection = "energyplus",
     hvac_options = destep_hvac_opts(supply_fan_delta_pressure_pa = 800)

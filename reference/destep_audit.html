@@ -101,8 +101,10 @@ source equipment moisture inputs are handled.</p></dd>
 
 <dt><code>state_controls</code></dt>
 <dd><p>Named list with <code>people</code> and <code>ventilation</code>
-register lists, <code>source_results_consumed</code>, <code>prediction_site_policy</code>,
-and <code>limitations</code>.</p></dd>
+register lists, <code>thermostat_tolerance</code> (typed <code>data.table</code> of
+per-zone startup-tolerance status/reason/schedule/EMS metadata),
+<code>source_results_consumed</code>, <code>prediction_site_policy</code>, and
+<code>limitations</code>.</p></dd>
 
 <dt><code>window_bindings</code></dt>
 <dd><p>Typed <code>data.table</code> of restored unbound
@@ -175,6 +177,26 @@ and <code>calendar</code>.</p></dd>
 <dd><p>Named list always containing <code>bindings</code> (typed
 <code>data.table</code>), <code>receivers</code> (typed <code>data.table</code>), <code>target</code> (character
 scalar), and <code>limits</code> (character vector).</p></dd>
+
+<dt><code>auxiliary_energy</code></dt>
+<dd><p>Named list recording non-heat-balance
+auxiliary electricity tables (<code>ENERGY_LIFT_ESCALATOR</code>,
+<code>ENERGY_PUMP_FAN</code>, <code>ENERGY_PUMP_GROUP</code>) with <code>records</code> (typed
+<code>data.table</code>), <code>heat_balance_policy</code>, and <code>limits</code>. Never converted to
+zone internal gains.</p></dd>
+
+<dt><code>heating_system</code></dt>
+<dd><p>Named list recording <code>HEATING_SYSTEM</code> /
+<code>HEATING_PIPE</code> / <code>ROOM.RADIATOR_AREA</code> / <code>ROOM.SET_FCU_MAX_*</code> template
+status (<code>absent</code>, <code>inert_template_placeholder</code>, or
+<code>unconverted_active_heating</code>), <code>active_heating_pipe_rooms</code> count,
+<code>rooms</code> (typed <code>data.table</code> populated only when
+<code>ROOM.OF_HEATING_PIPE &gt; 0</code>), and <code>limits</code>.</p></dd>
+
+<dt><code>storey_expansion</code></dt>
+<dd><p>Named list with <code>mode</code> (<code>"group"</code> or
+<code>"expand"</code>), <code>storeys</code> (typed per-storey expansion <code>data.table</code>), and
+<code>totals</code> (zone count, floor area, and volume verification list).</p></dd>
 
 
 </dl></li>

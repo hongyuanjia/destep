@@ -10,6 +10,15 @@
   terrain, solar-distribution, and shadow-update overrides so EnergyPlus
   defaults are retained and editable on the returned IDF
   ([\#42](https://github.com/hongyuanjia/destep/issues/42)).
+- Added opt-in `storey_multiplier = c("group", "expand")` (default
+  `"group"`, matching native DeST `bshell` storey handling, with
+  `"expand"` physically stacking representative storeys and rewiring
+  inter-storey interfaces) and
+  `thermostat_tolerance = c("none", "dest_startup")` (pure-IDF EMS
+  `P_AcOn` latch matching DeST `bshell -ea` startup tolerance against
+  `ROOM_TYPE_DATA.AC_T_MIN/MAX_SCHEDULE` for `hvac = "ideal_loads"` on
+  EnergyPlus \>= 26.1) in
+  [`destep_opts()`](../reference/destep_opts.md).
 - Generated IDF objects against the supported baseline IDD and
   transitioned them to the requested EnergyPlus version via `eplusr`,
   building conversion audit metadata and saved `Version` comments after
@@ -52,6 +61,14 @@
   [\#32](https://github.com/hongyuanjia/destep/issues/32),
   [\#47](https://github.com/hongyuanjia/destep/issues/47),
   [\#49](https://github.com/hongyuanjia/destep/issues/49)).
+- Retained full double-precision `POINT` coordinates (removing SQL
+  `ROUND(..., 3)` truncation), supported non-window structural slab
+  inner holes (`LOOP_POINT.OF_GEOMETRY`) with synchronized net area,
+  decomposed concave L-ribbons with bounded `< 1 cm` degenerate-sliver
+  omission (`destep_omitted_degenerate_sliver`), and separated
+  source-open rooms from target closure diagnostics in
+  `destep_audit(idf)$surface_geometry_repairs`
+  ([\#68](https://github.com/hongyuanjia/destep/issues/68)).
 - Preserved source outdoor, ground, and interzone boundaries
   independently of storey multipliers (replacing cyclic floor/ceiling
   rewiring), emitting warnings and an explicit conversion audit table
@@ -93,6 +110,13 @@
   [\#33](https://github.com/hongyuanjia/destep/issues/33),
   [\#37](https://github.com/hongyuanjia/destep/issues/37),
   [\#52](https://github.com/hongyuanjia/destep/issues/52)).
+- Extended verified equivalent angular optics (`DETAILED_EQUIVALENT`,
+  `WindowMaterial:Glazing` `SpectralAndAngle` + `Table:Lookup`) to
+  single-pane (`LAYER_NUM = 1`) positive-`TYPE` windows
+  (`R_glass = max(1/K - 0.157864, 1e-6) / ROW_K` with
+  `K in [1e-6, 6.33456]` and center-node vs two-surface boundary notes),
+  while keeping unverified triple-pane (`LAYER_NUM = 3`) windows on
+  `WindowMaterial:SimpleGlazingSystem`.
 - Converted doors as opaque or transparent subsurfaces with
   thickness-dependent material identities, reciprocal construction
   order, and inherited owning-enclosure surface properties and
@@ -195,11 +219,18 @@
 
 - Added `ROOM_GROUP` ideal-loads conversion
   (`ZoneHVAC:IdealLoadsAirSystem`) using DeST AC availability schedules
-  without artificial supply-humidity limits, while warning when
-  `ROOM_GROUP.OF_AC_SYS` references a physical DeST system omitted under
-  `hvac = "ideal_loads"`
+  without artificial supply-humidity limits, while warning
+  (`destep_unconverted_hvac_system`) when `ROOM_GROUP.OF_AC_SYS`
+  references an omitted or incomplete physical DeST system (such as FCU
+  or unitary AC prototypes) under `hvac = "ideal_loads"`
   ([\#18](https://github.com/hongyuanjia/destep/issues/18),
   [\#33](https://github.com/hongyuanjia/destep/issues/33)).
+- Audited inert radiator-heating template placeholders
+  (`HEATING_SYSTEM`, `ROOM.RADIATOR_AREA`, `ROOM.SET_FCU_MAX_COOL/HEAT`)
+  in `destep_audit(idf)$heating_system`, emitting
+  `destep_unconverted_heating_system` warnings only when
+  `ROOM.OF_HEATING_PIPE > 0` (zero false warnings when
+  `OF_HEATING_PIPE = 0`).
 - Implemented `hvac = "physical"` conversion for supported `AC_SYS_TYPE`
   0 (single-zone and multizone CAV terminal reheat) and `AC_SYS_TYPE` 1
   (multizone VAV terminal reheat) air loops across multiple systems,
@@ -242,13 +273,15 @@
   [\#32](https://github.com/hongyuanjia/destep/issues/32),
   [\#33](https://github.com/hongyuanjia/destep/issues/33),
   [\#44](https://github.com/hongyuanjia/destep/issues/44)).
-- Added `radiation_time = "hour_start"` and `radiation_time = "auto"`
-  options alongside the default `"centered"` approximation, recording
-  the selected convention and candidate diagnostics in EPW headers and
-  audits and distinguishing source weather field errors from ambiguous
-  or inconsistent hour interpretations
+- Added `radiation_time = "hour_start"`, `"hour_end"`, and `"auto"`
+  options alongside the default `"centered"` approximation, plus
+  explicit `weather_repair = c("strict", "dest_compat")` (non-silent
+  night-beam zeroing, extreme DNI capping, `DHI <- min(DHI, GHI)`
+  clamping, and `0.0055 g/kg` low-temperature quantization guard),
+  recording all repairs and diagnostics in `destep_audit(epw)`
   ([\#43](https://github.com/hongyuanjia/destep/issues/43),
-  [\#54](https://github.com/hongyuanjia/destep/issues/54)).
+  [\#54](https://github.com/hongyuanjia/destep/issues/54),
+  [\#68](https://github.com/hongyuanjia/destep/issues/68)).
 
 ### Schema & IO
 
@@ -261,10 +294,21 @@
   [\#12](https://github.com/hongyuanjia/destep/issues/12),
   [\#13](https://github.com/hongyuanjia/destep/issues/13),
   [\#33](https://github.com/hongyuanjia/destep/issues/33)).
+- Cataloged all 35 previously uncataloged non-empty DeST tables and
+  their 465 fields across `inst/schema/tables.tsv` and
+  `inst/schema/fields.tsv` (bringing uncataloged non-empty tables to 0
+  across the 163-model prototype corpus), and explicitly audited
+  `ENERGY_LIFT_ESCALATOR`, `ENERGY_PUMP_FAN`, and `ENERGY_PUMP_GROUP` in
+  `destep_audit(idf)$auxiliary_energy` and `Version` comments as
+  non-heat-balance auxiliary electricity never converted to room
+  internal gains.
 - Hardened Access-to-SQLite failure cleanup so failed ODBC or MDBTools
   attempts close partially created SQLite targets before fallback or
   error propagation
-  ([\#32](https://github.com/hongyuanjia/destep/issues/32)).
+  ([\#32](https://github.com/hongyuanjia/destep/issues/32)), and passed
+  `table_type = "TABLE"` with `check.names = FALSE` on ODBC imports so
+  Access saved queries are excluded and verbatim space-containing column
+  names match MDBTools outputs across platforms.
 - Added CI coverage for real DeST ACCDB-to-SQLite-to-IDF conversion
   using a cached GitHub release fixture, fixed Homebrew Actions pinning,
   and configured EnergyPlus 23.1 and 26.1 validation in CI

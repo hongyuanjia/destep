@@ -75,6 +75,8 @@ A classed list inheriting from `"destep_audit"`:
   - `state_controls`:
 
     Named list with `people` and `ventilation` register lists,
+    `thermostat_tolerance` (typed `data.table` of per-zone
+    startup-tolerance status/reason/schedule/EMS metadata),
     `source_results_consumed`, `prediction_site_policy`, and
     `limitations`.
 
@@ -158,6 +160,28 @@ A classed list inheriting from `"destep_audit"`:
     Named list always containing `bindings` (typed `data.table`),
     `receivers` (typed `data.table`), `target` (character scalar), and
     `limits` (character vector).
+
+  - `auxiliary_energy`:
+
+    Named list recording non-heat-balance auxiliary electricity tables
+    (`ENERGY_LIFT_ESCALATOR`, `ENERGY_PUMP_FAN`, `ENERGY_PUMP_GROUP`)
+    with `records` (typed `data.table`), `heat_balance_policy`, and
+    `limits`. Never converted to zone internal gains.
+
+  - `heating_system`:
+
+    Named list recording `HEATING_SYSTEM` / `HEATING_PIPE` /
+    `ROOM.RADIATOR_AREA` / `ROOM.SET_FCU_MAX_*` template status
+    (`absent`, `inert_template_placeholder`, or
+    `unconverted_active_heating`), `active_heating_pipe_rooms` count,
+    `rooms` (typed `data.table` populated only when
+    `ROOM.OF_HEATING_PIPE > 0`), and `limits`.
+
+  - `storey_expansion`:
+
+    Named list with `mode` (`"group"` or `"expand"`), `storeys` (typed
+    per-storey expansion `data.table`), and `totals` (zone count, floor
+    area, and volume verification list).
 
 - For [`to_epw()`](to_epw.md) weather objects, an object of class
   `c("destep_epw_audit", "destep_audit")` with fields covering weather

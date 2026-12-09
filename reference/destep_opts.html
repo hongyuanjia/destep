@@ -60,10 +60,12 @@ approximation and do not promise full DeST solver equivalence.</p>
 <span>  run_period <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">1L</span>, <span class="fl">365L</span><span class="op">)</span>,</span>
 <span>  hvac <span class="op">=</span> <span class="st">"auto"</span>,</span>
 <span>  hvac_options <span class="op">=</span> <span class="cn">NULL</span>,</span>
+<span>  storey_multiplier <span class="op">=</span> <span class="st">"group"</span>,</span>
 <span>  surface_convection <span class="op">=</span> <span class="st">"dest"</span>,</span>
 <span>  ventilation_density <span class="op">=</span> <span class="st">"outdoor"</span>,</span>
 <span>  occupant_sensible <span class="op">=</span> <span class="st">"nominal"</span>,</span>
-<span>  ventilation_control <span class="op">=</span> <span class="st">"outdoor_band"</span></span>
+<span>  ventilation_control <span class="op">=</span> <span class="st">"outdoor_band"</span>,</span>
+<span>  thermostat_tolerance <span class="op">=</span> <span class="st">"none"</span></span>
 <span><span class="op">)</span></span>
 <span></span>
 <span><span class="co"># S3 method for class 'destep_options'</span></span>
@@ -190,6 +192,24 @@ Effective values and origins are recorded per system in
 <code>destep_audit(model)$hvac$effective_options</code> and IDF comments.</p></dd>
 
 
+<dt id="arg-storey-multiplier">storey_multiplier<a class="anchor" aria-label="anchor" href="#arg-storey-multiplier"></a></dt>
+<dd><p>[string] How <code>STOREY.MULTIPLE</code> is represented in
+the EnergyPlus model. <code>"group"</code> (default) keeps one representative zone
+per room and maps <code>STOREY.MULTIPLE</code> to <code>ZoneGroup</code>, matching native DeST
+<code>bshell</code> coupling; unequal multipliers across interzone boundaries
+retain their <code>destep_unequal_storey_multipliers</code> audit warning.
+<code>"expand"</code> physically stacks each storey with <code>STOREY.MULTIPLE &gt; 1</code>
+along the Z axis by <code>STOREY.HEIGHT</code> into <code>MULTIPLE</code> independent zones
+with deterministic <code>::L&lt;k&gt;</code> suffixes, clones surfaces, openings,
+attached shading, internal mass, internal gains, moisture EMS,
+ventilation, same-storey <code>ZoneMixing</code>, thermostats, <code>IdealLoads</code>, and
+state-control EMS, sets all <code>ZoneGroup</code> multipliers to <code>1</code>, and
+rewires internal <code>k &lt;-&gt; k+1</code> horizontal interfaces across Topologies
+A, B, and C. Non-prismatic rooms (<code>|fl_area - cl_area| &gt; 0.01 m2</code>),
+multi-storey voids, repeated ground contacts, and multiplied physical
+HVAC loops fail closed with <code>destep_storey_expand_unsupported</code>.</p></dd>
+
+
 <dt id="arg-surface-convection">surface_convection<a class="anchor" aria-label="anchor" href="#arg-surface-convection"></a></dt>
 <dd><p>[string] <code>"dest"</code> (default)
 retains fixed source coefficients on walls, floors, roofs, windows and
@@ -226,6 +246,21 @@ reproduce the DeST coupled solver or guarantee improved annual loads.
 This option retains Site:Location (including elevation) when weather
 headers differ, keeping the predictor and standard-density flow on
 the same site reference. It does not read external simulation results.</p></dd>
+
+
+<dt id="arg-thermostat-tolerance">thermostat_tolerance<a class="anchor" aria-label="anchor" href="#arg-thermostat-tolerance"></a></dt>
+<dd><p>[string] <code>"none"</code> (default) ignores DeST
+<code>ROOM_TYPE_DATA.AC_T_MIN_SCHEDULE</code> and <code>AC_T_MAX_SCHEDULE</code>, matching
+default <code>bshell.exe</code> without <code>-ea</code>. <code>"dest_startup"</code> emits standalone
+EMS per controlled zone reproducing DeST <code>-ea</code> startup-tolerance latch
+control: a single cooling/heating boolean latch (<code>P_AcOn</code>, initialized
+to <code>1</code>) resets to <code>0</code> only when <code>AC_SCHEDULE == 0</code>, triggers back to <code>1</code>
+when the predicted free-floating zone temperature <code>tbz(t)</code> exits
+<code>[AC_T_MIN, AC_T_MAX]</code>, and gates IdealLoads availability while keeping
+<code>[SET_T_MIN, SET_T_MAX]</code> regulation. It requires <code>hvac = "ideal_loads"</code>
+(or <code>"auto"</code> resolving to <code>"ideal_loads"</code>) and EnergyPlus 26.1 or
+newer. Zones whose active <code>AC_T</code> bounds match or are non-widening
+relative to <code>SET_T</code> are skipped and recorded in <code><a href="destep_audit.html">destep_audit()</a></code>.</p></dd>
 
 
 <dt id="arg-x">x<a class="anchor" aria-label="anchor" href="#arg-x"></a></dt>
@@ -336,9 +371,11 @@ unrepresented. See <code><a href="to_idf.html">to_idf()</a></code> for the saved
 <span class="r-out co"><span class="r-pr">#&gt;</span>   schedule: compact</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   run_period: day 1 to 365</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   hvac: auto</span>
+<span class="r-out co"><span class="r-pr">#&gt;</span>   storey_multiplier: group</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   surface_convection: dest</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   ventilation: density=outdoor, control=outdoor_band</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   occupant_sensible: nominal</span>
+<span class="r-out co"><span class="r-pr">#&gt;</span>   thermostat_tolerance: none</span>
 <span class="r-in"><span><span class="co"># File schedules remain annual even when simulating days 59 through 61.</span></span></span>
 <span class="r-in"><span><span class="fu">destep_opts</span><span class="op">(</span>schedule_format <span class="op">=</span> <span class="st">"file"</span>, schedule_directory <span class="op">=</span> <span class="st">"schedules"</span>,</span></span>
 <span class="r-in"><span>    run_period <span class="op">=</span> <span class="fu"><a href="https://rdrr.io/r/base/c.html" class="external-link">c</a></span><span class="op">(</span><span class="fl">59L</span>, <span class="fl">61L</span><span class="op">)</span><span class="op">)</span></span></span>
@@ -346,9 +383,11 @@ unrepresented. See <code><a href="to_idf.html">to_idf()</a></code> for the saved
 <span class="r-out co"><span class="r-pr">#&gt;</span>   schedule: file (directory: schedules)</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   run_period: day 59 to 61</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   hvac: auto</span>
+<span class="r-out co"><span class="r-pr">#&gt;</span>   storey_multiplier: group</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   surface_convection: dest</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   ventilation: density=outdoor, control=outdoor_band</span>
 <span class="r-out co"><span class="r-pr">#&gt;</span>   occupant_sensible: nominal</span>
+<span class="r-out co"><span class="r-pr">#&gt;</span>   thermostat_tolerance: none</span>
 <span class="r-in"><span><span class="va">opts</span> <span class="op">&lt;-</span> <span class="fu">destep_opts</span><span class="op">(</span></span></span>
 <span class="r-in"><span>    surface_convection <span class="op">=</span> <span class="st">"energyplus"</span>,</span></span>
 <span class="r-in"><span>    hvac_options <span class="op">=</span> <span class="fu"><a href="destep_hvac_opts.html">destep_hvac_opts</a></span><span class="op">(</span>supply_fan_delta_pressure_pa <span class="op">=</span> <span class="fl">800</span><span class="op">)</span></span></span>
