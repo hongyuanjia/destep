@@ -12,6 +12,7 @@
 ^README\.Rmd$
 
 ^data-raw$
+^tools($|/)
 ^[Rr]esearch($|/)
 ^[Tt][Mm][Pp]($|/)
 ^inst/validation($|/)

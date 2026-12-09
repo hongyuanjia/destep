@@ -1720,3 +1720,86 @@ test_that("to_idf() compiles non-HVAC modes in one batched conv__load() with zer
         expect_identical(combine_n, 1L, info = mode)
     }
 })
+
+test_that("to_idf() audits auxiliary electricity without internal gains and warns on active heating pipes only", {
+    skip_on_cran()
+    src_with_aux <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src_with_aux), add = TRUE)
+
+    # Add ENERGY_PUMP_FAN and ENERGY_PUMP_GROUP alongside fixture's
+    # ENERGY_LIFT_ESCALATOR, keeping ROOM.OF_HEATING_PIPE = 0.
+    DBI::dbWriteTable(
+        src_with_aux,
+        "ENERGY_PUMP_FAN",
+        data.frame(ID = 24548L, NAME = "ToiletFan", SCHEDULE = 15L),
+        append = TRUE
+    )
+    DBI::dbWriteTable(
+        src_with_aux,
+        "ENERGY_PUMP_GROUP",
+        data.frame(ID = 24547L, NAME = "FeedPump", SCHEDULE = 15L),
+        append = TRUE
+    )
+
+    src_no_aux <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src_no_aux), add = TRUE)
+    DBI::dbExecute(src_no_aux, "DELETE FROM ENERGY_LIFT_ESCALATOR")
+
+    warn_classes <- character()
+    idf_aux <- withCallingHandlers(
+        to_idf(src_with_aux, ver = "23.1"),
+        warning = function(w) {
+            warn_classes <<- c(warn_classes, class(w)[[1L]])
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_false("destep_unconverted_heating_system" %in% warn_classes)
+
+    aud_aux <- destep_audit(idf_aux)
+    expect_identical(
+        aud_aux$heating_system$status,
+        "inert_template_placeholder"
+    )
+    expect_identical(aud_aux$heating_system$active_heating_pipe_rooms, 0L)
+    expect_identical(
+        aud_aux$auxiliary_energy$records$source_table,
+        c("ENERGY_LIFT_ESCALATOR", "ENERGY_PUMP_FAN", "ENERGY_PUMP_GROUP")
+    )
+    expect_true(all(
+        aud_aux$auxiliary_energy$records$heat_balance_impact == "none"
+    ))
+
+    # Auxiliary tables must NEVER alter zone internal-gain objects.
+    idf_no_aux <- suppressWarnings(to_idf(src_no_aux, ver = "23.1"))
+    gain_classes <- c("People", "Lights", "ElectricEquipment", "OtherEquipment")
+    expect_identical(
+        idf_aux$to_table(class = gain_classes),
+        idf_no_aux$to_table(class = gain_classes)
+    )
+
+    # Activating ROOM.OF_HEATING_PIPE > 0 triggers destep_unconverted_heating_system.
+    first_room <- DBI::dbGetQuery(
+        src_with_aux,
+        "SELECT ID FROM ROOM ORDER BY ID LIMIT 1"
+    )$ID[[1L]]
+    DBI::dbExecute(
+        src_with_aux,
+        sprintf("UPDATE ROOM SET OF_HEATING_PIPE = 1 WHERE ID = %d", first_room)
+    )
+    heat_warns <- character()
+    idf_heat <- withCallingHandlers(
+        to_idf(src_with_aux, ver = "23.1"),
+        warning = function(w) {
+            heat_warns <<- c(heat_warns, class(w)[[1L]])
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_true("destep_unconverted_heating_system" %in% heat_warns)
+    aud_heat <- destep_audit(idf_heat)
+    expect_identical(
+        aud_heat$heating_system$status,
+        "unconverted_active_heating"
+    )
+    expect_identical(aud_heat$heating_system$active_heating_pipe_rooms, 1L)
+    expect_identical(aud_heat$heating_system$rooms$room_id, first_room)
+})

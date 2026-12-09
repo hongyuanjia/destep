@@ -1,27 +1,45 @@
-# Resolve one incident angle of the recovered positive-TYPE N2 optical stack.
+# Resolve one incident angle of the recovered positive-TYPE N1/N2 optical stack.
 # Angles are radians; the native grazing branch has no absorbed solar energy.
-window__n2_angle <- function(parameter, angle = 0) {
+window__layer_angle <- function(parameter, layer_num, angle = 0) {
     if (abs(angle) >= pi / 2 - 1e-6) {
         return(c(tau = 0, rho = 1))
     }
-    index <- c(1, 1.526, 1, parameter, 1.526, 1)
+    if (
+        !is.numeric(layer_num) ||
+            length(layer_num) != 1L ||
+            !(layer_num %in% c(1, 2))
+    ) {
+        abort(
+            sprintf("Unsupported verified window layer count: %s.", layer_num)
+        )
+    }
+    layer_num <- as.integer(layer_num)
+    if (layer_num == 1L) {
+        index <- c(1, 1.526, parameter, 1)
+        kl <- c(0, .0588, 0, 0)
+    } else {
+        index <- c(1, 1.526, 1, parameter, 1.526, 1)
+        kl <- c(0, .0588, 0, 0, .0588, 0)
+    }
+    n_medium <- length(index)
+    n_iface <- n_medium - 1L
     theta <- asin(sin(angle) / index)
-    attenuation <- exp(-c(0, .0588, 0, 0, .0588, 0) / cos(theta))
+    attenuation <- exp(-kl / cos(theta))
     # DeST uses normal Fresnel reflection below 30 degrees, while retaining
     # the refracted angle in attenuation. Do not replace this with EP's fit.
     reflection <- if (abs(angle) < pi / 6) {
-        ((index[-6L] - index[-1L]) / (index[-6L] + index[-1L]))^2
+        ((index[-n_medium] - index[-1L]) / (index[-n_medium] + index[-1L]))^2
     } else {
-        difference <- theta[-6L] - theta[-1L]
-        total <- theta[-6L] + theta[-1L]
+        difference <- theta[-n_medium] - theta[-1L]
+        total <- theta[-n_medium] + theta[-1L]
         .5 *
             ((sin(difference) / sin(total))^2 +
                 (tan(difference) / tan(total))^2)
     }
-    effective <- numeric(6L)
-    transmission <- numeric(5L)
-    # Multiple reflections require a backward recurrence over five interfaces.
-    for (i in 5:1) {
+    effective <- numeric(n_medium)
+    transmission <- numeric(n_iface)
+    # Multiple reflections require a backward recurrence over all interfaces.
+    for (i in rev(seq_len(n_iface))) {
         tail <- attenuation[i + 1L]^2 * effective[i + 1L]
         transmission[i] <- (1 - reflection[i]) / (1 - reflection[i] * tail)
         effective[i] <- 1 - (1 - tail) * transmission[i]
@@ -29,20 +47,28 @@ window__n2_angle <- function(parameter, angle = 0) {
     c(tau = prod(transmission * attenuation[-1L]), rho = effective[1L])
 }
 
-# Package-private memoization cache for pure SC -> N2 optics solves.
-.window_n2_optics_cache <- new.env(parent = emptyenv())
+# Package-private memoization cache for pure (layer_num, SC) -> optics solves.
+.window_optics_cache <- new.env(parent = emptyenv())
 
-# Reconstruct the positive-TYPE two-layer optical subroutine recovered from the
-# native binary. These are effective solar properties, not a SYS_WINDOW stack.
-window__n2_optics <- function(sc) {
-    cacheable <- is.numeric(sc) && length(sc) == 1L && is.finite(sc)
+# Reconstruct the positive-TYPE single- or two-layer optical subroutine
+# recovered from the native binary. These are effective solar properties, not a
+# SYS_WINDOW stack.
+window__layer_optics <- function(sc, layer_num) {
+    layer_num <- as.integer(layer_num)
+    cacheable <- is.numeric(sc) &&
+        length(sc) == 1L &&
+        is.finite(sc) &&
+        length(layer_num) == 1L &&
+        layer_num %in% c(1L, 2L)
     if (cacheable) {
-        key <- sprintf("%.17g", sc)
-        if (exists(key, envir = .window_n2_optics_cache, inherits = FALSE)) {
-            return(get(key, envir = .window_n2_optics_cache, inherits = FALSE))
+        key <- sprintf("N%d|%.17g", layer_num, sc)
+        if (exists(key, envir = .window_optics_cache, inherits = FALSE)) {
+            return(get(key, envir = .window_optics_cache, inherits = FALSE))
         }
     }
-    solve <- window__n2_angle
+    solve <- function(parameter, angle = 0) {
+        window__layer_angle(parameter, layer_num, angle)
+    }
     # Match the native search bounds, initial trials and stopping rule. A target
     # above achievable transmission is retained as a bounded-fit diagnostic.
     target <- EP_WINDOW_OPTICS$sc_to_shgc * sc
@@ -81,14 +107,14 @@ window__n2_optics <- function(sc) {
         parameter = parameter,
         nominal_tau = target
     )
-    if (cacheable && length(.window_n2_optics_cache) < 1024L) {
-        assign(key, out, envir = .window_n2_optics_cache)
+    if (cacheable && length(.window_optics_cache) < 1024L) {
+        assign(key, out, envir = .window_optics_cache)
     }
     out
 }
 
 # Source angle tables use the maintained Table:Lookup schema introduced in 9.2.
-# Only an actually emitted detailed N2 window raises the generation baseline;
+# Only an actually emitted detailed N1/N2 window raises the generation baseline;
 # unused catalogue types and explicit aggregate fallbacks do not require it.
 window__angle_generation_version <- function(dest, target) {
     if (!"WINDOW" %in% db_list_tables(dest)) {
@@ -102,7 +128,7 @@ window__angle_generation_version <- function(dest, target) {
     if (numeric_version(as.character(target)) < minimum) {
         abort(
             paste(
-                "SC-derived positive-TYPE N2 angle optics require EnergyPlus",
+                "SC-derived positive-TYPE N1/N2 angle optics require EnergyPlus",
                 "9.2.0 or newer for Table:Lookup; normal-only fallback would",
                 "discard verified source angular inputs."
             ),
@@ -113,30 +139,33 @@ window__angle_generation_version <- function(dest, target) {
 }
 
 # Build 91-angle grey equivalent long-table records at two wavelengths for one
-# or more distinct SC values, expanding via conv__load() only when compile = TRUE.
+# or more distinct (layer_num, SC) pairs, expanding via conv__load() only when
+# compile = TRUE.
 # EnergyPlus table ordering makes the last dimension vary fastest, so every
 # angle repeats at .1 and 4 um. The source is not spectral: the wavelength
 # copies and reciprocal back curve are declared approximations, independent of
 # native fixed-60-degree diffuse.
-window__angle_objects <- function(ep, name, sc, compile = TRUE) {
+window__angle_objects <- function(ep, name, sc, layer_num, compile = TRUE) {
     checkmate::assert_flag(compile)
     n_sc <- length(sc)
     if (n_sc == 0L) {
         return(list(output = NULL, names = character()))
     }
-    solve <- window__n2_angle
+    if (length(layer_num) != n_sc) {
+        abort("`layer_num` must match the length of `sc`.")
+    }
     angles_rad <- (0:90) * pi / 180
     angle_str <- as.character(0:90)
     wave_str <- c("0.1", "4")
 
-    # Each distinct SC emits 6 objects:
+    # Each distinct (layer_num, SC) emits 6 objects:
     #   1: Table:IndependentVariable (Angle, 101 fields)
     #   2: Table:IndependentVariable (Grey Wavelength, 12 fields)
     #   3: Table:IndependentVariableList (Axes, 3 fields)
     #   4: Table:Lookup (Tau, 192 fields)
     #   5: Table:Lookup (Front Rho, 192 fields)
     #   6: Table:Lookup (Back Rho, 192 fields)
-    # Total = 692 fields per unique SC.
+    # Total = 692 fields per unique (layer_num, SC).
     obj_classes <- rep(
         c(
             "Table:IndependentVariable",
@@ -155,10 +184,13 @@ window__angle_objects <- function(ep, name, sc, compile = TRUE) {
     lookup_names <- matrix(character(3L * n_sc), nrow = n_sc, ncol = 3L)
 
     for (k in seq_len(n_sc)) {
-        optics <- window__n2_optics(sc[[k]])
+        ln <- as.integer(layer_num[[k]])
+        optics <- window__layer_optics(sc[[k]], ln)
         curve <- vapply(
             angles_rad,
-            function(angle) solve(optics[["parameter"]], angle),
+            function(angle) {
+                window__layer_angle(optics[["parameter"]], ln, angle)
+            },
             numeric(2L)
         )
         if (
@@ -168,7 +200,10 @@ window__angle_objects <- function(ep, name, sc, compile = TRUE) {
                 any(colSums(curve) > 1 + 1e-12)
         ) {
             abort(
-                "Recovered N2 angle optics violate the optical energy budget."
+                sprintf(
+                    "Recovered N%d angle optics violate the optical energy budget.",
+                    ln
+                )
             )
         }
 
@@ -505,12 +540,22 @@ window__type_performance <- function(dest) {
             )
             shgc <- EP_WINDOW_OPTICS$sc_to_shgc * window$SC
             data.table::set(window, NULL, "SHGC", shgc)
+            # Native bshell enforces K in [1e-6, 6.33456] for positive-TYPE N1.
+            n1_selected <- !is.na(window$TYPE_ID) &
+                window$TYPE_ID > 0 &
+                is.finite(window$LAYER_NUM) &
+                window$LAYER_NUM == 1
+            k_valid <- is.finite(window$K) &
+                data.table::fifelse(
+                    n1_selected,
+                    window$K >= 1e-6 & window$K <= 6.33456,
+                    window$K > 0.0
+                )
             data.table::set(
                 window,
                 NULL,
                 "TYPE_DATA_VALID",
-                is.finite(window$K) &
-                    window$K > 0.0 &
+                k_valid &
                     is.finite(shgc) &
                     shgc > 0.0 &
                     shgc <= 1.0
@@ -562,12 +607,14 @@ window__type_performance <- function(dest) {
                     NULL,
                     "FALLBACK_REASON",
                     data.table::fcase(
-                        !window$TYPE_RECORD_FOUND                   ,
-                        "missing WINDOW_TYPE_DATA record"           ,
-                        !is.finite(window$K) | window$K <= 0.0      ,
-                        "invalid K value"                           ,
-                        !is.finite(shgc) | shgc <= 0.0 | shgc > 1.0 ,
-                        "invalid SC value"                          ,
+                        !window$TYPE_RECORD_FOUND                                     ,
+                        "missing WINDOW_TYPE_DATA record"                             ,
+                        n1_selected & !k_valid                                        ,
+                        "invalid K value (single-layer K must be in [1e-6, 6.33456])" ,
+                        !k_valid                                                      ,
+                        "invalid K value"                                             ,
+                        !is.finite(shgc) | shgc <= 0.0 | shgc > 1.0                   ,
+                        "invalid SC value"                                            ,
                         default = NA_character_
                     )
                 )
@@ -675,11 +722,11 @@ window__effective_performance <- function(value, preloaded) {
             if (collapse::any_duplicated(value$WINDOW_ID)) {
                 abort("Ambiguous window face emissivity references.")
             }
-            n2 <- is.finite(value$LAYER_NUM) &
-                value$LAYER_NUM == 2 &
+            native_supported_check <- is.finite(value$LAYER_NUM) &
+                value$LAYER_NUM %in% c(1, 2) &
                 value$TYPE_ID > 0
             invalid <- which(
-                n2 &
+                native_supported_check &
                     (!is.finite(value$SIDE1_BLACKNESS) |
                         value$SIDE1_BLACKNESS < 0 |
                         value$SIDE1_BLACKNESS > 1 |
@@ -690,7 +737,7 @@ window__effective_performance <- function(value, preloaded) {
             if (length(invalid)) {
                 abort(
                     sprintf(
-                        "Invalid or unresolved two-layer window BLACKNESS for WINDOW.ID=%s.",
+                        "Invalid or unresolved window BLACKNESS for WINDOW.ID=%s.",
                         paste(value$WINDOW_ID[invalid], collapse = ",")
                     ),
                     class = "destep_invalid_window_emissivity"
@@ -698,10 +745,14 @@ window__effective_performance <- function(value, preloaded) {
             }
         }
     }
+    native_n1 <- value$TYPE_ID > 0 &
+        is.finite(value$LAYER_NUM) &
+        value$LAYER_NUM == 1
     native_n2 <- value$TYPE_ID > 0 &
         is.finite(value$LAYER_NUM) &
         value$LAYER_NUM == 2
-    # Saved visible tau/rho are not consumed by the verified positive N2
+    native_supported <- native_n1 | native_n2
+    # Saved visible tau/rho are not consumed by the verified positive N1/N2
     # thermal/solar/GUI daylighting paths. They are retained without imposing
     # a target optical budget on dormant source metadata.
     data.table::set(
@@ -714,13 +765,15 @@ window__effective_performance <- function(value, preloaded) {
         value,
         NULL,
         "SOURCE_VISIBLE_USAGE",
-        data.table::fifelse(
-            native_n2,
-            "not_used_in_verified_positive_N2_branch",
-            "unverified_native_visible_path"
+        data.table::fcase(
+            native_n1                                 ,
+            "not_used_in_verified_positive_N1_branch" ,
+            native_n2                                 ,
+            "not_used_in_verified_positive_N2_branch" ,
+            default = "unverified_native_visible_path"
         )
     )
-    detailed <- native_n2 &
+    detailed <- native_supported &
         is.finite(value$SIDE1_BLACKNESS) &
         value$SIDE1_BLACKNESS > 0 &
         value$SIDE1_BLACKNESS <= 1 &
@@ -731,21 +784,26 @@ window__effective_performance <- function(value, preloaded) {
         value,
         NULL,
         "REPRESENTATION",
-        data.table::fifelse(
-            detailed,
-            "EquivalentGlazing: SC-derived N2 source angle solar/grey-visible optics",
-            "SimpleGlazing: nominal SHGC = 0.87 * SC"
+        data.table::fcase(
+            detailed & native_n1                                                      ,
+            "EquivalentGlazing: SC-derived N1 source angle solar/grey-visible optics" ,
+            detailed & native_n2                                                      ,
+            "EquivalentGlazing: SC-derived N2 source angle solar/grey-visible optics" ,
+            default = "SimpleGlazing: nominal SHGC = 0.87 * SC"
         )
     )
     data.table::set(value, NULL, "DETAILED_EQUIVALENT", detailed)
-    # For the recovered N2 branch, G/A = row_K / max(1/type_U - .157861, 1e-6).
+    # For recovered N1/N2 branches, G/A = row_K / max(1/type_U - film_r, 1e-6),
+    # with native film constants 0.157864 (N1) and 0.157861 (N2).
     # This alters conductivity, never fenestration geometry or multiplier.
     # The same native resistance applies when missing target emissivity support
     # requires SimpleGlazing; target representation cannot choose source films.
-    resistance <- data.table::fifelse(
-        native_n2,
-        pmax(1 / value$K - .157861, 1e-6) / value$ROW_K,
-        (1 / value$K - EP_WINDOW_OPTICS$dest_film_r) / value$ROW_K
+    resistance <- data.table::fcase(
+        native_n1                                       ,
+        pmax(1 / value$K - .157864, 1e-6) / value$ROW_K ,
+        native_n2                                       ,
+        pmax(1 / value$K - .157861, 1e-6) / value$ROW_K ,
+        default = (1 / value$K - EP_WINDOW_OPTICS$dest_film_r) / value$ROW_K
     )
     data.table::set(value, NULL, "GLASS_RESISTANCE", resistance)
     for (name in c(
@@ -758,31 +816,37 @@ window__effective_performance <- function(value, preloaded) {
     )) {
         data.table::set(value, NULL, name, rep(NA_real_, count))
     }
-    # Map each unique N2 type once via collapse::fmatch() instead of scanning
-    # all window rows inside a per-type loop.
-    n2_rows <- collapse::whichv(native_n2, TRUE)
-    if (length(n2_rows) > 0L) {
-        n2_type_ids <- value$TYPE_ID[n2_rows]
-        unique_types <- collapse::funique(n2_type_ids)
-        first_idx <- collapse::fmatch(unique_types, n2_type_ids)
-        type_pos <- collapse::fmatch(n2_type_ids, unique_types)
+    # Map each unique supported (LAYER_NUM, SC) once via collapse::fmatch()
+    # instead of scanning all window rows inside a per-type loop.
+    sup_rows <- collapse::whichv(native_supported, TRUE)
+    if (length(sup_rows) > 0L) {
+        sup_keys <- sprintf(
+            "N%d|%.17g",
+            as.integer(value$LAYER_NUM[sup_rows]),
+            value$SC[sup_rows]
+        )
+        unique_keys <- collapse::funique(sup_keys)
+        first_idx <- collapse::fmatch(unique_keys, sup_keys)
+        type_pos <- collapse::fmatch(sup_keys, unique_keys)
         optics_mat <- vapply(
-            value$SC[n2_rows[first_idx]],
-            window__n2_optics,
+            sup_rows[first_idx],
+            function(row) {
+                window__layer_optics(value$SC[[row]], value$LAYER_NUM[[row]])
+            },
             numeric(6L)
         )
         # The GUI daylighting path shares the SC optical stack. Also use its
-        # normal VT if thermal constraints retain SimpleGlazing for this N2
+        # normal VT if thermal constraints retain SimpleGlazing for this N1/N2
         # type, so a dormant saved VT cannot gain new target meaning.
         tau_vec <- optics_mat[1L, type_pos]
         rho_vec <- optics_mat[2L, type_pos]
-        data.table::set(value, n2_rows, "NORMAL_VISIBLE_TAU", tau_vec)
-        data.table::set(value, n2_rows, "NORMAL_VISIBLE_RHO", rho_vec)
-        data.table::set(value, n2_rows, "LIGHT_TRANS_RATIO", tau_vec)
+        data.table::set(value, sup_rows, "NORMAL_VISIBLE_TAU", tau_vec)
+        data.table::set(value, sup_rows, "NORMAL_VISIBLE_RHO", rho_vec)
+        data.table::set(value, sup_rows, "LIGHT_TRANS_RATIO", tau_vec)
 
-        det_mask <- detailed[n2_rows]
+        det_mask <- detailed[sup_rows]
         if (any(det_mask)) {
-            det_rows <- n2_rows[det_mask]
+            det_rows <- sup_rows[det_mask]
             det_pos <- type_pos[det_mask]
             data.table::set(
                 value,
@@ -873,14 +937,15 @@ window__equivalent_objects <- function(ep, windows, compile = TRUE) {
             numeric_version(EP_VERSIONS$window_angle_min)
     ) {
         abort(
-            "SC-derived N2 angle optics require EnergyPlus 9.2.0 or newer.",
+            "SC-derived N1/N2 angle optics require EnergyPlus 9.2.0 or newer.",
             class = "destep_unsupported_window_angle_target"
         )
     }
 
-    # Deduplicate 91-point angular optics tables by exact SC so variants with
-    # different row K or face emissivities share identical Table:Lookup objects.
-    sc_keys <- sprintf("%.17g", windows$SC)
+    # Deduplicate 91-point angular optics tables by exact (layer_num, SC) so
+    # variants with different row K or face emissivities share Table:Lookup
+    # objects without colliding between N=1 and N=2 stacks of equal SC.
+    sc_keys <- sprintf("N%d|%.17g", as.integer(windows$LAYER_NUM), windows$SC)
     unique_keys <- collapse::funique(sc_keys)
     first_idx <- collapse::fmatch(unique_keys, sc_keys)
     sc_group <- collapse::fmatch(sc_keys, unique_keys)
@@ -888,6 +953,7 @@ window__equivalent_objects <- function(ep, windows, compile = TRUE) {
         ep,
         paste0(windows$SIMPLE_GLAZING_NAME[first_idx], " Source Optics"),
         windows$SC[first_idx],
+        windows$LAYER_NUM[first_idx],
         compile = FALSE
     )
     table_names <- if (length(first_idx) == 1L) {
@@ -927,13 +993,18 @@ window__equivalent_objects <- function(ep, windows, compile = TRUE) {
             ),
             "Native 0-90 degree solar angle curves reconstructed from SC at 1-degree intervals; nominal 0.87*SC is the source index-search target, not an SHGC mapping.",
             sprintf(
-                "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N2 branch; retained as source metadata.",
+                "Saved LIGHT_TRANS_RATIO=%.12g and LIGHT_REFLECT_RATIO=%.12g are not used in the verified positive TYPE N%d branch; retained as source metadata.",
                 windows$SOURCE_LIGHT_TRANS_RATIO[[i]],
-                windows$SOURCE_LIGHT_REFLECT_RATIO[[i]]
+                windows$SOURCE_LIGHT_REFLECT_RATIO[[i]],
+                windows$LAYER_NUM[[i]]
             ),
             "Visible reflectance uses the recovered stack as a declared grey equivalent; native daylighting room reflection uses separate area weights.",
             "Two-wavelength grey spectral equivalent; EP angular polynomial fit and hemispherical diffuse integration remain, rather than DeST fixed-60-degree diffuse values. Back reflectance assumed equal to front.",
-            "Native solar absorption node placement and glass heat capacity are not represented."
+            if (windows$LAYER_NUM[[i]] == 1L) {
+                "Native N1 single center-node thermal/absorption boundary (inside LW and solar absorption attach directly to center node, bypassing inner 0.5*R_g) and glass heat capacity are not represented."
+            } else {
+                "Native solar absorption node placement and glass heat capacity are not represented."
+            }
         )
         comments[[2L * i - 1L]] <- glazing_comment
         comments[[2L * i]] <- glazing_comment
@@ -1219,10 +1290,12 @@ window__diagnostics <- function(window_type) {
         SIDE1_BLACKNESS = side1_blackness,
         SIDE2_BLACKNESS = side2_blackness,
         REPRESENTATION = window_type$REPRESENTATION,
-        UNREPRESENTED = data.table::fifelse(
-            window_type$DETAILED_EQUIVALENT,
-            "physical panes; angular interpolation; grey spectra; diffuse integration; absorption location; glass heat capacity; asymmetric back optics; native daylighting room reflection",
-            "physical panes; angular/diffuse optics; absorption location; glass heat capacity; two face BLACKNESS values"
+        UNREPRESENTED = data.table::fcase(
+            window_type$DETAILED_EQUIVALENT & window_type$LAYER_NUM == 1                                                                                                                                ,
+            "physical panes; angular interpolation; grey spectra; diffuse integration; center-node LW/solar placement; glass heat capacity; asymmetric back optics; native daylighting room reflection" ,
+            window_type$DETAILED_EQUIVALENT                                                                                                                                                             ,
+            "physical panes; angular interpolation; grey spectra; diffuse integration; absorption location; glass heat capacity; asymmetric back optics; native daylighting room reflection"            ,
+            default = "physical panes; angular/diffuse optics; absorption location; glass heat capacity; two face BLACKNESS values"
         )
     )
     for (name in c(
@@ -1321,10 +1394,10 @@ window__glazing_comments <- function(simple_glazing, windows) {
                 bt_shgc[[index]]
             ),
             "Equivalent glazing from active WINDOW.TYPE -> WINDOW_TYPE_DATA K/SC.",
-            "Positive TYPE N2 glass resistance is max(1/type_U - .157861, 1e-6)/row_K; other branches use (1/type_U - 1/8.7 - 1/23.3)/row_K.",
+            "Positive TYPE N1 glass resistance is max(1/type_U - .157864, 1e-6)/row_K; N2 is max(1/type_U - .157861, 1e-6)/row_K; other branches use (1/type_U - 1/8.7 - 1/23.3)/row_K.",
             "SHGC = 0.87 * SC is an assumed aggregate mapping; it is not verified native solar transmittance.",
             "Physical panes, angular/diffuse response and absorption location are not recovered from K/SC.",
-            "Verified positive TYPE N2 uses SC-derived visible transmittance even when SimpleGlazing remains necessary; other native visible branches are unverified.",
+            "Verified positive TYPE N1/N2 use SC-derived visible transmittance even when SimpleGlazing remains necessary; other native visible branches are unverified.",
             paste0(
                 "Source WINDOW face BLACKNESS (WINDOW.ID:side1/side2) = ",
                 bt_black[[index]],

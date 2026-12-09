@@ -390,3 +390,79 @@ test_that("read__execute_mdb_sql_file streams chunks across UTF-8, delimiter, an
     expect_equal(res_single$NAME, c("\u5355\u884c\n\u6d4b\u8bd5", "semi;ok"))
     expect_equal(length(res_single$DATA[[1L]]), 256L)
 })
+
+test_that("read__access_to_sqlite_odbc requests base tables and preserves verbatim column names", {
+    seen <- new.env(parent = emptyenv())
+    seen$table_type <- NULL
+    seen$check_names <- logical()
+    mock_con <- structure(list(), class = "destep_mock_odbc")
+    orig_connect <- DBI::dbConnect
+    orig_disconnect <- DBI::dbDisconnect
+    orig_list_tables <- DBI::dbListTables
+    orig_read_table <- DBI::dbReadTable
+
+    testthat::local_mocked_bindings(
+        odbcListDrivers = function(...) {
+            data.frame(
+                name = c(
+                    "Microsoft Access Driver (*.mdb, *.accdb)",
+                    "MDBTools Driver"
+                ),
+                stringsAsFactors = FALSE
+            )
+        },
+        odbc = function(...) "mock_odbc_drv",
+        .package = "odbc"
+    )
+    testthat::local_mocked_bindings(
+        dbConnect = function(drv, ...) {
+            if (identical(drv, "mock_odbc_drv")) {
+                return(mock_con)
+            }
+            orig_connect(drv, ...)
+        },
+        dbDisconnect = function(conn, ...) {
+            if (inherits(conn, "destep_mock_odbc")) {
+                return(TRUE)
+            }
+            orig_disconnect(conn, ...)
+        },
+        dbListTables = function(conn, table_type = NULL, ...) {
+            if (inherits(conn, "destep_mock_odbc")) {
+                seen$table_type <- table_type
+                return(c("ROOM", "Conversion Errors", "MSysObjects"))
+            }
+            orig_list_tables(conn, ...)
+        },
+        dbReadTable = function(conn, name, check.names = TRUE, ...) {
+            if (inherits(conn, "destep_mock_odbc")) {
+                seen$check_names <- c(seen$check_names, check.names)
+                if (identical(name, "Conversion Errors")) {
+                    return(stats::setNames(
+                        data.frame(
+                            "Table",
+                            "ROOM",
+                            "ok",
+                            stringsAsFactors = FALSE
+                        ),
+                        c("Object Type", "Object Name", "Error Description")
+                    ))
+                }
+                return(data.frame(ID = 1L))
+            }
+            orig_read_table(conn, name, check.names = check.names, ...)
+        },
+        .package = "DBI"
+    )
+
+    out <- read__access_to_sqlite_odbc("dummy.accdb", sqlite = ":memory:")
+    on.exit(DBI::dbDisconnect(out), add = TRUE)
+
+    expect_identical(seen$table_type, "TABLE")
+    expect_identical(seen$check_names, c(FALSE, FALSE))
+    expect_setequal(DBI::dbListTables(out), c("ROOM", "Conversion Errors"))
+    expect_identical(
+        DBI::dbListFields(out, "Conversion Errors"),
+        c("Object Type", "Object Name", "Error Description")
+    )
+})

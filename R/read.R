@@ -321,7 +321,7 @@ read__access_to_sqlite_odbc <- function(
     available <- NULL
     if (is.null(tables) || isTRUE(allow_missing)) {
         available <- tryCatch(
-            DBI::dbListTables(conn_accdb),
+            DBI::dbListTables(conn_accdb, table_type = "TABLE"),
             error = function(e) {
                 abort(
                     paste0(
@@ -381,7 +381,7 @@ read__access_to_sqlite_odbc <- function(
                     DBI::dbWriteTable(
                         conn_sql,
                         tbl,
-                        DBI::dbReadTable(conn_accdb, tbl)
+                        DBI::dbReadTable(conn_accdb, tbl, check.names = FALSE)
                     )
                     if (verbose) {
                         i <- i + 1L

@@ -167,3 +167,118 @@ test_that("control__room_table resolves schedules via cached index and ignores N
     expect_true(is.na(ctrl$ROOM_TYPE_DATA_ID[[2L]]))
     expect_true(is.na(ctrl$IS_AC_ROOM[[2L]]))
 })
+
+test_that("control__room_table resolves AC_T_* exclusively from ROOM_TYPE_DATA and asserts resolution", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Z1", "Z2"),
+            VOLUME = c(100, 100),
+            TYPE = c(1L, 2L),
+            OF_ROOM_GROUP = c(10L, 10L)
+        )
+    )
+    # Deliberately place bogus AC_T_* columns on ROOM_GROUP to confirm they
+    # are never read instead of ROOM_TYPE_DATA.
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(
+            ROOM_GROUP_ID = 10L,
+            NAME = "G10",
+            OF_AC_SYS = 0L,
+            IS_AC_ROOM = 1L,
+            AC_T_MIN_SCHEDULE = 99L,
+            AC_T_MAX_SCHEDULE = 99L
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Type1", "Type2"),
+            AC_SCHEDULE_ID = c(1L, 1L),
+            SET_T_MIN_SCHEDULE = c(2L, 2L),
+            SET_T_MAX_SCHEDULE = c(3L, 3L),
+            AC_T_MIN_SCHEDULE = c(4L, 999L),
+            AC_T_MAX_SCHEDULE = c(5L, 5L),
+            SET_RH_MIN_SCHEDULE = c(0L, 0L),
+            SET_RH_MAX_SCHEDULE = c(0L, 0L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = 1:5,
+            NAME = c("AC", "SetMin", "SetMax", "TolMin", "TolMax"),
+            TYPE = 4L
+        )
+    )
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+
+    ctrl <- control__room_table(dest)
+    expect_identical(ctrl$AC_T_MIN_SCHEDULE_NAME, c("TolMin", NA_character_))
+    expect_identical(ctrl$AC_T_MAX_SCHEDULE_NAME, c("TolMax", "TolMax"))
+
+    expect_silent(control__assert_tolerance_schedules(ctrl[1L]))
+    expect_error(
+        control__assert_tolerance_schedules(ctrl),
+        class = "destep_unresolved_schedule"
+    )
+})
+
+test_that("control__evaluate_thermostat_tolerance classifies active, missing, redundant, and inverted rooms", {
+    rooms <- data.table::data.table(
+        ROOM_ID = 1:5,
+        ROOM_NAME = c("Active", "Missing", "SameID", "ZeroAC", "Inverted"),
+        AC_SCHEDULE_ID = c(1L, 1L, 1L, 2L, 1L),
+        SET_T_MIN_SCHEDULE = rep(10L, 5L),
+        SET_T_MAX_SCHEDULE = rep(11L, 5L),
+        AC_T_MIN_SCHEDULE = c(12L, 0L, 10L, 12L, 14L),
+        AC_T_MAX_SCHEDULE = c(13L, 13L, 11L, 13L, 15L)
+    )
+    values <- list(
+        "1" = rep(1, 8760L),
+        "2" = rep(0, 8760L),
+        "10" = rep(18, 8760L),
+        "11" = rep(26, 8760L),
+        "12" = rep(15, 8760L),
+        "13" = rep(29, 8760L),
+        "14" = rep(22, 8760L),
+        "15" = rep(24, 8760L)
+    )
+
+    eval <- control__evaluate_thermostat_tolerance(NULL, rooms, values = values)
+    expect_identical(
+        eval$TOLERANCE_STATUS,
+        c(
+            "active",
+            "skipped_missing",
+            "skipped_redundant",
+            "skipped_redundant",
+            "skipped_inverted"
+        )
+    )
+
+    # Mixed bounds (widening on some AC>0 hours and tighter on others, e.g. CoB):
+    # classified active rather than inverted because tolerance widens at least one bound.
+    mixed_rooms <- rooms[1L]
+    mixed_vals <- values
+    mixed_vals[["12"]] <- c(rep(20, 4380L), rep(15, 4380L))
+    mixed_vals[["13"]] <- rep(26, 8760L)
+    mixed_eval <- control__evaluate_thermostat_tolerance(
+        NULL,
+        mixed_rooms,
+        values = mixed_vals
+    )
+    expect_identical(mixed_eval$TOLERANCE_STATUS, "active")
+})

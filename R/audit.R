@@ -24,8 +24,10 @@
 #'       \item{`equipment_moisture_policy`}{Character scalar describing how
 #'         source equipment moisture inputs are handled.}
 #'       \item{`state_controls`}{Named list with `people` and `ventilation`
-#'         register lists, `source_results_consumed`, `prediction_site_policy`,
-#'         and `limitations`.}
+#'         register lists, `thermostat_tolerance` (typed `data.table` of
+#'         per-zone startup-tolerance status/reason/schedule/EMS metadata),
+#'         `source_results_consumed`, `prediction_site_policy`, and
+#'         `limitations`.}
 #'       \item{`window_bindings`}{Typed `data.table` of restored unbound
 #'         window-side surface bindings (`window_id`, `side`, `surface_id`,
 #'         `enclosure_id`, `host_surface_id`, `original_of_room`,
@@ -74,6 +76,20 @@
 #'       \item{`solar`}{Named list always containing `bindings` (typed
 #'         `data.table`), `receivers` (typed `data.table`), `target` (character
 #'         scalar), and `limits` (character vector).}
+#'       \item{`auxiliary_energy`}{Named list recording non-heat-balance
+#'         auxiliary electricity tables (`ENERGY_LIFT_ESCALATOR`,
+#'         `ENERGY_PUMP_FAN`, `ENERGY_PUMP_GROUP`) with `records` (typed
+#'         `data.table`), `heat_balance_policy`, and `limits`. Never converted to
+#'         zone internal gains.}
+#'       \item{`heating_system`}{Named list recording `HEATING_SYSTEM` /
+#'         `HEATING_PIPE` / `ROOM.RADIATOR_AREA` / `ROOM.SET_FCU_MAX_*` template
+#'         status (`absent`, `inert_template_placeholder`, or
+#'         `unconverted_active_heating`), `active_heating_pipe_rooms` count,
+#'         `rooms` (typed `data.table` populated only when
+#'         `ROOM.OF_HEATING_PIPE > 0`), and `limits`.}
+#'       \item{`storey_expansion`}{Named list with `mode` (`"group"` or
+#'         `"expand"`), `storeys` (typed per-storey expansion `data.table`), and
+#'         `totals` (zone count, floor area, and volume verification list).}
 #'     }
 #'   - For [to_epw()] weather objects, an object of class
 #'     `c("destep_epw_audit", "destep_audit")` with fields covering weather
@@ -238,6 +254,14 @@ print.destep_idf_audit <- function(x, ...) {
     }
     n_sc_people <- length(x$state_controls$people)
     n_sc_vent <- length(x$state_controls$ventilation)
+    n_sc_tol <- if (is.data.frame(x$state_controls$thermostat_tolerance)) {
+        sum(
+            x$state_controls$thermostat_tolerance$status == "active",
+            na.rm = TRUE
+        )
+    } else {
+        0L
+    }
     n_term <- if (is.data.frame(x$hvac$terminals)) {
         nrow(x$hvac$terminals)
     } else {
@@ -249,6 +273,21 @@ print.destep_idf_audit <- function(x, ...) {
     } else {
         "unknown"
     }
+    n_aux <- if (
+        is.list(x$auxiliary_energy) && is.data.frame(x$auxiliary_energy$records)
+    ) {
+        nrow(x$auxiliary_energy$records)
+    } else {
+        0L
+    }
+    n_heat_rooms <- if (
+        is.list(x$heating_system) &&
+            !is.null(x$heating_system$active_heating_pipe_rooms)
+    ) {
+        as.integer(x$heating_system$active_heating_pipe_rooms)
+    } else {
+        0L
+    }
 
     lines <- c(
         "<destep_idf_audit>",
@@ -259,11 +298,13 @@ print.destep_idf_audit <- function(x, ...) {
             x$versions$transition
         ),
         sprintf(
-            "  Options:      convection=%s | vent_density=%s | vent_control=%s | occupant_sensible=%s",
+            "  Options:      storey=%s | convection=%s | vent_density=%s | vent_control=%s | occupant_sensible=%s | thermostat_tol=%s",
+            x$options$storey_multiplier,
             x$options$surface_convection,
             x$options$ventilation_density,
             x$options$ventilation_control,
-            x$options$occupant_sensible
+            x$options$occupant_sensible,
+            x$options$thermostat_tolerance
         ),
         sprintf(
             "  HVAC:         requested=%s, resolved=%s, source=%s (%d terminals, %d water loops)",
@@ -305,9 +346,15 @@ print.destep_idf_audit <- function(x, ...) {
             n_solar_recv
         ),
         sprintf(
-            "  State ctrl:   %d people, %d ventilation registers",
+            "  State ctrl:   %d people, %d ventilation, %d active tolerance zones",
             n_sc_people,
-            n_sc_vent
+            n_sc_vent,
+            as.integer(n_sc_tol)
+        ),
+        sprintf(
+            "  Aux/Heat:     %d auxiliary electricity record(s) (non-heat-balance); %d active heating-pipe room(s)",
+            n_aux,
+            n_heat_rooms
         )
     )
     cat(paste(lines, collapse = "\n"), "\n", sep = "")
@@ -409,9 +456,28 @@ summary.destep_audit <- function(object, ...) {
         } else {
             0L
         }
+        n_aux <- if (
+            is.list(object$auxiliary_energy) &&
+                is.data.frame(object$auxiliary_energy$records)
+        ) {
+            nrow(object$auxiliary_energy$records)
+        } else {
+            0L
+        }
+        n_heat_rooms <- if (
+            is.list(object$heating_system) &&
+                !is.null(object$heating_system$active_heating_pipe_rooms)
+        ) {
+            as.integer(object$heating_system$active_heating_pipe_rooms)
+        } else {
+            0L
+        }
         counts <- c(
             surfaces = nrow(object$surface_geometry),
             surface_boundaries = nrow(object$surface_boundaries),
+            expanded_zones = as.integer(
+                object$storey_expansion$totals$expanded_zones
+            ),
             structural_holes = n_holes,
             omitted_slivers = n_slivers,
             simplified_notches = n_notches,
@@ -436,7 +502,20 @@ summary.destep_audit <- function(object, ...) {
             state_control_people = length(object$state_controls$people),
             state_control_ventilation = length(
                 object$state_controls$ventilation
-            )
+            ),
+            auxiliary_energy_records = n_aux,
+            active_heating_pipe_rooms = n_heat_rooms,
+            state_control_thermostat_tolerance = if (
+                is.data.frame(object$state_controls$thermostat_tolerance)
+            ) {
+                as.integer(sum(
+                    object$state_controls$thermostat_tolerance$status ==
+                        "active",
+                    na.rm = TRUE
+                ))
+            } else {
+                0L
+            }
         )
         ems_purposes <- if (nrow(object$ems) > 0L) {
             unique(object$ems$purpose)
@@ -445,6 +524,10 @@ summary.destep_audit <- function(object, ...) {
         }
         flags <- c(
             has_ems = nrow(object$ems) > 0L,
+            has_storey_expansion = identical(
+                object$options$storey_multiplier,
+                "expand"
+            ),
             has_unequal_multipliers = nrow(object$surface_boundaries) > 0L,
             has_structural_holes = n_holes > 0L,
             has_omitted_slivers = n_slivers > 0L,
@@ -457,7 +540,9 @@ summary.destep_audit <- function(object, ...) {
             has_temperature_conflicts = nrow(
                 object$schedules$temperature_conflicts
             ) >
-                0L
+                0L,
+            has_auxiliary_energy = n_aux > 0L,
+            has_active_heating_pipes = n_heat_rooms > 0L
         )
         return(structure(
             list(
@@ -468,10 +553,12 @@ summary.destep_audit <- function(object, ...) {
                     hvac_resolved = object$hvac$resolved,
                     hvac_source_state = object$hvac$source$state,
                     schedule_format = object$schedules$format,
+                    storey_multiplier = object$options$storey_multiplier,
                     surface_convection = object$options$surface_convection,
                     ventilation_density = object$options$ventilation_density,
                     ventilation_control = object$options$ventilation_control,
-                    occupant_sensible = object$options$occupant_sensible
+                    occupant_sensible = object$options$occupant_sensible,
+                    thermostat_tolerance = object$options$thermostat_tolerance
                 ),
                 counts = counts,
                 ems_purposes = ems_purposes,
@@ -563,14 +650,16 @@ print.summary_destep_audit <- function(x, ...) {
                 x$versions$transition
             ),
             sprintf(
-                "  Modes:     hvac=%s->%s | schedules=%s | convection=%s | vent=%s/%s | occupant=%s",
+                "  Modes:     hvac=%s->%s | schedules=%s | storey=%s | convection=%s | vent=%s/%s | occupant=%s | tol=%s",
                 x$modes$hvac_requested,
                 x$modes$hvac_resolved,
                 x$modes$schedule_format,
+                x$modes$storey_multiplier,
                 x$modes$surface_convection,
                 x$modes$ventilation_density,
                 x$modes$ventilation_control,
-                x$modes$occupant_sensible
+                x$modes$occupant_sensible,
+                x$modes$thermostat_tolerance
             ),
             sprintf(
                 "  Counts:    surfaces=%d, windows=%d, ventilation=%d (%d skipped), mixing=%d, ems=%d",
@@ -868,6 +957,102 @@ audit__empty_solar <- function() {
     )
 }
 
+audit__empty_storey_expansion <- function(mode = "group") {
+    list(
+        mode = as.character(mode),
+        storeys = data.table::data.table(
+            storey_id = integer(),
+            storey_name = character(),
+            multiplier = integer(),
+            height_m = numeric(),
+            z_min_m = numeric(),
+            z_max_m = numeric(),
+            delta_z_base_m = numeric(),
+            topology = character(),
+            rooms = integer(),
+            expanded_zones = integer(),
+            converted_internal_roofs = integer(),
+            converted_internal_airfloors = integer(),
+            synthesized_internal_interfaces = integer()
+        ),
+        totals = list(
+            source_zones = 0L,
+            expanded_zones = 0L,
+            expected_floor_area_m2 = 0,
+            expanded_floor_area_m2 = 0,
+            expected_volume_m3 = 0,
+            expanded_volume_m3 = 0
+        )
+    )
+}
+
+audit__clean_storey_expansion <- function(storey_expansion, mode = "group") {
+    empty <- audit__empty_storey_expansion(mode = mode)
+    if (is.null(storey_expansion) || !is.list(storey_expansion)) {
+        return(empty)
+    }
+    totals <- if (is.list(storey_expansion$totals)) {
+        list(
+            source_zones = as.integer(
+                if (is.null(storey_expansion$totals$source_zones)) {
+                    0L
+                } else {
+                    storey_expansion$totals$source_zones
+                }
+            ),
+            expanded_zones = as.integer(
+                if (is.null(storey_expansion$totals$expanded_zones)) {
+                    0L
+                } else {
+                    storey_expansion$totals$expanded_zones
+                }
+            ),
+            expected_floor_area_m2 = as.numeric(
+                if (is.null(storey_expansion$totals$expected_floor_area_m2)) {
+                    0
+                } else {
+                    storey_expansion$totals$expected_floor_area_m2
+                }
+            ),
+            expanded_floor_area_m2 = as.numeric(
+                if (is.null(storey_expansion$totals$expanded_floor_area_m2)) {
+                    0
+                } else {
+                    storey_expansion$totals$expanded_floor_area_m2
+                }
+            ),
+            expected_volume_m3 = as.numeric(
+                if (is.null(storey_expansion$totals$expected_volume_m3)) {
+                    0
+                } else {
+                    storey_expansion$totals$expected_volume_m3
+                }
+            ),
+            expanded_volume_m3 = as.numeric(
+                if (is.null(storey_expansion$totals$expanded_volume_m3)) {
+                    0
+                } else {
+                    storey_expansion$totals$expanded_volume_m3
+                }
+            )
+        )
+    } else {
+        empty$totals
+    }
+    list(
+        mode = if (is.null(storey_expansion$mode)) {
+            as.character(mode)
+        } else {
+            as.character(storey_expansion$mode)
+        },
+        storeys = audit__or_empty(
+            storey_expansion$storeys,
+            function() empty$storeys
+        ),
+        totals = totals
+    )
+}
+
 # Project the internal 35+-column ROOM_RELATION working table into a curated,
 # stable snake_case ventilation audit table without leaking raw SQL columns
 # (START_POINT_ID, END_POINT_ID, EXT_PROPERTY, CAN_CONVERT, OF_BUILDING, etc.).
@@ -910,6 +1095,7 @@ audit__clean_state_controls <- function(state_controls) {
         return(list(
             people = list(),
             ventilation = list(),
+            thermostat_tolerance = state_controls__empty_tolerance_audit(),
             source_results_consumed = FALSE,
             prediction_site_policy = "EnergyPlus_location_policy",
             limitations = character()
@@ -926,6 +1112,10 @@ audit__clean_state_controls <- function(state_controls) {
         } else {
             state_controls$ventilation
         },
+        thermostat_tolerance = audit__or_empty(
+            state_controls$thermostat_tolerance,
+            state_controls__empty_tolerance_audit
+        ),
         source_results_consumed = isTRUE(
             state_controls$source_results_consumed
         ),
@@ -941,6 +1131,243 @@ audit__clean_state_controls <- function(state_controls) {
         } else {
             as.character(state_controls$limitations)
         }
+    )
+}
+
+# Return an empty typed auxiliary_energy audit container.
+audit__empty_auxiliary_energy <- function() {
+    list(
+        records = data.table::data.table(
+            source_table = character(),
+            id = integer(),
+            name = character(),
+            schedule_id = integer(),
+            heat_balance_impact = character(),
+            status = character(),
+            reason = character()
+        ),
+        heat_balance_policy = "never_convert_to_internal_gains",
+        limits = paste0(
+            "ENERGY_LIFT_ESCALATOR, ENERGY_PUMP_FAN, and ENERGY_PUMP_GROUP ",
+            "are non-heat-balance building auxiliary electricity inputs; they ",
+            "are excluded from DeST bshell zone heat balance and are never ",
+            "converted to room internal gains."
+        )
+    )
+}
+
+# Return an empty typed heating_system audit container.
+audit__empty_heating_system <- function() {
+    list(
+        heating_system_rows = 0L,
+        heating_pipe_rows = 0L,
+        active_heating_pipe_rooms = 0L,
+        radiator_area_default_rooms = 0L,
+        fcu_max_fields_present = FALSE,
+        status = "absent",
+        rooms = data.table::data.table(
+            room_id = integer(),
+            room_name = character(),
+            of_heating_pipe = integer(),
+            radiator_area = numeric(),
+            radiator_flow_schedule = integer(),
+            status = character()
+        ),
+        limits = paste0(
+            "HEATING_SYSTEM, ROOM.RADIATOR_AREA, and ROOM.SET_FCU_MAX_* ",
+            "are inert DeST template defaults when ROOM.OF_HEATING_PIPE <= 0; ",
+            "unconverted radiator warnings are emitted only when ",
+            "ROOM.OF_HEATING_PIPE > 0."
+        )
+    )
+}
+
+# Audit non-heat-balance building auxiliary electricity tables without ever
+# projecting them into room internal gains.
+audit__auxiliary_energy <- function(dest) {
+    empty_aux <- audit__empty_auxiliary_energy()
+    aux_tables <- c(
+        "ENERGY_LIFT_ESCALATOR",
+        "ENERGY_PUMP_FAN",
+        "ENERGY_PUMP_GROUP"
+    )
+    present_tables <- intersect(aux_tables, db_list_tables(dest))
+    if (length(present_tables) == 0L) {
+        return(empty_aux)
+    }
+
+    reason_text <- paste0(
+        "Non-heat-balance auxiliary electricity; excluded from zone internal ",
+        "gains and thermal balance per DeST bshell/dbporter."
+    )
+    chunks <- vector("list", length(present_tables))
+    n_chunks <- 0L
+    for (tbl in present_tables) {
+        if (!db_has_rows(dest, tbl)) {
+            next
+        }
+        dt <- db__read_table_cached(dest, tbl)
+        if (nrow(dt) == 0L) {
+            next
+        }
+        n <- nrow(dt)
+        n_chunks <- n_chunks + 1L
+        chunks[[n_chunks]] <- data.table::data.table(
+            source_table = rep(tbl, n),
+            id = if ("ID" %in% names(dt)) {
+                as.integer(dt$ID)
+            } else {
+                rep(NA_integer_, n)
+            },
+            name = if ("NAME" %in% names(dt)) {
+                as.character(dt$NAME)
+            } else {
+                rep(NA_character_, n)
+            },
+            schedule_id = if ("SCHEDULE" %in% names(dt)) {
+                as.integer(dt$SCHEDULE)
+            } else {
+                rep(NA_integer_, n)
+            },
+            heat_balance_impact = rep("none", n),
+            status = rep("audited_not_converted", n),
+            reason = rep(reason_text, n)
+        )
+    }
+    if (n_chunks == 0L) {
+        return(empty_aux)
+    }
+    list(
+        records = data.table::rbindlist(
+            chunks[seq_len(n_chunks)],
+            use.names = TRUE
+        ),
+        heat_balance_policy = empty_aux$heat_balance_policy,
+        limits = empty_aux$limits
+    )
+}
+
+# Audit HEATING_SYSTEM, ROOM.RADIATOR_AREA, and ROOM.SET_FCU_MAX_* template
+# defaults. Native dbporter/bshell evidence shows these remain inert whenever
+# ROOM.OF_HEATING_PIPE <= 0; warn only when ROOM.OF_HEATING_PIPE > 0.
+audit__heating_system <- function(dest, warn_unconverted = TRUE) {
+    checkmate::assert_flag(warn_unconverted)
+    empty_heat <- audit__empty_heating_system()
+    tables <- db_list_tables(dest)
+
+    heating_system_rows <- if ("HEATING_SYSTEM" %in% tables) {
+        nrow(db__read_table_cached(dest, "HEATING_SYSTEM"))
+    } else {
+        0L
+    }
+    heating_pipe_rows <- if ("HEATING_PIPE" %in% tables) {
+        nrow(db__read_table_cached(dest, "HEATING_PIPE"))
+    } else {
+        0L
+    }
+    rooms_dt <- if ("ROOM" %in% tables) {
+        db__read_table_cached(dest, "ROOM")
+    } else {
+        data.table::data.table()
+    }
+
+    fcu_max_fields_present <- all(
+        c("SET_FCU_MAX_COOL", "SET_FCU_MAX_HEAT") %in% names(rooms_dt)
+    )
+    radiator_area_default_rooms <- if ("RADIATOR_AREA" %in% names(rooms_dt)) {
+        rad_vals <- suppressWarnings(as.numeric(rooms_dt$RADIATOR_AREA))
+        sum(!is.na(rad_vals) & rad_vals > 0)
+    } else {
+        0L
+    }
+
+    active_idx <- if ("OF_HEATING_PIPE" %in% names(rooms_dt)) {
+        pipe_vals <- suppressWarnings(as.integer(rooms_dt$OF_HEATING_PIPE))
+        which(!is.na(pipe_vals) & pipe_vals > 0L)
+    } else {
+        integer()
+    }
+
+    if (length(active_idx) > 0L) {
+        sub_rooms <- collapse::ss(rooms_dt, active_idx)
+        active_table <- data.table::data.table(
+            room_id = if ("ID" %in% names(sub_rooms)) {
+                as.integer(sub_rooms$ID)
+            } else {
+                rep(NA_integer_, length(active_idx))
+            },
+            room_name = if ("NAME" %in% names(sub_rooms)) {
+                as.character(sub_rooms$NAME)
+            } else {
+                rep(NA_character_, length(active_idx))
+            },
+            of_heating_pipe = as.integer(sub_rooms$OF_HEATING_PIPE),
+            radiator_area = if ("RADIATOR_AREA" %in% names(sub_rooms)) {
+                as.numeric(sub_rooms$RADIATOR_AREA)
+            } else {
+                rep(NA_real_, length(active_idx))
+            },
+            radiator_flow_schedule = if (
+                "RADIATOR_FLOW_SCHEDULE" %in% names(sub_rooms)
+            ) {
+                as.integer(sub_rooms$RADIATOR_FLOW_SCHEDULE)
+            } else {
+                rep(NA_integer_, length(active_idx))
+            },
+            status = rep("unconverted_active_heating", length(active_idx))
+        )
+        if (isTRUE(warn_unconverted)) {
+            sample_ids <- fmt_integer_sample(
+                active_table$room_id[!is.na(active_table$room_id)]
+            )
+            warn(
+                sprintf(
+                    paste0(
+                        "Found %d room(s) with active radiator heating-pipe ",
+                        "reference ROOM.OF_HEATING_PIPE > 0 (ROOM.ID: %s). ",
+                        "Physical radiator heating systems (HEATING_SYSTEM / ",
+                        "HEATING_PIPE / ROOM.RADIATOR_AREA) are not converted ",
+                        "by destep; see destep_audit(idf)$heating_system."
+                    ),
+                    nrow(active_table),
+                    sample_ids
+                ),
+                class = "destep_unconverted_heating_system"
+            )
+        }
+        return(list(
+            heating_system_rows = as.integer(heating_system_rows),
+            heating_pipe_rows = as.integer(heating_pipe_rows),
+            active_heating_pipe_rooms = as.integer(nrow(active_table)),
+            radiator_area_default_rooms = as.integer(
+                radiator_area_default_rooms
+            ),
+            fcu_max_fields_present = fcu_max_fields_present,
+            status = "unconverted_active_heating",
+            rooms = active_table,
+            limits = empty_heat$limits
+        ))
+    }
+
+    status <- if (
+        heating_system_rows > 0L ||
+            heating_pipe_rows > 0L ||
+            radiator_area_default_rooms > 0L ||
+            fcu_max_fields_present
+    ) {
+        "inert_template_placeholder"
+    } else {
+        "absent"
+    }
+    list(
+        heating_system_rows = as.integer(heating_system_rows),
+        heating_pipe_rows = as.integer(heating_pipe_rows),
+        active_heating_pipe_rooms = 0L,
+        radiator_area_default_rooms = as.integer(radiator_area_default_rooms),
+        fcu_max_fields_present = fcu_max_fields_present,
+        status = status,
+        rooms = empty_heat$rooms,
+        limits = empty_heat$limits
     )
 }
 
@@ -963,7 +1390,10 @@ conv__build_idf_audit <- function(
     interzone_mixing = NULL,
     schedules = NULL,
     simulation = NULL,
-    solar = NULL
+    solar = NULL,
+    auxiliary_energy = NULL,
+    heating_system = NULL,
+    storey_expansion = NULL
 ) {
     options <- conv__resolve_options(options)
     ems <- ems__combine_provenance(ems_provenance)
@@ -1067,6 +1497,81 @@ conv__build_idf_audit <- function(
         )
     )
 
+    empty_aux <- audit__empty_auxiliary_energy()
+    aux_slot <- if (is.null(auxiliary_energy) || !is.list(auxiliary_energy)) {
+        empty_aux
+    } else {
+        list(
+            records = audit__or_empty(
+                auxiliary_energy$records,
+                function() empty_aux$records
+            ),
+            heat_balance_policy = if (
+                is.null(auxiliary_energy$heat_balance_policy)
+            ) {
+                empty_aux$heat_balance_policy
+            } else {
+                as.character(auxiliary_energy$heat_balance_policy)
+            },
+            limits = if (is.null(auxiliary_energy$limits)) {
+                empty_aux$limits
+            } else {
+                as.character(auxiliary_energy$limits)
+            }
+        )
+    }
+
+    empty_heat <- audit__empty_heating_system()
+    heating_slot <- if (is.null(heating_system) || !is.list(heating_system)) {
+        empty_heat
+    } else {
+        list(
+            heating_system_rows = if (
+                is.null(heating_system$heating_system_rows)
+            ) {
+                0L
+            } else {
+                as.integer(heating_system$heating_system_rows)
+            },
+            heating_pipe_rows = if (is.null(heating_system$heating_pipe_rows)) {
+                0L
+            } else {
+                as.integer(heating_system$heating_pipe_rows)
+            },
+            active_heating_pipe_rooms = if (
+                is.null(heating_system$active_heating_pipe_rooms)
+            ) {
+                0L
+            } else {
+                as.integer(heating_system$active_heating_pipe_rooms)
+            },
+            radiator_area_default_rooms = if (
+                is.null(heating_system$radiator_area_default_rooms)
+            ) {
+                0L
+            } else {
+                as.integer(heating_system$radiator_area_default_rooms)
+            },
+            fcu_max_fields_present = isTRUE(
+                heating_system$fcu_max_fields_present
+            ),
+            status = if (is.null(heating_system$status)) {
+                empty_heat$status
+            } else {
+                as.character(heating_system$status)
+            },
+            rooms = audit__or_empty(
+                heating_system$rooms,
+                function() empty_heat$rooms
+            ),
+            limits = if (is.null(heating_system$limits)) {
+                empty_heat$limits
+            } else {
+                as.character(heating_system$limits)
+            }
+        )
+    }
+
     structure(
         list(
             versions = list(
@@ -1104,7 +1609,13 @@ conv__build_idf_audit <- function(
             ),
             schedules = schedules_slot,
             simulation = simulation,
-            solar = solar_slot
+            solar = solar_slot,
+            auxiliary_energy = aux_slot,
+            heating_system = heating_slot,
+            storey_expansion = audit__clean_storey_expansion(
+                storey_expansion,
+                mode = options$storey_multiplier
+            )
         ),
         class = c("destep_idf_audit", "destep_audit")
     )
@@ -1132,10 +1643,12 @@ conv__mode_audit <- function(
 ) {
     options <- conv__resolve_options(options)
     effective <- unclass(options[c(
+        "storey_multiplier",
         "surface_convection",
         "ventilation_density",
         "occupant_sensible",
-        "ventilation_control"
+        "ventilation_control",
+        "thermostat_tolerance"
     )])
     prov <- ems__combine_provenance(ems_provenance)
     list(
@@ -1153,10 +1666,12 @@ conv__mode_comments <- function(audit) {
         audit$effective
     } else if (!is.null(audit$options)) {
         unclass(audit$options[c(
+            "storey_multiplier",
             "surface_convection",
             "ventilation_density",
             "occupant_sensible",
-            "ventilation_control"
+            "ventilation_control",
+            "thermostat_tolerance"
         )])
     } else {
         list()
@@ -1192,10 +1707,35 @@ conv__mode_comments <- function(audit) {
             "; LIB_* rows are catalogue entries"
         )
     }
+    aux_comment <- if (
+        is.list(audit$auxiliary_energy) &&
+            is.data.frame(audit$auxiliary_energy$records) &&
+            nrow(audit$auxiliary_energy$records) > 0L
+    ) {
+        tbl_counts <- table(audit$auxiliary_energy$records$source_table)
+        paste0(
+            "destep auxiliary energy (non-heat-balance, not converted to zone gains): ",
+            paste(
+                sprintf("%s=%d", names(tbl_counts), as.integer(tbl_counts)),
+                collapse = "; "
+            )
+        )
+    }
+    heat_comment <- if (
+        is.list(audit$heating_system) &&
+            isTRUE(audit$heating_system$active_heating_pipe_rooms > 0L)
+    ) {
+        sprintf(
+            "destep active heating pipes (unconverted): %d room(s) with ROOM.OF_HEATING_PIPE > 0",
+            as.integer(audit$heating_system$active_heating_pipe_rooms)
+        )
+    }
     c(
         paste0("destep effective options: ", settings),
         hvac,
         equipment,
+        aux_comment,
+        heat_comment,
         paste0("destep EMS purposes: ", uses)
     )
 }
