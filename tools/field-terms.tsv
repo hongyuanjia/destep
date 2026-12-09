@@ -5,8 +5,28 @@ description_cn	semantics
 0：一般表冷盘管，1：带旁通的表冷盘管	Cooling coil type: 0 ordinary cooling coil; 1 cooling coil with bypass.
 0~8759小时	Hour index from 0 to 8759.
 0无水管，1 只有热水（两管制），2 只有冷水（两管制），3 冷热水（四管制）， 4 两管制（冷热切换）	Water loop type: 0 none; 1 hot water only, two-pipe; 2 chilled water only, two-pipe; 3 hot and chilled water, four-pipe; 4 two-pipe changeover.
+1: BOOL 型， 2： 整型， 3：实型， 4：字符串	Value type code: 1 boolean; 2 integer; 3 real; 4 string.
+1: BOOL 型， 2： 整型， 3：实型， 4：字符串, 5:复合	Value type code: 1 boolean; 2 integer; 3 real; 4 string; 5 composite.
 1:ratio,2:on_off,3:Int,4:float,5:double,但DATA都按double存	Schedule type code: 1 ratio; 2 on/off; 3 integer; 4 float; 5 double; DATA is stored as double in all cases.
 1:string 2:long 3:double 4:float 5:short 6:type 其余值错	Default value type code: 1 string; 2 long; 3 double; 4 float; 5 short; 6 type; other values are invalid.
+50%以上压缩机能耗系数A	Compressor energy-consumption coefficient A above 50% load.
+50%以上压缩机能耗系数B	Compressor energy-consumption coefficient B above 50% load.
+50%以上压缩机能耗系数C	Compressor energy-consumption coefficient C above 50% load.
+50%以上压缩机能耗系数D	Compressor energy-consumption coefficient D above 50% load.
+50%以上压缩机能耗系数E	Compressor energy-consumption coefficient E above 50% load.
+50%以上压缩机能耗系数F	Compressor energy-consumption coefficient F above 50% load.
+50%以下压缩机能耗系数A	Compressor energy-consumption coefficient A below 50% load.
+50%以下压缩机能耗系数B	Compressor energy-consumption coefficient B below 50% load.
+50%以下压缩机能耗系数C	Compressor energy-consumption coefficient C below 50% load.
+50%以下压缩机能耗系数D	Compressor energy-consumption coefficient D below 50% load.
+50%以下压缩机能耗系数E	Compressor energy-consumption coefficient E below 50% load.
+50%以下压缩机能耗系数F	Compressor energy-consumption coefficient F below 50% load.
+50%以下室外机风机功耗系数A	Outdoor-unit fan power coefficient A below 50% load.
+50%以下室外机风机功耗系数B	Outdoor-unit fan power coefficient B below 50% load.
+50%以下室外机风机功耗系数C	Outdoor-unit fan power coefficient C below 50% load.
+50%以下室外机风机功耗系数D	Outdoor-unit fan power coefficient D below 50% load.
+50%以下室外机风机功耗系数E	Outdoor-unit fan power coefficient E below 50% load.
+50%以下室外机风机功耗系数F	Outdoor-unit fan power coefficient F below 50% load.
 HVAC热扰的ID，这个值也必须是全局唯一的。	HVAC heat-gain ID; this value must also be globally unique.
 ID, 同时为图上的句柄	ID, also the drawing handle.
 ID,同时是图上的HANDLE	ID, also the drawing handle.
@@ -15,22 +35,53 @@ SC值	SC value.
 X坐标（单位：m）	X coordinate in m.
 Y坐标（单位：m）	Y coordinate in m.
 Z坐标（单位：m）	Z coordinate in m.
+一机对一塔情况下的对应冷机设备号	Associated chiller equipment ID in a one-chiller-to-one-tower configuration.
+一机对一泵情况下的对应设备号	Associated equipment ID in a one-equipment-to-one-pump configuration.
+一次水出口温度(℃)	Primary-side outlet water temperature in degrees C.
+一次水水阻(kPa)	Primary-side water pressure drop in kPa.
+一次水流量(m3/h)	Primary-side water flow rate in m3/h.
+一次水进口温度(℃)	Primary-side inlet water temperature in degrees C.
+一次泵功耗与流量的三次曲线的四个系数中的第一个 W=A+BQ+CQ^2+DQ^3 (此时无用)	First coefficient of the primary-pump cubic power-flow curve W = A + B*Q + C*Q^2 + D*Q^3 (currently unused).
+一次泵的ID(一机对一泵情况)	Primary pump ID in a one-to-one configuration.
+一次泵的额定功率(kW)	Primary pump rated power in kW.
+一锅炉对一换热器情况下的对应锅炉设备号	Associated boiler ID in a one-boiler-to-one-heat-exchanger configuration.
+两管制供水温度作息或四管制的冷水供水温度作息	Supply water temperature schedule for two-pipe systems or chilled-water supply temperature schedule for four-pipe systems.
+两管制或四管制，TRUE为四管制	Two-pipe or four-pipe flag; TRUE indicates a four-pipe system.
 中平面	Middle plane.
 中平面的ID	Middle plane ID.
 中文名	Chinese name.
 为0时表示空气	A value of 0 indicates air.
 为0表示没有这个设备，1－蒸气加湿，2－电加湿，3－喷水加湿	Humidifier type: 0 no device; 1 steam humidification; 2 electric humidification; 3 spray humidification.
 为0表示没有这个设备，不为0时表示有这一设备，为正时则为从设备数据库中选择的设备的ID，为负时表示这一设备未被选择。	Equipment reference: 0 means absent; nonzero means present; positive values are selected equipment IDs from the equipment database; negative values mean the equipment has not been selected.
+主版本号	Major version number.
 主管连接点位置	Main-pipe connection point location.
 主索引	Primary index.
 主索引,门编号	Primary index and door number.
 乘以温差和面积就是换热量，温差是天空与表面的温差	Coefficient that gives heat transfer when multiplied by area and the temperature difference between sky and surface.
+二次水出口温度(℃)	Secondary-side outlet water temperature in degrees C.
+二次水水阻(kPa)	Secondary-side water pressure drop in kPa.
+二次水流量(m3/h)	Secondary-side water flow rate in m3/h.
+二次水进口温度(℃)	Secondary-side inlet water temperature in degrees C.
+二次泵功耗与流量的三次曲线的四个系数中的第一个 W=A+BQ+CQ^2+DQ^3 功率单位为kW, 流量单位为m^3/h	First coefficient of the secondary-pump cubic power-flow curve W = A + B*Q + C*Q^2 + D*Q^3, with power in kW and flow in m3/h.
+二次泵的ID(一机对一泵情况)	Secondary pump ID in a one-to-one configuration.
+二次泵的额定流量(m^3/h)	Secondary pump rated flow rate in m3/h.
+二进制数据	Binary data.
+产品具体信息,对应LIB_PRODUCT表中的数据	Product detail reference corresponding to LIB_PRODUCT.
 人员作息模式	Occupant schedule.
 人员热扰分配模式	Occupant heat-gain distribution mode.
 仅用于遮阳表面，标识该表面所属的遮阳，对应SHADING表	For shading surfaces only; identifies the owning shading object and references the SHADING table.
 作息模式	Schedule.
+使用优先级(还需要考虑具体用法)	Operating priority (usage semantics subject to review).
+供水温度全年变化作息设定(℃)	Annual supply-water temperature schedule in degrees C.
+供热系统名称	Heating system name.
+供热系统形式: 0-单管顺流, 1-单管旁通	Heating system type: 0 single-pipe series; 1 single-pipe with bypass.
+供热系统编号	Heating system identifier.
+信息有效期	Information expiration date.
 倾角（单位：°）,与水平面的夹角。垂直表面为90°。凸台的侧面大于90°。	Tilt angle in degrees relative to the horizontal plane; vertical surfaces are 90 degrees, and protrusion side surfaces are greater than 90 degrees.
 做Stiffen刚性化处理时的期望值	Expected value used for Stiffen rigidification.
+关键词	Keyword.
+再热器额定流量 m3/h	Reheater rated air flow rate in m3/h.
+再热器额定阻力 Pa	Reheater rated pressure drop in Pa.
 最外围的loop_point的ID	ID of the outermost loop point.
 最多人数(人 或 人/平米）	Maximum number of people, as people or people per square meter.
 最大二次回风比	Maximum secondary return-air ratio.
@@ -56,6 +107,32 @@ Z坐标（单位：m）	Z coordinate in m.
 最小送风温度ID， 对应SCHEDULE_YEAR中的SCHEDULE_ID	Minimum supply-air temperature schedule ID, corresponding to SCHEDULE_YEAR.SCHEDULE_ID.
 最小铬牌功率（单位：W或 W/M^2）	Minimum nameplate power, in W or W/m2.
 最少人数(人 或 人/平米）	Minimum number of people, as people or people per square meter.
+冷却塔ID	Cooling tower identifier.
+冷却塔压降,kPa	Cooling tower pressure drop in kPa.
+冷却塔库编号	Cooling tower library identifier.
+冷却塔控制方式 0:一机对一塔 1：台数控制	Cooling tower control mode: 0 one-to-one with chiller; 1 staging control.
+冷却塔散质系数与面积乘积,kg/s	Cooling tower mass-transfer coefficient times area in kg/s.
+冷却塔的ID(一机对一塔情况)	Cooling tower ID in a one-to-one configuration.
+冷却塔类型(暂时没有，预留）	Cooling tower type (currently unused, reserved).
+冷却塔额定供冷（热）能力,kW	Cooling tower rated heat-rejection or heating capacity in kW.
+冷却塔额定水流量,m3/h	Cooling tower rated water flow rate in m3/h.
+冷却泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Condenser-water pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+冷却泵的ID(一机对一泵情况)	Condenser-water pump ID in a one-to-one configuration.
+冷机COP曲线,对应LIB_CURVE表中的LIB_CURVE_ID	Chiller COP performance curve ID corresponding to LIB_CURVE.LIB_CURVE_ID.
+冷机ID	Chiller identifier.
+冷机冷冻水侧压降,kPa	Chiller chilled-water side pressure drop in kPa.
+冷机冷却水侧压降,kPa	Chiller condenser-water side pressure drop in kPa.
+冷机型号名称	Chiller model name.
+冷机的类型： 0 活塞式 1 螺杆式 2离心式, 4 直燃机，5风冷机组, 6水冷机组	Chiller type: 0 reciprocating; 1 screw; 2 centrifugal; 4 direct-fired absorption; 5 air-cooled; 6 water-cooled.
+冷机的额定冷冻水流量,m3/h	Chiller rated chilled-water flow rate in m3/h.
+冷机的额定冷却水流量,m3/h	Chiller rated condenser-water flow rate in m3/h.
+冷机额定的COP	Chiller rated COP.
+冷源一次泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Chilled-water primary pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+冷源二次泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Chilled-water secondary pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+冷源分集水箱有无旁通，0：无旁通  >0：有旁通(将来可存旁通设备编号)	Cooling plant header/buffer tank bypass flag: 0 no bypass; >0 bypass present (reserved for bypass equipment ID).
+冷源是否有二次泵	Whether the cooling plant has secondary pumps.
+冷源系统冷却侧管网压降（kPa)	Cooling plant condenser-water piping pressure drop in kPa.
+冷源系统用户侧管网压降（kPa)	Cooling plant user-side piping pressure drop in kPa.
 几何参数 DIFFERENCE	Geometry parameter: DIFFERENCE.
 几何参数 HEIGHT	Geometry parameter: HEIGHT.
 几何参数 LEFT DIFFERENCE	Geometry parameter: LEFT DIFFERENCE.
@@ -69,15 +146,27 @@ Z坐标（单位：m）	Z coordinate in m.
 几何形状编号，对应GEOMETRY表中的GEOMETRY_ID	Geometry identifier corresponding to GEOMETRY.GEOMETRY_ID.
 凸窗面积修正系数	Bay-window area correction factor.
 分割墙体份数的判据	Criterion for the number of wall subdivisions.
+分类名称	Category name.
 分配到周围立面的部分	Fraction distributed to surrounding facades.
 分配到地板的部分	Fraction distributed to the floor.
 分配到室内空气的部分	Fraction distributed to indoor air.
 分配到屋顶的部分	Fraction distributed to the roof.
 分配模式	Distribution mode.
 删除标记	Deletion flag.
+制冷容量 kW	Cooling capacity in kW.
+制冷时室外机额定功率(风机与压缩机之和) kW	Outdoor-unit rated cooling power (fan plus compressor) in kW.
+制热容量 kW	Heating capacity in kW.
+制造商	Manufacturer.
+副版本号	Minor version number.
+动态属性ID	Extended property identifier.
+动态属性的名称	Extended property name.
+单价(元)	Unit price in RMB.
 厚度(mm)	Thickness in mm.
+双精度数据	Double-precision floating-point data.
 发射率	Emissivity.
 变送风状态标志.0: dest Decide; 1:user defined	Variable supply-air state flag: 0 decided by DeST; 1 user-defined.
+变频速比上限	Upper variable-frequency speed ratio limit.
+变频速比下限	Lower variable-frequency speed ratio limit.
 可见光反射率	Visible-light reflectance.
 可见光透过率	Visible-light transmittance.
 台站属性,0-15位(0-36000):时区经度(东经0-18000,西经18000-36000,含两位小数); 16位:当地太阳时标记; 17位:风速风向缺测标记;18位:地表温度缺测标记;19位:天空等效温度缺测标记;20位:逐时大气压力缺测标记	Station property bit field: bits 0-15 store time-zone longitude from 0 to 36000 with two decimals, east longitude 0-18000 and west longitude 18000-36000; bit 16 marks local solar time; bit 17 marks missing wind speed/direction; bit 18 marks missing ground surface temperature; bit 19 marks missing sky equivalent temperature; bit 20 marks missing hourly atmospheric pressure.
@@ -85,6 +174,14 @@ Z坐标（单位：m）	Z coordinate in m.
 名称	Name.
 含湿量(g/kg.dra)	Humidity ratio, in g/kg dry air.
 和COOLING_COIL不能同时存在于同一个AHU中。为0表示没有这个设备，不为0时表示有这一设备，为正时则为从设备数据库中选择的设备的ID，为负时表示这一设备未被选择。	Sprayer reference, mutually exclusive with COOLING_COIL in the same AHU: 0 means absent; nonzero means present; positive values are selected equipment IDs from the equipment database; negative values mean the equipment has not been selected.
+喷淋室额定流量 m3/h	Air-washer rated air flow rate in m3/h.
+喷淋室额定阻力 Pa	Air-washer rated pressure drop in Pa.
+四管制的热水供水温度作息	Hot-water supply temperature schedule for four-pipe systems.
+回风机，0,为理想风机（程序自动选择），1为自定义，采用目前输入参数做法。其他为选择设备库风机	Return fan selection: 0 ideal fan (auto-selected); 1 custom parameters; other values reference a library fan.
+回风网弯头个数	Number of elbows in the return-air duct network.
+回风网弯头阻力系数	Elbow local loss coefficient in the return-air duct network.
+回风网静压箱消声器个数	Number of plenums/silencers in the return-air duct network.
+回风网静压箱消声器阻力系数	Plenum/silencer local loss coefficient in the return-air duct network.
 国别(中文名称)	Country, Chinese name.
 国别(英文名称)	Country, English name.
 国家	Country.
@@ -136,16 +233,35 @@ Z坐标（单位：m）	Z coordinate in m.
 如果值为LONG，则此处有值	Value stored here when the value type is LONG.
 如果值为字符串，则此处有值	Value stored here when the value type is string.
 字段名	Field name.
+字符串数据	String data.
 定压比热(J/kg.K)	Specific heat at constant pressure in J/kg.K.
+定压点静压值－Pa	Constant-pressure node static pressure in Pa.
+定货联系方式	Ordering contact information.
 室内机位置	Indoor-unit location.
 室内机类型编号	Indoor-unit type identifier.
+室内机风机额定功率 kW	Indoor-unit fan rated power in kW.
+室内机风机额定风量（低档） m^3/h	Indoor-unit fan rated low-speed airflow in m3/h.
+室内机风机额定风量（高档） m^3/h	Indoor-unit fan rated high-speed airflow in m3/h.
 室外机位置	Outdoor-unit location.
+室外机制冷容量 kW	Outdoor-unit cooling capacity in kW.
+室外机制热容量 kW	Outdoor-unit heating capacity in kW.
+室外机压缩机功耗损失常数 kW	Outdoor-unit compressor power loss constant in kW.
+室外机压缩机功耗系数1	Outdoor-unit compressor power coefficient 1.
+室外机压缩机功耗系数2	Outdoor-unit compressor power coefficient 2.
+室外机压缩机容积系数	Outdoor-unit compressor volumetric coefficient.
+室外机换热器制冷剂侧热阻 K/kW	Outdoor-unit heat-exchanger refrigerant-side thermal resistance in K/kW.
+室外机换热器空气侧热阻 K/kW	Outdoor-unit heat-exchanger air-side thermal resistance in K/kW.
 室外机类型编号	Outdoor-unit type identifier.
+室外机额定制冷功率 kW	Outdoor-unit rated cooling power in kW.
+室外机额定制热功率 kW	Outdoor-unit rated heating power in kW.
 家俱系数(几个房间的总的系数=各房间系数与体积的加权平均）	Furniture coefficient; the combined coefficient for multiple rooms is the volume-weighted average of each room coefficient.
 容积（单位：m3）	Volume in m3.
+宽(单位mm)	Width in mm.
+宽度(m)	Width in m.
 密度(kg/m^3)	Density in kg/m3.
 对应OUSIDE表中的一条记录，新风来源	Outdoor-air source, corresponding to one record in the OUTSIDE table.
 对应OUSIDE表中的外温或GROUND表中的地温，如果为0，则无此项	Outside temperature in OUTSIDE or ground temperature in GROUND; 0 means absent.
+对应SKY_DATA表中的 ID	Identifier corresponding to SKY_DATA.ID.
 对应USER_DEF_DLL表中的用户自定义DLL的DLL_ID	User-defined DLL_ID corresponding to USER_DEF_DLL.
 对应地温数据表SYS_GROUND_DATA的ID	Identifier corresponding to SYS_GROUND_DATA.
 对应气象数据表SYS_CLIMATE_DATA的ID	Identifier corresponding to SYS_CLIMATE_DATA.
@@ -176,7 +292,9 @@ Z坐标（单位：m）	Z coordinate in m.
 所在建筑(没有所在楼层的概念，用所在建筑标识)	Owning building; used when there is no owning-storey concept.
 所在房间	Owning room.
 所在的墙的ID	Identifier of the owning wall.
+所在的层的ID	Owning storey ID.
 所在的楼层的ID，如果是在地板或天花板上时，指天花板所在的楼层的ID	Identifier of the owning storey; for floors or ceilings, this refers to the storey containing the ceiling.
+所在的点的ID	Referenced node point ID.
 所属供热系统立管编号(对应HEATING_PIPE表)	Owning heating-system riser identifier, corresponding to HEATING_PIPE.
 所属室外机编号	Owning outdoor-unit identifier.
 所属建筑(方便结果浏览程序)	Owning building, used by the result browser.
@@ -195,18 +313,55 @@ Z坐标（单位：m）	Z coordinate in m.
 扩展属性(扩展属性编号,对应EXT_PROPERTY表)	Extended property reference, corresponding to EXT_PROPERTY.
 折射指数	Refractive index.
 拔海高度(m)	Elevation in m.
+指向属性链表的下一个属性	Pointer to the next property in the linked list.
 换气次数对应的Schedule_id	Schedule ID corresponding to air changes.
+换热器ID	Heat exchanger identifier.
+换热器传热系数曲线,对应LIB_CURVE表中数据LIB_CURVE_ID	Heat-exchanger overall heat-transfer curve ID corresponding to LIB_CURVE.LIB_CURVE_ID.
+换热器名称	Heat exchanger name.
+换热器控制方式 0:一对一 1：台数控制	Heat exchanger control mode: 0 one-to-one; 1 staging control.
+换热器的ID(一个热源对应一台换热器的情况)	Heat exchanger ID in a one-heat-source-to-one-exchanger configuration.
+换热器的编号	Heat exchanger library identifier.
+换热器的额定热交换量(kW)	Heat exchanger rated heat-transfer capacity in kW.
+换热器面积(m2)	Heat exchanger surface area in m2.
+换热器额定换热系数	Heat exchanger rated heat-transfer coefficient.
+排风机，0,为理想风机（程序自动选择），1为自定义，采用目前输入参数做法。其他为选择设备库风机	Exhaust fan selection: 0 ideal fan (auto-selected); 1 custom parameters; other values reference a library fan.
+排风管宽度(mm)	Exhaust duct width in mm.
+排风管长度(mm)	Exhaust duct length in mm.
+排风管高度(mm)	Exhaust duct height in mm.
+排风网弯头个数	Number of elbows in the exhaust-air duct network.
+排风网弯头阻力系数	Elbow local loss coefficient in the exhaust-air duct network.
+排风网静压箱消声器个数	Number of plenums/silencers in the exhaust-air duct network.
+排风网静压箱消声器阻力系数	Plenum/silencer local loss coefficient in the exhaust-air duct network.
+控制方式。1、变风量变静压控制。2、变风量定静压控制。3、定风量系统	Duct-network control mode: 1 VAV variable static pressure; 2 VAV constant static pressure; 3 CAV system.
 散热器换热系数修正系数A(K=A*dT^B)	Radiator heat-transfer coefficient correction factor A in K = A*dT^B.
 散热器换热系数修正系数B(K=A*dT^B)	Radiator heat-transfer coefficient correction factor B in K = A*dT^B.
 散热器流量全年变化作息(m^3/h)	Annual radiator flow schedule in m3/h.
 散热器热量分配模式（对应DIST_MODE表）	Radiator heat distribution mode, corresponding to DIST_MODE.
 散热器面积(m^2)	Radiator area in m2.
+散热器面积确定方式,0-根据房间负荷自动选择,1-用户自定义	Radiator area sizing mode: 0 auto-sized from room load; 1 user-defined.
 数据	Data.
+数据类型(0-长整型, 1-双精度浮点型, 2-字符串, 3-二进制)	Data type code: 0 long integer; 1 double-precision float; 2 string; 3 binary.
+新风机，0,为理想风机（程序自动选择），1为自定义，采用目前输入参数做法。其他为选择设备库风机	Outdoor-air fan selection: 0 ideal fan (auto-selected); 1 custom parameters; other values reference a library fan.
+新风管宽度(mm)	Outdoor-air duct width in mm.
+新风管长度(mm)	Outdoor-air duct length in mm.
+新风管高度(mm)	Outdoor-air duct height in mm.
+新风网弯头个数	Number of elbows in the outdoor-air duct network.
+新风网弯头阻力系数	Elbow local loss coefficient in the outdoor-air duct network.
+新风网静压箱消声器个数	Number of plenums/silencers in the outdoor-air duct network.
+新风网静压箱消声器阻力系数	Plenum/silencer local loss coefficient in the outdoor-air duct network.
 旧的窗遮阳构件编号 对应SYS_SHADING中的ID，0表示没有遮阳。	Legacy window shading component identifier, corresponding to SYS_SHADING.ID; 0 means no shading.
 是否允许再热,0－没有设备，1－电加热，2－热水盘管	Reheat permission/type: 0 no device; 1 electric heating; 2 hot-water coil.
+是否定压点	Whether this node is a constant-pressure point.
 是否按每平米计	Whether the value is per square meter.
 是否按每平米计，0按总量计，1按平米指标计，2按功能计(使用A+BF公式)	Calculation basis flag: 0 total value; 1 per-area index; 2 functional calculation using the A + B*F formula.
+是否有换热器	Whether heat exchangers are present.
+是否有热源泵	Whether heat-source pumps are present.
 是否用户指定	Whether user-defined.
+曲线分类号	Curve category code.
+曲线名称	Curve name.
+曲线简要说明	Brief curve description.
+曲线系数的总个数(预留最大12个,应付绝大多数情况应该是没有问题的)	Total number of curve coefficients (up to 12 reserved).
+曲线编号	Curve identifier.
 有否二次回风	Whether secondary return air is present.
 本房间的ID	Current room ID.
 材料中文名称	Material Chinese name.
@@ -216,6 +371,7 @@ Z坐标（单位：m）	Z coordinate in m.
 构件号ID,由种类的不同，对应系统库中六个表中的ID，为0则使用缺省值。	Component ID; depending on the type, it corresponds to IDs in one of six system-library tables; 0 uses the default value.
 标准楼层的代表层数，MULTIPLE>1的楼层即为标准层	Number of represented floors for a typical storey; storeys with MULTIPLE > 1 are typical storeys.
 标志	Flag.
+标志ID	Marker identifier.
 标记	Flag.
 楼层	Storey.
 楼层号0为第一层，-1为地下一层	Storey number; 0 is the first floor and -1 is the first basement level.
@@ -229,16 +385,59 @@ Z坐标（单位：m）	Z coordinate in m.
 气象数据的来源标记, 0-3位(0-15)来源: 0-内置, 1-DeST气象数据库, 2-公开的气象数据集, 3-用户输入, 4-15其它数据源; 4-7位(0-15)类型: 0-典型年,1-焓值极高年,2-辐射极低年,3-辐射极高年,4-气温极低年,5-气温极高年	Weather data source flag: bits 0-3 store source, where 0 is built-in, 1 is the DeST weather database, 2 is a public weather data set, 3 is user input, and 4-15 are other data sources; bits 4-7 store type, where 0 is typical year, 1 is extreme-high enthalpy year, 2 is extreme-low radiation year, 3 is extreme-high radiation year, 4 is extreme-low temperature year, and 5 is extreme-high temperature year.
 水平面总辐射(W/m^2)	Global horizontal radiation in W/m2.
 水平面散射辐射(W/m^2)	Diffuse horizontal radiation in W/m2.
+水泵ID	Pump identifier.
+水泵有无旁通 0：无旁通  1：有旁通	Pump bypass flag: 0 no bypass; 1 bypass present.
+水泵流量与扬程的性能曲线,对应LIB_CURVE表中的LIB_CURVE_ID	Pump flow-head performance curve ID corresponding to LIB_CURVE.LIB_CURVE_ID.
+水泵流量与效率的性能曲线 对应LIB_CURVE表中的LIB_CURVE_ID	Pump flow-efficiency performance curve ID corresponding to LIB_CURVE.LIB_CURVE_ID.
+水泵的名称	Pump name.
+水泵的型号名称	Pump model name.
+水泵类型，0为定速，1为变频	Pump type: 0 constant-speed; 1 variable-speed.
+水泵额定扬程,kPa	Pump rated head in kPa.
+水泵额定效率	Pump rated efficiency.
+水泵额定流量,m3/h	Pump rated flow rate in m3/h.
+水系统名称(好像不太有用,先留着吧)	Water system name (reserved).
+水系统形式(1:一次泵 2:二次泵定水量 3:二次泵变水量(AHU变,FCU不变) 4:二次泵变水量(AHU变, FCU变)	Water system configuration: 1 primary-only; 2 primary/secondary constant-flow; 3 primary/secondary variable AHU / constant FCU; 4 primary/secondary variable AHU and FCU.
+水系统编号	Water system identifier.
+注释	Comment.
+流量扬程曲线ID	Flow-pressure curve ID.
+流量效率曲线ID	Flow-efficiency curve ID.
 海拔	Elevation.
 消光系数	Extinction coefficient.
 灯光作息模式	Lighting schedule.
 灯光热扰分配模式	Lighting heat-gain distribution mode.
 点的ID	Point ID.
+点的X坐标	Point X coordinate.
+点的Y坐标	Point Y coordinate.
 点顺序号(第一点和第二点是这个几何形状geometry的底线(图中平面图中所示线)的起点和终点)	Point sequence number; the first and second points are the start and end of the geometry baseline shown in the plan drawing.
 热/电比率	Heat-to-electricity ratio.
+热回收器额定流量 m3/h	Heat-recovery unit rated air flow rate in m3/h.
+热回收器额定阻力 Pa	Heat-recovery unit rated pressure drop in Pa.
 热惰性指标	Thermal inertia index.
+热源	Heat source.
+热源ID	Heat source identifier.
+热源一次泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Heating-source primary pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+热源二次泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Heating-source secondary pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+热源供水温度或蒸汽温度(℃)	Heat-source supply water or steam temperature in degrees C.
+热源供蒸汽压力(kPa)：蒸气热源需要	Heat-source steam supply pressure in kPa (required for steam boilers).
+热源分集水箱有无旁通，0：无旁通  >0：有旁通(将来可存旁通设备编号)	Heating plant header/buffer tank bypass flag: 0 no bypass; >0 bypass present (reserved for bypass equipment ID).
+热源压降(kPa)：外网热源为空	Heat-source pressure drop in kPa (empty for district hot water).
+热源回水温度(℃)	Heat-source return water temperature in degrees C.
+热源型号名称	Heat-source model name.
+热源容量(kW)，外网热源为空	Heat-source capacity in kW (empty for district hot water).
+热源效率曲线,对应LIB_CURVE表中数据LIB_CURVE_ID	Heat-source efficiency curve ID corresponding to LIB_CURVE.LIB_CURVE_ID.
+热源是否有二次泵	Whether the heating plant has secondary pumps.
+热源水流量或蒸汽流量(m3/h)，外网热源为空	Heat-source water or steam flow rate in m3/h (empty for district hot water).
+热源燃料类型：0 无 1 煤，2 油，3 天然气，4 电，5 热水，6 蒸汽	Heat-source fuel type: 0 none; 1 coal; 2 oil; 3 natural gas; 4 electricity; 5 hot water; 6 steam.
+热源泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Heat-source pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+热源泵的ID(一机对一泵情况)	Heat-source pump ID in a one-to-one configuration.
+热源类型：0 热水锅炉，1 蒸汽锅炉，2 外网热水， 3 外网蒸气，4 直燃机，5风源热泵, 6水源热泵	Heat-source type: 0 hot-water boiler; 1 steam boiler; 2 district hot water; 3 district steam; 4 direct-fired unit; 5 air-source heat pump; 6 water-source heat pump.
+热源系统热源侧管网压降（kPa)	Heating plant source-side piping pressure drop in kPa.
+热源系统用户侧管网压降（kPa)	Heating plant user-side piping pressure drop in kPa.
 蒸气渗透系数(g/m.h.mmHg)	Vapor permeability in g/(m.h.mmHg).
 蒸汽渗透系数(g/m.h.mmHg)	Vapor permeability in g/(m.h.mmHg).
+燃料热值(kJ/kg)	Fuel heating value in kJ/kg.
+生产厂家	Manufacturer.
+用sscanf 读这个串可以可到对应值	Option value serialized as text for sscanf parsing.
 用户自定义的逐时的送风含湿量，对应SCHEDULE_YEAR表中一个SCHEDULE	User-defined hourly supply-air humidity ratio, corresponding to a SCHEDULE_YEAR schedule.
 用户自定义的逐时的送风温度，对应SCHEDULE_YEAR表中一个SCHEDULE	User-defined hourly supply-air temperature, corresponding to a SCHEDULE_YEAR schedule.
 用户自定义的附加HVAC热扰，对应USER_DEF_DLL表中的用户自定义DLL的DLL_ID	User-defined additional HVAC heat gain, corresponding to a user-defined DLL_ID in USER_DEF_DLL.
@@ -247,17 +446,21 @@ Z坐标（单位：m）	Z coordinate in m.
 盘管最大制冷量(W/m^2)	Maximum coil cooling capacity in W/m2.
 盘管最大加热量(W/m^2)	Maximum coil heating capacity in W/m2.
 盘管并排排数	Number of parallel coil rows.
+直燃机燃料热值(kJ/kg)	Direct-fired unit fuel heating value in kJ/kg.
+直燃机额定工况下燃料的消耗量(kg/h)	Direct-fired unit rated fuel consumption in kg/h.
 相对方位角（单位：°）相对于ENVIRONMENT表中的南向角度的顺时针角 [ 0, 360 ) 999表示地面或者是天花板	Relative azimuth in degrees: clockwise angle relative to the south-direction angle in ENVIRONMENT, in [0, 360); 999 indicates ground or ceiling.
 相邻房间的ID(可以为室外）	Adjacent room ID; can be outside.
 省份	Province.
 省份(中文名称)	Province, Chinese name.
 省份(英文名称)	Province, English name.
+泵的用途： 0:冷源一次泵, 1:冷源二次泵, 2:冷却泵, 3:补水泵, 4:热源一次泵, 5:热源二次泵, 6: 热源泵	Pump usage role: 0 chilled-water primary; 1 chilled-water secondary; 2 condenser-water; 3 makeup water; 4 heating-source primary; 5 heating-source secondary; 6 heat-source pump.
 种类 1：外墙 2： 内墙 3：屋顶 4： 楼地 5：地板/天花板（如果既是地板又是天花板，算作地板），6：挑空楼板	Construction kind: 1 exterior wall; 2 interior wall; 3 roof; 4 ground/intermediate floor; 5 floor/ceiling, counted as floor if both; 6 exposed floor.
 空气层厚度(若是空气,则此数据无用,只是一个冗余数据)	Air layer thickness; redundant and unused when the material is air.
 空调开停时间的SCHEDULE_ID	Air-conditioning on/off schedule ID.
 空调开启温度ID， 对应SCHEDULE_YEAR中的SCHEDULE_ID（用于独立空调系统）	Air-conditioning activation temperature schedule ID, corresponding to SCHEDULE_YEAR.SCHEDULE_ID, used for unitary air-conditioning systems.
 空调开启温度ID， 对应SCHEDULE_YEAR中的SCHEDULE_ID（用于独立空调系统），耐受温度上限	Air-conditioning activation temperature schedule ID corresponding to SCHEDULE_YEAR.SCHEDULE_ID, used for unitary air-conditioning systems; upper tolerance temperature.
 空调开启温度ID， 对应SCHEDULE_YEAR中的SCHEDULE_ID（用于独立空调系统），耐受温度下限	Air-conditioning activation temperature schedule ID corresponding to SCHEDULE_YEAR.SCHEDULE_ID, used for unitary air-conditioning systems; lower tolerance temperature.
+空调箱连接形式。1、双风机。2、单风机（全新风）。3、单风机＋排风机。4、双风机＋新风机。5、单风机＋新风机。6、单风机＋新风机＋排风机	AHU fan configuration: 1 dual-fan; 2 single-fan (100% OA); 3 single-fan plus exhaust; 4 dual-fan plus OA; 5 single-fan plus OA; 6 single-fan plus OA and exhaust.
 空间类型标记，0普通房间，1中庭，2阳台，3天井，4楼梯间……	Space type flag: 0 ordinary room; 1 atrium; 2 balcony; 3 light well; 4 stairwell; and so on.
 窗帘反射率作息模式编号	Curtain reflectance schedule identifier.
 窗帘编号 对应系统库中SYS_CURTAIN表中的CURTAIN_ID，为0则使用缺省值。	Curtain identifier corresponding to SYS_CURTAIN.CURTAIN_ID in the system library; 0 uses the default value.
@@ -274,7 +477,21 @@ Z坐标（单位：m）	Z coordinate in m.
 类型	Type.
 类型（待定)	Type, to be determined.
 类型(用于main_enclosure表时,用于区分开五种类型:1：外墙 2： 内墙 3：屋顶 4： 楼地 5：地板/天花板（如果既是地板又是天花板，算作地板）,用于surface表时,区分四种不同表面的对流换热系数:0-垂直外表面 1-垂直内表面 2-水平向上表面 3-水平向下表面)	Type code: in MAIN_ENCLOSURE, distinguishes construction types 1 exterior wall, 2 interior wall, 3 roof, 4 ground/intermediate floor, and 5 floor/ceiling counted as floor if both; in SURFACE, distinguishes convective heat-transfer coefficient types 0 vertical exterior surface, 1 vertical interior surface, 2 upward-facing horizontal surface, and 3 downward-facing horizontal surface.
+类型编号(暂时没有数据,但为了和其它设备保持统一还是保留为好)	Type identifier (currently unused, retained for schema consistency).
+系数A	Coefficient A.
+系数B	Coefficient B.
+系数C	Coefficient C.
+系数D	Coefficient D.
+系数E	Coefficient E.
+系数F	Coefficient F.
+系数G	Coefficient G.
+系数H	Coefficient H.
+系数I	Coefficient I.
+系数J	Coefficient J.
+系数K	Coefficient K.
+系数L	Coefficient L.
 系统库中DOOR表中的DOOR_ID关联，为0则使用缺省值。	DOOR_ID reference in the system-library DOOR table; 0 uses the default value.
+系统运行的负荷率下限	Minimum part-load ratio for system operation.
 纬度	Latitude.
 纬度: 北纬0-90, 南纬0-(-90)	Latitude: north latitude 0 to 90, south latitude 0 to -90.
 经度	Longitude.
@@ -283,8 +500,14 @@ Z坐标（单位：m）	Z coordinate in m.
 编号	Identifier.
 缝隙长度	Gap length.
 自定义大地的逐时地温℃	User-defined hourly ground temperature in degrees C.
+节点的压力(Pa)	Node pressure in Pa.
 英文名	English name.
 蓄热系数(W/m^2.K)	Heat storage coefficient in W/m2.K.
+补水泵控制方式 0:一机对一泵 1：台数控制  2：变频控制	Makeup-water pump control mode: 0 one-to-one; 1 staging control; 2 variable-speed control.
+补水泵的ID(一机对一泵情况)	Makeup-water pump ID in a one-to-one configuration.
+补水量(冷却塔用),m3/h	Makeup water flow rate for cooling tower in m3/h.
+表冷器额定流量 m3/h	Cooling coil rated air flow rate in m3/h.
+表冷器额定阻力 Pa	Cooling coil rated pressure drop in Pa.
 表名	Table name.
 表面吸收系数	Surface absorptance coefficient.
 表面状态编号, 预留	Surface state code, reserved.
@@ -295,10 +518,29 @@ Z坐标（单位：m）	Z coordinate in m.
 计算landa,Fai后，是否将相近/似的landarZip以提高计算速度	Whether to zip similar landa values after calculating landa and Fai to improve calculation speed.
 计算landa,fai时，是否进行Stiffen刚性化处理，刚性化处理可以增强计算的稳定性。	Whether to apply Stiffen rigidification when calculating landa and fai; rigidification can improve numerical stability.
 计算时这个围护被分成的份数	Number of subdivisions used for this enclosure during calculation.
+设备ID	Equipment identifier.
 设备作息模式	Equipment schedule.
+设备信息的ID	Equipment information identifier.
+设备名称	Equipment name.
+设备图片等详细文档	Detailed equipment documentation and images.
+设备库中的ID	Equipment library identifier.
 设备热扰分配模式	Equipment heat-gain distribution mode.
+设备的ID	Equipment identifier.
+设备简介	Equipment summary.
+设备编号	Equipment identifier.
+设备额定供冷（热）能力,kW	Equipment rated cooling or heating capacity in kW.
 该建筑是否可见	Whether this building is visible.
 说明	Description.
+调试时的信息	Debugging notes.
+过滤器额定流量 m3/h	Filter rated air flow rate in m3/h.
+过滤器额定阻力 Pa	Filter rated pressure drop in Pa.
+连接配管直径：气管 mm	Connecting refrigerant gas-pipe diameter in mm.
+连接配管直径：液管 mm	Connecting refrigerant liquid-pipe diameter in mm.
+送风机，0，为理想风机（程序自动选择），1为自定义，采用目前输入参数做法。其他为选择设备库风机	Supply fan selection: 0 ideal fan (auto-selected); 1 custom parameters; other values reference a library fan.
+送风网弯头个数	Number of elbows in the supply-air duct network.
+送风网弯头阻力系数	Elbow local loss coefficient in the supply-air duct network.
+送风网静压箱消声器个数	Number of plenums/silencers in the supply-air duct network.
+送风网静压箱消声器阻力系数	Plenum/silencer local loss coefficient in the supply-air duct network.
 透光材料表中透光材料的ID	Transparent material ID in the transparent material table.
 透光标记	Transparency flag.
 透光比率	Transparent ratio.
@@ -314,6 +556,10 @@ Z坐标（单位：m）	Z coordinate in m.
 遮阳类型，……	Shading type.
 遮阳结构编号(0表示不是结构化的遮阳定义)	Structured shading identifier; 0 means this is not a structured shading definition.
 遮阳结构造型分类：0-普通遮阳，1-水平百叶，2-垂直百叶	Structured shading shape category: 0 ordinary shading; 1 horizontal louver; 2 vertical louver.
+重量(kg)	Weight in kg.
+锅炉效率：锅炉热源需要	Boiler thermal efficiency (required for boiler heat sources).
+长度(m)	Length in m.
+长整型数据	Long integer data.
 附注	Annotation.
 非0时表示这是个空调房间	Nonzero means this is an air-conditioned room.
 非百叶遮阳：右侧板宽度(m)	Non-louver shading: right side panel width in m.
@@ -323,6 +569,29 @@ Z坐标（单位：m）	Z coordinate in m.
 非百叶遮阳：左侧板高度(m)	Non-louver shading: left side panel height in m.
 非百叶遮阳：挑帘高度(m)	Non-louver shading: overhang height in m.
 面积（单位：m2）	Area in m2.
+面积(单位m^2)	Area in m2.
+预留	Reserved.
 颜色标记	Color flag.
+额定COP，热泵需要	Rated COP (required for heat pumps).
+额定供水温度,℃	Rated supply water temperature in degrees C.
+额定制冷剂流量 m3/s	Rated refrigerant flow rate in m3/s.
+额定回水温度,℃	Rated return water temperature in degrees C.
+额定室外机空气流量 m3/s	Rated outdoor-unit air flow rate in m3/s.
+额定工况下燃料的消耗量(kg/h) 直燃机有此项	Rated fuel consumption in kg/h (for direct-fired units).
+额定工况下耗电量(kW) 直燃机有此项	Rated electricity consumption in kW (for direct-fired units).
+额定扬程(Pa)	Rated pressure rise or head in Pa.
+额定效率	Rated efficiency.
+额定空气湿球温度(冷却塔用),℃	Rated entering air wet-bulb temperature for cooling tower in degrees C.
+额定风机功耗(冷却塔用),kW	Rated fan power for cooling tower in kW.
+额定风量 m^3/h	Rated air flow rate in m3/h.
+额定风量（m^3/h）	Rated air flow rate in m3/h.
+额定风量(冷却塔用),m3/h	Rated air flow rate for cooling tower in m3/h.
+风(水)冷机组需输入风机(水泵)功率(kW)	Fan or pump power input in kW for air-cooled or water-cooled units.
+风(水)冷机组需输入风机(水泵)台数	Number of fans or pumps for air-cooled or water-cooled units.
+风(水)源热泵机组需输入风机(水泵)功率(kW)	Fan or pump power input in kW for air-source or water-source heat pumps.
+风(水)源热泵机组需输入风机(水泵)台数	Number of fans or pumps for air-source or water-source heat pumps.
 风向:0-C,1-N,2-NNE,3-NE,4-ENE,5-E...9-S...13-W...16-NNW	Wind direction code: 0 C, 1 N, 2 NNE, 3 NE, 4 ENE, 5 E, ..., 9 S, ..., 13 W, ..., 16 NNW.
+风机额定功率 kW	Fan rated power in kW.
 风速(m/s)	Wind speed in m/s.
+高(单位mm)	Height in mm.
+高度(m)	Height in m.

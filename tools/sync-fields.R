@@ -27,9 +27,13 @@ write_schema_tsv <- function(x, file) {
         as.character(column)
     })
 
-    has_embedded_delimiter <- vapply(x, function(column) {
-        any(grepl("[\t\r\n]", column))
-    }, logical(1L))
+    has_embedded_delimiter <- vapply(
+        x,
+        function(column) {
+            any(grepl("[\t\r\n]", column))
+        },
+        logical(1L)
+    )
     if (any(has_embedded_delimiter)) {
         stop("TSV fields must not contain tabs or line breaks.", call. = FALSE)
     }
@@ -69,7 +73,10 @@ if (any(!nzchar(terms$description_cn)) || any(!nzchar(terms$semantics))) {
     stop("Translation terms must not contain empty cells.", call. = FALSE)
 }
 if (anyDuplicated(terms$description_cn)) {
-    stop("Translation terms must have unique `description_cn` values.", call. = FALSE)
+    stop(
+        "Translation terms must have unique `description_cn` values.",
+        call. = FALSE
+    )
 }
 if (any(grepl("[\u4e00-\u9fff]", terms$semantics))) {
     stop("Translation `semantics` values must be English.", call. = FALSE)
@@ -77,18 +84,24 @@ if (any(grepl("[\u4e00-\u9fff]", terms$semantics))) {
 
 field_key <- paste(fields$table, fields$field, sep = "\r")
 field_cn_key <- paste(fields_cn$table, fields_cn$field, sep = "\r")
-description_cn <- fields_cn$description_cn[match(field_key, field_cn_key)]
-
-if (anyNA(description_cn) || any(!nzchar(description_cn))) {
-    stop("Every catalog field must have a non-empty Access field description.", call. = FALSE)
+match_idx <- match(field_key, field_cn_key)
+if (anyNA(match_idx)) {
+    stop("Every catalog field must exist in fields_cn.tsv.", call. = FALSE)
 }
+description_cn <- fields_cn$description_cn[match_idx]
 
-needs_translation <- sort(unique(description_cn[grepl("[\u4e00-\u9fff]", description_cn)]))
+has_cn <- nzchar(description_cn)
+needs_translation <- sort(unique(description_cn[
+    has_cn & grepl("[\u4e00-\u9fff]", description_cn)
+]))
 missing <- setdiff(needs_translation, terms$description_cn)
 if (length(missing)) {
     stop(
         paste(
-            c("Missing English translations for Access descriptions:", paste0("- ", missing)),
+            c(
+                "Missing English translations for Access descriptions:",
+                paste0("- ", missing)
+            ),
             collapse = "\n"
         ),
         call. = FALSE
@@ -104,10 +117,32 @@ translate_description <- function(x) {
     unname(translation[[x]])
 }
 
-fields$semantics <- vapply(description_cn, translate_description, character(1L))
-fields$notes <- sub("^Access Description from CoA_Chongqin_2015; ?", "", fields$notes)
+for (i in seq_along(description_cn)) {
+    if (has_cn[[i]]) {
+        fields$semantics[[i]] <- translate_description(description_cn[[i]])
+    }
+}
+if (
+    any(!nzchar(fields$semantics)) ||
+        any(grepl("[\u4e00-\u9fff]", fields$semantics))
+) {
+    stop(
+        "Every catalog field must have non-empty English semantics.",
+        call. = FALSE
+    )
+}
+fields$notes <- sub(
+    "^Access Description from CoA_Chongqin_2015; ?",
+    "",
+    fields$notes
+)
 fields$notes[fields$notes == "Access Description from CoA_Chongqin_2015."] <- ""
 
 write_schema_tsv(fields, source_fields)
 
-cat("Updated ", nrow(fields), " catalog field semantics from Access descriptions.\n", sep = "")
+cat(
+    "Updated ",
+    nrow(fields),
+    " catalog field semantics from Access descriptions.\n",
+    sep = ""
+)
