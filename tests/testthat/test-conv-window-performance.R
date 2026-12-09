@@ -38,7 +38,7 @@ window_test__performance_db <- function() {
 test_that("native normal and fixed-60-degree optics agree with independently retained evidence", {
     # These constants were recovered and independently checked against original
     # PE instructions and native diffuse QT before the converter implementation.
-    optical <- window__n2_optics(.883)
+    optical <- window__layer_optics(.883, 2L)
     expect_equal(
         unname(optical[c("tau", "rho", "diffuse_tau", "diffuse_alpha")]),
         c(
@@ -63,22 +63,22 @@ test_that("source angular branch and grazing endpoint preserve independent N2 ev
         c(.0056647250982294235, .93352465317546918),
         c(0, 1)
     )
-    parameter <- window__n2_optics(.883)[["parameter"]]
+    parameter <- window__layer_optics(.883, 2L)[["parameter"]]
     actual <- t(vapply(
         c(29, 30, 31, 60, 89, 90) * pi / 180,
-        function(angle) unname(window__n2_angle(parameter, angle)),
+        function(angle) unname(window__layer_angle(parameter, 2L, angle)),
         numeric(2L)
     ))
     expect_equal(actual, expected, tolerance = 1e-12)
     # A high, unreachable nominal SC retains the bounded source search rather
     # than rescaling the angle curve to hit .87*SC or an annual load target.
-    expect_lt(window__n2_optics(1.2)[["tau"]], .87 * 1.2)
+    expect_lt(window__layer_optics(1.2, 2L)[["tau"]], .87 * 1.2)
     for (sc in c(0, .1, .480459770114943, .883, 1.2)) {
-        parameter <- window__n2_optics(sc)[["parameter"]]
+        parameter <- window__layer_optics(sc, 2L)[["parameter"]]
         curve <- vapply(
             0:90 * pi / 180,
             function(angle) {
-                window__n2_angle(parameter, angle)
+                window__layer_angle(parameter, 2L, angle)
             },
             numeric(2L)
         )
@@ -88,7 +88,78 @@ test_that("source angular branch and grazing endpoint preserve independent N2 ev
     }
 })
 
-test_that("only emitted N2 source angle tables require the newer table schema", {
+test_that("single-layer N1 optical model matches Ticket 04 spectrometer evidence", {
+    # Verified Ticket 04 N1 parameters and fixed-60-degree diffuse targets
+    # from control-optics/report.md (3-interface stack: [1, 1.526, p, 1],
+    # kL = [0, 0.0588, 0, 0]).
+    cases <- list(
+        list(
+            sc = 0.30,
+            param = 8.40674572666855,
+            diff_tau = 0.26954548587147265,
+            diff_alpha = 0.1093204059274051
+        ),
+        list(
+            sc = 0.50,
+            param = 4.796651159119953,
+            diff_tau = 0.42466961356359617,
+            diff_alpha = 0.09667354123824967
+        ),
+        list(
+            sc = 0.70,
+            param = 3.139222257863178,
+            diff_tau = 0.5645271381653288,
+            diff_alpha = 0.08527132279735816
+        ),
+        list(
+            sc = 0.849425287356,
+            param = 2.3108851997387765,
+            diff_tau = 0.6637408772106898,
+            diff_alpha = 0.07718268596387867
+        ),
+        list(
+            sc = 0.85,
+            param = 2.307687899605475,
+            diff_tau = 0.6641640776329766,
+            diff_alpha = 0.07714818353955122
+        ),
+        list(
+            sc = 0.99,
+            param = 1.5514893113760169,
+            diff_tau = 0.767706828016139,
+            diff_alpha = 0.06870661372626075
+        )
+    )
+    for (case in cases) {
+        opt <- window__layer_optics(case$sc, 1L)
+        expect_equal(opt[["parameter"]], case$param, tolerance = 1e-12)
+        expect_equal(opt[["diffuse_tau"]], case$diff_tau, tolerance = 1e-12)
+        expect_equal(opt[["diffuse_alpha"]], case$diff_alpha, tolerance = 1e-12)
+        expect_equal(
+            unname(window__layer_angle(opt[["parameter"]], 1L, pi / 2)),
+            c(0, 1)
+        )
+        curve <- vapply(
+            0:90 * pi / 180,
+            function(angle) window__layer_angle(opt[["parameter"]], 1L, angle),
+            numeric(2L)
+        )
+        expect_true(all(is.finite(curve)))
+        expect_true(all(curve >= 0 & curve <= 1))
+        expect_true(all(colSums(curve) <= 1 + 1e-12))
+    }
+    # 30-degree normal-Fresnel kink: 29 deg differs from unpolarized 30 deg branch.
+    p85 <- window__layer_optics(0.85, 1L)[["parameter"]]
+    at_29 <- window__layer_angle(p85, 1L, 29 * pi / 180)
+    at_30 <- window__layer_angle(p85, 1L, 30 * pi / 180)
+    expect_gt(abs(at_29[["tau"]] - at_30[["tau"]]), 0.002)
+    expect_error(
+        window__layer_angle(2.0, 3L, 0),
+        "Unsupported verified window layer count"
+    )
+})
+
+test_that("only emitted N1/N2 source angle tables require the newer table schema", {
     db <- window_test__performance_db()
     on.exit(DBI::dbDisconnect(db))
     expect_identical(
@@ -106,9 +177,22 @@ test_that("only emitted N2 source angle tables require the newer table schema", 
         window__equivalent_objects(eplusr::empty_idf("9.1"), glazing),
         class = "destep_unsupported_window_angle_target"
     )
-    # The unsupported-layer fallback is unchanged; an unused N2 catalogue row
-    # must not raise the generation version of actual N1 windows.
-    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=1")
+    # Single-layer N1 windows now also require 9.2.0 or newer.
+    DBI::dbExecute(
+        db,
+        "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=1, K=5.7, SC=0.85"
+    )
+    expect_identical(
+        window__angle_generation_version(db, "26.1"),
+        numeric_version("9.2.0")
+    )
+    expect_error(
+        window__angle_generation_version(db, "9.1"),
+        class = "destep_unsupported_window_angle_target"
+    )
+    # The unsupported-layer fallback (e.g. N3) is unchanged; an unused N1/N2
+    # catalogue row must not raise the generation version of actual N3 windows.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET LAYER_NUM=3, K=1.9")
     expect_null(window__angle_generation_version(db, "9.0.1"))
     DBI::dbExecute(db, "DELETE FROM WINDOW")
     expect_null(window__angle_generation_version(db, "9.0.1"))
@@ -152,9 +236,11 @@ test_that("source angle table order and references survive EnergyPlus serializat
     expected <- vapply(
         0:90 * pi / 180,
         function(angle) {
-            window__n2_angle(window__n2_optics(.883)[["parameter"]], angle)[[
-                "tau"
-            ]]
+            window__layer_angle(
+                window__layer_optics(.883, 2L)[["parameter"]],
+                2L,
+                angle
+            )[["tau"]]
         },
         numeric(1L)
     )
@@ -357,7 +443,7 @@ test_that("positive N2 aggregate fallback retains SC-derived visible transmissio
     )
     expect_equal(
         source$LIGHT_TRANS_RATIO,
-        rep(window__n2_optics(.883)[["tau"]], 3L)
+        rep(window__layer_optics(.883, 2L)[["tau"]], 3L)
     )
     expect_equal(source$SOURCE_LIGHT_TRANS_RATIO, rep(.703, 3L))
     expect_true(all(is.na(source$NORMAL_SOLAR_TAU)))
@@ -506,8 +592,8 @@ test_that("window__type_performance maps multiple N2 types via fmatch and window
     )
 
     perf <- window__type_performance(db)
-    opt10 <- window__n2_optics(0.85)
-    opt20 <- window__n2_optics(0.45)
+    opt10 <- window__layer_optics(0.85, 2L)
+    opt20 <- window__layer_optics(0.45, 2L)
     expect_identical(perf$DETAILED_EQUIVALENT, c(TRUE, TRUE, FALSE, FALSE))
     expect_equal(
         perf$NORMAL_VISIBLE_TAU[1:3],
@@ -617,6 +703,164 @@ test_that("window__equivalent_objects deduplicates angular tables by SC across v
     expect_identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[3L]])
     # Type C (rows 5-6) has SC = 0.45 -> distinct table.
     expect_false(identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[5L]]))
+})
+
+test_that("positive-TYPE N1 windows support detailed equivalent glazing, validation, and N1/N2 dedup isolation", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+    DBI::dbWriteTable(
+        db,
+        "WINDOW",
+        data.frame(
+            ID = 1:4,
+            TYPE = c(1L, 1L, 2L, 3L),
+            WINDOW_CONSTRUCTION = 4L,
+            K = c(1, 2, 1, 1),
+            SIDE1 = 1:4,
+            SIDE2 = 5:8
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = c(1L, 2L, 3L),
+            NAME = c("N1 Single 6mm", "N2 Double Equal SC", "N3 Triple"),
+            K = c(5.7, 2.0, 1.2),
+            SC = c(0.85, 0.85, 0.50),
+            LIGHT_TRANS_RATIO = c(0.78, 0.78, 0.65),
+            LIGHT_REFLECT_RATIO = c(0.80, 0.80, 0.15),
+            LAYER_NUM = c(1L, 2L, 3L)
+        )
+    )
+    DBI::dbWriteTable(
+        db,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 1:8,
+            BLACKNESS = c(0.85, 0.20, 0.85, 0.85, 0.85, 0.85, 0.85, 0.85)
+        )
+    )
+
+    perf <- window__type_performance(db)
+    perf <- perf[order(perf$WINDOW_ID)]
+    expect_identical(perf$DETAILED_EQUIVALENT, c(TRUE, TRUE, TRUE, FALSE))
+    expect_identical(
+        perf$SOURCE_VISIBLE_USAGE,
+        c(
+            "not_used_in_verified_positive_N1_branch",
+            "not_used_in_verified_positive_N1_branch",
+            "not_used_in_verified_positive_N2_branch",
+            "unverified_native_visible_path"
+        )
+    )
+    expect_equal(
+        perf$GLASS_RESISTANCE[1:3],
+        c(
+            1 / 5.7 - 0.157864,
+            (1 / 5.7 - 0.157864) / 2,
+            1 / 2.0 - 0.157861
+        ),
+        tolerance = 1e-12
+    )
+    opt_n1 <- window__layer_optics(0.85, 1L)
+    opt_n2 <- window__layer_optics(0.85, 2L)
+    expect_false(isTRUE(all.equal(opt_n1[["tau"]], opt_n2[["tau"]])))
+    expect_equal(
+        perf$NORMAL_SOLAR_TAU[1:3],
+        c(opt_n1[["tau"]], opt_n1[["tau"]], opt_n2[["tau"]])
+    )
+    expect_equal(
+        perf$NATIVE_DIFFUSE_TAU[1:3],
+        c(
+            opt_n1[["diffuse_tau"]],
+            opt_n1[["diffuse_tau"]],
+            opt_n2[["diffuse_tau"]]
+        )
+    )
+    expect_equal(
+        perf$NATIVE_DIFFUSE_ALPHA[1:3],
+        c(
+            opt_n1[["diffuse_alpha"]],
+            opt_n1[["diffuse_alpha"]],
+            opt_n2[["diffuse_alpha"]]
+        )
+    )
+
+    ep <- eplusr::empty_idf("26.1")
+    ep$add(
+        Building = list(name = "N1 vs N2 Equal SC"),
+        GlobalGeometryRules = list(
+            starting_vertex_position = "UpperLeftCorner",
+            vertex_entry_direction = "Counterclockwise",
+            coordinate_system = "Relative"
+        )
+    )
+    converted <- window__convert_constructions(db, ep, compile = TRUE)
+    conv__commit_outputs(ep, converted$glazing)
+    expect_true(ep$is_valid())
+    glz_tbl <- ep$to_table(
+        class = "WindowMaterial:Glazing",
+        wide = TRUE,
+        string_value = TRUE
+    )
+    # 2 N1 variants + 1 N2 variant -> 6 WindowMaterial:Glazing objects;
+    # N1 and N2 share SC = 0.85 but emit distinct angular tables (2 * 3 = 6 Lookup tables).
+    expect_equal(nrow(glz_tbl), 6L)
+    expect_equal(length(ep$Table_Lookup), 6L)
+    tau_col <- "Window Glass Spectral and Incident Angle Transmittance Data Set Table Name"
+    # Two N1 variants share the N1 SC=0.85 table; N2 uses its own N2 SC=0.85 table.
+    expect_identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[3L]])
+    expect_false(identical(glz_tbl[[tau_col]][[1L]], glz_tbl[[tau_col]][[5L]]))
+
+    # Verify ordered emissivities on N1 variant 2 (SIDE1=0.20, SIDE2=0.85).
+    front_e <- as.numeric(glz_tbl[[
+        "Front Side Infrared Hemispherical Emissivity"
+    ]])
+    back_e <- as.numeric(glz_tbl[[
+        "Back Side Infrared Hemispherical Emissivity"
+    ]])
+    expect_equal(front_e[3:4], c(0.20, 0.85))
+    expect_equal(back_e[3:4], c(0.85, 0.20))
+
+    # N1 center-node thermal boundary comment is emitted on N1 objects.
+    n1_comments <- converted$glazing$object$comment[
+        converted$glazing$object$class_name == "WindowMaterial:Glazing"
+    ][[1L]]
+    expect_true(any(grepl("center-node", n1_comments, fixed = TRUE)))
+
+    # Validate N1 K bounds [1e-6, 6.33456] and emissivity checks.
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET K = 6.33456 WHERE ID = 1")
+    at_max <- window__type_performance(db)
+    expect_equal(at_max$GLASS_RESISTANCE[1:2], c(1e-6, 5e-7))
+
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET K = 7.0 WHERE ID = 1")
+    expect_error(window__type_performance(db), "6.33456")
+
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET K = 1e-7 WHERE ID = 1")
+    expect_error(window__type_performance(db), "6.33456")
+
+    DBI::dbExecute(db, "UPDATE WINDOW_TYPE_DATA SET K = 5.7 WHERE ID = 1")
+    DBI::dbExecute(
+        db,
+        "UPDATE SURFACE SET BLACKNESS = 1.2 WHERE SURFACE_ID = 1"
+    )
+    expect_error(
+        window__type_performance(db),
+        class = "destep_invalid_window_emissivity"
+    )
+    DBI::dbExecute(
+        db,
+        "UPDATE SURFACE SET BLACKNESS = 0.0 WHERE SURFACE_ID = 1"
+    )
+    zero_emiss <- window__type_performance(db)[order(WINDOW_ID)]
+    expect_false(zero_emiss$DETAILED_EQUIVALENT[[1L]])
+    expect_equal(
+        zero_emiss$GLASS_RESISTANCE[[1L]],
+        1 / 5.7 - 0.157864,
+        tolerance = 1e-12
+    )
+    expect_equal(zero_emiss$LIGHT_TRANS_RATIO[[1L]], opt_n1[["tau"]])
 })
 
 test_that("window__warn_simple_glazing_version() emits destep_legacy_simple_glazing_defect inheriting destep_warning", {

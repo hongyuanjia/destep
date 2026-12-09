@@ -333,3 +333,111 @@ test_that("to_idf() includes resolvable thermostat references", {
     ))
     expect_true(idf$is_valid())
 })
+
+test_that("thermostat__convert preserves baseline under none and emits tolerance records under dest_startup", {
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("Z1", "Z2"),
+            VOLUME = c(60, 60),
+            TYPE = c(1L, 2L),
+            OF_ROOM_GROUP = c(1L, 1L)
+        )
+    )
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_GROUP",
+        data.frame(
+            ROOM_GROUP_ID = 1L,
+            NAME = "G1",
+            OF_AC_SYS = 0L,
+            IS_AC_ROOM = 1L
+        )
+    )
+    # Type 1 has active widening AC_T_* (4, 5); Type 2 has inverted AC_T_* (6, 7).
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = c(1L, 2L),
+            NAME = c("T_Active", "T_Inv"),
+            AC_SCHEDULE_ID = c(1L, 1L),
+            SET_T_MIN_SCHEDULE = c(2L, 2L),
+            SET_T_MAX_SCHEDULE = c(3L, 3L),
+            AC_T_MIN_SCHEDULE = c(4L, 6L),
+            AC_T_MAX_SCHEDULE = c(5L, 7L),
+            SET_RH_MIN_SCHEDULE = c(0L, 0L),
+            SET_RH_MAX_SCHEDULE = c(0L, 0L)
+        )
+    )
+    # Encode 8760 binary doubles matching SCHEDULE_YEAR.DATA
+    fmt_8760 <- function(x) writeBin(rep(as.double(x), 8760L), raw())
+    sched_df <- data.frame(
+        SCHEDULE_ID = 1:7,
+        NAME = c(
+            "AC",
+            "SetMin",
+            "SetMax",
+            "TolMin",
+            "TolMax",
+            "InvMin",
+            "InvMax"
+        ),
+        TYPE = 4L
+    )
+    sched_df$DATA <- list(
+        fmt_8760(1),
+        fmt_8760(18),
+        fmt_8760(26),
+        fmt_8760(15),
+        fmt_8760(29),
+        fmt_8760(22),
+        fmt_8760(24)
+    )
+    DBI::dbWriteTable(dest, "SCHEDULE_YEAR", sched_df)
+
+    conv__cache_init(dest)
+    on.exit(conv__cache_clear(dest), add = TRUE)
+    conv__update_names(dest)
+
+    ep_none <- eplusr::empty_idf(26.1)
+    res_none <- thermostat__convert(
+        dest,
+        ep_none,
+        options = destep_opts(),
+        compile = FALSE
+    )
+    expect_identical(
+        names(res_none$facts$thermostat_records),
+        c(
+            "zone_name",
+            "control_name",
+            "control_type_schedule",
+            "setpoint_name",
+            "heating_schedule",
+            "cooling_schedule"
+        )
+    )
+    expect_null(res_none$facts$thermostat_tolerance_records)
+    expect_identical(res_none$facts$schedule_ids, c(2L, 3L))
+
+    ep_tol <- eplusr::empty_idf(26.1)
+    res_tol <- thermostat__convert(
+        dest,
+        ep_tol,
+        options = destep_opts(thermostat_tolerance = "dest_startup"),
+        compile = FALSE
+    )
+    tol_rec <- res_tol$facts$thermostat_tolerance_records
+    expect_s3_class(tol_rec, "data.table")
+    expect_identical(nrow(tol_rec), 2L)
+    expect_identical(tol_rec$tolerance_status, c("active", "skipped_inverted"))
+    # Only active zone tolerance schedules (4, 5) + setpoint schedules (2, 3) are requested.
+    expect_true(all(c(2L, 3L, 4L, 5L) %in% res_tol$facts$schedule_ids))
+    expect_false(any(c(6L, 7L) %in% res_tol$facts$schedule_ids))
+})

@@ -231,6 +231,7 @@ test_that("conv__build_idf_audit() enforces curated ventilation, deduplication, 
         c(
             "people",
             "ventilation",
+            "thermostat_tolerance",
             "source_results_consumed",
             "prediction_site_policy",
             "limitations"
@@ -308,6 +309,9 @@ test_that("conv__build_idf_audit() enforces curated ventilation, deduplication, 
     expect_identical(empty_audit$hvac$air_treatment, list())
     expect_identical(empty_audit$hvac$effective_options, list())
     expect_identical(empty_audit$schedules$files, character())
+    expect_identical(empty_audit$storey_expansion$mode, "group")
+    expect_s3_class(empty_audit$storey_expansion$storeys, "data.table")
+    expect_equal(nrow(empty_audit$storey_expansion$storeys), 0L)
 
     # Solar always carries all 4 keys.
     expect_named(
@@ -350,6 +354,7 @@ test_that("conv__build_idf_audit() enforces curated ventilation, deduplication, 
 
     # conv__mode_comments() works directly on destep_idf_audit without top-level effective.
     comments <- conv__mode_comments(pop_audit)
+    expect_true(any(grepl("storey_multiplier=group", comments, fixed = TRUE)))
     expect_true(any(grepl("surface_convection=dest", comments, fixed = TRUE)))
     expect_true(any(grepl(
         "destep EMS purposes: none generated",
@@ -468,4 +473,112 @@ test_that("real fixture conversions preserve invariant typed audit across window
     # Compact print output even on a real multi-room building.
     out_lines <- capture.output(print(aud_win))
     expect_lte(length(out_lines), 15L)
+})
+
+test_that("audit__auxiliary_energy() and audit__heating_system() enforce Ticket 08 boundaries", {
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    DBI::dbWriteTable(
+        con,
+        "ROOM",
+        data.frame(
+            ID = 1:2,
+            NAME = c("Room A", "Room B"),
+            OF_HEATING_PIPE = c(0L, 0L),
+            RADIATOR_AREA = c(2, 2),
+            RADIATOR_FLOW_SCHEDULE = c(0L, 0L),
+            SET_FCU_MAX_COOL = c(70, 70),
+            SET_FCU_MAX_HEAT = c(60, 60)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "HEATING_SYSTEM",
+        data.frame(
+            HEATING_SYSTEM_ID = 21L,
+            NAME = "Default Heating",
+            TYPE = 0L,
+            SUPPLY_T_SCHEDULE = 101L,
+            RADIATOR_AREA_MODE = 0L
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "HEATING_PIPE",
+        data.frame(HEATING_PIPE_ID = integer(), NAME = character())
+    )
+    DBI::dbWriteTable(
+        con,
+        "ENERGY_LIFT_ESCALATOR",
+        data.frame(ID = 147746L, NAME = "Lift147746", SCHEDULE = 15L)
+    )
+    DBI::dbWriteTable(
+        con,
+        "ENERGY_PUMP_FAN",
+        data.frame(ID = 24548L, NAME = "ToiletExaustFan24548", SCHEDULE = 4629L)
+    )
+    DBI::dbWriteTable(
+        con,
+        "ENERGY_PUMP_GROUP",
+        data.frame(ID = 24547L, NAME = "FeedPump24547", SCHEDULE = 4606L)
+    )
+
+    aux <- audit__auxiliary_energy(con)
+    expect_identical(
+        aux$heat_balance_policy,
+        "never_convert_to_internal_gains"
+    )
+    expect_identical(
+        aux$records$source_table,
+        c("ENERGY_LIFT_ESCALATOR", "ENERGY_PUMP_FAN", "ENERGY_PUMP_GROUP")
+    )
+    expect_true(all(aux$records$heat_balance_impact == "none"))
+    expect_true(all(aux$records$status == "audited_not_converted"))
+
+    # OF_HEATING_PIPE == 0 must trigger ZERO warnings even when HEATING_SYSTEM,
+    # RADIATOR_AREA = 2, and SET_FCU_MAX_* are populated.
+    expect_no_warning(
+        heat_inert <- audit__heating_system(con, warn_unconverted = TRUE)
+    )
+    expect_identical(heat_inert$status, "inert_template_placeholder")
+    expect_identical(heat_inert$active_heating_pipe_rooms, 0L)
+    expect_equal(nrow(heat_inert$rooms), 0L)
+
+    # Only ROOM.OF_HEATING_PIPE > 0 triggers destep_unconverted_heating_system.
+    DBI::dbExecute(con, "UPDATE ROOM SET OF_HEATING_PIPE = 5 WHERE ID = 2")
+    expect_warning(
+        heat_active <- audit__heating_system(con, warn_unconverted = TRUE),
+        class = "destep_unconverted_heating_system"
+    )
+    expect_identical(heat_active$status, "unconverted_active_heating")
+    expect_identical(heat_active$active_heating_pipe_rooms, 1L)
+    expect_identical(heat_active$rooms$room_id, 2L)
+    expect_identical(heat_active$rooms$of_heating_pipe, 5L)
+
+    # Typed slots survive conv__build_idf_audit() and defensive copying.
+    idf <- eplusr::empty_idf("23.1")
+    built <- conv__build_idf_audit(
+        options = destep_opts(),
+        versions = list(
+            generation = "23.1.0",
+            target = "23.1.0",
+            transition = "none"
+        ),
+        auxiliary_energy = aux,
+        heating_system = heat_active
+    )
+    attr(idf, "destep_audit") <- built
+    a1 <- destep_audit(idf)
+    data.table::set(a1$auxiliary_energy$records, 1L, "status", "corrupted")
+    data.table::set(a1$heating_system$rooms, 1L, "status", "corrupted")
+    a2 <- destep_audit(idf)
+    expect_identical(
+        a2$auxiliary_energy$records$status[[1L]],
+        "audited_not_converted"
+    )
+    expect_identical(
+        a2$heating_system$rooms$status[[1L]],
+        "unconverted_active_heating"
+    )
 })

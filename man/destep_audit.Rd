@@ -42,8 +42,10 @@ effective conversion options.}
 \item{\code{equipment_moisture_policy}}{Character scalar describing how
 source equipment moisture inputs are handled.}
 \item{\code{state_controls}}{Named list with \code{people} and \code{ventilation}
-register lists, \code{source_results_consumed}, \code{prediction_site_policy},
-and \code{limitations}.}
+register lists, \code{thermostat_tolerance} (typed \code{data.table} of
+per-zone startup-tolerance status/reason/schedule/EMS metadata),
+\code{source_results_consumed}, \code{prediction_site_policy}, and
+\code{limitations}.}
 \item{\code{window_bindings}}{Typed \code{data.table} of restored unbound
 window-side surface bindings (\code{window_id}, \code{side}, \code{surface_id},
 \code{enclosure_id}, \code{host_surface_id}, \code{original_of_room},
@@ -92,6 +94,20 @@ and \code{calendar}.}
 \item{\code{solar}}{Named list always containing \code{bindings} (typed
 \code{data.table}), \code{receivers} (typed \code{data.table}), \code{target} (character
 scalar), and \code{limits} (character vector).}
+\item{\code{auxiliary_energy}}{Named list recording non-heat-balance
+auxiliary electricity tables (\code{ENERGY_LIFT_ESCALATOR},
+\code{ENERGY_PUMP_FAN}, \code{ENERGY_PUMP_GROUP}) with \code{records} (typed
+\code{data.table}), \code{heat_balance_policy}, and \code{limits}. Never converted to
+zone internal gains.}
+\item{\code{heating_system}}{Named list recording \code{HEATING_SYSTEM} /
+\code{HEATING_PIPE} / \code{ROOM.RADIATOR_AREA} / \verb{ROOM.SET_FCU_MAX_*} template
+status (\code{absent}, \code{inert_template_placeholder}, or
+\code{unconverted_active_heating}), \code{active_heating_pipe_rooms} count,
+\code{rooms} (typed \code{data.table} populated only when
+\code{ROOM.OF_HEATING_PIPE > 0}), and \code{limits}.}
+\item{\code{storey_expansion}}{Named list with \code{mode} (\code{"group"} or
+\code{"expand"}), \code{storeys} (typed per-storey expansion \code{data.table}), and
+\code{totals} (zone count, floor area, and volume verification list).}
 }
 \item For \code{\link[=to_epw]{to_epw()}} weather objects, an object of class
 \code{c("destep_epw_audit", "destep_audit")} with fields covering weather

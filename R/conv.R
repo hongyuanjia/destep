@@ -60,12 +60,17 @@
 #' in its `bindings` field. This restores redundant input relationships,
 #' not missing geometry or DeST solver behavior.
 #'
-#' Storey multipliers are mapped to ZoneGroup independently of source
-#' surface boundaries. Outdoor, ground and interzone relationships are
-#' retained. Interzone pairs with unequal multipliers produce a warning
-#' and are listed in `destep_audit(idf)$surface_boundaries`: weighted outputs
-#' must not be interpreted as a physically balanced whole-building model.
-#' Successful conversion does not establish DeST thermal equivalence.
+#' Storey multipliers default (`"group"`) maps `STOREY.MULTIPLE` to `ZoneGroup`
+#' independently of source surface boundaries, matching native DeST `bshell`
+#' behavior. Outdoor, ground and interzone relationships are retained.
+#' Interzone pairs with unequal multipliers produce a warning and are listed in
+#' `destep_audit(idf)$surface_boundaries`: weighted outputs must not be
+#' interpreted as a physically balanced whole-building model. Setting
+#' `storey_multiplier = "expand"` in [destep_opts()] physically stacks
+#' `STOREY.MULTIPLE > 1` storeys along Z, clones zones and dependent objects,
+#' and rewires internal `k <-> k+1` interfaces so all `ZoneGroup` multipliers
+#' become `1`. Successful conversion does not establish DeST thermal
+#' equivalence.
 #' Missing enclosure-side or middle-plane references produce a
 #' `destep_invalid_surface_references` error whose `references` table identifies
 #' the source enclosure, field and saved reference.
@@ -243,11 +248,40 @@ to_idf <- function(
             class = "destep_unsupported_state_control"
         )
     }
+    if (
+        options$thermostat_tolerance == "dest_startup" &&
+            !identical(hvac, "ideal_loads")
+    ) {
+        abort(
+            "dest_startup thermostat tolerance currently requires hvac = 'ideal_loads'.",
+            class = "destep_unsupported_state_control"
+        )
+    }
     if (hvac != "physical" && !is.null(hvac_options)) {
         abort(
             "hvac_options were supplied but the source has no physical HVAC path.",
             class = "destep_unused_hvac_equipment_options"
         )
+    }
+    if (
+        identical(options$storey_multiplier, "expand") &&
+            identical(hvac, "physical")
+    ) {
+        st_chk <- db__read_table_cached(tmpdb, "STOREY")
+        if (
+            !is.null(st_chk) &&
+                any(
+                    suppressWarnings(as.numeric(st_chk$MULTIPLE)) > 1,
+                    na.rm = TRUE
+                )
+        ) {
+            storey_expand__abort(
+                paste(
+                    "storey_multiplier = 'expand' does not currently support physical",
+                    "HVAC air-loop models when STOREY.MULTIPLE > 1."
+                )
+            )
+        }
     }
 
     # Emit directly at the requested target version for all HVAC modes after
@@ -294,13 +328,28 @@ to_idf <- function(
     # Defer long-table record compilation so geometry, schedules, state
     # controls, and HVAC EMS expand in a single batched conv__load() pass.
     geometry_profile <- eplus_geom__profile(target_version)
-    surface <- surface__convert(
-        tmpdb,
-        ep,
-        geometry_profile,
-        surface_convection,
-        compile = FALSE
-    )
+    surface <- if (identical(options$storey_multiplier, "expand")) {
+        withCallingHandlers(
+            surface__convert(
+                tmpdb,
+                ep,
+                geometry_profile,
+                surface_convection,
+                compile = FALSE
+            ),
+            destep_unequal_storey_multipliers = function(w) {
+                invokeRestart("muffleWarning")
+            }
+        )
+    } else {
+        surface__convert(
+            tmpdb,
+            ep,
+            geometry_profile,
+            surface_convection,
+            compile = FALSE
+        )
+    }
     surface_table <- if (!is.null(surface)) surface$facts$table
     window <- window__convert(
         tmpdb,
@@ -370,17 +419,8 @@ to_idf <- function(
     building <- building__convert(tmpdb, ep, compile = FALSE)
     zone <- zone__convert(tmpdb, ep, compile = FALSE)
     furniture <- furniture__convert(tmpdb, ep, compile = FALSE)
-    const <- const__convert(
-        tmpdb,
-        ep,
-        surface_properties = surface_property__extract_specs(
-            surface_table,
-            door_table
-        ),
-        compile = FALSE
-    )
     thermostat <- if (hvac == "ideal_loads") {
-        thermostat__convert(tmpdb, ep, compile = FALSE)
+        thermostat__convert(tmpdb, ep, options = options, compile = FALSE)
     }
     outdoor_air <- outdoor_air__convert(tmpdb, ep, compile = FALSE)
     ideal_loads <- if (hvac == "ideal_loads") {
@@ -394,6 +434,54 @@ to_idf <- function(
             compile = FALSE
         )
     }
+    storey_expansion_audit <- NULL
+    if (identical(options$storey_multiplier, "expand")) {
+        expanded <- storey_expand__apply(
+            dest = tmpdb,
+            ep = ep,
+            zone = zone,
+            surface = surface,
+            window = window,
+            door = door,
+            shading = shading,
+            furniture = furniture,
+            ventilation = ventilation,
+            thermostat = thermostat,
+            outdoor_air = outdoor_air,
+            ideal_loads = ideal_loads,
+            internal_gains = internal_gains,
+            hvac = hvac,
+            surface_convection = surface_convection,
+            options = options
+        )
+        zone <- expanded$zone
+        surface <- expanded$surface
+        surface_table <- expanded$surface_table
+        window <- expanded$window
+        window_table <- expanded$window_table
+        door <- expanded$door
+        door_table <- expanded$door_table
+        shading <- expanded$shading
+        furniture <- expanded$furniture
+        ventilation <- expanded$ventilation
+        vent_records <- if (!is.null(ventilation)) {
+            ventilation$facts$ventilation_records
+        }
+        thermostat <- expanded$thermostat
+        outdoor_air <- expanded$outdoor_air
+        ideal_loads <- expanded$ideal_loads
+        internal_gains <- expanded$internal_gains
+        storey_expansion_audit <- expanded$audit
+    }
+    const <- const__convert(
+        tmpdb,
+        ep,
+        surface_properties = surface_property__extract_specs(
+            surface_table,
+            door_table
+        ),
+        compile = FALSE
+    )
 
     # Build physical HVAC upfront as deferred records on every target version
     # (including <= 9.0.1, whose source names were already normalized to pure
@@ -465,6 +553,9 @@ to_idf <- function(
         thermostats = if (!is.null(thermostat)) {
             thermostat$facts$thermostat_records
         },
+        thermostat_tolerance = if (!is.null(thermostat)) {
+            thermostat$facts$thermostat_tolerance_records
+        },
         ideal_loads = if (!is.null(ideal_loads)) {
             ideal_loads$facts$ideal_loads_records
         },
@@ -480,6 +571,10 @@ to_idf <- function(
         options,
         state_facts,
         compile = FALSE
+    )
+    ideal_loads <- state_controls__patch_ideal_loads(
+        ideal_loads,
+        state_controls
     )
     state_control_audit <- state_controls$audit
 
@@ -527,6 +622,8 @@ to_idf <- function(
             hvac_audit$ems_provenance
         }
     )
+    auxiliary_energy <- audit__auxiliary_energy(tmpdb)
+    heating_system <- audit__heating_system(tmpdb, warn_unconverted = TRUE)
     audit <- conv__build_idf_audit(
         options = options,
         versions = list(
@@ -564,7 +661,10 @@ to_idf <- function(
             conv$schedule$audit
         },
         simulation = simulation__audit(ep),
-        solar = solar__source_audit(tmpdb)
+        solar = solar__source_audit(tmpdb),
+        auxiliary_energy = auxiliary_energy,
+        heating_system = heating_system,
+        storey_expansion = storey_expansion_audit
     )
     attr(ep, "destep_audit") <- audit
     ep$Version$comment(
@@ -586,7 +686,8 @@ to_idf <- function(
                 audit$hvac$effective_options
             ),
             simulation__comments(audit$simulation),
-            solar__comments(audit$solar)
+            solar__comments(audit$solar),
+            storey_expand__comments(audit$storey_expansion)
         ),
         append = NULL
     )
@@ -651,7 +752,13 @@ conv__source_tables <- function(
         "SYS_AIRFLOOR",
         "SYS_AIRFLOOR_MATERIAL",
         "SYS_WINDOW",
-        "SYS_DOOR"
+        "SYS_DOOR",
+        # Auxiliary non-heat-balance electricity and radiator-template audit tables
+        "ENERGY_LIFT_ESCALATOR",
+        "ENERGY_PUMP_FAN",
+        "ENERGY_PUMP_GROUP",
+        "HEATING_SYSTEM",
+        "HEATING_PIPE"
     )
     if (hvac == "none") {
         return(base_tables)

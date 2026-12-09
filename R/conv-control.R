@@ -28,7 +28,9 @@ control__empty_room_table <- function() {
         SET_RH_MAX_SCHEDULE = integer(),
         DEHUMIDIFYING_SCHEDULE_NAME = character(),
         AC_T_MIN_SCHEDULE = integer(),
+        AC_T_MIN_SCHEDULE_NAME = character(),
         AC_T_MAX_SCHEDULE = integer(),
+        AC_T_MAX_SCHEDULE_NAME = character(),
         ROOM_GROUP_AC_SCHEDULE_ID = integer(),
         ROOM_GROUP_SET_T_MIN_SCHEDULE = integer(),
         ROOM_GROUP_SET_T_MAX_SCHEDULE = integer(),
@@ -78,6 +80,8 @@ control__room_table <- function(dest) {
         has_t_max <- "SET_T_MAX_SCHEDULE" %in% type_fields
         has_rh_min <- "SET_RH_MIN_SCHEDULE" %in% type_fields
         has_rh_max <- "SET_RH_MAX_SCHEDULE" %in% type_fields
+        has_ac_t_min <- "AC_T_MIN_SCHEDULE" %in% type_fields
+        has_ac_t_max <- "AC_T_MAX_SCHEDULE" %in% type_fields
 
         dup_keys <- collapse::any_duplicated(collapse::na_rm(
             group_dt$ROOM_GROUP_ID
@@ -163,6 +167,7 @@ control__room_table <- function(dest) {
                     "AC_T_MIN_SCHEDULE",
                     "INTEGER"
                 ),
+                "CAST(NULL AS TEXT) AS AC_T_MIN_SCHEDULE_NAME",
                 opt_col(
                     type_fields,
                     "T",
@@ -170,6 +175,7 @@ control__room_table <- function(dest) {
                     "AC_T_MAX_SCHEDULE",
                     "INTEGER"
                 ),
+                "CAST(NULL AS TEXT) AS AC_T_MAX_SCHEDULE_NAME",
                 opt_col(
                     group_fields,
                     "G",
@@ -344,6 +350,7 @@ control__room_table <- function(dest) {
                     "AC_T_MIN_SCHEDULE",
                     NA_integer_
                 )),
+                AC_T_MIN_SCHEDULE_NAME = rep(NA_character_, n),
                 AC_T_MAX_SCHEDULE = as.integer(opt_joined(
                     type_dt,
                     type_fields,
@@ -351,6 +358,7 @@ control__room_table <- function(dest) {
                     "AC_T_MAX_SCHEDULE",
                     NA_integer_
                 )),
+                AC_T_MAX_SCHEDULE_NAME = rep(NA_character_, n),
                 ROOM_GROUP_AC_SCHEDULE_ID = as.integer(opt_joined(
                     group_dt,
                     group_fields,
@@ -451,6 +459,22 @@ control__room_table <- function(dest) {
                     NULL,
                     "DEHUMIDIFYING_SCHEDULE_NAME",
                     lookup_sched(control$SET_RH_MAX_SCHEDULE)
+                )
+            }
+            if (has_ac_t_min) {
+                data.table::set(
+                    control,
+                    NULL,
+                    "AC_T_MIN_SCHEDULE_NAME",
+                    lookup_sched(control$AC_T_MIN_SCHEDULE)
+                )
+            }
+            if (has_ac_t_max) {
+                data.table::set(
+                    control,
+                    NULL,
+                    "AC_T_MAX_SCHEDULE_NAME",
+                    lookup_sched(control$AC_T_MAX_SCHEDULE)
                 )
             }
         }
@@ -852,4 +876,179 @@ control__assert_temperature_conflicts <- function(dest, values = NULL) {
     conflicts <- control__temperature_conflicts(dest, values = values)
     control__warn_temperature_conflicts(conflicts)
     conflicts
+}
+
+# Non-zero ROOM_TYPE_DATA.AC_T_MIN/MAX_SCHEDULE IDs on conditioned rooms must
+# resolve in SCHEDULE_YEAR when thermostat_tolerance = "dest_startup" is active.
+# ROOM_GROUP.AC_T_* fields are never consumed by DeST bshell and ignored here.
+control__assert_tolerance_schedules <- function(rooms) {
+    if (is.null(rooms) || nrow(rooms) == 0L) {
+        return(invisible(NULL))
+    }
+    active <- !is.na(rooms$IS_AC_ROOM) &
+        rooms$IS_AC_ROOM != 0L &
+        !is.na(rooms$AC_SCHEDULE_ID) &
+        rooms$AC_SCHEDULE_ID != 0L
+    has_min <- !is.na(rooms$AC_T_MIN_SCHEDULE) & rooms$AC_T_MIN_SCHEDULE != 0L
+    has_max <- !is.na(rooms$AC_T_MAX_SCHEDULE) & rooms$AC_T_MAX_SCHEDULE != 0L
+    unresolved <- active &
+        ((has_min & is.na(rooms$AC_T_MIN_SCHEDULE_NAME)) |
+            (has_max & is.na(rooms$AC_T_MAX_SCHEDULE_NAME)))
+
+    if (!any(unresolved)) {
+        return(invisible(NULL))
+    }
+
+    rows <- rooms[unresolved]
+    detail <- paste(
+        sprintf(
+            "%s: AC_T_MIN_SCHEDULE=%s, AC_T_MAX_SCHEDULE=%s",
+            rows$ROOM_NAME,
+            rows$AC_T_MIN_SCHEDULE,
+            rows$AC_T_MAX_SCHEDULE
+        ),
+        collapse = "; "
+    )
+    abort(
+        sprintf(
+            "Cannot resolve ROOM_TYPE_DATA AC startup-tolerance schedule(s) in SCHEDULE_YEAR: %s",
+            detail
+        ),
+        class = "destep_unresolved_schedule"
+    )
+}
+
+# Classify each controlled room's ROOM_TYPE_DATA startup-tolerance schedules
+# against its SET_T_MIN/MAX_SCHEDULE during AC-on hours (AC_SCHEDULE_ID > 0).
+# Rooms whose AC_T bounds match SET_T or never widen [SET_T_MIN, SET_T_MAX]
+# (inverted/non-widening bounds) are marked skipped so no redundant EMS is
+# emitted while preserving clean per-zone audit records.
+control__evaluate_thermostat_tolerance <- function(dest, rooms, values = NULL) {
+    n <- if (is.null(rooms)) 0L else nrow(rooms)
+    empty <- data.table::data.table(
+        TOLERANCE_STATUS = character(),
+        TOLERANCE_REASON = character()
+    )
+    if (n == 0L) {
+        return(empty)
+    }
+
+    status <- rep("active", n)
+    reason <- rep(NA_character_, n)
+
+    has_min <- !is.na(rooms$AC_T_MIN_SCHEDULE) & rooms$AC_T_MIN_SCHEDULE != 0L
+    has_max <- !is.na(rooms$AC_T_MAX_SCHEDULE) & rooms$AC_T_MAX_SCHEDULE != 0L
+    has_pair <- has_min & has_max
+    missing_idx <- collapse::whichv(has_pair, FALSE)
+    if (length(missing_idx) > 0L) {
+        status[missing_idx] <- "skipped_missing"
+        reason[missing_idx] <-
+            "ROOM_TYPE_DATA.AC_T_MIN_SCHEDULE or AC_T_MAX_SCHEDULE is zero or missing"
+    }
+
+    same_id <- has_pair &
+        !is.na(rooms$SET_T_MIN_SCHEDULE) &
+        !is.na(rooms$SET_T_MAX_SCHEDULE) &
+        rooms$AC_T_MIN_SCHEDULE == rooms$SET_T_MIN_SCHEDULE &
+        rooms$AC_T_MAX_SCHEDULE == rooms$SET_T_MAX_SCHEDULE
+    same_idx <- collapse::whichv(same_id, TRUE)
+    if (length(same_idx) > 0L) {
+        status[same_idx] <- "skipped_redundant"
+        reason[same_idx] <-
+            "AC_T_MIN/MAX_SCHEDULE IDs match SET_T_MIN/MAX_SCHEDULE"
+    }
+
+    check_idx <- which(has_pair & !same_id)
+    has_data <- !is.null(values) ||
+        (!is.null(dest) && db_has_fields(dest, "SCHEDULE_YEAR", "DATA"))
+    if (length(check_idx) > 0L && has_data) {
+        check_rooms <- rooms[check_idx]
+        tuples <- unique(data.table::data.table(
+            AC_ID = check_rooms$AC_SCHEDULE_ID,
+            SET_MIN_ID = check_rooms$SET_T_MIN_SCHEDULE,
+            SET_MAX_ID = check_rooms$SET_T_MAX_SCHEDULE,
+            AC_MIN_ID = check_rooms$AC_T_MIN_SCHEDULE,
+            AC_MAX_ID = check_rooms$AC_T_MAX_SCHEDULE
+        ))
+        needed_ids <- schedule_store__clean_ids(
+            tuples$AC_ID,
+            tuples$SET_MIN_ID,
+            tuples$SET_MAX_ID,
+            tuples$AC_MIN_ID,
+            tuples$AC_MAX_ID
+        )
+        value_map <- if (is.null(values)) {
+            schedule_store__read_values(
+                dest,
+                needed_ids,
+                context = "Thermostat tolerance"
+            )
+        } else if (is.data.frame(values)) {
+            stats::setNames(values$DATA, as.character(values$SCHEDULE_ID))
+        } else {
+            values
+        }
+
+        tuple_status <- rep("active", nrow(tuples))
+        tuple_reason <- rep(NA_character_, nrow(tuples))
+        for (i in seq_len(nrow(tuples))) {
+            ac <- value_map[[as.character(tuples$AC_ID[[i]])]]
+            set_min <- value_map[[as.character(tuples$SET_MIN_ID[[i]])]]
+            set_max <- value_map[[as.character(tuples$SET_MAX_ID[[i]])]]
+            ac_min <- value_map[[as.character(tuples$AC_MIN_ID[[i]])]]
+            ac_max <- value_map[[as.character(tuples$AC_MAX_ID[[i]])]]
+            if (
+                is.null(ac) ||
+                    is.null(set_min) ||
+                    is.null(set_max) ||
+                    is.null(ac_min) ||
+                    is.null(ac_max)
+            ) {
+                next
+            }
+            on <- ac > 0
+            if (!any(on)) {
+                tuple_status[[i]] <- "skipped_redundant"
+                tuple_reason[[i]] <-
+                    "AC_SCHEDULE_ID is zero for all 8760 hours"
+            } else if (
+                all(ac_min[on] == set_min[on] & ac_max[on] == set_max[on])
+            ) {
+                tuple_status[[i]] <- "skipped_redundant"
+                tuple_reason[[i]] <-
+                    "AC_T_MIN/MAX equals SET_T_MIN/MAX during all AC-on hours"
+            } else if (
+                all(ac_max[on] <= set_max[on] & ac_min[on] >= set_min[on])
+            ) {
+                tuple_status[[i]] <- "skipped_inverted"
+                tuple_reason[[i]] <-
+                    "AC_T_MAX <= SET_T_MAX and AC_T_MIN >= SET_T_MIN during all AC-on hours (inverted/non-widening tolerance)"
+            }
+        }
+
+        tuple_keys <- paste(
+            tuples$AC_ID,
+            tuples$SET_MIN_ID,
+            tuples$SET_MAX_ID,
+            tuples$AC_MIN_ID,
+            tuples$AC_MAX_ID,
+            sep = "|"
+        )
+        room_keys <- paste(
+            check_rooms$AC_SCHEDULE_ID,
+            check_rooms$SET_T_MIN_SCHEDULE,
+            check_rooms$SET_T_MAX_SCHEDULE,
+            check_rooms$AC_T_MIN_SCHEDULE,
+            check_rooms$AC_T_MAX_SCHEDULE,
+            sep = "|"
+        )
+        matched <- collapse::fmatch(room_keys, tuple_keys)
+        status[check_idx] <- tuple_status[matched]
+        reason[check_idx] <- tuple_reason[matched]
+    }
+
+    data.table::data.table(
+        TOLERANCE_STATUS = status,
+        TOLERANCE_REASON = reason
+    )
 }

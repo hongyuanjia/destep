@@ -11,6 +11,7 @@ test_that("one options entry point retains source inputs and representation choi
         c("window_model", "window_weather", "window_directory") %in%
             names(basic)
     ))
+    expect_identical(basic$storey_multiplier, "group")
     expect_identical(basic$surface_convection, "dest")
     expect_error(
         conv__resolve_options("objects"),
@@ -903,6 +904,7 @@ test_that("destep_audit() validates targets and reads unified to_idf()/to_epw() 
         function() destep_opts(schedule_format = "file"),
         function() destep_opts(run_period = c(0L, 365L)),
         function() destep_opts(hvac = "invalid"),
+        function() destep_opts(storey_multiplier = "invalid"),
         function() destep_opts(surface_convection = "invalid"),
         function() destep_opts(ventilation_density = "invalid"),
         function() destep_opts(occupant_sensible = "invalid"),
@@ -1020,6 +1022,11 @@ test_that("print.destep_options() formats a concise summary and returns invisibl
     )))
     expect_true(any(grepl("hvac: auto", out_default, fixed = TRUE)))
     expect_true(any(grepl(
+        "storey_multiplier: group",
+        out_default,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
         "ventilation: density=outdoor, control=outdoor_band",
         out_default,
         fixed = TRUE
@@ -1061,4 +1068,51 @@ test_that("print.destep_options() formats a concise summary and returns invisibl
         out_one,
         fixed = TRUE
     )))
+    expect_true(any(grepl(
+        "thermostat_tolerance: none",
+        out_one,
+        fixed = TRUE
+    )))
+})
+
+test_that("thermostat_tolerance option validates choice, hvac mode, and target EnergyPlus version", {
+    expect_identical(destep_opts()$thermostat_tolerance, "none")
+
+    opts_tol <- destep_opts(thermostat_tolerance = "dest_startup")
+    expect_identical(opts_tol$thermostat_tolerance, "dest_startup")
+    out_tol <- capture.output(print(opts_tol))
+    expect_true(any(grepl(
+        "thermostat_tolerance: dest_startup",
+        out_tol,
+        fixed = TRUE
+    )))
+
+    expect_error(
+        destep_opts(thermostat_tolerance = "invalid"),
+        class = "destep_invalid_options"
+    )
+    expect_error(
+        destep_opts(hvac = "physical", thermostat_tolerance = "dest_startup"),
+        class = "destep_invalid_options"
+    )
+    expect_error(
+        destep_opts(hvac = "none", thermostat_tolerance = "dest_startup"),
+        class = "destep_invalid_options"
+    )
+
+    expect_error(
+        conv__validate_target_version(23.1, opts_tol),
+        class = "destep_unsupported_target_version"
+    )
+    expect_error(
+        conv__validate_target_version(25.2, opts_tol),
+        class = "destep_unsupported_target_version"
+    )
+    expect_silent(conv__validate_target_version(26.1, opts_tol))
+    expect_silent(conv__validate_target_version(26.2, opts_tol))
+
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+    idf_26 <- suppressWarnings(to_idf(src, ver = 26.1, options = opts_tol))
+    expect_s3_class(destep_audit(idf_26), "destep_idf_audit")
 })

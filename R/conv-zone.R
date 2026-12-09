@@ -21,6 +21,31 @@ zone__convert <- function(dest, ep, compile = TRUE) {
     )
     assert_unique_name(room$NAME, "room")
 
+    record_list <- zone__records_from_table(ep, room)
+
+    if (!compile) {
+        return(conv__result(
+            records = record_list,
+            facts = list(table = room)
+        ))
+    }
+    conv__result(
+        objects = conv__compile_records(ep, record_list),
+        facts = list(table = room)
+    )
+}
+
+# Build Zone, ZoneList, and ZoneGroup deferred long-table records from a
+# validated room table carrying NAME, VOLUME, AREA, STOREY_NAME,
+# STOREY_MULTIPLIER, and HEIGHT columns.
+zone__records_from_table <- function(ep, room) {
+    if (nrow(room) == 0L) {
+        return(list(
+            zone = NULL,
+            zonelist = NULL,
+            zonegroup = NULL
+        ))
+    }
     # Group rooms by storey in first-appearance order to preserve deterministic
     # ZoneList and ZoneGroup numbering.
     g_storey <- collapse::GRP(room$STOREY_NAME, sort = FALSE)
@@ -80,20 +105,9 @@ zone__convert <- function(dest, ep, compile = TRUE) {
             zone_list_multiplier = storey_multiplier
         )
     )
-    record_list <- list(
+    list(
         zone = zone_records,
         zonelist = zonelist_records,
         zonegroup = zonegroup_records
-    )
-
-    if (!compile) {
-        return(conv__result(
-            records = record_list,
-            facts = list(table = room)
-        ))
-    }
-    conv__result(
-        objects = conv__compile_records(ep, record_list),
-        facts = list(table = room)
     )
 }

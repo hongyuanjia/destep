@@ -189,7 +189,12 @@ test_that("DeST schema catalog has the expected shape", {
     )
 
     for (table_name in tables$table) {
-        expect_true(grepl("^[A-Z0-9_]+$", table_name))
+        # DeST native tables use UPPER_SNAKE_CASE; "Conversion Errors" is the
+        # Microsoft Access .mdb->.accdb upgrade log present in 18 prototypes.
+        expect_true(
+            grepl("^[A-Z0-9_]+$", table_name) ||
+                identical(table_name, "Conversion Errors")
+        )
         expect_gt(sum(fields$table == table_name), 0L)
         expect_equal(
             as.integer(fields$ordinal[fields$table == table_name]),
@@ -403,6 +408,13 @@ test_that("destep_schema_coverage accepts Access .accdb models directly", {
     cov_accdb <- destep_schema_coverage(accdb)
     cov_sqlite <- destep_schema_coverage(sqlite_con)
 
+    uncataloged_accdb <- cov_accdb$tables[
+        cov_accdb$tables$in_database &
+            cov_accdb$tables$is_non_empty &
+            !cov_accdb$tables$in_catalog,
+    ]
+    expect_equal(nrow(uncataloged_accdb), 0L)
+
     expect_named(cov_accdb, c("tables", "fields"))
     expect_equal(
         cov_accdb$tables[cov_accdb$tables$table == "WINDOW", "rows"],
@@ -466,7 +478,10 @@ test_that("destep_schema_coverage reports real fixture coverage", {
             coverage$tables$is_non_empty &
             !coverage$tables$in_catalog,
     ]
-    expect_gt(nrow(uncataloged_non_empty), 0L)
+    expect_equal(
+        setdiff(uncataloged_non_empty$table, "CeilingWindowAreaCount"),
+        character()
+    )
 
     missing_catalog_fields <- coverage$fields[
         coverage$fields$in_catalog & !coverage$fields$in_database,
