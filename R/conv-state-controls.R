@@ -1505,26 +1505,20 @@ state_controls__ac_startup <- function(
 # Patch Availability Schedule Name on ZoneHVAC:IdealLoadsAirSystem rows inside
 # a single deferred record table, returning the patched table and matched mask.
 state_controls__patch_ideal_loads_table <- function(rec, overrides) {
+    empty_matched <- logical(nrow(overrides))
     if (!data.table::is.data.table(rec) || nrow(rec) == 0L) {
-        return(list(
-            records = rec,
-            matched = logical(nrow(overrides))
-        ))
+        return(list(records = rec, matched = empty_matched))
     }
     name_rows <- which(
         rec$class == "ZoneHVAC:IdealLoadsAirSystem" & rec$index == 1L
     )
     if (length(name_rows) == 0L) {
-        return(list(
-            records = rec,
-            matched = logical(nrow(overrides))
-        ))
+        return(list(records = rec, matched = empty_matched))
     }
     hit <- collapse::fmatch(rec$value[name_rows], overrides$object_name)
     matched <- collapse::whichNA(hit, invert = TRUE)
-    matched_mask <- logical(nrow(overrides))
     if (length(matched) == 0L) {
-        return(list(records = rec, matched = matched_mask))
+        return(list(records = rec, matched = empty_matched))
     }
 
     rec <- data.table::copy(rec)
@@ -1541,8 +1535,8 @@ state_controls__patch_ideal_loads_table <- function(rec, overrides) {
         )
     }
     data.table::set(rec, avail_rows[id_pos], "value", target_scheds)
-    matched_mask[hit[matched]] <- TRUE
-    list(records = rec, matched = matched_mask)
+    empty_matched[hit[matched]] <- TRUE
+    list(records = rec, matched = empty_matched)
 }
 
 # Rewire IdealLoads Availability Schedule Name fields in deferred record tables
@@ -1559,33 +1553,27 @@ state_controls__patch_ideal_loads <- function(ideal_loads, state_controls) {
     }
 
     matched_all <- logical(nrow(overrides))
+    patch_dt <- function(dt) {
+        res <- state_controls__patch_ideal_loads_table(dt, overrides)
+        matched_all <<- matched_all | res$matched
+        res$records
+    }
     patch_node <- function(node) {
         if (is.null(node)) {
             return(NULL)
         }
         if (data.table::is.data.table(node)) {
-            res <- state_controls__patch_ideal_loads_table(node, overrides)
-            matched_all <<- matched_all | res$matched
-            return(res$records)
+            return(patch_dt(node))
+        }
+        # Only patch `$records` on canonical list(records, comments) bundles;
+        # ordinary named lists (including NULL siblings like humidistat = NULL)
+        # recurse via lapply() so NULL entries are preserved without index shift.
+        if (conv__is_record_bundle(node)) {
+            node$records <- patch_dt(node$records)
+            return(node)
         }
         if (is.list(node)) {
-            if (
-                "records" %in%
-                    names(node) &&
-                    data.table::is.data.table(node$records)
-            ) {
-                res <- state_controls__patch_ideal_loads_table(
-                    node$records,
-                    overrides
-                )
-                matched_all <<- matched_all | res$matched
-                node$records <- res$records
-                return(node)
-            }
-            for (k in seq_along(node)) {
-                node[[k]] <- patch_node(node[[k]])
-            }
-            return(node)
+            return(lapply(node, patch_node))
         }
         node
     }
