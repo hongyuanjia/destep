@@ -1134,6 +1134,7 @@ audit__clean_state_controls <- function(state_controls) {
     )
 }
 
+# Return an empty typed auxiliary_energy audit container.
 audit__empty_auxiliary_energy <- function() {
     list(
         records = data.table::data.table(
@@ -1155,6 +1156,7 @@ audit__empty_auxiliary_energy <- function() {
     )
 }
 
+# Return an empty typed heating_system audit container.
 audit__empty_heating_system <- function() {
     list(
         heating_system_rows = 0L,
@@ -1198,7 +1200,8 @@ audit__auxiliary_energy <- function(dest) {
         "Non-heat-balance auxiliary electricity; excluded from zone internal ",
         "gains and thermal balance per DeST bshell/dbporter."
     )
-    chunks <- list()
+    chunks <- vector("list", length(present_tables))
+    n_chunks <- 0L
     for (tbl in present_tables) {
         if (!db_has_rows(dest, tbl)) {
             next
@@ -1208,7 +1211,8 @@ audit__auxiliary_energy <- function(dest) {
             next
         }
         n <- nrow(dt)
-        chunks[[tbl]] <- data.table::data.table(
+        n_chunks <- n_chunks + 1L
+        chunks[[n_chunks]] <- data.table::data.table(
             source_table = rep(tbl, n),
             id = if ("ID" %in% names(dt)) {
                 as.integer(dt$ID)
@@ -1230,11 +1234,14 @@ audit__auxiliary_energy <- function(dest) {
             reason = rep(reason_text, n)
         )
     }
-    if (length(chunks) == 0L) {
+    if (n_chunks == 0L) {
         return(empty_aux)
     }
     list(
-        records = data.table::rbindlist(chunks, use.names = TRUE),
+        records = data.table::rbindlist(
+            chunks[seq_len(n_chunks)],
+            use.names = TRUE
+        ),
         heat_balance_policy = empty_aux$heat_balance_policy,
         limits = empty_aux$limits
     )

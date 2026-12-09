@@ -779,10 +779,19 @@ storey_expand__surfaces <- function(
     oid_names <- g_oid$groups[[1L]]
     meta_pos <- collapse::fmatch(oid_names, surf_meta$output_id)
 
-    chunks <- list()
+    cap_chunks <- max(
+        16L,
+        1L + sum(s_plan$multiplier) * 5L + nrow(surf_meta) * 2L
+    )
+    chunks <- vector("list", cap_chunks)
+    n_chunks <- 0L
     push_chunk <- function(dt) {
         if (!is.null(dt) && nrow(dt) > 0L) {
-            chunks[[length(chunks) + 1L]] <<- dt
+            if (n_chunks >= length(chunks)) {
+                length(chunks) <<- length(chunks) * 2L
+            }
+            n_chunks <<- n_chunks + 1L
+            chunks[[n_chunks]] <<- dt
         }
     }
 
@@ -1222,7 +1231,10 @@ storey_expand__surfaces <- function(
     }
 
     synth_oids <- unlist(synth_oid_by_st, use.names = FALSE)
-    expanded_surface <- data.table::rbindlist(chunks, use.names = TRUE)
+    expanded_surface <- data.table::rbindlist(
+        chunks[seq_len(n_chunks)],
+        use.names = TRUE
+    )
     if (length(synth_oids) > 0L) {
         # Re-orient only synthesized horizontal interfaces to ensure canonical
         # UpperLeftCorner / Counterclockwise winding for EnergyPlus.
@@ -1316,16 +1328,26 @@ storey_expand__subsurfaces <- function(
         ))
     }
 
-    chunks <- list()
     single_rows <- which(sub_mult == 1L)
+    multi_rows <- which(sub_mult > 1L)
+    n_m_chunks <- if (length(multi_rows) > 0L) {
+        sum(s_plan$multiplier[unique(s_idx[multi_rows])])
+    } else {
+        0L
+    }
+    chunks <- vector(
+        "list",
+        as.integer(length(single_rows) > 0L) + n_m_chunks
+    )
+    ci <- 0L
     if (length(single_rows) > 0L) {
         dt1 <- data.table::copy(collapse::ss(sub_table, single_rows))
         dz <- s_plan$delta_z_base_m[s_idx[single_rows]]
         data.table::set(dt1, NULL, "POINT_Z", as.double(dt1$POINT_Z) + dz)
-        chunks[[length(chunks) + 1L]] <- dt1
+        ci <- ci + 1L
+        chunks[[ci]] <- dt1
     }
 
-    multi_rows <- which(sub_mult > 1L)
     if (length(multi_rows) > 0L) {
         sub_m <- collapse::ss(sub_table, multi_rows)
         m_s_idx <- s_idx[multi_rows]
@@ -1382,12 +1404,13 @@ storey_expand__subsurfaces <- function(
                         )
                     )
                 }
-                chunks[[length(chunks) + 1L]] <- dtk
+                ci <- ci + 1L
+                chunks[[ci]] <- dtk
             }
         }
     }
 
-    expanded_sub <- data.table::rbindlist(chunks, use.names = TRUE)
+    expanded_sub <- data.table::rbindlist(chunks[seq_len(ci)], use.names = TRUE)
     g_sub <- collapse::GRP(expanded_sub$OUTPUT_PART_ID, sort = FALSE)
     storey_expand__check_names(
         expanded_sub$NAME[g_sub$group.starts],
@@ -1431,10 +1454,21 @@ storey_expand__clone_record_entry <- function(
         conv__resolve_fragment_comments(entry$comments, grp, n_obj)
     }
 
-    out_chunks <- list()
-    out_comments <- list()
-    next_id <- 0L
     has_comments <- !is.null(comments_list)
+    total_copies <- sum(vapply(
+        obj_copies_list,
+        function(sp) {
+            if (is.null(sp) || sp$mode != "clone") {
+                1L
+            } else {
+                as.integer(sp$mult)
+            }
+        },
+        integer(1L)
+    ))
+    out_chunks <- vector("list", total_copies)
+    out_comments <- if (has_comments) vector("list", total_copies) else list()
+    next_id <- 0L
 
     for (o in seq_len(n_obj)) {
         spec <- obj_copies_list[[o]]
@@ -1451,7 +1485,7 @@ storey_expand__clone_record_entry <- function(
                 "id",
                 rep.int(next_id, nrow(obj_copy))
             )
-            out_chunks[[length(out_chunks) + 1L]] <- obj_copy
+            out_chunks[[next_id]] <- obj_copy
             if (has_comments) out_comments[[next_id]] <- cmt
         } else if (spec$mode == "rewrite_one") {
             next_id <- next_id + 1L
@@ -1462,7 +1496,7 @@ storey_expand__clone_record_entry <- function(
                 "id",
                 rep.int(next_id, nrow(obj_copy))
             )
-            out_chunks[[length(out_chunks) + 1L]] <- obj_copy
+            out_chunks[[next_id]] <- obj_copy
             if (has_comments) out_comments[[next_id]] <- cmt
         } else if (spec$mode == "clone") {
             for (k in seq_len(spec$mult)) {
@@ -1474,14 +1508,14 @@ storey_expand__clone_record_entry <- function(
                     "id",
                     rep.int(next_id, nrow(obj_copy))
                 )
-                out_chunks[[length(out_chunks) + 1L]] <- obj_copy
+                out_chunks[[next_id]] <- obj_copy
                 if (has_comments) out_comments[[next_id]] <- cmt
             }
         }
     }
 
-    out_dt <- if (length(out_chunks) > 0L) {
-        data.table::rbindlist(out_chunks, use.names = TRUE)
+    out_dt <- if (next_id > 0L) {
+        data.table::rbindlist(out_chunks[seq_len(next_id)], use.names = TRUE)
     } else {
         dt[0L]
     }
@@ -1645,38 +1679,47 @@ storey_expand__shading <- function(
     }
 
     if (!is.null(prov) && nrow(prov) > 0L) {
-        prov_chunks <- list()
-        for (i in seq_len(nrow(prov))) {
-            row <- prov[i]
-            si <- unname(sh_s_idx_map[row$SHADING_NAME])
-            if (
-                length(si) != 1L || is.na(si) || s_plan$multiplier[[si]] == 1L
-            ) {
-                prov_chunks[[length(prov_chunks) + 1L]] <- row
-            } else {
-                for (k in seq_len(s_plan$multiplier[[si]])) {
-                    rk <- data.table::copy(row)
+        si_vec <- unname(as.integer(sh_s_idx_map[prov$SHADING_NAME]))
+        m_vec <- rep.int(1L, nrow(prov))
+        valid_si <- collapse::whichNA(si_vec, invert = TRUE)
+        if (length(valid_si) > 0L) {
+            m_vec[valid_si] <- as.integer(s_plan$multiplier[si_vec[valid_si]])
+        }
+        m_vec[is.na(m_vec) | m_vec < 1L] <- 1L
+        if (any(m_vec > 1L)) {
+            prov <- data.table::copy(collapse::ss(
+                prov,
+                rep.int(seq_len(nrow(prov)), m_vec)
+            ))
+            k_seq <- sequence(m_vec)
+            exp_idx <- which(rep.int(m_vec > 1L, m_vec))
+            data.table::set(
+                prov,
+                exp_idx,
+                "SHADING_NAME",
+                storey_expand__suffix_names(
+                    prov$SHADING_NAME[exp_idx],
+                    k_seq[exp_idx]
+                )
+            )
+            if ("WINDOW_NAME" %in% names(prov)) {
+                has_win <- exp_idx[collapse::whichNA(
+                    prov$WINDOW_NAME[exp_idx],
+                    invert = TRUE
+                )]
+                if (length(has_win) > 0L) {
                     data.table::set(
-                        rk,
-                        NULL,
-                        "SHADING_NAME",
-                        storey_expand__suffix_names(rk$SHADING_NAME, k)
-                    )
-                    if (
-                        "WINDOW_NAME" %in% names(rk) && !is.na(rk$WINDOW_NAME)
-                    ) {
-                        data.table::set(
-                            rk,
-                            NULL,
-                            "WINDOW_NAME",
-                            storey_expand__suffix_names(rk$WINDOW_NAME, k)
+                        prov,
+                        has_win,
+                        "WINDOW_NAME",
+                        storey_expand__suffix_names(
+                            prov$WINDOW_NAME[has_win],
+                            k_seq[has_win]
                         )
-                    }
-                    prov_chunks[[length(prov_chunks) + 1L]] <- rk
+                    )
                 }
             }
         }
-        prov <- data.table::rbindlist(prov_chunks, use.names = TRUE)
     }
 
     conv__result(records = rec, facts = list(table = prov))
@@ -1689,6 +1732,7 @@ storey_expand__room_mult_map <- function(zone_table, plan) {
     stats::setNames(s_plan$multiplier[s_idx], zone_table$NAME)
 }
 
+# Build a fast named lookup vector ROOM_NAME -> sort_rank (integer).
 storey_expand__room_rank_map <- function(zone_table, plan) {
     s_plan <- plan$storeys
     s_idx <- collapse::fmatch(zone_table$STOREY_NAME, s_plan$storey_name)
@@ -1777,33 +1821,40 @@ storey_expand__zones <- function(ep, zone, plan) {
     room <- collapse::ss(room, room_ord)
     s_idx <- s_idx[room_ord]
 
-    chunks <- vector("list", nrow(room))
-    for (i in seq_len(nrow(room))) {
-        M <- s_plan$multiplier[[s_idx[[i]]]]
-        row <- room[i]
-        if (M == 1L) {
-            data.table::set(row, NULL, "STOREY_MULTIPLIER", 1L)
-            chunks[[i]] <- row
-        } else {
-            k_seq <- seq_len(M)
-            rep_dt <- row[rep.int(1L, M)]
-            data.table::set(
-                rep_dt,
-                NULL,
-                "NAME",
-                storey_expand__suffix_names(row$NAME, k_seq)
+    m_vec <- as.integer(s_plan$multiplier[s_idx])
+    m_vec[is.na(m_vec) | m_vec < 1L] <- 1L
+    expanded_room <- data.table::copy(collapse::ss(
+        room,
+        rep.int(seq_len(nrow(room)), m_vec)
+    ))
+    k_seq <- sequence(m_vec)
+    exp_idx <- which(rep.int(m_vec > 1L, m_vec))
+    if (length(exp_idx) > 0L) {
+        data.table::set(
+            expanded_room,
+            exp_idx,
+            "NAME",
+            storey_expand__suffix_names(
+                expanded_room$NAME[exp_idx],
+                k_seq[exp_idx]
             )
-            data.table::set(
-                rep_dt,
-                NULL,
-                "STOREY_NAME",
-                storey_expand__suffix_names(row$STOREY_NAME, k_seq)
+        )
+        data.table::set(
+            expanded_room,
+            exp_idx,
+            "STOREY_NAME",
+            storey_expand__suffix_names(
+                expanded_room$STOREY_NAME[exp_idx],
+                k_seq[exp_idx]
             )
-            data.table::set(rep_dt, NULL, "STOREY_MULTIPLIER", rep.int(1L, M))
-            chunks[[i]] <- rep_dt
-        }
+        )
     }
-    expanded_room <- data.table::rbindlist(chunks, use.names = TRUE)
+    data.table::set(
+        expanded_room,
+        NULL,
+        "STOREY_MULTIPLIER",
+        rep.int(1L, nrow(expanded_room))
+    )
     storey_expand__check_names(expanded_room$NAME, "Zone")
     storey_expand__check_names(
         unique(expanded_room$STOREY_NAME),
@@ -1881,26 +1932,28 @@ storey_expand__zone_table <- function(
     if (is.null(dt) || nrow(dt) == 0L) {
         return(dt)
     }
-    chunks <- vector("list", nrow(dt))
-    for (i in seq_len(nrow(dt))) {
-        m <- unname(room_mult[dt$zone_name[[i]]])
-        if (length(m) != 1L || is.na(m) || m <= 1L) {
-            chunks[[i]] <- dt[i]
-        } else {
-            k_seq <- seq_len(m)
-            rep_dt <- dt[rep.int(i, m)]
-            for (col in suffix_cols) {
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    col,
-                    storey_expand__suffix_names(dt[[col]][[i]], k_seq)
-                )
-            }
-            chunks[[i]] <- rep_dt
+    m <- unname(as.integer(room_mult[dt$zone_name]))
+    m[is.na(m) | m < 1L] <- 1L
+    if (all(m == 1L)) {
+        return(data.table::copy(dt))
+    }
+    out <- data.table::copy(collapse::ss(dt, rep.int(seq_len(nrow(dt)), m)))
+    k_seq <- sequence(m)
+    exp_idx <- which(rep.int(m > 1L, m))
+    for (col in suffix_cols) {
+        vals <- out[[col]][exp_idx]
+        keep <- collapse::whichNA(vals, invert = TRUE)
+        if (length(keep) > 0L) {
+            tgt <- exp_idx[keep]
+            data.table::set(
+                out,
+                tgt,
+                col,
+                storey_expand__suffix_names(vals[keep], k_seq[tgt])
+            )
         }
     }
-    data.table::rbindlist(chunks, use.names = TRUE)
+    out
 }
 
 # Expand ZoneControl:Thermostat records, thermostat_records, and
@@ -2028,35 +2081,11 @@ storey_expand__ideal_loads <- function(ep, ideal_loads, room_mult) {
         context_label = "IdealLoads"
     )
 
-    il_rec <- ideal_loads$facts$ideal_loads_records
-    il_out <- if (!is.null(il_rec) && nrow(il_rec) > 0L) {
-        il_chunks <- vector("list", nrow(il_rec))
-        for (i in seq_len(nrow(il_rec))) {
-            m <- unname(room_mult[il_rec$zone_name[[i]]])
-            if (length(m) != 1L || is.na(m) || m <= 1L) {
-                il_chunks[[i]] <- il_rec[i]
-            } else {
-                k_seq <- seq_len(m)
-                rep_dt <- il_rec[rep.int(i, m)]
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "zone_name",
-                    storey_expand__suffix_names(il_rec$zone_name[[i]], k_seq)
-                )
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "object_name",
-                    storey_expand__suffix_names(il_rec$object_name[[i]], k_seq)
-                )
-                il_chunks[[i]] <- rep_dt
-            }
-        }
-        data.table::rbindlist(il_chunks, use.names = TRUE)
-    } else {
-        il_rec
-    }
+    il_out <- storey_expand__zone_table(
+        ideal_loads$facts$ideal_loads_records,
+        room_mult,
+        suffix_cols = c("zone_name", "object_name")
+    )
 
     facts <- ideal_loads$facts
     facts$ideal_loads_records <- il_out
@@ -2225,35 +2254,11 @@ storey_expand__ventilation <- function(
 
     # Expand ventilation_records (used by state_controls__ventilation),
     # mixing_records (used by audit$interzone_mixing), and relation table.
-    vr <- ventilation$facts$ventilation_records
-    vr_out <- if (!is.null(vr) && nrow(vr) > 0L) {
-        vr_chunks <- vector("list", nrow(vr))
-        for (i in seq_len(nrow(vr))) {
-            m <- unname(room_mult[vr$zone_name[[i]]])
-            if (length(m) != 1L || is.na(m) || m <= 1L) {
-                vr_chunks[[i]] <- vr[i]
-            } else {
-                k_seq <- seq_len(m)
-                rep_dt <- vr[rep.int(i, m)]
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "zone_name",
-                    storey_expand__suffix_names(vr$zone_name[[i]], k_seq)
-                )
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "object_name",
-                    storey_expand__suffix_names(vr$object_name[[i]], k_seq)
-                )
-                vr_chunks[[i]] <- rep_dt
-            }
-        }
-        data.table::rbindlist(vr_chunks, use.names = TRUE)
-    } else {
-        vr
-    }
+    vr_out <- storey_expand__zone_table(
+        ventilation$facts$ventilation_records,
+        room_mult,
+        suffix_cols = c("zone_name", "object_name")
+    )
 
     mr <- ventilation$audit$mixing_records
     mr_out <- if (!is.null(mr) && nrow(mr) > 0L) {
@@ -2577,31 +2582,11 @@ storey_expand__internal_gains <- function(
             }
             pr_out <- data.table::rbindlist(pr_chunks, use.names = TRUE)
         } else {
-            pr_chunks <- vector("list", nrow(pr))
-            for (i in seq_len(nrow(pr))) {
-                z <- pr$zone_name[[i]]
-                m <- unname(room_mult[z])
-                if (length(m) != 1L || is.na(m) || m <= 1L) {
-                    pr_chunks[[i]] <- pr[i]
-                } else {
-                    k_seq <- seq_len(m)
-                    rep_dt <- pr[rep.int(i, m)]
-                    data.table::set(
-                        rep_dt,
-                        NULL,
-                        "zone_name",
-                        storey_expand__suffix_names(z, k_seq)
-                    )
-                    data.table::set(
-                        rep_dt,
-                        NULL,
-                        "people_name",
-                        storey_expand__suffix_names(pr$people_name[[i]], k_seq)
-                    )
-                    pr_chunks[[i]] <- rep_dt
-                }
-            }
-            pr_out <- data.table::rbindlist(pr_chunks, use.names = TRUE)
+            pr_out <- storey_expand__zone_table(
+                pr,
+                room_mult,
+                suffix_cols = c("zone_name", "people_name")
+            )
         }
     }
 
@@ -2817,41 +2802,44 @@ storey_expand__internal_gains <- function(
 
     # Expand moisture EMS provenance.
     prov_out <- if (!is.null(orig_prov) && nrow(orig_prov) > 0L) {
-        p_chunks <- vector("list", nrow(orig_prov))
-        for (i in seq_len(nrow(orig_prov))) {
-            z <- orig_prov$zone_name[[i]]
-            m <- unname(room_mult[z])
-            if (length(m) != 1L || is.na(m) || m <= 1L) {
-                p_chunks[[i]] <- orig_prov[i]
-            } else {
-                k_seq <- seq_len(m)
-                rep_dt <- orig_prov[rep.int(i, m)]
-                pref <- sub("_Control$", "", orig_prov$program[[i]])
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "program",
-                    paste0(pref, "_L", k_seq, "_Control")
+        m <- unname(as.integer(room_mult[orig_prov$zone_name]))
+        m[is.na(m) | m < 1L] <- 1L
+        if (all(m == 1L)) {
+            data.table::copy(orig_prov)
+        } else {
+            out_p <- data.table::copy(collapse::ss(
+                orig_prov,
+                rep.int(seq_len(nrow(orig_prov)), m)
+            ))
+            k_seq <- sequence(m)
+            exp_idx <- which(rep.int(m > 1L, m))
+            pref <- sub("_Control$", "", out_p$program[exp_idx])
+            data.table::set(
+                out_p,
+                exp_idx,
+                "program",
+                paste0(pref, "_L", k_seq[exp_idx], "_Control")
+            )
+            data.table::set(
+                out_p,
+                exp_idx,
+                "zone_name",
+                storey_expand__suffix_names(
+                    out_p$zone_name[exp_idx],
+                    k_seq[exp_idx]
                 )
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "zone_name",
-                    storey_expand__suffix_names(z, k_seq)
+            )
+            data.table::set(
+                out_p,
+                exp_idx,
+                "object_name",
+                storey_expand__suffix_names(
+                    out_p$object_name[exp_idx],
+                    k_seq[exp_idx]
                 )
-                data.table::set(
-                    rep_dt,
-                    NULL,
-                    "object_name",
-                    storey_expand__suffix_names(
-                        orig_prov$object_name[[i]],
-                        k_seq
-                    )
-                )
-                p_chunks[[i]] <- rep_dt
-            }
+            )
+            out_p
         }
-        data.table::rbindlist(p_chunks, use.names = TRUE)
     } else {
         orig_prov
     }
