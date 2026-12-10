@@ -1164,22 +1164,44 @@ test_that("storey_multiplier = 'expand' composes cleanly with dest_startup therm
         idf$object_name("ZoneHVAC:IdealLoadsAirSystem")
     ))))
 
-    # Every active startup-tolerance zone must have its IdealLoads Availability
-    # Schedule Name wired to its EMS-actuated DeST_AC_Startup_*_Avail schedule.
+    # Every active startup-tolerance zone must keep its IdealLoads Availability
+    # Schedule Name as its source AC_SCHEDULE (preserving unconditioned OA flow
+    # during standby) while wiring both Heating and Cooling Availability
+    # Schedule Name to its EMS-actuated DeST_AC_Startup_*_Avail schedule.
     il_tbl <- idf$to_table(class = "ZoneHVAC:IdealLoadsAirSystem")
-    il_avail <- il_tbl[index == 2L]
     il_name_by_id <- stats::setNames(
         il_tbl[index == 1L]$value,
         il_tbl[index == 1L]$id
     )
-    il_zone_name <- sub(
-        " Ideal Loads(::L[0-9]+)?$",
-        "\\1",
-        unname(il_name_by_id[as.character(il_avail$id)])
-    )
-    il_avail_by_zone <- stats::setNames(il_avail$value, il_zone_name)
+    il_zone_for <- function(sub_dt) {
+        sub(
+            " Ideal Loads(::L[0-9]+)?$",
+            "\\1",
+            unname(il_name_by_id[as.character(sub_dt$id)])
+        )
+    }
+    il_avail <- il_tbl[index == 2L]
+    il_avail_by_zone <- stats::setNames(il_avail$value, il_zone_for(il_avail))
     expect_identical(
         unname(il_avail_by_zone[tol$zone_name]),
+        tol$ac_schedule
+    )
+    il_heat_avail <- il_tbl[index == 16L]
+    il_heat_by_zone <- stats::setNames(
+        il_heat_avail$value,
+        il_zone_for(il_heat_avail)
+    )
+    expect_identical(
+        unname(il_heat_by_zone[tol$zone_name]),
+        tol$availability_schedule
+    )
+    il_cool_avail <- il_tbl[index == 17L]
+    il_cool_by_zone <- stats::setNames(
+        il_cool_avail$value,
+        il_zone_for(il_cool_avail)
+    )
+    expect_identical(
+        unname(il_cool_by_zone[tol$zone_name]),
         tol$availability_schedule
     )
 })

@@ -1085,7 +1085,9 @@ state_controls__plan_tolerance <- function(facts) {
 # Build pure IDF EMS programs reproducing DeST bshell -ea startup tolerance
 # (single shared cooling/heating latch P_AcOn initialized to 1, reset only on
 # AC_SCHEDULE == 0, triggered by free-floating tbz(t) exiting [AC_T_MIN, AC_T_MAX],
-# regulating IdealLoads availability while preserving [SET_T_MIN, SET_T_MAX]).
+# regulating IdealLoads heating/cooling availability while preserving
+# Availability Schedule Name = AC_SCHEDULE so unconditioned mechanical outdoor
+# air continues flowing during standby and [SET_T_MIN, SET_T_MAX] are unchanged).
 state_controls__ac_startup <- function(
     facts,
     tolerance_plan,
@@ -1502,9 +1504,36 @@ state_controls__ac_startup <- function(
     )
 }
 
-# Patch Availability Schedule Name on ZoneHVAC:IdealLoadsAirSystem rows inside
-# a single deferred record table, returning the patched table and matched mask.
-state_controls__patch_ideal_loads_table <- function(rec, overrides) {
+# Resolve the IDD field indices for Heating and Cooling Availability Schedule
+# Name on ZoneHVAC:IdealLoadsAirSystem (16 and 17 across EnergyPlus 9.0-26.1),
+# querying the active model IDD when available.
+state_controls__ideal_loads_hc_indices <- function(ep = NULL) {
+    if (is.null(ep)) {
+        return(c(16L, 17L))
+    }
+    idd <- ep$definition("ZoneHVAC:IdealLoadsAirSystem")
+    fns <- idd$field_name()
+    heat_idx <- match("Heating Availability Schedule Name", fns)
+    cool_idx <- match("Cooling Availability Schedule Name", fns)
+    if (is.na(heat_idx) || is.na(cool_idx)) {
+        abort(
+            "Target IDD ZoneHVAC:IdealLoadsAirSystem does not define Heating/Cooling Availability Schedule Name.",
+            class = "destep_unsupported_state_control"
+        )
+    }
+    c(as.integer(heat_idx), as.integer(cool_idx))
+}
+
+# Patch Heating and Cooling Availability Schedule Name on matched
+# ZoneHVAC:IdealLoadsAirSystem rows inside a single deferred record table while
+# keeping Availability Schedule Name (index 2) as the source AC_SCHEDULE so
+# unconditioned DesignSpecification:OutdoorAir continues flowing during
+# AC_SCHEDULE == 1 standby (matching native DeST bshell -ea).
+state_controls__patch_ideal_loads_table <- function(
+    rec,
+    overrides,
+    hc_indices = c(16L, 17L)
+) {
     empty_matched <- logical(nrow(overrides))
     if (!data.table::is.data.table(rec) || nrow(rec) == 0L) {
         return(list(records = rec, matched = empty_matched))
@@ -1534,16 +1563,60 @@ state_controls__patch_ideal_loads_table <- function(rec, overrides) {
             class = "destep_unsupported_state_control"
         )
     }
-    data.table::set(rec, avail_rows[id_pos], "value", target_scheds)
+
+    append_chunks <- vector("list", length(hc_indices))
+    for (k in seq_along(hc_indices)) {
+        field_idx <- as.integer(hc_indices[[k]])
+        existing_rows <- which(
+            rec$class == "ZoneHVAC:IdealLoadsAirSystem" & rec$index == field_idx
+        )
+        pos <- collapse::fmatch(target_ids, rec$id[existing_rows])
+        has_row <- collapse::whichNA(pos, invert = TRUE)
+        if (length(has_row) > 0L) {
+            data.table::set(
+                rec,
+                existing_rows[pos[has_row]],
+                "value",
+                target_scheds[has_row]
+            )
+        }
+        missing_row <- collapse::whichNA(pos)
+        if (length(missing_row) > 0L) {
+            append_chunks[[k]] <- data.table::data.table(
+                id = target_ids[missing_row],
+                class = rep.int(
+                    "ZoneHVAC:IdealLoadsAirSystem",
+                    length(missing_row)
+                ),
+                index = rep.int(field_idx, length(missing_row)),
+                value = target_scheds[missing_row]
+            )
+        }
+    }
+    append_chunks <- append_chunks[!vapply(append_chunks, is.null, logical(1L))]
+    if (length(append_chunks) > 0L) {
+        rec <- data.table::rbindlist(
+            c(list(rec), append_chunks),
+            use.names = TRUE
+        )
+        ord <- collapse::radixorderv(list(rec$id, rec$index), na.last = TRUE)
+        rec <- collapse::ss(rec, ord, check = FALSE)
+    }
+
     empty_matched[hit[matched]] <- TRUE
     list(records = rec, matched = empty_matched)
 }
 
-# Rewire IdealLoads Availability Schedule Name fields in deferred record tables
-# (both unexpanded named tables and storey_expand__expand_zone_records() entry
-# lists) for active thermostat_tolerance zones before conv__combine_outputs()
-# without modifying R/conv-ideal-loads.R or mutating committed IDF objects.
-state_controls__patch_ideal_loads <- function(ideal_loads, state_controls) {
+# Rewire IdealLoads Heating and Cooling Availability Schedule Name fields in
+# deferred record tables (both unexpanded named tables and
+# storey_expand__expand_zone_records() entry lists) for active
+# thermostat_tolerance zones before conv__combine_outputs() without modifying
+# R/conv-ideal-loads.R or mutating committed IDF objects.
+state_controls__patch_ideal_loads <- function(
+    ideal_loads,
+    state_controls,
+    ep = NULL
+) {
     if (is.null(ideal_loads) || is.null(state_controls)) {
         return(ideal_loads)
     }
@@ -1551,10 +1624,15 @@ state_controls__patch_ideal_loads <- function(ideal_loads, state_controls) {
     if (is.null(overrides) || nrow(overrides) == 0L) {
         return(ideal_loads)
     }
+    hc_indices <- state_controls__ideal_loads_hc_indices(ep)
 
     matched_all <- logical(nrow(overrides))
     patch_dt <- function(dt) {
-        res <- state_controls__patch_ideal_loads_table(dt, overrides)
+        res <- state_controls__patch_ideal_loads_table(
+            dt,
+            overrides,
+            hc_indices = hc_indices
+        )
         matched_all <<- matched_all | res$matched
         res$records
     }
