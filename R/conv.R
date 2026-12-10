@@ -574,7 +574,8 @@ to_idf <- function(
     )
     ideal_loads <- state_controls__patch_ideal_loads(
         ideal_loads,
-        state_controls
+        state_controls,
+        ep = ep
     )
     state_control_audit <- state_controls$audit
 

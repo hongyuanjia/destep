@@ -359,20 +359,25 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
     )
     expect_identical(nrow(res_sa$facts$ideal_loads_availability), 2L)
 
-    # Verify IdealLoads availability patching helper (including NULL sibling
-    # entries such as humidistat = NULL on models without humidity control)
+    # Verify IdealLoads heating/cooling availability patching helper (including
+    # NULL sibling entries such as humidistat = NULL on models without humidity
+    # control). Availability Schedule Name (index 2) must remain the source
+    # AC_SCHEDULE so unconditioned DesignSpecification:OutdoorAir continues
+    # flowing during AC_SCHEDULE == 1 standby, while Heating/Cooling Availability
+    # (indices 16 and 17) are wired to DeST_AC_Startup_*_Avail.
     il_mock <- list(
         records = list(
             humidistat = NULL,
             ideal_loads = data.table::data.table(
-                id = c(1L, 1L, 2L, 2L, 3L, 3L),
+                id = c(1L, 1L, 2L, 2L, 2L, 3L, 3L),
                 class = "ZoneHVAC:IdealLoadsAirSystem",
-                index = c(1L, 2L, 1L, 2L, 1L, 2L),
+                index = c(1L, 2L, 1L, 2L, 16L, 1L, 2L),
                 value = c(
                     "ZoneA Ideal Loads",
                     "Sch_AC",
                     paste(long_zone, "Ideal Loads"),
                     "Sch_AC",
+                    "Preexisting_Heat",
                     "ZoneSkipped Ideal Loads",
                     "Sch_AC"
                 )
@@ -380,15 +385,29 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
             sequential_fraction = NULL
         )
     )
-    il_patched <- state_controls__patch_ideal_loads(il_mock, res_sa)
-    expect_null(il_patched$records$humidistat)
-    expect_identical(
-        il_patched$records$ideal_loads[index == 2L]$value,
-        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail", "Sch_AC")
+    il_patched <- state_controls__patch_ideal_loads(
+        il_mock,
+        res_sa,
+        ep = ep_sa
     )
+    expect_null(il_patched$records$humidistat)
+    rec_patched <- il_patched$records$ideal_loads
+    expect_identical(
+        rec_patched[index == 2L]$value,
+        c("Sch_AC", "Sch_AC", "Sch_AC")
+    )
+    expect_identical(
+        rec_patched[index == 16L][order(id)]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail")
+    )
+    expect_identical(
+        rec_patched[index == 17L][order(id)]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail")
+    )
+    expect_identical(nrow(rec_patched[id == 3L & index %in% c(16L, 17L)]), 0L)
 
-    # Verify IdealLoads availability patching also rewires expanded entry lists
-    # produced by storey_expand__ideal_loads() and fails closed on missing targets.
+    # Verify IdealLoads patching also rewires expanded entry lists produced by
+    # storey_expand__ideal_loads() and fails closed on missing targets.
     il_expanded_mock <- list(
         records = list(
             list(
@@ -399,11 +418,21 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
     )
     il_exp_patched <- state_controls__patch_ideal_loads(
         il_expanded_mock,
-        res_sa
+        res_sa,
+        ep = ep_sa
+    )
+    rec_exp_patched <- il_exp_patched$records[[1L]]$records
+    expect_identical(
+        rec_exp_patched[index == 2L]$value,
+        c("Sch_AC", "Sch_AC", "Sch_AC")
     )
     expect_identical(
-        il_exp_patched$records[[1L]]$records[index == 2L]$value,
-        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail", "Sch_AC")
+        rec_exp_patched[index == 16L][order(id)]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail")
+    )
+    expect_identical(
+        rec_exp_patched[index == 17L][order(id)]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail")
     )
     il_empty_mock <- list(
         records = list(
@@ -414,7 +443,7 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
         )
     )
     expect_error(
-        state_controls__patch_ideal_loads(il_empty_mock, res_sa),
+        state_controls__patch_ideal_loads(il_empty_mock, res_sa, ep = ep_sa),
         class = "destep_unsupported_state_control"
     )
 
