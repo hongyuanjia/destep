@@ -359,9 +359,11 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
     )
     expect_identical(nrow(res_sa$facts$ideal_loads_availability), 2L)
 
-    # Verify IdealLoads availability patching helper
+    # Verify IdealLoads availability patching helper (including NULL sibling
+    # entries such as humidistat = NULL on models without humidity control)
     il_mock <- list(
         records = list(
+            humidistat = NULL,
             ideal_loads = data.table::data.table(
                 id = c(1L, 1L, 2L, 2L, 3L, 3L),
                 class = "ZoneHVAC:IdealLoadsAirSystem",
@@ -374,13 +376,46 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
                     "ZoneSkipped Ideal Loads",
                     "Sch_AC"
                 )
-            )
+            ),
+            sequential_fraction = NULL
         )
     )
     il_patched <- state_controls__patch_ideal_loads(il_mock, res_sa)
+    expect_null(il_patched$records$humidistat)
     expect_identical(
         il_patched$records$ideal_loads[index == 2L]$value,
         c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail", "Sch_AC")
+    )
+
+    # Verify IdealLoads availability patching also rewires expanded entry lists
+    # produced by storey_expand__ideal_loads() and fails closed on missing targets.
+    il_expanded_mock <- list(
+        records = list(
+            list(
+                records = data.table::copy(il_mock$records$ideal_loads),
+                comments = NULL
+            )
+        )
+    )
+    il_exp_patched <- state_controls__patch_ideal_loads(
+        il_expanded_mock,
+        res_sa
+    )
+    expect_identical(
+        il_exp_patched$records[[1L]]$records[index == 2L]$value,
+        c("DeST_AC_Startup_1_Avail", "DeST_AC_Startup_2_Avail", "Sch_AC")
+    )
+    il_empty_mock <- list(
+        records = list(
+            list(
+                records = il_mock$records$ideal_loads[0L],
+                comments = NULL
+            )
+        )
+    )
+    expect_error(
+        state_controls__patch_ideal_loads(il_empty_mock, res_sa),
+        class = "destep_unsupported_state_control"
     )
 
     # 2. Joint dest_startup + target_prediction + temperature_feedback
