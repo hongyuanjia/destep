@@ -17,13 +17,13 @@
 #'   conversion stops with both diagnostics. Explicit choices should follow
 #'   source provenance.
 #' @param weather_repair Error handling mode for inconsistent source radiation.
-#'   `"strict"` (default) keeps fail-closed behavior and stops on `DHI > GHI + 1`,
-#'   positive horizontal beam without sunlight, or derived `DNI > 1500 W/m2`.
-#'   `"dest_compat"` reproduces verified native DeST (`bshell.exe`) behavior
-#'   non-silently: clamping `DHI <- min(DHI, GHI)`, zeroing non-daylight
-#'   horizontal beam (`DNI = 0`, `GHI = DHI`), and capping `DNI <= 1500 W/m2`
-#'   while issuing structured warnings and recording all repaired hours in
-#'   [destep_audit()].
+#'   `"dest_compat"` (default) reproduces verified native DeST (`bshell.exe`)
+#'   behavior non-silently: clamping `DHI <- min(DHI, GHI)`, zeroing
+#'   non-daylight horizontal beam (`DNI = 0`, `GHI = DHI`), and capping
+#'   `DNI <= 1500 W/m2` while issuing structured warnings and recording all
+#'   repaired hours in [destep_audit()]. `"strict"` enables fail-closed
+#'   validation and stops on `DHI > GHI + 1`, positive horizontal beam without
+#'   sunlight, or derived `DNI > 1500 W/m2`.
 #'
 #' @details
 #' DNI is estimated from horizontal beam radiation and the mean positive sine
@@ -33,8 +33,10 @@
 #' interpolated, and output rows retain the EPW hours 1 through 24.
 #' The centered convention retains the existing conversion approximation;
 #' its solar support is half an hour earlier than the EPW record interval.
-#' Inconsistent positive beam radiation without sunlight and DNI above
-#' 1500 W/m2 are rejected rather than discarded or clipped.
+#' Under the default `weather_repair = "dest_compat"`, inconsistent `DHI > GHI + 1`,
+#' positive horizontal beam without sunlight, and derived `DNI > 1500 W/m2` are
+#' repaired non-silently with structured warnings and audit records; pass
+#' `weather_repair = "strict"` to reject such records instead.
 #'
 #' Automatic selection is an inference from physical consistency, not proof of
 #' the source timestamp definition. It never selects the smaller DNI or the
@@ -52,7 +54,7 @@
 to_epw <- function(
     dest,
     radiation_time = c("centered", "hour_start", "hour_end", "auto"),
-    weather_repair = c("strict", "dest_compat")
+    weather_repair = c("dest_compat", "strict")
 ) {
     radiation_time <- match_choice(
         radiation_time,
@@ -61,7 +63,7 @@ to_epw <- function(
     )
     weather_repair <- match_choice(
         weather_repair,
-        c("strict", "dest_compat"),
+        c("dest_compat", "strict"),
         name = "weather_repair"
     )
     source <- db_open_source(
@@ -898,7 +900,7 @@ epw__radiation <- function(
     climate,
     environment,
     radiation_time = c("centered", "hour_start", "hour_end", "auto"),
-    weather_repair = c("strict", "dest_compat")
+    weather_repair = c("dest_compat", "strict")
 ) {
     radiation_time <- match.arg(radiation_time)
     weather_repair <- match.arg(weather_repair)
@@ -1162,7 +1164,7 @@ epw__data <- function(
     environment,
     radiation_time = "centered",
     wind_audit = NULL,
-    weather_repair = "strict"
+    weather_repair = "dest_compat"
 ) {
     humidity <- epw__humidity(
         climate$DRY_BULB_T,
@@ -1339,7 +1341,7 @@ epw__format_lines <- function(
     missing,
     radiation_time = "centered",
     radiation_time_requested = radiation_time,
-    weather_repair = "strict"
+    weather_repair = "dest_compat"
 ) {
     header <- epw__format_header(
         sprintf(

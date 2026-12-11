@@ -193,11 +193,19 @@ test_that("imported TF radiation uses its documented hour-start interval", {
     expect_equal(radiation$audit$solar_interval_start_offset_hours, 0)
     expect_equal(radiation$audit$solar_interval_end_offset_hours, 1)
     expect_error(
-        epw__radiation(climate[1L, ], environment),
+        epw__radiation(
+            climate[1L, ],
+            environment,
+            weather_repair = "strict"
+        ),
         "exceeds 1500 W/m2.*HOUR 1590.*centered"
     )
     expect_error(
-        epw__radiation(climate[2L, ], environment),
+        epw__radiation(
+            climate[2L, ],
+            environment,
+            weather_repair = "strict"
+        ),
         "without sunlight.*HOUR 1158.*centered"
     )
 })
@@ -246,11 +254,21 @@ test_that("hour-start radiation keeps physical guards at night and noon", {
     night <- data.frame(HOUR = 0L, HORI_TOTAL_RAD = 1, HORI_SCATTER_RAD = 0)
     noon <- data.frame(HOUR = 12L, HORI_TOTAL_RAD = 2000, HORI_SCATTER_RAD = 0)
     expect_error(
-        epw__radiation(night, environment, "hour_start"),
+        epw__radiation(
+            night,
+            environment,
+            "hour_start",
+            weather_repair = "strict"
+        ),
         "without sunlight.*HOUR 0"
     )
     expect_error(
-        epw__radiation(noon, environment, "hour_start"),
+        epw__radiation(
+            noon,
+            environment,
+            "hour_start",
+            weather_repair = "strict"
+        ),
         "exceeds 1500 W/m2.*HOUR 12"
     )
 })
@@ -296,9 +314,14 @@ test_that("automatic radiation selects the only passing source interval", {
         epw__radiation(sunset, chongqin, "centered")$direct_normal
     )
     expect_false(centered$audit$radiation_time_candidates$hour_start$passed)
-    # An explicit invalid choice must fail, without automatic fallback.
+    # An explicit invalid choice must fail under strict mode, without automatic fallback.
     expect_error(
-        epw__radiation(sunset, chongqin, "hour_start"),
+        epw__radiation(
+            sunset,
+            chongqin,
+            "hour_start",
+            weather_repair = "strict"
+        ),
         "without sunlight"
     )
 })
@@ -383,7 +406,12 @@ test_that("explicit radiation failures preserve uncertainty and source values", 
         original <- climate
         for (choice in c("centered", "hour_start")) {
             error <- tryCatch(
-                epw__radiation(climate, environment, choice),
+                epw__radiation(
+                    climate,
+                    environment,
+                    choice,
+                    weather_repair = "strict"
+                ),
                 error = identity
             )
             expect_s3_class(error, "error")
@@ -414,7 +442,10 @@ test_that("source radiation errors are distinguished from hour interpretation", 
     )
     original <- DBI::dbReadTable(dest, "CLIMATE_DATA")
     for (choice in c("centered", "hour_start", "auto")) {
-        error <- tryCatch(to_epw(dest, choice), error = identity)
+        error <- tryCatch(
+            to_epw(dest, choice, weather_repair = "strict"),
+            error = identity
+        )
         expect_s3_class(error, "destep_invalid_climate_data")
         expect_false(inherits(error, "destep_radiation_time_error"))
         message <- conditionMessage(error)
@@ -578,10 +609,17 @@ test_that("to_epw() audits small radiation rounding and rejects larger inversion
         )
     )
     expect_error(
-        to_epw(invalid),
+        to_epw(invalid, weather_repair = "strict"),
         "exceeds HORI_TOTAL_RAD by more than 1",
         class = "destep_invalid_climate_data"
     )
+    expect_warning(
+        repaired <- to_epw(invalid),
+        class = "destep_epw_dhi_clamped_to_ghi"
+    )
+    expect_identical(destep_audit(repaired)$weather_repair, "dest_compat")
+    expect_equal(repaired$data()$diffuse_horizontal_radiation[[13L]], 90)
+    expect_equal(repaired$data()$global_horizontal_radiation[[13L]], 90)
 })
 
 test_that("to_epw() caps mild supersaturation and rejects larger violations", {
@@ -993,13 +1031,10 @@ test_that("to_epw() supports hour_end convention, extreme-cold quantization, and
         class = "destep_invalid_climate_data"
     )
 
+    # Default weather_repair is 'dest_compat' and performs all 3 repairs with warnings
     warn_classes <- character()
     w_rep <- withCallingHandlers(
-        to_epw(
-            rep_db,
-            radiation_time = "centered",
-            weather_repair = "dest_compat"
-        ),
+        to_epw(rep_db, radiation_time = "centered"),
         warning = function(w) {
             warn_classes <<- c(warn_classes, class(w)[1L])
             invokeRestart("muffleWarning")

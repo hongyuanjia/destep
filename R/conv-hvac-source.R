@@ -142,7 +142,10 @@ hvac__conditioned_controls <- function(dest) {
     )
     control__assert_schedules(controls)
     data.table::setorderv(controls, c("OF_AC_SYS", "ROOM_ID"))
-    controls
+    control__apply_heating_repair(
+        controls,
+        control__thermostat_repair_plan(dest)
+    )
 }
 
 # Check only AHUs owned by the systems being converted. Library or unused

@@ -7,7 +7,7 @@
 to_epw(
   dest,
   radiation_time = c("centered", "hour_start", "hour_end", "auto"),
-  weather_repair = c("strict", "dest_compat")
+  weather_repair = c("dest_compat", "strict")
 )
 }
 \arguments{
@@ -26,13 +26,13 @@ conversion stops with both diagnostics. Explicit choices should follow
 source provenance.}
 
 \item{weather_repair}{Error handling mode for inconsistent source radiation.
-\code{"strict"} (default) keeps fail-closed behavior and stops on \code{DHI > GHI + 1},
-positive horizontal beam without sunlight, or derived \verb{DNI > 1500 W/m2}.
-\code{"dest_compat"} reproduces verified native DeST (\code{bshell.exe}) behavior
-non-silently: clamping \code{DHI <- min(DHI, GHI)}, zeroing non-daylight
-horizontal beam (\code{DNI = 0}, \code{GHI = DHI}), and capping \verb{DNI <= 1500 W/m2}
-while issuing structured warnings and recording all repaired hours in
-\code{\link[=destep_audit]{destep_audit()}}.}
+\code{"dest_compat"} (default) reproduces verified native DeST (\code{bshell.exe})
+behavior non-silently: clamping \code{DHI <- min(DHI, GHI)}, zeroing
+non-daylight horizontal beam (\code{DNI = 0}, \code{GHI = DHI}), and capping
+\verb{DNI <= 1500 W/m2} while issuing structured warnings and recording all
+repaired hours in \code{\link[=destep_audit]{destep_audit()}}. \code{"strict"} enables fail-closed
+validation and stops on \code{DHI > GHI + 1}, positive horizontal beam without
+sunlight, or derived \verb{DNI > 1500 W/m2}.}
 }
 \value{
 An \code{eplusr::Epw} object. Use \code{\link[=destep_audit]{destep_audit()}} to read the attached
@@ -51,8 +51,10 @@ during the sunlit part of the interval. No radiation values are shifted or
 interpolated, and output rows retain the EPW hours 1 through 24.
 The centered convention retains the existing conversion approximation;
 its solar support is half an hour earlier than the EPW record interval.
-Inconsistent positive beam radiation without sunlight and DNI above
-1500 W/m2 are rejected rather than discarded or clipped.
+Under the default \code{weather_repair = "dest_compat"}, inconsistent \code{DHI > GHI + 1},
+positive horizontal beam without sunlight, and derived \verb{DNI > 1500 W/m2} are
+repaired non-silently with structured warnings and audit records; pass
+\code{weather_repair = "strict"} to reject such records instead.
 
 Automatic selection is an inference from physical consistency, not proof of
 the source timestamp definition. It never selects the smaller DNI or the
