@@ -159,25 +159,35 @@ ems__compile_records <- function(specs, class_order = NULL) {
         if (cls == "EnergyManagementSystem:Sensor") {
             idx <- 1:3
             val <- c(
+                # 1: Name
                 ems__scalar_chr(s$name),
+                # 2: Output:Variable or Output:Meter Index Key Name
                 ems__scalar_chr(
                     s$output_variable_or_output_meter_index_key_name
                 ),
+                # 3: Output:Variable or Output:Meter Name
                 ems__scalar_chr(s$output_variable_or_output_meter_name)
             )
         } else if (cls == "EnergyManagementSystem:InternalVariable") {
             idx <- 1:3
             val <- c(
+                # 1: Name
                 ems__scalar_chr(s$name),
+                # 2: Internal Data Index Key Name
                 ems__scalar_chr(s$internal_data_index_key_name),
+                # 3: Internal Data Type
                 ems__scalar_chr(s$internal_data_type)
             )
         } else if (cls == "EnergyManagementSystem:Actuator") {
             idx <- 1:4
             val <- c(
+                # 1: Name
                 ems__scalar_chr(s$name),
+                # 2: Actuated Component Unique Name
                 ems__scalar_chr(s$actuated_component_unique_name),
+                # 3: Actuated Component Type
                 ems__scalar_chr(s$actuated_component_type),
+                # 4: Actuated Component Control Type
                 ems__scalar_chr(s$actuated_component_control_type)
             )
         } else if (cls == "EnergyManagementSystem:GlobalVariable") {
@@ -189,6 +199,7 @@ ems__compile_records <- function(specs, class_order = NULL) {
                 )
             }
             idx <- seq_along(vars)
+            # 1+: Erl Variable 1..N Name
             val <- vars
         } else if (cls == "EnergyManagementSystem:Program") {
             nm <- s$name
@@ -214,7 +225,12 @@ ems__compile_records <- function(specs, class_order = NULL) {
                 )
             }
             idx <- seq_len(length(lines) + 1L)
-            val <- c(nm, lines)
+            val <- c(
+                # 1: Name
+                nm,
+                # 2+: Program Line 1..N
+                lines
+            )
         } else if (cls == "EnergyManagementSystem:ProgramCallingManager") {
             nm <- s$name
             cp <- s$energyplus_model_calling_point
@@ -248,15 +264,26 @@ ems__compile_records <- function(specs, class_order = NULL) {
                 )
             }
             idx <- seq_len(length(progs) + 2L)
-            val <- c(nm, cp, progs)
+            val <- c(
+                # 1: Name
+                nm,
+                # 2: EnergyPlus Model Calling Point
+                cp,
+                # 3+: Program Name 1..N
+                progs
+            )
         } else if (cls == "EnergyManagementSystem:OutputVariable") {
             idx <- integer(6L)
             val <- character(6L)
             idx[1:4] <- 1:4
             val[1:4] <- c(
+                # 1: Name
                 ems__scalar_chr(s$name),
+                # 2: EMS Variable Name
                 ems__scalar_chr(s$ems_variable_name),
+                # 3: Type of Data in Variable
                 ems__scalar_chr(s$type_of_data_in_variable),
+                # 4: Update Frequency
                 ems__scalar_chr(s$update_frequency)
             )
             n_keep <- 4L
@@ -267,12 +294,14 @@ ems__compile_records <- function(specs, class_order = NULL) {
                     !is.na(prog_sub[[1L]])
             ) {
                 n_keep <- n_keep + 1L
+                # 5: EMS Program or Subroutine Name
                 idx[[n_keep]] <- 5L
                 val[[n_keep]] <- as.character(prog_sub[[1L]])
             }
             units <- s$units
             if (!is.null(units) && length(units) > 0L && !is.na(units[[1L]])) {
                 n_keep <- n_keep + 1L
+                # 6: Units
                 idx[[n_keep]] <- 6L
                 val[[n_keep]] <- as.character(units[[1L]])
             }
@@ -281,6 +310,7 @@ ems__compile_records <- function(specs, class_order = NULL) {
         } else if (cls == "Schedule:Constant") {
             idx <- integer(3L)
             val <- character(3L)
+            # 1: Name
             idx[[1L]] <- 1L
             val[[1L]] <- ems__scalar_chr(s$name)
             n_keep <- 1L
@@ -291,12 +321,14 @@ ems__compile_records <- function(specs, class_order = NULL) {
                     !is.na(limits[[1L]])
             ) {
                 n_keep <- n_keep + 1L
+                # 2: Schedule Type Limits Name
                 idx[[n_keep]] <- 2L
                 val[[n_keep]] <- as.character(limits[[1L]])
             }
             hv <- s$hourly_value
             if (!is.null(hv) && length(hv) > 0L && !is.na(hv[[1L]])) {
                 n_keep <- n_keep + 1L
+                # 3: Hourly Value
                 idx[[n_keep]] <- 3L
                 val[[n_keep]] <- as.character(hv[[1L]])
             }

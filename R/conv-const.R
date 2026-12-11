@@ -353,7 +353,12 @@ const__layered_constructions <- function(layer, by, kind = NULL) {
         by = by,
         list(
             name = .SD[["NAME"]][[1L]],
-            value = list(c(.SD[["NAME"]][[1L]], .SD[["MATERIAL_NAME"]]))
+            value = list(c(
+                # 1: Name
+                .SD[["NAME"]][[1L]],
+                # 2+: Outside Layer, Layer 2, ...
+                .SD[["MATERIAL_NAME"]]
+            ))
         )
     ]
     # Retain an explicit reciprocal stack for ground and interzone SIDE1
@@ -365,9 +370,11 @@ const__layered_constructions <- function(layer, by, kind = NULL) {
                 1L
             ]]),
             value = list(c(
+                # 1: Name
                 surface_property__reverse_construction_name(.SD[["NAME"]][[
                     1L
                 ]]),
+                # 2+: Outside Layer, Layer 2, ... (reversed)
                 rev(.SD[["MATERIAL_NAME"]])
             ))
         )
