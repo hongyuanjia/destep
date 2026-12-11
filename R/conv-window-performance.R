@@ -225,70 +225,138 @@ window__angle_objects <- function(ep, name, sc, layer_num, compile = TRUE) {
         # supplies degrees directly; no unit conversion occurs in CurveManager,
         # so Dimensionless retains 0:90 degrees.
         values_chunks[[k]] <- c(
+            # Table:IndependentVariable (incidence angle axis, 0..90 deg)
             c(
+                # 1: Name
                 angle_nm,
+                # 2: Interpolation Method
                 "Linear",
+                # 3: Extrapolation Method
                 "Constant",
+                # 4: Minimum Value
                 "0",
+                # 5: Maximum Value
                 "90",
+                # 6: Normalization Reference Value
                 "",
+                # 7: Unit Type
                 "Dimensionless",
+                # 8: External File Name
                 "",
+                # 9: External File Column Number
                 "",
+                # 10: External File Starting Row Number
                 "",
+                # 11..101: Value 1..91
                 angle_str
             ),
+            # Table:IndependentVariable (grey wavelength axis, 0.1..4 um)
             c(
+                # 1: Name
                 wave_nm,
+                # 2: Interpolation Method
                 "Linear",
+                # 3: Extrapolation Method
                 "Constant",
+                # 4: Minimum Value
                 "0.1",
+                # 5: Maximum Value
                 "4",
+                # 6: Normalization Reference Value
                 "",
+                # 7: Unit Type
                 "Dimensionless",
+                # 8: External File Name
                 "",
+                # 9: External File Column Number
                 "",
+                # 10: External File Starting Row Number
                 "",
+                # 11..12: Value 1..2
                 wave_str
             ),
-            c(axes_nm, angle_nm, wave_nm),
+            # Table:IndependentVariableList
             c(
-                tbl_nms[[1L]],
+                # 1: Name
                 axes_nm,
+                # 2: Independent Variable 1 Name
+                angle_nm,
+                # 3: Independent Variable 2 Name
+                wave_nm
+            ),
+            # Table:Lookup (Transmittance)
+            c(
+                # 1: Name
+                tbl_nms[[1L]],
+                # 2: Independent Variable List Name
+                axes_nm,
+                # 3: Normalization Method
                 "None",
+                # 4: Normalization Divisor
                 "1",
+                # 5: Minimum Output
                 "0",
+                # 6: Maximum Output
                 "1",
+                # 7: Output Unit Type
                 "Dimensionless",
+                # 8: External File Name
                 "",
+                # 9: External File Column Number
                 "",
+                # 10: External File Starting Row Number
                 "",
+                # 11..192: Output Value 1..182
                 tau_str
             ),
+            # Table:Lookup (Front Reflectance)
             c(
+                # 1: Name
                 tbl_nms[[2L]],
+                # 2: Independent Variable List Name
                 axes_nm,
+                # 3: Normalization Method
                 "None",
+                # 4: Normalization Divisor
                 "1",
+                # 5: Minimum Output
                 "0",
+                # 6: Maximum Output
                 "1",
+                # 7: Output Unit Type
                 "Dimensionless",
+                # 8: External File Name
                 "",
+                # 9: External File Column Number
                 "",
+                # 10: External File Starting Row Number
                 "",
+                # 11..192: Output Value 1..182
                 rho_str
             ),
+            # Table:Lookup (Back Reflectance)
             c(
+                # 1: Name
                 tbl_nms[[3L]],
+                # 2: Independent Variable List Name
                 axes_nm,
+                # 3: Normalization Method
                 "None",
+                # 4: Normalization Divisor
                 "1",
+                # 5: Minimum Output
                 "0",
+                # 6: Maximum Output
                 "1",
+                # 7: Output Unit Type
                 "Dimensionless",
+                # 8: External File Name
                 "",
+                # 9: External File Column Number
                 "",
+                # 10: External File Starting Row Number
                 "",
+                # 11..192: Output Value 1..182
                 rho_str
             )
         )

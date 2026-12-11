@@ -376,15 +376,24 @@ shading__load_polygons <- function(ep, class, panels, compile = TRUE) {
     total_fields <- sum(field_counts)
     offsets <- cumsum(c(0L, field_counts[-n_obj]))
     values <- character(total_fields)
+    # 1: Name
     values[offsets + 1L] <- names
     if (has_base) {
+        # Shading:Zone:Detailed
+        # 2: Base Surface Name
         values[offsets + 2L] <- base_surfaces
+        # 3: Transmittance Schedule Name
         values[offsets + 3L] <- ""
+        # 4: Number of Vertices
         values[offsets + 4L] <- as.character(n_verts)
     } else {
+        # Shading:Building:Detailed
+        # 2: Transmittance Schedule Name
         values[offsets + 2L] <- ""
+        # 3: Number of Vertices
         values[offsets + 3L] <- as.character(n_verts)
     }
+    # 5+ (Shading:Zone:Detailed) or 4+ (Shading:Building:Detailed): Vertex k X/Y/Z-coordinate
     vert_slots <- rep.int(offsets + n_header, 3L * n_verts) +
         sequence(3L * n_verts)
     values[vert_slots] <- coord_str
