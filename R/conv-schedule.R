@@ -153,20 +153,30 @@ schedule__convert <- function(
         fields <- lapply(seq_len(nrow(schedule)), function(i) {
             # The first nine fields exist in every supported target version.
             values <- c(
+                # 1: Name
                 schedule$NAME[[i]],
+                # 2: Schedule Type Limits Name
                 limits[[i]],
+                # 3: File Name
                 files,
+                # 4: Column Number
                 i,
+                # 5: Rows to Skip at Top
                 0L,
+                # 6: Number of Hours of Data
                 DEST_HOURS_PER_YEAR,
+                # 7: Column Separator
                 "Comma",
+                # 8: Interpolate to Timestep
                 "No",
+                # 9: Minutes per Item
                 60L
             )
             if (
                 numeric_version(as.character(ep$version())) >=
                     numeric_version("22.1")
             ) {
+                # 10: Adjust Schedule for Daylight Savings
                 values <- c(values, "No")
             }
             values
@@ -270,8 +280,11 @@ schedule__compact_values <- function(values, name, limits) {
     until_slot <- block_offsets[block_id] + 4L + 2L * (sequence(n_end) - 1L)
 
     out <- character(2L + 3L * k + 2L * length(end_pos))
+    # 1: Name
     out[1L] <- name
+    # 2: Schedule Type Limits Name
     out[2L] <- limits
+    # 3+: Field 1..N (Through / For / Interpolate / Until / Value)
     out[block_offsets + 1L] <- schedule__through_dates()[ends]
     out[block_offsets + 2L] <- "For: AllDays"
     out[block_offsets + 3L] <- "Interpolate: No"

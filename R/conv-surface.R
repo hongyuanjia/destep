@@ -993,14 +993,23 @@ surface__object_records <- function(surface, ep) {
                 each = n_obj
             ),
             value = c(
+                # 1: Name
                 as.character(surface$NAME[starts]),
+                # 2: Surface Type
                 as.character(surface$TYPE[starts]),
+                # 3: Construction Name
                 as.character(surface$CONSTRUCTION[starts]),
+                # 4: Zone Name
                 as.character(surface$ROOM[starts]),
+                # 5 (6 in >= 9.6, Space Name inserted at 5): Outside Boundary Condition
                 as.character(boundary),
+                # 7 (8 in >= 9.6): Sun Exposure
                 data.table::fifelse(is_outdoors, "SunExposed", "NoSun"),
+                # 8 (9 in >= 9.6): Wind Exposure
                 data.table::fifelse(is_outdoors, "WindExposed", "NoWind"),
+                # 9 (10 in >= 9.6): View Factor to Ground
                 rep.int("Autocalculate", n_obj),
+                # 10 (11 in >= 9.6): Number of Vertices
                 as.character(n_verts)
             )
         ),
@@ -1009,6 +1018,7 @@ surface__object_records <- function(surface, ep) {
                 id = ids[has_boundary_obj],
                 class = "BuildingSurface:Detailed",
                 index = rep.int(6L + offset, length(has_boundary_obj)),
+                # 6 (7 in >= 9.6): Outside Boundary Condition Object
                 value = as.character(boundary_obj[has_boundary_obj])
             )
         },
@@ -1021,8 +1031,11 @@ surface__object_records <- function(surface, ep) {
                 vertex_start + vertex_offset + 2L
             ),
             value = c(
+                # 11+ (12+ in >= 9.6): Vertex k X-coordinate
                 as.character(as.double(surface$POINT_X[ord])),
+                # 12+ (13+ in >= 9.6): Vertex k Y-coordinate
                 as.character(as.double(surface$POINT_Y[ord])),
+                # 13+ (14+ in >= 9.6): Vertex k Z-coordinate
                 as.character(as.double(surface$POINT_Z[ord]))
             )
         )
