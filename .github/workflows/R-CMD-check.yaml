@@ -3,10 +3,26 @@
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - 'NEWS.md'
+      - 'README.md'
+      - 'README.Rmd'
+      - 'LICENSE'
+      - 'LICENSE.md'
   # Include dependent PRs whose base is another feature branch.
   pull_request:
+    paths-ignore:
+      - 'NEWS.md'
+      - 'README.md'
+      - 'README.Rmd'
+      - 'LICENSE'
+      - 'LICENSE.md'
 
 name: R-CMD-check
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   R-CMD-check:
