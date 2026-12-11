@@ -161,12 +161,12 @@ print(x, ...)
   axis by `STOREY.HEIGHT` into `MULTIPLE` independent zones with
   deterministic `::L<k>` suffixes, clones surfaces, openings, attached
   shading, internal mass, internal gains, moisture EMS, ventilation,
-  same-storey `ZoneMixing`, thermostats, `IdealLoads`, and state-control
-  EMS, sets all `ZoneGroup` multipliers to `1`, and rewires internal
-  `k <-> k+1` horizontal interfaces across Topologies A, B, and C.
-  Non-prismatic rooms (`|fl_area - cl_area| > 0.01 m2`), multi-storey
-  voids, repeated ground contacts, and multiplied physical HVAC loops
-  fail closed with `destep_storey_expand_unsupported`.
+  same-storey `ZoneCrossMixing`, thermostats, `IdealLoads`, and
+  state-control EMS, sets all `ZoneGroup` multipliers to `1`, and
+  rewires internal `k <-> k+1` horizontal interfaces across Topologies
+  A, B, and C. Non-prismatic rooms (`|fl_area - cl_area| > 0.01 m2`),
+  multi-storey voids, repeated ground contacts, and multiplied physical
+  HVAC loops fail closed with `destep_storey_expand_unsupported`.
 
 - surface_convection:
 

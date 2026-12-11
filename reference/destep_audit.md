@@ -140,9 +140,9 @@ A classed list inheriting from `"destep_audit"`:
 
   - `interzone_mixing`:
 
-    Typed `data.table` of emitted `ZoneMixing` records (`zone_name`,
-    `source_zone_name`, `object_name`, `relation_id`, `schedule_name`,
-    `air_changes_per_hour`).
+    Typed `data.table` of emitted `ZoneCrossMixing` records
+    (`zone_name`, `source_zone_name`, `object_name`, `relation_id`,
+    `schedule_name`, `air_changes_per_hour`).
 
   - `schedules`:
 
