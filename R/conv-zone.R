@@ -51,7 +51,13 @@ zone__records_from_table <- function(ep, room) {
     g_storey <- collapse::GRP(room$STOREY_NAME, sort = FALSE)
     storey_names <- g_storey$groups[[1L]]
     zone_by_storey <- collapse::gsplit(room$NAME, g_storey)
-    zonelist_values <- Map(c, storey_names, zone_by_storey)
+    zonelist_values <- Map(
+        c,
+        # 1: Name
+        storey_names,
+        # 2+: Zone 1 Name, Zone 2 Name, ...
+        zone_by_storey
+    )
     zonelist_lengths <- lengths(zonelist_values)
     zonelist_records <- data.table::data.table(
         id = rep.int(seq_along(zonelist_values), zonelist_lengths),

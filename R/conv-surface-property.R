@@ -796,12 +796,19 @@ surface_property__convection_records <- function(
             rep(c(7L, 8L, 9L), each = n_out)
         ),
         value = c(
+            # 1: Surface Name
             as.character(object$NAME),
+            # 2: Convection Coefficient 1 Location
             rep.int("Inside", n_obj),
+            # 3: Convection Coefficient 1 Type
             rep.int("Value", n_obj),
+            # 4: Convection Coefficient 1
             as.character(object$INSIDE_CONVECTION_COEFFICIENT),
+            # 7: Convection Coefficient 2 Location
             rep.int("Outside", n_out),
+            # 8: Convection Coefficient 2 Type
             rep.int("Value", n_out),
+            # 9: Convection Coefficient 2
             as.character(object$OUTSIDE_CONVECTION_COEFFICIENT[out_idx])
         )
     )

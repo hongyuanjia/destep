@@ -674,10 +674,15 @@ subsurface__object_records <- function(subsurface, surface_type) {
             class = "FenestrationSurface:Detailed",
             index = rep(c(1L, 2L, 3L, 4L, 9L), each = n_obj),
             value = c(
+                # 1: Name
                 as.character(subsurface$NAME[starts]),
+                # 2: Surface Type
                 part_surface_type,
+                # 3: Construction Name
                 as.character(subsurface$CONSTRUCTION[starts]),
+                # 4: Building Surface Name
                 as.character(subsurface$SURFACE_NAME[starts]),
+                # 9: Number of Vertices
                 as.character(n_verts)
             )
         ),
@@ -686,6 +691,7 @@ subsurface__object_records <- function(subsurface, surface_type) {
                 id = ids[has_boundary_obj],
                 class = "FenestrationSurface:Detailed",
                 index = rep.int(5L, length(has_boundary_obj)),
+                # 5: Outside Boundary Condition Object
                 value = as.character(boundary_obj[has_boundary_obj])
             )
         },
@@ -698,8 +704,11 @@ subsurface__object_records <- function(subsurface, surface_type) {
                 12L + vertex_offset
             ),
             value = c(
+                # 10+: Vertex k X-coordinate
                 as.character(as.double(subsurface$POINT_X[ord])),
+                # 11+: Vertex k Y-coordinate
                 as.character(as.double(subsurface$POINT_Y[ord])),
+                # 12+: Vertex k Z-coordinate
                 as.character(as.double(subsurface$POINT_Z[ord]))
             )
         )
