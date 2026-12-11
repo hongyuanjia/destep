@@ -185,13 +185,17 @@ effective sensible sources using these fractions produce a
 <code>destep_unsupported_gain_distribution</code> warning. The warning's <code>distributions</code>
 field records the affected gain types and source modes. Receiving-surface
 allocation and the resulting transient loads are not guaranteed equivalent.
-Heating setpoints above cooling setpoints are diagnosed only during hours
-when the effective room-type AC availability schedule is greater than zero.
-A <code>destep_thermostat_conflict</code> warning identifies the heating, cooling and
-availability schedule IDs, rooms and conflicting hours. The same table is
-retained in <code>destep_audit(idf)$schedules$temperature_conflicts</code>. Original schedules
-are preserved, including inactive inverted values; this diagnostic does not
-guarantee that EnergyPlus accepts the controls during a simulation.
+Heating setpoints above cooling setpoints on active conditioned rooms are
+diagnosed across all 8,760 hours (recording both total inverted hours and
+hours when the room-type AC availability schedule is greater than zero).
+Because native DeST enforces cooling precedence while EnergyPlus
+<code>ThermostatSetpoint:DualSetpoint</code> aborts whenever <code>T_heat &gt; T_cool</code>,
+conflicting heating hours are clamped non-silently (<code>T_heat &lt;- min(T_heat, T_cool)</code>) in a dedicated derived schedule copy without mutating the source
+database or unrelated consumers of the original schedule. A
+<code>destep_thermostat_conflict</code> warning identifies the heating, cooling and
+availability schedule IDs, rooms, clamped hours and derived schedule name;
+the same table is retained in
+<code>destep_audit(idf)$schedules$temperature_conflicts</code>.
 Terrain, solar distribution and shading-update settings retain EnergyPlus
 defaults. Edit the returned <a href="https://hongyuanjia.github.io/eplusr/reference/Idf.html" class="external-link">eplusr::Idf</a> to change target simulation settings.</p>
     </div>
