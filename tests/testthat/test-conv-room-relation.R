@@ -598,7 +598,7 @@ test_that("skips unresolved ROOM_RELATION rows and rejects unsupported interzone
     )
 })
 
-test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across EnergyPlus versions", {
+test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneCrossMixing across EnergyPlus versions", {
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
 
@@ -657,13 +657,13 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     expect_no_warning(conv <- ventilation__convert(dest, ep23))
     expect_equal(
         conv$objects$object$class_name,
-        c("ZoneVentilation:DesignFlowRate", "ZoneMixing")
+        c("ZoneVentilation:DesignFlowRate", "ZoneCrossMixing")
     )
     tab <- conv$facts$table
     expect_equal(tab$RELATION_KIND, c("outdoor", "interzone"))
     expect_equal(
         tab$ENERGYPLUS_CLASS,
-        c("ZoneVentilation:DesignFlowRate", "ZoneMixing")
+        c("ZoneVentilation:DesignFlowRate", "ZoneCrossMixing")
     )
     expect_equal(
         tab$ENERGYPLUS_NAME,
@@ -673,7 +673,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
         )
     )
 
-    mix_vals <- conv$objects$value[class_name == "ZoneMixing"]
+    mix_vals <- conv$objects$value[class_name == "ZoneCrossMixing"]
     expect_equal(
         mix_vals[field_name == "Zone or Space Name", value_chr],
         "Office"
@@ -708,10 +708,11 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     expect_identical(conv$facts$schedule_ids, c(20L, 21L))
 
     # Interzone-only ROOM_RELATION (with no outdoor ventilation rows) still
-    # emits ZoneMixing and empty typed ventilation_records.
+    # emits ZoneCrossMixing (never one-way ZoneMixing) and empty typed
+    # ventilation_records.
     DBI::dbExecute(dest, "DELETE FROM ROOM_RELATION WHERE ID = 100")
     expect_no_warning(mix_only <- ventilation__convert(dest, ep23))
-    expect_equal(mix_only$objects$object$class_name, "ZoneMixing")
+    expect_equal(mix_only$objects$object$class_name, "ZoneCrossMixing")
     expect_equal(nrow(mix_only$facts$ventilation_records), 0L)
     expect_null(mix_only$facts$range_controls)
     expect_equal(nrow(mix_only$audit$mixing_records), 1L)
@@ -724,7 +725,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
             list(zone = "Zone Name", source_zone = "Source Zone Name")
         )
         conv90 <- ventilation__convert(dest, ep90)
-        mix90 <- conv90$objects$value[class_name == "ZoneMixing"]
+        mix90 <- conv90$objects$value[class_name == "ZoneCrossMixing"]
         expect_equal(mix90[field_name == "Zone Name", value_chr], "Office")
         expect_equal(
             mix90[field_name == "Source Zone Name", value_chr],
@@ -746,7 +747,7 @@ test_that("converts interzone ROOM_RELATION (VENT_TYPE = 0) to ZoneMixing across
     )
 })
 
-test_that("to_idf produces a valid IDF with interzone ZoneMixing", {
+test_that("to_idf produces a valid IDF with interzone ZoneCrossMixing", {
     skip_on_cran()
     dest <- destep_test__unmultiplied_fixture()
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
@@ -783,8 +784,9 @@ test_that("to_idf produces a valid IDF with interzone ZoneMixing", {
             options = destep_opts(hvac = "ideal_loads")
         ))
         expect_true(idf$is_valid(level = "final"), info = ver)
-        expect_equal(idf$object_num("ZoneMixing"), 1L, info = ver)
-        zm <- idf$to_table(class = "ZoneMixing", all = TRUE)
+        expect_equal(idf$object_num("ZoneCrossMixing"), 1L, info = ver)
+        expect_equal(idf$object_num("ZoneMixing"), 0L, info = ver)
+        zm <- idf$to_table(class = "ZoneCrossMixing", all = TRUE)
         expect_equal(
             zm$value[zm$field == "Design Flow Rate Calculation Method"],
             "AirChanges/Hour",

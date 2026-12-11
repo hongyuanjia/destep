@@ -1,10 +1,13 @@
 # ROOM_RELATION -> ZoneVentilation:DesignFlowRate (when RELA_ROOM_ID references
-# OUTSIDE) and ZoneMixing (when RELA_ROOM_ID references another ROOM with
+# OUTSIDE) and ZoneCrossMixing (when RELA_ROOM_ID references another ROOM with
 # VENT_TYPE = 0).
 # VENT_SCHEDULE_ID is a foreign key to SCHEDULE_YEAR. The Access field comment
 # says that the referenced 8760-value schedule corresponds to air changes, so
-# those hourly schedule values are treated as hourly ACH values relative to the
-# receiving room (ROOM_ID). For outdoor VENT_TYPE=1, VENT_SET_MAX is a second
+# those hourly schedule values are treated as hourly ACH values relative to
+# ROOM_ID. Native DeST bshell 0.2.230705 treats an interzone ROOM_RELATION row
+# as symmetric bidirectional exchange at Q = ACH * V(ROOM_ID) in both
+# directions, matching EnergyPlus ZoneCrossMixing with Zone = ROOM_ID and
+# Source Zone = RELA_ROOM_ID. For outdoor VENT_TYPE=1, VENT_SET_MAX is a second
 # SCHEDULE_YEAR foreign key containing the maximum ACH. The documented rule is
 # represented by a base minimum object and a max-minus-min supplement gated by
 # outdoor-temperature setpoint schedules. Native controlled runs also require
@@ -132,8 +135,8 @@ ventilation__convert <- function(
     }
 
     # OUTSIDE-linked rows map to ZoneVentilation:DesignFlowRate; ROOM-linked
-    # rows with VENT_TYPE = 0 map to ZoneMixing. Rows referencing missing rooms,
-    # schedules, or unknown boundary targets are skipped with a warning.
+    # rows with VENT_TYPE = 0 map to ZoneCrossMixing. Rows referencing missing
+    # rooms, schedules, or unknown boundary targets are skipped with a warning.
     skip_reason <- rep(NA_character_, nrow(relation))
     skip_reason[
         !relation$IS_OUTDOOR_RELATION & !relation$IS_INTERZONE_RELATION
@@ -148,7 +151,7 @@ ventilation__convert <- function(
     # Reject invalid or unsupported interzone mixing explicitly rather than
     # silently dropping it. VENT_SET_MAX is documented only for room-to-outdoors
     # ventilation; only fixed ACH schedules (VENT_TYPE = 0) are verified for
-    # interzone ZoneMixing.
+    # interzone ZoneCrossMixing.
     interzone_convertible <- relation$CAN_CONVERT &
         relation$IS_INTERZONE_RELATION
     self_mix <- interzone_convertible &
@@ -243,7 +246,7 @@ ventilation__convert <- function(
             relation$CAN_CONVERT & relation$IS_OUTDOOR_RELATION   ,
             "ZoneVentilation:DesignFlowRate"                      ,
             relation$CAN_CONVERT & relation$IS_INTERZONE_RELATION ,
-            "ZoneMixing"                                          ,
+            "ZoneCrossMixing"                                     ,
             default = NA_character_
         )
     )
@@ -434,7 +437,8 @@ ventilation__convert <- function(
     if (nrow(mixing) > 0L) {
         mixing_fields <- ventilation__mixing_field_names(ep)
         # Leaving Delta Temperature at its EnergyPlus default (0) applies
-        # unconditional scheduled interzone air exchange.
+        # unconditional symmetric bidirectional interzone air exchange at
+        # Q = ACH * V(ROOM_ID) in both directions (matching native DeST).
         mix_spec <- list(
             name = mixing$ENERGYPLUS_NAME,
             schedule_name = mixing$SCHEDULE_NAME,
@@ -443,7 +447,7 @@ ventilation__convert <- function(
         )
         mix_spec[[mixing_fields$zone]] <- mixing$ROOM_NAME
         mix_spec[[mixing_fields$source_zone]] <- mixing$RELA_ROOM_NAME
-        mixing_rec <- conv__spec_records(ep, "ZoneMixing", mix_spec)
+        mixing_rec <- conv__spec_records(ep, "ZoneCrossMixing", mix_spec)
     }
 
     record_list <- list(
@@ -1038,10 +1042,11 @@ ventilation__range_schedule_rows <- function(dest) {
     out
 }
 
-# Resolve version-specific ZoneMixing receiving and source zone field names at
-# their stable IDD positions (2 and 9 across EnergyPlus 9.0 through 26.2).
+# Resolve version-specific ZoneCrossMixing receiving and source zone field
+# names at their stable IDD positions (2 and 9 across EnergyPlus 9.0 through
+# 26.2).
 ventilation__mixing_field_names <- function(ep) {
-    fields <- conv__idd_field_names(ep, "ZoneMixing", c(2L, 9L))
+    fields <- conv__idd_field_names(ep, "ZoneCrossMixing", c(2L, 9L))
     list(zone = fields[[1L]], source_zone = fields[[2L]])
 }
 

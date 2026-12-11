@@ -1,6 +1,6 @@
 # Helper building a minimal multi-storey DeST SQLite fixture with full
 # envelope, window, shading, furniture, internal gains + moisture, ventilation,
-# ZoneMixing, thermostat, and IdealLoads tables for storey expansion tests.
+# ZoneCrossMixing, thermostat, and IdealLoads tables for storey expansion tests.
 storey_expand_test__build_db <- function(
     multiples = c(1L, 3L, 1L),
     heights = c(3.0, 3.0, 3.0),
@@ -708,7 +708,7 @@ storey_expand_test__build_db <- function(
         }
     }
 
-    # Outdoor ventilation (R2A) + same-storey ZoneMixing (R2A <-> R2B).
+    # Outdoor ventilation (R2A) + same-storey ZoneCrossMixing (R2A <-> R2B).
     rel_rows <- list(
         data.frame(
             ID = 1L,
@@ -853,7 +853,8 @@ test_that("storey_multiplier = 'expand' stacks Topology A (1/3/1), clones all su
         length(idf$object_name("ZoneHVAC:IdealLoadsAirSystem")[[1L]]),
         10L
     )
-    expect_equal(length(idf$object_name("ZoneMixing")[[1L]]), 3L)
+    expect_equal(length(idf$object_name("ZoneCrossMixing")[[1L]]), 3L)
+    expect_equal(idf$object_num("ZoneMixing"), 0L)
     expect_equal(
         length(idf$object_name("ZoneVentilation:DesignFlowRate")[[1L]]),
         6L
@@ -999,7 +1000,7 @@ test_that("storey_multiplier = 'expand' fails closed on unsupported geometries a
         class = "destep_storey_expand_unsupported"
     )
 
-    # 4. Non-adjacent cross-storey ZoneMixing across M > 1 storey.
+    # 4. Non-adjacent cross-storey ZoneCrossMixing across M > 1 storey.
     con_mix <- storey_expand_test__build_db(
         multiples = c(1L, 3L, 1L),
         include_window = FALSE,
