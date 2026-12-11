@@ -174,7 +174,7 @@ test_that("DeST schema catalog has the expected shape", {
     ))
     expect_match(
         tables$energyplus_classes[tables$table == "ROOM_RELATION"],
-        "ZoneMixing",
+        "ZoneCrossMixing",
         fixed = TRUE
     )
     expect_match(

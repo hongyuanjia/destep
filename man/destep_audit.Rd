@@ -83,7 +83,7 @@ ventilation diagnostics (\code{relation_id}, \code{room_id}, \code{room_name},
 \code{range_control_method}, \code{range_control_fidelity},
 \code{range_control_converted}, \code{variant_vent_enabled},
 \code{variant_vent_selection}, \code{increment_ach}).}
-\item{\code{interzone_mixing}}{Typed \code{data.table} of emitted \code{ZoneMixing}
+\item{\code{interzone_mixing}}{Typed \code{data.table} of emitted \code{ZoneCrossMixing}
 records (\code{zone_name}, \code{source_zone_name}, \code{object_name},
 \code{relation_id}, \code{schedule_name}, \code{air_changes_per_hour}).}
 \item{\code{schedules}}{Named list with \code{format}, \code{files} (character

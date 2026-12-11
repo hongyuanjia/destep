@@ -2092,8 +2092,8 @@ storey_expand__ideal_loads <- function(ep, ideal_loads, room_mult) {
     conv__result(records = out, facts = facts)
 }
 
-# Expand ZoneVentilation:DesignFlowRate and ZoneMixing (same-storey cloned 1..M;
-# cross-storey allowed only between adjacent boundary copies; cross-storey
+# Expand ZoneVentilation:DesignFlowRate and ZoneCrossMixing (same-storey cloned
+# 1..M; cross-storey allowed only between adjacent boundary copies; cross-storey
 # spanning non-adjacent levels when any touched/intermediate storey has M > 1
 # fails closed).
 storey_expand__ventilation <- function(
@@ -2111,10 +2111,10 @@ storey_expand__ventilation <- function(
     )
     mix_idx <- c(
         "Name" = 1L,
-        "Zone Name" = storey_expand__zone_field_index(ep, "ZoneMixing"),
+        "Zone Name" = storey_expand__zone_field_index(ep, "ZoneCrossMixing"),
         "Source Zone Name" = storey_expand__first_field_index(
             ep,
-            "ZoneMixing",
+            "ZoneCrossMixing",
             c("Source Zone or Space Name", "Source Zone Name")
         )
     )
@@ -2148,7 +2148,7 @@ storey_expand__ventilation <- function(
                 } else {
                     specs[[o]] <- list(mode = "keep")
                 }
-            } else if (cls == "ZoneMixing") {
+            } else if (cls == "ZoneCrossMixing") {
                 z1 <- obj$value[obj$index == mix_idx[["Zone Name"]]][[1L]]
                 z2 <- obj$value[obj$index == mix_idx[["Source Zone Name"]]][[
                     1L
@@ -2201,7 +2201,7 @@ storey_expand__ventilation <- function(
                     )
                 } else {
                     storey_expand__abort(sprintf(
-                        "Cross-storey ZoneMixing '%s' (%s <-> %s) spans non-adjacent storeys across multiplied levels.",
+                        "Cross-storey ZoneCrossMixing '%s' (%s <-> %s) spans non-adjacent storeys across multiplied levels.",
                         obj$value[obj$index == 1L][[1L]],
                         z1,
                         z2
@@ -2229,7 +2229,7 @@ storey_expand__ventilation <- function(
                         "value",
                         storey_expand__suffix_names(obj$value[hit], k)
                     )
-                } else if (spec$cls == "ZoneMixing") {
+                } else if (spec$cls == "ZoneCrossMixing") {
                     hit <- which(obj$index %in% unname(mix_idx))
                     data.table::set(
                         obj,
@@ -2245,7 +2245,7 @@ storey_expand__ventilation <- function(
             f1 <- cloned$records$value[cloned$records$index == 1L]
             storey_expand__check_names(
                 f1,
-                "Ventilation / ZoneMixing",
+                "Ventilation / ZoneCrossMixing",
                 check_unique = FALSE
             )
         }

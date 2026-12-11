@@ -65,7 +65,7 @@
 #'         `range_control_method`, `range_control_fidelity`,
 #'         `range_control_converted`, `variant_vent_enabled`,
 #'         `variant_vent_selection`, `increment_ach`).}
-#'       \item{`interzone_mixing`}{Typed `data.table` of emitted `ZoneMixing`
+#'       \item{`interzone_mixing`}{Typed `data.table` of emitted `ZoneCrossMixing`
 #'         records (`zone_name`, `source_zone_name`, `object_name`,
 #'         `relation_id`, `schedule_name`, `air_changes_per_hour`).}
 #'       \item{`schedules`}{Named list with `format`, `files` (character
