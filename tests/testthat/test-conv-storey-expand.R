@@ -1206,3 +1206,129 @@ test_that("storey_multiplier = 'expand' composes cleanly with dest_startup therm
         tol$availability_schedule
     )
 })
+
+test_that("storey_multiplier = 'expand' preserves IdealLoads availability, ZoneCrossMixing, and state-control invariants jointly", {
+    con <- storey_expand_test__build_db(
+        multiples = c(1L, 3L, 1L),
+        include_window = TRUE,
+        include_shading = TRUE,
+        include_furniture = TRUE,
+        include_moisture = TRUE,
+        include_mixing = TRUE
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    # Add a widening heating startup tolerance schedule (18 C vs 20 C setpoint)
+    # so dest_startup activates on all 10 expanded conditioned zones alongside
+    # replicated outdoor ventilation, target_prediction, and ZoneCrossMixing.
+    buf <- raw(8760L * 8L)
+    con_raw <- rawConnection(buf, "wb")
+    on.exit(close(con_raw), add = TRUE)
+    writeBin(rep(18.0, 8760L), con_raw, size = 8L, endian = "little")
+    start_heat_blob <- rawConnectionValue(con_raw)
+    DBI::dbExecute(
+        con,
+        "INSERT INTO SCHEDULE_YEAR (SCHEDULE_ID, NAME, TYPE, DATA) VALUES (6, 'Sch_StartHeat', 1, ?)",
+        params = list(list(start_heat_blob))
+    )
+    DBI::dbExecute(con, "UPDATE ROOM_TYPE_DATA SET AC_T_MIN_SCHEDULE = 6")
+
+    idf <- suppressWarnings(to_idf(
+        con,
+        "26.1",
+        options = destep_opts(
+            run_period = c(1L, 1L),
+            hvac = "ideal_loads",
+            storey_multiplier = "expand",
+            ventilation_density = "standard",
+            occupant_sensible = "temperature_feedback",
+            ventilation_control = "target_prediction",
+            thermostat_tolerance = "dest_startup"
+        )
+    ))
+
+    expect_true(idf$is_valid())
+    expected_zones <- c(
+        "R1A",
+        "R1B",
+        "R2A::L1",
+        "R2A::L2",
+        "R2A::L3",
+        "R2B::L1",
+        "R2B::L2",
+        "R2B::L3",
+        "R3A",
+        "R3B"
+    )
+    expect_setequal(unlist(idf$object_name("Zone")), expected_zones)
+
+    # 1. Startup tolerance active on all 10 expanded zones with coupled
+    #    ventilation on replicated R2A::L1..L3.
+    aud <- destep_audit(idf)
+    tol <- aud$state_controls$thermostat_tolerance
+    expect_setequal(tol$zone_name, expected_zones)
+    expect_true(all(tol$status == "active"))
+    expect_setequal(
+        tol$zone_name[tol$coupled_ventilation],
+        c("R2A::L1", "R2A::L2", "R2A::L3")
+    )
+
+    # 2. IdealLoads availability invariant: field 2 stays source AC_SCHEDULE
+    #    while fields 16 & 17 bind to EMS-actuated DeST_AC_Startup_*_Avail.
+    il_tbl <- idf$to_table(class = "ZoneHVAC:IdealLoadsAirSystem")
+    il_name_by_id <- stats::setNames(
+        il_tbl[index == 1L]$value,
+        il_tbl[index == 1L]$id
+    )
+    il_zone_for <- function(sub_dt) {
+        sub(
+            " Ideal Loads(::L[0-9]+)?$",
+            "\\1",
+            unname(il_name_by_id[as.character(sub_dt$id)])
+        )
+    }
+    il_avail <- il_tbl[index == 2L]
+    il_heat <- il_tbl[index == 16L]
+    il_cool <- il_tbl[index == 17L]
+    expect_identical(
+        unname(stats::setNames(il_avail$value, il_zone_for(il_avail))[
+            tol$zone_name
+        ]),
+        tol$ac_schedule
+    )
+    expect_identical(
+        unname(stats::setNames(il_heat$value, il_zone_for(il_heat))[
+            tol$zone_name
+        ]),
+        tol$availability_schedule
+    )
+    expect_identical(
+        unname(stats::setNames(il_cool$value, il_zone_for(il_cool))[
+            tol$zone_name
+        ]),
+        tol$availability_schedule
+    )
+
+    # 3. Interzone ROOM_RELATION emits symmetric ZoneCrossMixing on every
+    #    replicated level and never emits legacy one-way ZoneMixing.
+    expect_false("ZoneMixing" %in% idf$class_name())
+    expect_true("ZoneCrossMixing" %in% idf$class_name())
+    cm_tbl <- idf$to_table(class = "ZoneCrossMixing")
+    cm_zones <- cm_tbl[index == 2L]$value
+    cm_sources <- cm_tbl[index == 9L]$value
+    expect_setequal(
+        paste(cm_zones, cm_sources, sep = " <-> "),
+        c("R2A::L1 <-> R2B::L1", "R2A::L2 <-> R2B::L2", "R2A::L3 <-> R2B::L3")
+    )
+
+    # 4. Replicated outdoor ventilation uses standard density and every
+    #    expanded startup-tolerance schedule has an EMS Actuator.
+    vent_tbl <- idf$to_table(class = "ZoneVentilation:DesignFlowRate")
+    expect_setequal(
+        unique(vent_tbl[index == 2L]$value),
+        c("R2A::L1", "R2A::L2", "R2A::L3")
+    )
+    expect_true(all(vent_tbl[field == "Density Basis"]$value == "Standard"))
+    act_tbl <- idf$to_table(class = "EnergyManagementSystem:Actuator")
+    expect_true(all(tol$availability_schedule %in% act_tbl[index == 2L]$value))
+})
