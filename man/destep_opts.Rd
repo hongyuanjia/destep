@@ -136,7 +136,7 @@ retain their \code{destep_unequal_storey_multipliers} audit warning.
 along the Z axis by \code{STOREY.HEIGHT} into \code{MULTIPLE} independent zones
 with deterministic \verb{::L<k>} suffixes, clones surfaces, openings,
 attached shading, internal mass, internal gains, moisture EMS,
-ventilation, same-storey \code{ZoneMixing}, thermostats, \code{IdealLoads}, and
+ventilation, same-storey \code{ZoneCrossMixing}, thermostats, \code{IdealLoads}, and
 state-control EMS, sets all \code{ZoneGroup} multipliers to \code{1}, and
 rewires internal \verb{k <-> k+1} horizontal interfaces across Topologies
 A, B, and C. Non-prismatic rooms (\verb{|fl_area - cl_area| > 0.01 m2}),
