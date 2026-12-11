@@ -1291,3 +1291,83 @@ test_that("cached hvac__prepare_sources executes zero bypassed SQL on AHU, AC_SY
     expect_length(sql_log, 0L)
     expect_length(read_log, 0L)
 })
+
+test_that("physical HVAC rewires inverted heating setpoints to clamped derived schedules", {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        water_type = 1L,
+        terminal_max = 1500
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    # Inject a 1-hour setpoint inversion (21 C heating > 18 C cooling) on the
+    # room's SET_T_MIN_SCHEDULE / SET_T_MAX_SCHEDULE pair.
+    rtd <- DBI::dbGetQuery(
+        con,
+        "SELECT SET_T_MIN_SCHEDULE, SET_T_MAX_SCHEDULE FROM ROOM_TYPE_DATA LIMIT 1"
+    )
+    heat_id <- as.integer(rtd$SET_T_MIN_SCHEDULE[[1L]])
+    cool_id <- as.integer(rtd$SET_T_MAX_SCHEDULE[[1L]])
+    vals <- schedule_store__read_values(con, c(heat_id, cool_id))
+    heat <- vals[[as.character(heat_id)]]
+    cool <- vals[[as.character(cool_id)]]
+    heat[[7667L]] <- 21
+    cool[[7667L]] <- 18
+    DBI::dbExecute(
+        con,
+        "ALTER TABLE SCHEDULE_YEAR ADD COLUMN TYPE INTEGER DEFAULT 5"
+    )
+    DBI::dbExecute(
+        con,
+        "UPDATE SCHEDULE_YEAR SET DATA = ? WHERE SCHEDULE_ID = ?",
+        params = list(list(destep_test_schedule_blob(heat)), heat_id)
+    )
+    DBI::dbExecute(
+        con,
+        "UPDATE SCHEDULE_YEAR SET DATA = ? WHERE SCHEDULE_ID = ?",
+        params = list(list(destep_test_schedule_blob(cool)), cool_id)
+    )
+
+    plan <- control__thermostat_repair_plan(con)
+    expect_equal(nrow(plan$pairs), 1L)
+    repaired_name <- plan$pairs$REPAIRED_SCHEDULE_NAME[[1L]]
+
+    ep <- eplusr::empty_idf("23.1.0")
+    ep$add(
+        Building = list(name = "Synthetic Test Building"),
+        GlobalGeometryRules = list(
+            starting_vertex_position = "UpperLeftCorner",
+            vertex_entry_direction = "Counterclockwise",
+            coordinate_system = "Relative"
+        ),
+        Zone = list(name = "Zone_1")
+    )
+    hvac_res <- suppressWarnings(hvac__convert(con, ep, compile = FALSE))
+    expect_false(heat_id %in% hvac_res$facts$schedule_ids)
+    expect_true(cool_id %in% hvac_res$facts$schedule_ids)
+
+    sched_res <- suppressWarnings(schedule__convert(
+        con,
+        ep,
+        derived = plan$derived,
+        required_ids = hvac_res$facts$schedule_ids,
+        rh_ids = hvac_res$facts$rh_schedule_ids,
+        include_rh = FALSE,
+        compile = FALSE
+    ))
+    conv__commit_outputs(
+        ep,
+        conv__combine_outputs(
+            list(schedule = sched_res, hvac = hvac_res),
+            ep = ep
+        )
+    )
+    expect_true(ep$is_valid(level = "final"))
+    ds <- ep$to_table(class = "ThermostatSetpoint:DualSetpoint", wide = TRUE)
+    expect_identical(
+        ds[["Heating Setpoint Temperature Schedule Name"]],
+        repaired_name
+    )
+})

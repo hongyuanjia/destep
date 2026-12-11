@@ -43,10 +43,12 @@ schedule__convert <- function(
     required_ids = NULL,
     rh_ids = NULL,
     include_rh = FALSE,
+    check_temperature_conflicts = TRUE,
     compile = TRUE
 ) {
     checkmate::assert_choice(format, c("compact", "file"))
     checkmate::assert_flag(include_rh)
+    checkmate::assert_flag(check_temperature_conflicts)
     checkmate::assert_flag(compile)
 
     demand_driven <- !is.null(required_ids)
@@ -124,7 +126,11 @@ schedule__convert <- function(
     }
 
     schedule__validate(schedule)
-    temperature_conflicts <- control__assert_temperature_conflicts(dest)
+    temperature_conflicts <- if (isTRUE(check_temperature_conflicts)) {
+        control__assert_temperature_conflicts(dest)
+    } else {
+        audit__empty_temperature_conflicts()
+    }
     type_limits <- schedule__convert_type_limits(schedule)
     data.table::set(
         type_limits,

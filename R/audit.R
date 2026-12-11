@@ -920,9 +920,11 @@ audit__empty_temperature_conflicts <- function() {
         ROOM_IDS = list(),
         ROOM_NAMES = list(),
         HOURS = integer(),
+        ACTIVE_HOURS = integer(),
         FIRST_HOUR_INDEX = integer(),
         HEATING_C = double(),
-        COOLING_C = double()
+        COOLING_C = double(),
+        REPAIRED_SCHEDULE_NAME = character()
     )
 }
 

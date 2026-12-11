@@ -217,9 +217,18 @@ hvac__referenced_schedule_ids <- function(sources, water) {
             },
             supply_rh_id,
             if (!is.null(controls)) {
+                repaired <- if (
+                    "HEATING_SCHEDULE_REPAIRED" %in% names(controls)
+                ) {
+                    isTRUE_vec <- !is.na(controls$HEATING_SCHEDULE_REPAIRED) &
+                        controls$HEATING_SCHEDULE_REPAIRED
+                    isTRUE_vec
+                } else {
+                    rep(FALSE, nrow(controls))
+                }
                 c(
                     controls$AC_SCHEDULE_ID,
-                    controls$SET_T_MIN_SCHEDULE,
+                    controls$SET_T_MIN_SCHEDULE[!repaired],
                     controls$SET_T_MAX_SCHEDULE
                 )
             },

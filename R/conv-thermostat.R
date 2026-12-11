@@ -61,10 +61,14 @@ thermostat__convert <- function(
         return(NULL)
     }
 
+    repair_plan <- control__thermostat_repair_plan(dest)
+    converted <- control__apply_heating_repair(converted, repair_plan)
+
     setpoint <- unique(converted[,
         c(
             "SET_T_MIN_SCHEDULE",
             "HEATING_SCHEDULE_NAME",
+            "HEATING_SCHEDULE_REPAIRED",
             "SET_T_MAX_SCHEDULE",
             "COOLING_SCHEDULE_NAME",
             "ENERGYPLUS_SETPOINT_NAME"
@@ -113,7 +117,7 @@ thermostat__convert <- function(
     }
 
     schedule_ids <- schedule_store__clean_ids(
-        setpoint$SET_T_MIN_SCHEDULE,
+        setpoint$SET_T_MIN_SCHEDULE[!setpoint$HEATING_SCHEDULE_REPAIRED],
         setpoint$SET_T_MAX_SCHEDULE,
         tolerance_schedule_ids
     )
@@ -121,6 +125,7 @@ thermostat__convert <- function(
         table = thermostat,
         thermostat_records = thermostat_records,
         thermostat_tolerance_records = tolerance_records,
+        derived_schedules = repair_plan$derived,
         schedule_ids = schedule_ids
     )
 

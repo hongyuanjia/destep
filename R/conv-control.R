@@ -718,27 +718,47 @@ control__assert_relative_humidity_bounds <- function(dest, values = NULL) {
     invisible(NULL)
 }
 
-# Diagnose effective conditioned-room temperature pairs using control__room_table()
-# and decoded hourly values from schedule_store__read_values() (or an optional
-# pre-decoded map/schedule table). Shared control triples are compared once;
-# neither source schedules nor target values are changed to repair conflicts.
-control__temperature_conflicts <- function(dest, values = NULL) {
-    empty <- data.table::data.table(
-        HEATING_ID = integer(),
-        COOLING_ID = integer(),
-        AC_SCHEDULE_ID = integer(),
-        ROOM_IDS = list(),
-        ROOM_NAMES = list(),
-        HOURS = integer(),
-        FIRST_HOUR_INDEX = integer(),
-        HEATING_C = double(),
-        COOLING_C = double()
-    )
+# Build a deterministic, collision-safe EnergyPlus schedule name for a clamped
+# thermostat heating schedule copy (respecting EnergyPlus's 100-char IDD limit).
+control__repaired_heating_name <- function(
+    heating_name,
+    cooling_id,
+    existing_names = character()
+) {
+    suffix <- sprintf(" (clamped to C%s)", cooling_id)
+    max_base <- max(1L, 100L - nchar(suffix, type = "bytes"))
+    base <- substr(as.character(heating_name), 1L, max_base)
+    candidate <- paste0(base, suffix)
+    if (!length(existing_names)) {
+        return(candidate)
+    }
+    lower_existing <- tolower(existing_names)
+    if (!tolower(candidate) %in% lower_existing) {
+        return(candidate)
+    }
+    counter <- 2L
+    repeat {
+        tag <- sprintf(" #%i", counter)
+        alt_suffix <- paste0(suffix, tag)
+        alt_base <- substr(
+            as.character(heating_name),
+            1L,
+            max(1L, 100L - nchar(alt_suffix, type = "bytes"))
+        )
+        alt <- paste0(alt_base, alt_suffix)
+        if (!tolower(alt) %in% lower_existing) {
+            return(alt)
+        }
+        counter <- counter + 1L
+    }
+}
+
+# Select active conditioned rooms that produce EnergyPlus DualSetpoint objects.
+control__active_thermostat_rooms <- function(dest) {
     rooms <- control__room_table(dest)
     if (nrow(rooms) == 0L) {
-        return(empty)
+        return(rooms)
     }
-
     active <- !is.na(rooms$ROOM_GROUP_ID) &
         !is.na(rooms$ROOM_TYPE_DATA_ID) &
         !is.na(rooms$IS_AC_ROOM) &
@@ -750,19 +770,50 @@ control__temperature_conflicts <- function(dest, values = NULL) {
         !is.na(rooms$SET_T_MAX_SCHEDULE) &
         rooms$SET_T_MAX_SCHEDULE != 0L
     if (!any(active)) {
+        return(rooms[0L])
+    }
+    rooms[active]
+}
+
+# Diagnose effective conditioned-room temperature pairs using control__room_table()
+# and decoded hourly values from schedule_store__read_values() (or an optional
+# pre-decoded map/schedule table). EnergyPlus DualSetpoint rejects T_heat > T_cool
+# at any timestep (including AC == 0 hours), whereas native DeST bshell enforces
+# cooling precedence (T_target = T_cool). Any inverted hour is therefore flagged
+# and mapped to a dedicated clamped heating schedule copy without mutating the
+# source database or unrelated consumers of the original heating schedule.
+control__temperature_conflicts <- function(dest, values = NULL) {
+    empty <- data.table::data.table(
+        HEATING_ID = integer(),
+        COOLING_ID = integer(),
+        AC_SCHEDULE_ID = integer(),
+        ROOM_IDS = list(),
+        ROOM_NAMES = list(),
+        HOURS = integer(),
+        ACTIVE_HOURS = integer(),
+        FIRST_HOUR_INDEX = integer(),
+        HEATING_C = double(),
+        COOLING_C = double(),
+        REPAIRED_SCHEDULE_NAME = character()
+    )
+    rooms <- control__active_thermostat_rooms(dest)
+    if (nrow(rooms) == 0L) {
         return(empty)
     }
-    rooms <- rooms[active]
     pairs <- unique(data.table::data.table(
         HEATING_ID = rooms$SET_T_MIN_SCHEDULE,
         COOLING_ID = rooms$SET_T_MAX_SCHEDULE,
         AC_SCHEDULE_ID = rooms$AC_SCHEDULE_ID,
+        HEATING_SCHEDULE_NAME = rooms$HEATING_SCHEDULE_NAME,
         HAS_HEAT = !is.na(rooms$HEATING_SCHEDULE_NAME),
         HAS_COOL = !is.na(rooms$COOLING_SCHEDULE_NAME),
         HAS_AC = !is.na(rooms$AC_SCHEDULE_NAME)
     ))
 
     value_map <- if (is.null(values)) {
+        if (!db_has_fields(dest, "SCHEDULE_YEAR", "DATA")) {
+            return(empty)
+        }
         # Skip unresolved references here; missing references remain the owning
         # thermostat/ideal-loads converter's error rather than an invented value.
         resolved_pairs <- pairs[pairs$HAS_HEAT & pairs$HAS_COOL & pairs$HAS_AC]
@@ -787,6 +838,8 @@ control__temperature_conflicts <- function(dest, values = NULL) {
         return(empty)
     }
 
+    existing_names <- schedule_store__index(dest)$NAME
+    pair_name_cache <- new.env(parent = emptyenv())
     records <- vector("list", nrow(pairs))
     for (i in seq_len(nrow(pairs))) {
         heat_key <- as.character(pairs$HEATING_ID[[i]])
@@ -798,11 +851,29 @@ control__temperature_conflicts <- function(dest, values = NULL) {
         if (is.null(heat) || is.null(cool) || is.null(availability)) {
             next
         }
-        inverted <- collapse::whichv(availability > 0 & heat > cool, TRUE)
-        if (!length(inverted)) {
+        all_inverted <- collapse::whichv(heat > cool, TRUE)
+        if (!length(all_inverted)) {
             next
         }
-        first <- inverted[[1L]]
+        active_inverted <- collapse::whichv(
+            availability > 0 & heat > cool,
+            TRUE
+        )
+        first <- if (length(active_inverted)) {
+            active_inverted[[1L]]
+        } else {
+            all_inverted[[1L]]
+        }
+        pair_key <- paste(heat_key, cool_key, sep = "_")
+        if (!exists(pair_key, envir = pair_name_cache, inherits = FALSE)) {
+            repaired_name <- control__repaired_heating_name(
+                pairs$HEATING_SCHEDULE_NAME[[i]],
+                pairs$COOLING_ID[[i]],
+                existing_names = existing_names
+            )
+            assign(pair_key, repaired_name, envir = pair_name_cache)
+            existing_names <- c(existing_names, repaired_name)
+        }
         selected <- rooms$SET_T_MIN_SCHEDULE == pairs$HEATING_ID[[i]] &
             rooms$SET_T_MAX_SCHEDULE == pairs$COOLING_ID[[i]] &
             rooms$AC_SCHEDULE_ID == pairs$AC_SCHEDULE_ID[[i]]
@@ -812,13 +883,182 @@ control__temperature_conflicts <- function(dest, values = NULL) {
             AC_SCHEDULE_ID = pairs$AC_SCHEDULE_ID[[i]],
             ROOM_IDS = list(rooms$ROOM_ID[selected]),
             ROOM_NAMES = list(rooms$ROOM_NAME[selected]),
-            HOURS = length(inverted),
+            HOURS = length(all_inverted),
+            ACTIVE_HOURS = length(active_inverted),
             FIRST_HOUR_INDEX = first - 1L,
             HEATING_C = heat[[first]],
-            COOLING_C = cool[[first]]
+            COOLING_C = cool[[first]],
+            REPAIRED_SCHEDULE_NAME = get(
+                pair_key,
+                envir = pair_name_cache,
+                inherits = FALSE
+            )
         )
     }
     data.table::rbindlist(c(list(empty), records))
+}
+
+# Build deduplicated clamped heating schedules for every active conditioned
+# thermostat (HEATING_ID, COOLING_ID) pair containing any hour with T_heat > T_cool.
+# Reproduces verified native DeST bshell cooling-precedence behavior
+# (T_heat <- pmin(T_heat, T_cool)) in a dedicated schedule copy so original
+# source schedules remain unmodified for other consumers (e.g., ventilation).
+control__thermostat_repair_plan <- function(dest) {
+    conv__cache_get(dest, "thermostat_repair_plan", function() {
+        empty_pairs <- data.table::data.table(
+            HEATING_ID = integer(),
+            COOLING_ID = integer(),
+            HEATING_SCHEDULE_NAME = character(),
+            REPAIRED_SCHEDULE_NAME = character()
+        )
+        empty_derived <- data.table::data.table()
+        if (!db_has_fields(dest, "SCHEDULE_YEAR", "DATA")) {
+            return(list(pairs = empty_pairs, derived = empty_derived))
+        }
+        rooms <- control__active_thermostat_rooms(dest)
+        if (nrow(rooms) == 0L) {
+            return(list(pairs = empty_pairs, derived = empty_derived))
+        }
+        pairs <- unique(data.table::data.table(
+            HEATING_ID = rooms$SET_T_MIN_SCHEDULE,
+            COOLING_ID = rooms$SET_T_MAX_SCHEDULE,
+            HEATING_SCHEDULE_NAME = rooms$HEATING_SCHEDULE_NAME,
+            HAS_HEAT = !is.na(rooms$HEATING_SCHEDULE_NAME),
+            HAS_COOL = !is.na(rooms$COOLING_SCHEDULE_NAME)
+        ))
+        pairs <- pairs[pairs$HAS_HEAT & pairs$HAS_COOL]
+        if (nrow(pairs) == 0L) {
+            return(list(pairs = empty_pairs, derived = empty_derived))
+        }
+        needed_ids <- unique(c(pairs$HEATING_ID, pairs$COOLING_ID))
+        value_map <- schedule_store__read_values(dest, needed_ids)
+        if (length(value_map) == 0L) {
+            return(list(pairs = empty_pairs, derived = empty_derived))
+        }
+
+        sched_index <- schedule_store__index(dest)
+        existing_names <- sched_index$NAME
+        type_lookup <- stats::setNames(
+            sched_index$TYPE,
+            as.character(sched_index$SCHEDULE_ID)
+        )
+        pair_rows <- vector("list", nrow(pairs))
+        derived_names <- character(nrow(pairs))
+        derived_types <- integer(nrow(pairs))
+        derived_data <- vector("list", nrow(pairs))
+        n_repaired <- 0L
+
+        for (i in seq_len(nrow(pairs))) {
+            heat_key <- as.character(pairs$HEATING_ID[[i]])
+            cool_key <- as.character(pairs$COOLING_ID[[i]])
+            heat <- value_map[[heat_key]]
+            cool <- value_map[[cool_key]]
+            if (is.null(heat) || is.null(cool) || !any(heat > cool)) {
+                next
+            }
+            repaired_name <- control__repaired_heating_name(
+                pairs$HEATING_SCHEDULE_NAME[[i]],
+                pairs$COOLING_ID[[i]],
+                existing_names = existing_names
+            )
+            existing_names <- c(existing_names, repaired_name)
+            n_repaired <- n_repaired + 1L
+            pair_rows[[n_repaired]] <- data.table::data.table(
+                HEATING_ID = pairs$HEATING_ID[[i]],
+                COOLING_ID = pairs$COOLING_ID[[i]],
+                HEATING_SCHEDULE_NAME = pairs$HEATING_SCHEDULE_NAME[[i]],
+                REPAIRED_SCHEDULE_NAME = repaired_name
+            )
+            derived_names[[n_repaired]] <- repaired_name
+            src_type <- type_lookup[[heat_key]]
+            derived_types[[n_repaired]] <- if (
+                !is.null(src_type) && !is.na(src_type) && src_type %in% 1:5
+            ) {
+                as.integer(src_type)
+            } else {
+                5L
+            }
+            derived_data[[n_repaired]] <- pmin(heat, cool)
+        }
+
+        if (n_repaired == 0L) {
+            return(list(pairs = empty_pairs, derived = empty_derived))
+        }
+        out_pairs <- data.table::rbindlist(pair_rows[seq_len(n_repaired)])
+        first_id <- min(c(0L, sched_index$SCHEDULE_ID), na.rm = TRUE) -
+            n_repaired
+        out_derived <- data.table::data.table(
+            SCHEDULE_ID = seq.int(first_id, length.out = n_repaired),
+            NAME = derived_names[seq_len(n_repaired)],
+            TYPE = derived_types[seq_len(n_repaired)]
+        )
+        data.table::set(
+            out_derived,
+            NULL,
+            "DATA",
+            derived_data[seq_len(n_repaired)]
+        )
+        list(pairs = out_pairs, derived = out_derived)
+    })
+}
+
+# Rewire conflicting thermostat rows in a controls table to their clamped
+# heating schedule copy while flagging HEATING_SCHEDULE_REPAIRED for callers.
+control__apply_heating_repair <- function(controls, repair_plan) {
+    out <- data.table::copy(controls)
+    data.table::set(
+        out,
+        NULL,
+        "HEATING_SCHEDULE_REPAIRED",
+        rep(FALSE, nrow(out))
+    )
+    if (
+        is.null(repair_plan) || nrow(repair_plan$pairs) == 0L || nrow(out) == 0L
+    ) {
+        return(out)
+    }
+    pair_key <- paste(out$SET_T_MIN_SCHEDULE, out$SET_T_MAX_SCHEDULE, sep = "_")
+    rep_key <- paste(
+        repair_plan$pairs$HEATING_ID,
+        repair_plan$pairs$COOLING_ID,
+        sep = "_"
+    )
+    hit <- match(pair_key, rep_key)
+    matched <- collapse::whichNA(hit, invert = TRUE)
+    if (length(matched) > 0L) {
+        data.table::set(
+            out,
+            i = matched,
+            j = "HEATING_SCHEDULE_NAME",
+            value = repair_plan$pairs$REPAIRED_SCHEDULE_NAME[hit[matched]]
+        )
+        data.table::set(
+            out,
+            i = matched,
+            j = "HEATING_SCHEDULE_REPAIRED",
+            value = TRUE
+        )
+    }
+    out
+}
+
+# Combine independent derived schedule tables (e.g. ventilation range supplements
+# and clamped thermostat heating schedules) with strictly unique negative IDs.
+control__combine_derived_schedules <- function(dest, ...) {
+    parts <- Filter(function(x) is.data.frame(x) && nrow(x) > 0L, list(...))
+    if (length(parts) == 0L) {
+        return(data.table::data.table())
+    }
+    combined <- data.table::rbindlist(parts, use.names = TRUE, fill = TRUE)
+    source_ids <- schedule_store__index(dest)$SCHEDULE_ID
+    first_id <- min(c(0L, source_ids), na.rm = TRUE) - nrow(combined)
+    data.table::set(
+        combined,
+        NULL,
+        "SCHEDULE_ID",
+        seq.int(first_id, length.out = nrow(combined))
+    )
+    combined
 }
 
 # Warn before EnergyPlus is run, including a bounded readable sample and the
@@ -836,7 +1076,8 @@ control__warn_temperature_conflicts <- function(conflicts) {
             sprintf(
                 paste0(
                     "H%s/C%s/A%s: heating %g C > cooling %g C at %s %02d:00-%02d:00",
-                    " (DeST hour index %i; %i conflicting hour(s)); rooms: %s"
+                    " (DeST hour index %i; %i clamped hour(s), %i during AC > 0);",
+                    " clamped schedule: '%s'; rooms: %s"
                 ),
                 conflicts$HEATING_ID[[i]],
                 conflicts$COOLING_ID[[i]],
@@ -848,6 +1089,8 @@ control__warn_temperature_conflicts <- function(conflicts) {
                 index %% 24L + 1L,
                 index,
                 conflicts$HOURS[[i]],
+                conflicts$ACTIVE_HOURS[[i]],
+                conflicts$REPAIRED_SCHEDULE_NAME[[i]],
                 paste(
                     utils::head(conflicts$ROOM_NAMES[[i]], 5L),
                     collapse = ", "
@@ -860,8 +1103,10 @@ control__warn_temperature_conflicts <- function(conflicts) {
         paste0(
             "Heating setpoint exceeds cooling setpoint in ",
             nrow(conflicts),
-            " effective temperature control schedule group(s) during AC availability > 0. ",
-            "Source values are preserved; EnergyPlus may reject these controls. ",
+            " effective temperature control schedule group(s). ",
+            "Clamped conflicting heating hours to the cooling setpoint ",
+            "(T_heat <- min(T_heat, T_cool)) in dedicated schedule copies per ",
+            "DeST cooling-precedence behavior; original source schedules remain unmodified. ",
             paste(details, collapse = "; ")
         ),
         class = "destep_thermostat_conflict",

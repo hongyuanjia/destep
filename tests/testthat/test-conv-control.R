@@ -57,10 +57,42 @@ test_that("temperature conflicts warn once per effective pair and preserve value
     expect_equal(conflicts$ROOM_IDS, list(1:2))
     expect_equal(conflicts$FIRST_HOUR_INDEX, 7666L)
     expect_equal(conflicts$HOURS, 1L)
+    expect_equal(conflicts$ACTIVE_HOURS, 1L)
     expect_equal(conflicts$HEATING_C, 21)
     expect_equal(conflicts$COOLING_C, 18)
+    expect_match(conflicts$REPAIRED_SCHEDULE_NAME, "\\(clamped to C2\\)$")
     expect_identical(out$facts$table$DATA, list(heating, cooling))
     expect_identical(DBI::dbReadTable(dest, "SCHEDULE_YEAR"), before)
+})
+
+test_that("control__thermostat_repair_plan clamps all inverted hours and avoids name collisions", {
+    heating <- replace(rep(18, 8760), c(10L, 7667L), c(28, 21))
+    cooling <- replace(rep(26, 8760), 7667L, 18)
+    dest <- temperature_test__db(heating, cooling)
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+
+    plan <- control__thermostat_repair_plan(dest)
+    expect_equal(nrow(plan$pairs), 1L)
+    expect_equal(nrow(plan$derived), 1L)
+    expect_equal(plan$derived$DATA[[1L]], pmin(heating, cooling))
+    expect_lt(plan$derived$SCHEDULE_ID[[1L]], 0L)
+    expect_identical(
+        plan$pairs$REPAIRED_SCHEDULE_NAME[[1L]],
+        plan$derived$NAME[[1L]]
+    )
+
+    # Collision avoidance and 100-character EnergyPlus IDD name cap.
+    long_base <- paste(rep("A", 95L), collapse = "")
+    first <- control__repaired_heating_name(long_base, 2L)
+    expect_lte(nchar(first, type = "bytes"), 100L)
+    second <- control__repaired_heating_name(
+        long_base,
+        2L,
+        existing_names = first
+    )
+    expect_lte(nchar(second, type = "bytes"), 100L)
+    expect_false(identical(tolower(first), tolower(second)))
+    expect_match(second, "#2$")
 })
 
 test_that("temperature diagnostics accept equal bounds and handle full-year conflicts", {

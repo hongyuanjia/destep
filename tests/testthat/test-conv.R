@@ -670,8 +670,9 @@ test_that("public temperature diagnostics respect each availability schedule", {
     }
     tables <- DBI::dbListTables(dest)
     before <- lapply(tables, DBI::dbReadTable, conn = dest)
-    # File and Compact are both public representations of the same source
-    # values; neither may repair the inactive or active inverted setpoints.
+    # Both Compact and File clamp conflicting thermostat heating hours in a
+    # dedicated derived schedule copy while leaving the source DB untouched.
+    repaired_name <- "Control test 1 (clamped to C900002)"
     for (format in c("compact", "file")) {
         seen <- NULL
         idf <- withCallingHandlers(
@@ -697,24 +698,53 @@ test_that("public temperature diagnostics respect each availability schedule", {
         )
         expect_s3_class(seen, "destep_thermostat_conflict")
         conflicts <- seen$conflicts
-        expect_equal(nrow(conflicts), 2L)
-        expect_equal(conflicts$AC_SCHEDULE_ID, c(900003L, 900004L))
-        expect_equal(conflicts$HOURS, c(1L, 1L))
-        expect_equal(conflicts$FIRST_HOUR_INDEX, c(2L, 3L))
+        expect_equal(nrow(conflicts), 3L)
+        ord <- match(c(900003L, 900004L, 900005L), conflicts$AC_SCHEDULE_ID)
+        expect_false(anyNA(ord))
+        conflicts_ord <- conflicts[ord]
+        expect_equal(conflicts_ord$HOURS, c(3L, 3L, 3L))
+        expect_equal(conflicts_ord$ACTIVE_HOURS, c(1L, 1L, 0L))
+        expect_equal(conflicts_ord$FIRST_HOUR_INDEX, c(2L, 3L, 1L))
+        expect_identical(
+            conflicts_ord$REPAIRED_SCHEDULE_NAME,
+            rep(repaired_name, 3L)
+        )
         for (i in seq_along(types)) {
             expected <- DBI::dbGetQuery(
                 dest,
                 "SELECT ID FROM ROOM WHERE TYPE = ? ORDER BY ID",
                 params = list(types[[i]])
             )$ID
-            expect_equal(conflicts$ROOM_IDS[[i]], expected)
+            expect_equal(conflicts_ord$ROOM_IDS[[i]], expected)
         }
         expect_identical(
             destep_audit(idf)$schedules$temperature_conflicts,
             conflicts
         )
         expect_true(idf$is_valid(level = "final"))
-        for (i in seq_along(profiles)) {
+
+        # Clamped schedule replaces raw heating setpoint on every DualSetpoint.
+        ds <- idf$to_table(
+            class = "ThermostatSetpoint:DualSetpoint",
+            wide = TRUE
+        )
+        expect_true(all(
+            ds[["Heating Setpoint Temperature Schedule Name"]] == repaired_name
+        ))
+        expect_equal(
+            controls_test__values(idf, repaired_name),
+            pmin(heating, cooling)
+        )
+        # Raw heating schedule is not emitted when no other consumer uses it.
+        sched_class <- if (format == "compact") {
+            "Schedule:Compact"
+        } else {
+            "Schedule:File"
+        }
+        expect_false(
+            "Control test 1" %in% idf$object_name(sched_class)[[1L]]
+        )
+        for (i in 2:5) {
             expect_equal(
                 controls_test__values(idf, paste("Control test", i)),
                 profiles[[i]]
@@ -722,6 +752,73 @@ test_that("public temperature diagnostics respect each availability schedule", {
         }
         expect_identical(lapply(tables, DBI::dbReadTable, conn = dest), before)
     }
+
+    # When no room is air-conditioned (IS_AC_ROOM = 0), no thermostats or
+    # clamped heating schedules are emitted.
+    DBI::dbExecute(dest, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0")
+    seen_uncond <- FALSE
+    idf_uncond <- withCallingHandlers(
+        to_idf(dest, 23.1, options = destep_opts(hvac = "ideal_loads")),
+        warning = function(w) {
+            if (inherits(w, "destep_thermostat_conflict")) {
+                seen_uncond <<- TRUE
+            }
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_false(seen_uncond)
+    expect_equal(
+        nrow(destep_audit(idf_uncond)$schedules$temperature_conflicts),
+        0L
+    )
+    expect_false(
+        repaired_name %in% idf_uncond$object_name("Schedule:Compact")[[1L]]
+    )
+    DBI::dbExecute(dest, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 1")
+
+    # When another consumer (e.g. ventilation) references the raw heating
+    # schedule ID, both the unmodified original and clamped copy coexist.
+    DBI::dbExecute(
+        dest,
+        paste(
+            "UPDATE ROOM_RELATION SET VENT_TYPE = 0, VENT_SCHEDULE_ID = 900001",
+            "WHERE ID = (SELECT MIN(ID) FROM ROOM_RELATION)"
+        )
+    )
+    idf_shared <- suppressWarnings(to_idf(
+        dest,
+        23.1,
+        options = destep_opts(hvac = "ideal_loads")
+    ))
+    expect_true(idf_shared$is_valid(level = "final"))
+    expect_equal(controls_test__values(idf_shared, "Control test 1"), heating)
+    expect_equal(
+        controls_test__values(idf_shared, repaired_name),
+        pmin(heating, cooling)
+    )
+    DBI::dbExecute(
+        dest,
+        "UPDATE ROOM_RELATION SET VENT_SCHEDULE_ID = 0 WHERE VENT_SCHEDULE_ID = 900001"
+    )
+
+    # Works with storey_multiplier = "expand" and thermostat_tolerance = "dest_startup".
+    idf_exp <- suppressWarnings(to_idf(
+        dest,
+        26.1,
+        options = destep_opts(
+            hvac = "ideal_loads",
+            storey_multiplier = "expand",
+            thermostat_tolerance = "dest_startup"
+        )
+    ))
+    expect_true(idf_exp$is_valid(level = "final"))
+    ds_exp <- idf_exp$to_table(
+        class = "ThermostatSetpoint:DualSetpoint",
+        wide = TRUE
+    )
+    expect_true(all(
+        ds_exp[["Heating Setpoint Temperature Schedule Name"]] == repaired_name
+    ))
     # An unresolved availability ID remains an owning-control error, rather
     # than being interpreted as a permanently disabled schedule.
     DBI::dbExecute(dest, "UPDATE ROOM_TYPE_DATA SET AC_SCHEDULE_ID=-987654321")

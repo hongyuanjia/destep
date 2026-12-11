@@ -123,13 +123,18 @@
 #' `destep_unsupported_gain_distribution` warning. The warning's `distributions`
 #' field records the affected gain types and source modes. Receiving-surface
 #' allocation and the resulting transient loads are not guaranteed equivalent.
-#' Heating setpoints above cooling setpoints are diagnosed only during hours
-#' when the effective room-type AC availability schedule is greater than zero.
-#' A `destep_thermostat_conflict` warning identifies the heating, cooling and
-#' availability schedule IDs, rooms and conflicting hours. The same table is
-#' retained in `destep_audit(idf)$schedules$temperature_conflicts`. Original schedules
-#' are preserved, including inactive inverted values; this diagnostic does not
-#' guarantee that EnergyPlus accepts the controls during a simulation.
+#' Heating setpoints above cooling setpoints on active conditioned rooms are
+#' diagnosed across all 8,760 hours (recording both total inverted hours and
+#' hours when the room-type AC availability schedule is greater than zero).
+#' Because native DeST enforces cooling precedence while EnergyPlus
+#' `ThermostatSetpoint:DualSetpoint` aborts whenever `T_heat > T_cool`,
+#' conflicting heating hours are clamped non-silently (`T_heat <- min(T_heat,
+#' T_cool)`) in a dedicated derived schedule copy without mutating the source
+#' database or unrelated consumers of the original schedule. A
+#' `destep_thermostat_conflict` warning identifies the heating, cooling and
+#' availability schedule IDs, rooms, clamped hours and derived schedule name;
+#' the same table is retained in
+#' `destep_audit(idf)$schedules$temperature_conflicts`.
 #' Terrain, solar distribution and shading-update settings retain EnergyPlus
 #' defaults. Edit the returned [eplusr::Idf] to change target simulation settings.
 #'
@@ -517,8 +522,9 @@ to_idf <- function(
     }
 
     # Compile only the exact union of SCHEDULE_YEAR IDs consumed by active
-    # converters (plus any derived variable-ventilation increment schedules),
-    # scaling to 0-100 percent only IDs explicitly consumed as room RH limits.
+    # converters (plus any derived variable-ventilation increment schedules and
+    # clamped thermostat heating schedules), scaling to 0-100 percent only IDs
+    # explicitly consumed as room RH limits.
     required_schedule_ids <- schedule_store__clean_ids(
         if (!is.null(thermostat)) thermostat$facts$schedule_ids,
         if (!is.null(ideal_loads)) ideal_loads$facts$schedule_ids,
@@ -530,15 +536,24 @@ to_idf <- function(
         if (!is.null(ideal_loads)) ideal_loads$facts$rh_schedule_ids,
         hvac_rh_schedule_ids
     )
+    has_thermostats <- hvac %in% c("ideal_loads", "physical")
+    thermostat_derived <- if (has_thermostats) {
+        control__thermostat_repair_plan(tmpdb)$derived
+    }
     schedule <- schedule__convert(
         tmpdb,
         ep,
         options$schedule_format,
         options$schedule_directory,
-        derived = ventilation__range_schedule_rows(tmpdb),
+        derived = control__combine_derived_schedules(
+            tmpdb,
+            ventilation__range_schedule_rows(tmpdb),
+            thermostat_derived
+        ),
         required_ids = required_schedule_ids,
         rh_ids = required_rh_ids,
         include_rh = FALSE,
+        check_temperature_conflicts = has_thermostats,
         compile = FALSE
     )
 
