@@ -313,10 +313,18 @@ test_that("conv__build_idf_audit() enforces curated ventilation, deduplication, 
     expect_s3_class(empty_audit$storey_expansion$storeys, "data.table")
     expect_equal(nrow(empty_audit$storey_expansion$storeys), 0L)
 
-    # Solar always carries all 5 keys.
+    # Solar always carries all 5 keys; unevaluated distribution uses typed NAs.
     expect_named(
         empty_audit$solar,
         c("bindings", "receivers", "target", "distribution", "limits")
+    )
+    expect_identical(empty_audit$solar$distribution$requested, NA_character_)
+    expect_identical(empty_audit$solar$distribution$effective, NA_character_)
+    expect_identical(empty_audit$solar$distribution$selection, NA_character_)
+    expect_identical(empty_audit$solar$distribution$n_solar_zones, NA_integer_)
+    expect_identical(
+        empty_audit$solar$distribution$n_nonconvex_zones,
+        NA_integer_
     )
     expect_true(nzchar(empty_audit$solar$target))
     expect_gt(length(empty_audit$solar$limits), 0L)

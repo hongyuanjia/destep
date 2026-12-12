@@ -34,9 +34,9 @@ building__north_axis <- function(dest) {
 
 # Identify every thermal zone that receives exterior beam solar radiation
 # directly (through an exterior window or GlassDoor) or indirectly (by
-# propagating across interior windows or GlassDoors linked to another zone).
-# EnergyPlus enforces zone convexity under FullInteriorAndExterior on these
-# solar-receiving enclosures.
+# propagating across paired interior windows or GlassDoors linked to another
+# zone via opening BOUNDARY_OBJECT). EnergyPlus enforces zone convexity under
+# FullInteriorAndExterior on these solar-receiving enclosures.
 building__solar_receiving_zones <- function(
     surface_table,
     window_table,
@@ -45,33 +45,61 @@ building__solar_receiving_zones <- function(
     if (is.null(surface_table) || nrow(surface_table) == 0L) {
         return(character())
     }
-    win_hosts <- if (!is.null(window_table) && nrow(window_table) > 0L) {
-        as.character(window_table$SURFACE_NAME)
-    } else {
-        character()
-    }
-    glass_door_hosts <- if (
-        !is.null(door_table) &&
-            nrow(door_table) > 0L &&
-            "SURFACE_TYPE" %in% names(door_table)
-    ) {
-        gd_idx <- which(door_table$SURFACE_TYPE == "GlassDoor")
-        if (length(gd_idx) > 0L) {
-            as.character(door_table$SURFACE_NAME[gd_idx])
-        } else {
-            character()
+    extract_openings <- function(tbl, filter_glass_door = FALSE) {
+        if (
+            is.null(tbl) || nrow(tbl) == 0L || !"SURFACE_NAME" %in% names(tbl)
+        ) {
+            return(NULL)
         }
-    } else {
-        character()
-    }
-    w_hosts <- collapse::funique(c(win_hosts, glass_door_hosts))
-    w_hosts <- w_hosts[!is.na(w_hosts) & nzchar(w_hosts)]
-    if (length(w_hosts) == 0L) {
-        return(character())
+        keep <- seq_len(nrow(tbl))
+        if (isTRUE(filter_glass_door)) {
+            if (!"SURFACE_TYPE" %in% names(tbl)) {
+                return(NULL)
+            }
+            keep <- which(tbl$SURFACE_TYPE == "GlassDoor")
+            if (length(keep) == 0L) {
+                return(NULL)
+            }
+        }
+        surf_name <- as.character(tbl$SURFACE_NAME[keep])
+        open_name <- if ("NAME" %in% names(tbl)) {
+            as.character(tbl$NAME[keep])
+        } else {
+            rep.int(NA_character_, length(keep))
+        }
+        peer_name <- if ("BOUNDARY_OBJECT" %in% names(tbl)) {
+            as.character(tbl$BOUNDARY_OBJECT[keep])
+        } else {
+            rep.int(NA_character_, length(keep))
+        }
+        valid <- !is.na(surf_name) & nzchar(surf_name)
+        if (!any(valid)) {
+            return(NULL)
+        }
+        out <- data.table::data.table(
+            NAME = open_name[valid],
+            SURFACE_NAME = surf_name[valid],
+            BOUNDARY_OBJECT = peer_name[valid]
+        )
+        # Deduplicate multi-vertex rows per opening while preserving distinct
+        # opening NAME / SURFACE_NAME / BOUNDARY_OBJECT tuples.
+        collapse::funique(out)
     }
 
+    glazing_list <- Filter(
+        Negate(is.null),
+        list(
+            extract_openings(window_table, filter_glass_door = FALSE),
+            extract_openings(door_table, filter_glass_door = TRUE)
+        )
+    )
+    if (length(glazing_list) == 0L) {
+        return(character())
+    }
+    glazing <- data.table::rbindlist(glazing_list)
+
     ht_idx <- which(
-        surface_table$TYPE %in% geom__heat_transfer_types()
+        surface_table$TYPE %in% EP_HEAT_TRANSFER_SURFACE_TYPES
     )
     if (length(ht_idx) == 0L) {
         return(character())
@@ -84,40 +112,57 @@ building__solar_receiving_zones <- function(
     g_surf <- collapse::GRP(ht$OUTPUT_ID, sort = FALSE)
     hosts <- collapse::ss(ht, g_surf$group.starts)
 
-    h_idx <- collapse::fmatch(w_hosts, hosts$NAME)
+    h_idx <- collapse::fmatch(glazing$SURFACE_NAME, hosts$NAME)
     valid <- collapse::whichNA(h_idx, invert = TRUE)
     if (length(valid) == 0L) {
         return(character())
     }
-    matched <- collapse::ss(hosts, h_idx[valid])
+    matched_open <- collapse::ss(glazing, valid)
+    matched_host <- collapse::ss(hosts, h_idx[valid])
 
     seed_zones <- collapse::funique(as.character(
-        matched$ROOM[matched$BOUNDARY == "Outdoors"]
+        matched_host$ROOM[matched_host$BOUNDARY == "Outdoors"]
     ))
     seed_zones <- seed_zones[!is.na(seed_zones) & nzchar(seed_zones)]
     if (length(seed_zones) == 0L) {
         return(character())
     }
 
-    # Propagate through interior-window / interior-GlassDoor links with a
-    # preallocated boolean mask (no dynamic vector growth inside the loop).
+    # Propagate only through paired interior-window / interior-GlassDoor links
+    # whose opening BOUNDARY_OBJECT resolves to an existing peer glazing opening
+    # on the reciprocal interzone host surface.
     int_idx <- which(
-        matched$BOUNDARY == "Surface" &
-            !is.na(matched$BOUNDARY_OBJECT) &
-            nzchar(matched$BOUNDARY_OBJECT)
+        matched_host$BOUNDARY == "Surface" &
+            !is.na(matched_open$BOUNDARY_OBJECT) &
+            nzchar(matched_open$BOUNDARY_OBJECT) &
+            !is.na(matched_host$BOUNDARY_OBJECT) &
+            nzchar(matched_host$BOUNDARY_OBJECT)
     )
     if (length(int_idx) == 0L) {
         return(sort(seed_zones))
     }
-    int_matched <- collapse::ss(matched, int_idx)
-    peer_idx <- collapse::fmatch(int_matched$BOUNDARY_OBJECT, hosts$NAME)
-    peer_ok <- collapse::whichNA(peer_idx, invert = TRUE)
+    named_idx <- which(!is.na(matched_open$NAME) & nzchar(matched_open$NAME))
+    if (length(named_idx) == 0L) {
+        return(sort(seed_zones))
+    }
+    peer_rel <- collapse::fmatch(
+        matched_open$BOUNDARY_OBJECT[int_idx],
+        matched_open$NAME[named_idx]
+    )
+    peer_ok <- collapse::whichNA(peer_rel, invert = TRUE)
     if (length(peer_ok) == 0L) {
         return(sort(seed_zones))
     }
-    edge_from <- as.character(int_matched$ROOM[peer_ok])
-    edge_to <- as.character(hosts$ROOM[peer_idx[peer_ok]])
-    keep_edge <- !is.na(edge_from) & !is.na(edge_to) & edge_from != edge_to
+    src_rows <- int_idx[peer_ok]
+    dst_rows <- named_idx[peer_rel[peer_ok]]
+    edge_from <- as.character(matched_host$ROOM[src_rows])
+    edge_to <- as.character(matched_host$ROOM[dst_rows])
+    host_match <- matched_open$SURFACE_NAME[dst_rows] ==
+        matched_host$BOUNDARY_OBJECT[src_rows]
+    keep_edge <- host_match &
+        !is.na(edge_from) &
+        !is.na(edge_to) &
+        edge_from != edge_to
     if (!any(keep_edge)) {
         return(sort(seed_zones))
     }
@@ -152,31 +197,16 @@ building__resolve_solar_distribution <- function(
     door_table = NULL,
     profile = eplus_geom__profile()
 ) {
-    requested <- match.arg(
-        requested,
-        c("auto", "full_exterior", "full_interior_and_exterior")
-    )
+    requested <- match.arg(requested, DEST_SOLAR_DISTRIBUTION_MODES)
     solar_zones <- building__solar_receiving_zones(
         surface_table,
         window_table,
         door_table = door_table
     )
-    # Filter and sort heat-transfer surfaces once for both the EnergyPlus 1 cm
-    # shell-closure check and 3-D zone convexity diagnostics so source-open
-    # rooms, 1 cm tolerance failures (engine_open), missing opposing walls, and
-    # storey-expanded ::L<k> copies are evaluated on identical ordered geometry.
-    solar_ht <- geom__ordered_heat_transfer_surfaces(surface_table, solar_zones)
-    detected_unclosed <- if (!is.null(solar_ht)) {
-        surface__energyplus_unclosed_rooms(solar_ht, profile = profile)
-    } else {
-        character()
-    }
     zones_dt <- geom__zone_convexity(
-        surface_table = solar_ht,
+        surface_table = surface_table,
         zones = solar_zones,
-        unclosed_rooms = detected_unclosed,
-        profile = profile,
-        preordered = TRUE
+        profile = profile
     )
     n_solar <- nrow(zones_dt)
     nonconvex_idx <- which(!zones_dt$CONVEX)
@@ -207,7 +237,8 @@ building__resolve_solar_distribution <- function(
                         "solar_distribution = 'full_interior_and_exterior' was",
                         "explicitly requested, but %d solar-receiving zone(s)",
                         "failed 3-D convexity/closure checks (%s); EnergyPlus",
-                        "may emit CHKBKS warnings or fall back to FullExterior."
+                        "may emit Severe CHKBKS errors during interior solar",
+                        "distribution."
                     ),
                     n_nonconvex,
                     paste(utils::head(bad_dt$ZONE, 10L), collapse = ", ")

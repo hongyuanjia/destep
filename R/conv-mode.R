@@ -352,7 +352,7 @@ destep_opts <- function(
     assert_option(
         checkmate::check_choice(
             solar_distribution,
-            c("auto", "full_exterior", "full_interior_and_exterior")
+            DEST_SOLAR_DISTRIBUTION_MODES
         ),
         "solar_distribution"
     )

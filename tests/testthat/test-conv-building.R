@@ -184,7 +184,8 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_l$n_solar_zones, 2L)
     expect_identical(res_l$n_nonconvex_zones, 1L)
 
-    # 5. Interior window (or interior GlassDoor) linking convex room to L-shaped room propagates check
+    # 5. Paired interior window (or paired interior GlassDoor) linking convex room
+    #    to L-shaped room propagates check; unpaired opening does not traverse
     surf_linked <- data.table::copy(surf)
     surf_linked[
         NAME == "ConvexRoom_W3",
@@ -194,12 +195,29 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
         NAME == "LCorridor_W1",
         c("BOUNDARY", "BOUNDARY_OBJECT") := .("Surface", "ConvexRoom_W3")
     ]
+    win_int_unpaired <- rbind(
+        win_convex,
+        data.table::data.table(
+            NAME = "W_Int_Orphan",
+            SURFACE_NAME = "ConvexRoom_W3",
+            BOUNDARY_OBJECT = "Missing_Peer"
+        )
+    )
+    res_unpaired <- building__resolve_solar_distribution(
+        "auto",
+        surf_linked,
+        win_int_unpaired
+    )
+    expect_identical(res_unpaired$effective, "FullInteriorAndExterior")
+    expect_identical(res_unpaired$selection, "auto_convex")
+    expect_identical(res_unpaired$n_solar_zones, 1L)
+
     win_int <- rbind(
         win_convex,
         data.table::data.table(
-            NAME = "W_Int",
-            SURFACE_NAME = "ConvexRoom_W3",
-            BOUNDARY_OBJECT = "W_Int_Peer"
+            NAME = c("W_Int", "W_Int_Peer"),
+            SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
+            BOUNDARY_OBJECT = c("W_Int_Peer", "W_Int")
         )
     )
     res_int <- building__resolve_solar_distribution(
@@ -211,12 +229,12 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_int$selection, "auto_nonconvex_fallback")
     expect_identical(res_int$n_solar_zones, 2L)
 
-    # Interior GlassDoor propagation
+    # Paired interior GlassDoor propagation
     gd_int <- data.table::data.table(
-        NAME = "GD_Int",
-        SURFACE_TYPE = "GlassDoor",
-        SURFACE_NAME = "ConvexRoom_W3",
-        BOUNDARY_OBJECT = "GD_Int_Peer"
+        NAME = c("GD_Int", "GD_Int_Peer"),
+        SURFACE_TYPE = c("GlassDoor", "GlassDoor"),
+        SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
+        BOUNDARY_OBJECT = c("GD_Int_Peer", "GD_Int")
     )
     res_gd_int <- building__resolve_solar_distribution(
         "auto",

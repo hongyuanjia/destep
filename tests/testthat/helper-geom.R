@@ -55,6 +55,7 @@ geom_test__prism_surfaces <- function(
     data.table::rbindlist(rows)
 }
 
+# Return a 4-vertex CCW rectangular footprint matrix in meters for prism tests.
 geom_test__box_xy <- function(x0 = 0, y0 = 0, dx = 4, dy = 4) {
     matrix(
         c(x0, y0, x0 + dx, y0, x0 + dx, y0 + dy, x0, y0 + dy),
@@ -63,6 +64,7 @@ geom_test__box_xy <- function(x0 = 0, y0 = 0, dx = 4, dy = 4) {
     )
 }
 
+# Return a 6-vertex CCW concave L-shaped footprint matrix for non-convex tests.
 geom_test__l_xy <- function(x0 = 10, y0 = 0) {
     matrix(
         c(

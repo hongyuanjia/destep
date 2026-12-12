@@ -1180,25 +1180,6 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
             destep_audit(idf_ext)$solar$distribution$selection,
             "explicit_option"
         )
-
-        # storey_multiplier = "expand" evaluates convexity on expanded zones
-        idf_exp <- suppressWarnings(to_idf(
-            example_path,
-            ver = 23.1,
-            options = destep_opts(
-                hvac = "ideal_loads",
-                storey_multiplier = "expand",
-                solar_distribution = "auto"
-            )
-        ))
-        expect_identical(
-            idf_exp$Building$Solar_Distribution,
-            "FullInteriorAndExterior"
-        )
-        expect_identical(
-            destep_audit(idf_exp)$solar$distribution$selection,
-            "auto_convex"
-        )
     }
 
     # 2. Real non-convex prototype fixture (unmultiplied CoA_Chongqin_2015):
@@ -1221,6 +1202,25 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
     sd_coa <- destep_audit(idf_coa_auto)$solar$distribution
     expect_identical(sd_coa$selection, "auto_nonconvex_fallback")
     expect_gt(sd_coa$n_nonconvex_zones, 0L)
+
+    # 3. Multiplied-storey CoA fixture with storey_multiplier = "expand" must
+    #    evaluate convexity on the replicated ::L<k> zones after expansion
+    src_mult <- destep_test__memory_fixture()
+    on.exit(DBI::dbDisconnect(src_mult), add = TRUE)
+    idf_coa_exp <- suppressWarnings(to_idf(
+        src_mult,
+        ver = 23.1,
+        options = destep_opts(
+            hvac = "ideal_loads",
+            storey_multiplier = "expand",
+            solar_distribution = "auto"
+        )
+    ))
+    sd_exp <- destep_audit(idf_coa_exp)$solar$distribution
+    expect_identical(idf_coa_exp$Building$Solar_Distribution, "FullExterior")
+    expect_identical(sd_exp$selection, "auto_nonconvex_fallback")
+    expect_true(any(grepl("::L[0-9]+$", sd_exp$zones$ZONE)))
+    expect_gt(sd_exp$n_solar_zones, sd_coa$n_solar_zones)
 
     warn_nc <- NULL
     idf_coa_fie <- suppressWarnings(withCallingHandlers(

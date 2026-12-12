@@ -715,7 +715,7 @@ test_that("geom__polygon_is_convex_hull_depth handles jitter, slits, concave arc
         tolerance = 0.01
     ))
 
-    # Acute convex triangle and 4-vertex sliver (< 0.81 deg) stay convex
+    # Acute convex triangle and 4-vertex slivers (including corner sine < 1e-6) stay convex
     acute_tri <- matrix(
         c(0, 0, 0, 10, 0, 0, 10, 0.1, 0),
         ncol = 3L,
@@ -726,8 +726,78 @@ test_that("geom__polygon_is_convex_hull_depth handles jitter, slits, concave arc
         ncol = 3L,
         byrow = TRUE
     )
+    ultra_acute_quad <- matrix(
+        c(0, 0, 0, 1000, 0, 0, 1000, 0.0005, 0, 999, 0.0005, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
     expect_true(geom__polygon_is_convex_hull_depth(acute_tri, c(0, 0, 1)))
     expect_true(geom__polygon_is_convex_hull_depth(acute_quad, c(0, 0, 1)))
+    expect_true(geom__polygon_is_convex_hull_depth(
+        ultra_acute_quad,
+        c(0, 0, 1)
+    ))
+
+    # Sub-centimeter (9 mm) crossing bow-tie notch and non-crossing 9 mm Z-fold
+    # are both rejected regardless of the 1 cm lateral jitter tolerance
+    tiny_crossing <- matrix(
+        c(
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            4,
+            4,
+            0,
+            1.995,
+            3.999,
+            0,
+            2.004,
+            3.996,
+            0,
+            0,
+            4,
+            0
+        ),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    tiny_z_fold <- matrix(
+        c(
+            0,
+            0,
+            0,
+            4,
+            0,
+            0,
+            4,
+            4,
+            0,
+            1.995,
+            3.998,
+            0,
+            2.004,
+            3.999,
+            0,
+            0,
+            4,
+            0
+        ),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_false(geom__polygon_is_convex_hull_depth(
+        tiny_crossing,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
+    expect_false(geom__polygon_is_convex_hull_depth(
+        tiny_z_fold,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
 
     # Non-unit outward normals preserve orthonormal tangent basis and meter tol
     small_concavity <- matrix(
@@ -790,6 +860,26 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
     )[
         !NAME %in% c("RotOpen_W1", "RotOpen_W3")
     ]
+    # Hexagonal prism missing two opposite walls retains full 3-D normal rank and
+    # zero net flux; direct geom__zone_convexity() must still catch it via
+    # internal EnergyPlus edge-pairing closure.
+    hex_theta <- (0:5) * pi / 3
+    hex_xy <- cbind(4 * cos(hex_theta), 4 * sin(hex_theta))
+    s_hex_open <- geom_test__prism_surfaces(
+        "HexOpen",
+        hex_xy,
+        oid_start = 285L
+    )[
+        !NAME %in% c("HexOpen_W1", "HexOpen_W4")
+    ]
+    # Closed prism with a 1 mm inward wall kink (0.002 m half-space excursion <
+    # 0.01 m, but EnergyPlus CHKBKS indicator ~0.0060 > 0.0009 -> non_convex_3d)
+    kink_xy <- matrix(
+        c(0, 0, 4, 0, 3.999, 2, 4, 4, 0, 4),
+        ncol = 2L,
+        byrow = TRUE
+    )
+    s_kink <- geom_test__prism_surfaces("KinkBox", kink_xy, oid_start = 295L)
     # Add a double-sided interior freestanding partition wall inside a convex shell
     # (opposite faces cancel net flux so closure holds while 3-D convexity fails)
     s_part <- rbind(
@@ -820,7 +910,16 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
         )
     )
 
-    all_s <- rbind(s_box, s_l, s_open, s_opp_open, s_rot_open, s_part)
+    all_s <- rbind(
+        s_box,
+        s_l,
+        s_open,
+        s_opp_open,
+        s_rot_open,
+        s_hex_open,
+        s_kink,
+        s_part
+    )
     res <- geom__zone_convexity(
         all_s,
         zones = c(
@@ -829,6 +928,8 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
             "OpenBox",
             "OppOpen",
             "RotOpen",
+            "HexOpen",
+            "KinkBox",
             "PartBox",
             "MissingRoom"
         )
@@ -842,13 +943,15 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
             "OpenBox",
             "OppOpen",
             "RotOpen",
+            "HexOpen",
+            "KinkBox",
             "PartBox",
             "MissingRoom"
         )
     )
     expect_equal(
         res$CONVEX,
-        c(TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE)
+        c(TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE)
     )
     expect_equal(
         res$REASON,
@@ -858,13 +961,16 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
             "unclosed",
             "unclosed",
             "unclosed",
+            "unclosed",
+            "non_convex_3d",
             "non_convex_3d",
             "too_few_surfaces"
         )
     )
     expect_true(res$MAX_OUTSIDE_DIST_M[[1L]] <= 0.01)
     expect_true(res$MAX_OUTSIDE_DIST_M[[2L]] > 1.5)
-    expect_true(res$MAX_OUTSIDE_DIST_M[[6L]] > 1.5)
+    expect_true(res$MAX_OUTSIDE_DIST_M[[7L]] < 0.01)
+    expect_true(res$MAX_OUTSIDE_DIST_M[[8L]] > 1.5)
 
     # Known unclosed room flag rejects even a geometrically closed shell
     res_unclosed <- geom__zone_convexity(

@@ -1048,6 +1048,8 @@ geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
     if (n < 3L) {
         return(seq_len(n))
     }
+    # Maintain one monotonic hull chain (lower or upper) by popping non-left
+    # turns so collinear and reflex vertices never enter the hull.
     build_chain <- function(indices) {
         stack <- integer(n)
         m <- 0L
@@ -1072,12 +1074,6 @@ geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
     c(build_chain(ord), build_chain(rev(ord)))
 }
 
-# Return the four EnergyPlus heat-transfer surface types used in zone shell
-# closure and 3-D convexity checks.
-geom__heat_transfer_types <- function() {
-    c("Wall", "Floor", "Ceiling", "Roof")
-}
-
 # Filter heat-transfer surfaces for a target set of zones and radix-sort once by
 # (ROOM, OUTPUT_ID, POINT_NO) so closure and convexity checks share ordered rows.
 geom__ordered_heat_transfer_surfaces <- function(
@@ -1095,7 +1091,7 @@ geom__ordered_heat_transfer_surfaces <- function(
     ht_idx <- which(
         surface_table$ROOM %in%
             zones &
-            surface_table$TYPE %in% geom__heat_transfer_types()
+            surface_table$TYPE %in% EP_HEAT_TRANSFER_SURFACE_TYPES
     )
     if (length(ht_idx) == 0L) {
         return(NULL)
@@ -1107,6 +1103,83 @@ geom__ordered_heat_transfer_surfaces <- function(
     }
     ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
     collapse::ss(ht, ord)
+}
+
+# Detect whether any pair of non-adjacent edges in a 2-D closed ring intersects
+# or touches, independently of the collinear jitter tolerance.
+geom__polygon_2d_self_intersects <- function(px, py, tol = 1e-12) {
+    nk <- length(px)
+    if (nk < 4L) {
+        return(FALSE)
+    }
+    nxt <- seq_len(nk) %% nk + 1L
+    on_seg <- function(ax, ay, bx, by, cx, cy) {
+        cx >= min(ax, bx) - tol &&
+            cx <= max(ax, bx) + tol &&
+            cy >= min(ay, by) - tol &&
+            cy <= max(ay, by) + tol
+    }
+    # Pairwise non-adjacent edge check; face rings typically have 4-12 vertices
+    # and early-exit on the first crossing or touch.
+    for (a in seq_len(nk - 2L)) {
+        a2 <- nxt[[a]]
+        x1 <- px[[a]]
+        y1 <- py[[a]]
+        x2 <- px[[a2]]
+        y2 <- py[[a2]]
+        min_x1 <- min(x1, x2)
+        max_x1 <- max(x1, x2)
+        min_y1 <- min(y1, y2)
+        max_y1 <- max(y1, y2)
+        dx1 <- x2 - x1
+        dy1 <- y2 - y1
+        len1 <- sqrt(dx1 * dx1 + dy1 * dy1)
+
+        b_end <- if (a == 1L) nk - 1L else nk
+        if (a + 2L > b_end) {
+            next
+        }
+        for (b in seq.int(a + 2L, b_end)) {
+            b2 <- nxt[[b]]
+            x3 <- px[[b]]
+            y3 <- py[[b]]
+            x4 <- px[[b2]]
+            y4 <- py[[b2]]
+            if (
+                max_x1 < min(x3, x4) - tol ||
+                    max(x3, x4) < min_x1 - tol ||
+                    max_y1 < min(y3, y4) - tol ||
+                    max(y3, y4) < min_y1 - tol
+            ) {
+                next
+            }
+            dx2 <- x4 - x3
+            dy2 <- y4 - y3
+            len2 <- sqrt(dx2 * dx2 + dy2 * dy2)
+            eps <- tol * max(len1, 1.0) * max(len2, 1.0)
+
+            d1 <- dx1 * (y3 - y1) - dy1 * (x3 - x1)
+            d2 <- dx1 * (y4 - y1) - dy1 * (x4 - x1)
+            d3 <- dx2 * (y1 - y3) - dy2 * (x1 - x3)
+            d4 <- dx2 * (y2 - y3) - dy2 * (x2 - x3)
+
+            if (
+                ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) &&
+                    ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+            ) {
+                return(TRUE)
+            }
+            if (
+                (abs(d1) <= eps && on_seg(x1, y1, x2, y2, x3, y3)) ||
+                    (abs(d2) <= eps && on_seg(x1, y1, x2, y2, x4, y4)) ||
+                    (abs(d3) <= eps && on_seg(x3, y3, x4, y4, x1, y1)) ||
+                    (abs(d4) <= eps && on_seg(x3, y3, x4, y4, x2, y2))
+            ) {
+                return(TRUE)
+            }
+        }
+    }
+    FALSE
 }
 
 # Test whether one ordered 3-D planar polygon is convex relative to its outward
@@ -1190,8 +1263,10 @@ geom__polygon_is_convex_hull_depth <- function(
         return(TRUE)
     }
 
-    # Reject exact 180-degree foldback slits (collinear reversal with near-zero
-    # sine) while preserving valid acute convex corners (< 1 degree).
+    # Reject exact 180-degree foldback slits (collinear reversal or reflex sharp
+    # turn where signed cross <= edge_tolerance) while preserving any strictly
+    # convex acute corner (positive CCW cross_consec > edge_tolerance), and
+    # reject any non-adjacent edge self-intersection or touch regardless of scale.
     tx <- ex / elen
     ty <- ey / elen
     dot_consec <- tx * tx[nxt_k] + ty * ty[nxt_k]
@@ -1199,7 +1274,8 @@ geom__polygon_is_convex_hull_depth <- function(
     if (
         any(!is.finite(dot_consec)) ||
             any(!is.finite(cross_consec)) ||
-            any(dot_consec < -0.9999 & abs(cross_consec) <= 1e-6)
+            any(dot_consec < -0.9999 & cross_consec <= edge_tolerance) ||
+            geom__polygon_2d_self_intersects(px, py, tol = edge_tolerance)
     ) {
         return(FALSE)
     }
@@ -1255,9 +1331,9 @@ geom__polygon_is_convex_hull_depth <- function(
         proj <- vx * span_tx + vy * span_ty
         if (
             any(!is.finite(proj)) ||
-                any(proj < -tolerance) ||
-                any(proj > span_len + tolerance) ||
-                any(diff(c(0.0, proj, span_len)) < -tolerance)
+                any(proj < -edge_tolerance) ||
+                any(proj > span_len + edge_tolerance) ||
+                any(diff(c(0.0, proj, span_len)) < -edge_tolerance)
         ) {
             return(FALSE)
         }
@@ -1273,16 +1349,15 @@ geom__polygon_is_convex_hull_depth <- function(
 }
 
 # Diagnose 3-D polyhedron convexity and shell closure for a target set of zones
-# using EnergyPlus's outward-normal half-space criterion (matching CHKBKS):
-# every vertex of a closed, positive-volume zone must lie on or behind every
-# heat-transfer surface's outward normal plane within `profile$coordinate_distance`,
-# and every individual face polygon must be convex in its own plane.
+# using both EnergyPlus's exact SolarShading.cc CHKBKS fan-vector dot-product
+# criterion (DOTP <= 0.0009) and unit-normal half-space distance (<= 0.01 m),
+# plus edge-pairing shell closure (`surface__energyplus_unclosed_rooms()`) and
+# per-face 2-D convexity in each face's tangent plane.
 geom__zone_convexity <- function(
     surface_table,
     zones,
-    unclosed_rooms = character(),
-    profile = eplus_geom__profile(),
-    preordered = FALSE
+    unclosed_rooms = NULL,
+    profile = eplus_geom__profile()
 ) {
     zones <- collapse::funique(as.character(zones))
     zones <- zones[!is.na(zones) & nzchar(zones)]
@@ -1293,32 +1368,38 @@ geom__zone_convexity <- function(
 
     convex_tol <- profile$coordinate_distance
     area_tol <- profile$area
+    # EnergyPlus SolarShading.cc CHKBKS raises a Severe error whenever
+    # dot(CVec, Vertex_back - Vertex_1_rec) > 0.0009 (where CVec is the average
+    # fan cross-product vector divided by NVRS).
+    chkbks_tol <- 0.0009
+    # Positive-volume cutoff (1 cm^3) rejects collapsed/inverted shells without
+    # flagging tiny valid closets.
     vol_tol <- 1e-6
+    # Normal-Gram minimum eigenvalue cutoff rejects coplanar or 2-D-rank open
+    # shells (e.g. rotated prisms missing opposing walls) across arbitrary
+    # orientations while staying well below unit-rank closed shells (~2.0).
+    rank_eig_tol <- 1e-6
+    # Relative net-flux imbalance cutoff (0.001% of total shell area) catches
+    # missing faces on large rooms where absolute area_tol alone is too tight.
+    rel_flux_tol <- 1e-5
 
     out_convex <- logical(n_zones)
     out_reason <- rep.int("too_few_surfaces", n_zones)
     out_max_dist <- rep.int(NA_real_, n_zones)
 
-    ht <- if (isTRUE(preordered)) {
-        if (is.null(surface_table) || nrow(surface_table) == 0L) {
-            NULL
-        } else {
-            surface_table
-        }
-    } else {
-        geom__ordered_heat_transfer_surfaces(
-            surface_table,
-            zones = zones,
-            cols = c(
-                "OUTPUT_ID",
-                "ROOM",
-                "POINT_NO",
-                "POINT_X",
-                "POINT_Y",
-                "POINT_Z"
-            )
+    ht <- geom__ordered_heat_transfer_surfaces(
+        surface_table,
+        zones = zones,
+        cols = c(
+            "OUTPUT_ID",
+            "ROOM",
+            "TYPE",
+            "POINT_NO",
+            "POINT_X",
+            "POINT_Y",
+            "POINT_Z"
         )
-    }
+    )
     if (is.null(ht)) {
         return(geom__zone_convexity_table(
             zones,
@@ -1328,10 +1409,20 @@ geom__zone_convexity <- function(
         ))
     }
 
+    # Always enforce EnergyPlus 1 cm edge-pairing shell closure unless the
+    # caller explicitly passed a precomputed unclosed-room vector.
+    unclosed_set <- if (is.null(unclosed_rooms)) {
+        unique(as.character(surface__energyplus_unclosed_rooms(
+            ht,
+            profile = profile
+        )))
+    } else {
+        unique(as.character(unclosed_rooms))
+    }
+
     g_zone <- collapse::GRP(ht$ROOM, sort = FALSE)
     zone_rows <- collapse::gsplit(seq_len(nrow(ht)), g_zone)
     zone_match <- collapse::fmatch(zones, g_zone$groups[[1L]])
-    unclosed_set <- unique(as.character(unclosed_rooms))
 
     # Per-zone loop cannot be vectorized across zones because each zone has
     # variable face/vertex counts, a 3x3 eigen() rank check, and early exits.
@@ -1396,8 +1487,8 @@ geom__zone_convexity <- function(
         )
         if (
             !is.finite(min_eig) ||
-                min_eig <= 1e-6 ||
-                net_flux > max(area_tol, 1e-5 * total_area)
+                min_eig <= rank_eig_tol ||
+                net_flux > max(area_tol, rel_flux_tol * total_area)
         ) {
             out_convex[[i]] <- FALSE
             out_reason[[i]] <- "unclosed"
@@ -1432,8 +1523,9 @@ geom__zone_convexity <- function(
             next
         }
 
-        # Evaluate outward half-space distance n_s . (v - p_s) for every unique
-        # vertex in the zone against every surface plane in one BLAS product.
+        # Evaluate outward half-space distance n_s . (v - p_s) AND EnergyPlus
+        # SolarShading.cc CHKBKS dot-product indicator CVec_s . (v - v1_s) for
+        # every unique zone vertex against every surface plane via BLAS.
         vkeys <- geom__coord_key(zx, zy, zz)
         uniq_idx <- which(!collapse::fduplicated(vkeys))
         verts <- cbind(zx[uniq_idx], zy[uniq_idx], zz[uniq_idx])
@@ -1442,7 +1534,40 @@ geom__zone_convexity <- function(
         max_dist <- max(dist_mat)
         out_max_dist[[i]] <- max_dist
 
-        if (!is.finite(max_dist) || max_dist > convex_tol) {
+        face_starts <- g_face$group.starts
+        face_sizes <- g_face$group.sizes
+        cvec <- matrix(0.0, nrow = n_faces, ncol = 3L)
+        v1_mat <- cbind(zx[face_starts], zy[face_starts], zz[face_starts])
+        # Compute EnergyPlus CHKBKS fan cross-product sum per face (variable
+        # vertex counts per face prevent direct matrix vectorization).
+        for (f in seq_len(n_faces)) {
+            nv <- face_sizes[[f]]
+            if (nv < 3L) {
+                next
+            }
+            s0 <- face_starts[[f]]
+            idx2 <- seq.int(s0 + 1L, s0 + nv - 2L)
+            idx3 <- idx2 + 1L
+            ax <- zx[idx2] - v1_mat[f, 1L]
+            ay <- zy[idx2] - v1_mat[f, 2L]
+            az <- zz[idx2] - v1_mat[f, 3L]
+            bx <- zx[idx3] - v1_mat[f, 1L]
+            by <- zy[idx3] - v1_mat[f, 2L]
+            bz <- zz[idx3] - v1_mat[f, 3L]
+            denom <- max(nv, 3L)
+            cvec[f, 1L] <- sum(ay * bz - az * by) / denom
+            cvec[f, 2L] <- sum(az * bx - ax * bz) / denom
+            cvec[f, 3L] <- sum(ax * by - ay * bx) / denom
+        }
+        chkbks_d <- rowSums(cvec * v1_mat)
+        max_chkbks <- max(cvec %*% t(verts) - chkbks_d)
+
+        if (
+            !is.finite(max_dist) ||
+                max_dist > convex_tol ||
+                !is.finite(max_chkbks) ||
+                max_chkbks > chkbks_tol
+        ) {
             out_convex[[i]] <- FALSE
             out_reason[[i]] <- "non_convex_3d"
             next
@@ -1451,8 +1576,6 @@ geom__zone_convexity <- function(
         # Guard against a coplanar non-convex individual face polygon. Per-face
         # loop cannot be vectorized because each polygon has variable vertex
         # counts and runs a 2-D convex-hull check with early break on failure.
-        face_starts <- g_face$group.starts
-        face_sizes <- g_face$group.sizes
         face_convex <- TRUE
         for (f in seq_len(n_faces)) {
             s0 <- face_starts[[f]]

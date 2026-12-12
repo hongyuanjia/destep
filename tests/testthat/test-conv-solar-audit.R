@@ -174,4 +174,20 @@ test_that("solar__audit attaches target Building solar distribution resolution a
         solar__comments(audit),
         fixed = TRUE
     )))
+
+    # Unevaluated distribution defaults to typed NAs and emits no summary line.
+    uneval <- solar__coerce_distribution(NULL)
+    expect_identical(uneval$requested, NA_character_)
+    expect_identical(uneval$effective, NA_character_)
+    expect_identical(uneval$selection, NA_character_)
+    expect_identical(uneval$n_solar_zones, NA_integer_)
+    expect_identical(uneval$n_nonconvex_zones, NA_integer_)
+    expect_identical(nrow(uneval$zones), 0L)
+    expect_identical(
+        solar__comments(list(
+            bindings = data.table::data.table(),
+            distribution = uneval
+        )),
+        character()
+    )
 })
