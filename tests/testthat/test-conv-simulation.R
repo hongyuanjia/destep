@@ -51,3 +51,34 @@ test_that("shadow frequency uses actual current or legacy schema fields", {
     expect_equal(current$frequency, "Shading Calculation Update Frequency")
     expect_error(simulation__shadow_fields("Unknown Layout"), "Unsupported")
 })
+
+test_that("simulation__audit distinguishes explicit singleton fields from retained defaults", {
+    ep <- eplusr::empty_idf("23.1")
+    ep$add(
+        Building = list(
+            name = "Explicit Settings",
+            terrain = "City",
+            solar_distribution = "FullInteriorAndExterior"
+        )
+    )
+    audit <- simulation__audit(ep)
+    expect_identical(audit$effective$terrain, "City")
+    expect_identical(
+        audit$effective$solar_distribution,
+        "FullInteriorAndExterior"
+    )
+    expect_identical(audit$selection[["terrain"]], "explicit")
+    expect_identical(audit$selection[["solar_distribution"]], "explicit")
+    expect_identical(
+        audit$selection[["shadow_update_days"]],
+        "retained_default"
+    )
+    expect_identical(
+        audit$selection[["shadow_update_method"]],
+        "retained_default"
+    )
+    expect_match(
+        simulation__comments(audit)[1L],
+        "^destep simulation settings: "
+    )
+})

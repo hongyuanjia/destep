@@ -582,3 +582,165 @@ test_that("profile closure/warp tolerances and edge/caliper helpers behave as sp
         0.0
     )
 })
+
+test_that("geom__polygon_is_convex_3d distinguishes convex faces, collinear jitter, and re-entrant notches", {
+    rect <- matrix(
+        c(0, 0, 0, 10, 0, 0, 10, 3, 0, 0, 3, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_true(geom__polygon_is_convex_3d(rect, c(0, 0, 1)))
+
+    # 1 mm inward collinear jitter on a 100 m wall stays within the 1 cm metric tolerance
+    long_jitter <- matrix(
+        c(0, 0, 0, 50, 0.001, 0, 100, 0, 0, 100, 3, 0, 0, 3, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_true(geom__polygon_is_convex_3d(
+        long_jitter,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
+
+    # L-shaped concave polygon fails in its own plane
+    l_poly <- matrix(
+        c(0, 0, 0, 4, 0, 0, 4, 2, 0, 2, 2, 0, 2, 4, 0, 0, 4, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_false(geom__polygon_is_convex_3d(l_poly, c(0, 0, 1)))
+    expect_false(geom__polygon_is_convex_3d(rect[1:2, ], c(0, 0, 1)))
+})
+
+test_that("geom__zone_convexity certifies closed convex shells and catches non-convex or open zones", {
+    make_prism_surfaces <- function(room, xy, z0 = 0, z1 = 3, oid_start = 1L) {
+        n <- nrow(xy)
+        rows <- vector("list", n + 2L)
+        # Floor (clockwise from above -> outward normal -Z)
+        fl <- xy[rev(seq_len(n)), , drop = FALSE]
+        rows[[1L]] <- data.table::data.table(
+            OUTPUT_ID = oid_start,
+            NAME = paste0(room, "_Floor"),
+            ROOM = room,
+            TYPE = "Floor",
+            BOUNDARY = "Outdoors",
+            BOUNDARY_OBJECT = NA_character_,
+            POINT_NO = seq_len(n) - 1L,
+            POINT_X = fl[, 1L],
+            POINT_Y = fl[, 2L],
+            POINT_Z = rep(z0, n)
+        )
+        # Roof (CCW from above -> outward normal +Z)
+        rows[[2L]] <- data.table::data.table(
+            OUTPUT_ID = oid_start + 1L,
+            NAME = paste0(room, "_Roof"),
+            ROOM = room,
+            TYPE = "Roof",
+            BOUNDARY = "Outdoors",
+            BOUNDARY_OBJECT = NA_character_,
+            POINT_NO = seq_len(n) - 1L,
+            POINT_X = xy[, 1L],
+            POINT_Y = xy[, 2L],
+            POINT_Z = rep(z1, n)
+        )
+        for (k in seq_len(n)) {
+            p1 <- xy[k, ]
+            p2 <- xy[(k %% n) + 1L, ]
+            rows[[k + 2L]] <- data.table::data.table(
+                OUTPUT_ID = oid_start + 1L + k,
+                NAME = sprintf("%s_W%d", room, k),
+                ROOM = room,
+                TYPE = "Wall",
+                BOUNDARY = "Outdoors",
+                BOUNDARY_OBJECT = NA_character_,
+                POINT_NO = 0:3,
+                POINT_X = c(p1[[1L]], p1[[1L]], p2[[1L]], p2[[1L]]),
+                POINT_Y = c(p1[[2L]], p1[[2L]], p2[[2L]], p2[[2L]]),
+                POINT_Z = c(z1, z0, z0, z1)
+            )
+        }
+        data.table::rbindlist(rows)
+    }
+
+    box_xy <- matrix(c(0, 0, 4, 0, 4, 4, 0, 4), ncol = 2L, byrow = TRUE)
+    l_xy <- matrix(
+        c(10, 0, 14, 0, 14, 2, 12, 2, 12, 4, 10, 4),
+        ncol = 2L,
+        byrow = TRUE
+    )
+
+    s_box <- make_prism_surfaces("Box", box_xy, oid_start = 1L)
+    s_l <- make_prism_surfaces("LRoom", l_xy, oid_start = 100L)
+    s_open <- make_prism_surfaces("OpenBox", box_xy, oid_start = 200L)[
+        TYPE != "Roof"
+    ]
+    # Add a double-sided interior freestanding partition wall inside a convex shell
+    # (opposite faces cancel net flux so closure holds while 3-D convexity fails)
+    s_part <- rbind(
+        make_prism_surfaces("PartBox", box_xy, oid_start = 300L),
+        data.table::data.table(
+            OUTPUT_ID = 398L,
+            NAME = "PartBox_PartA",
+            ROOM = "PartBox",
+            TYPE = "Wall",
+            BOUNDARY = "Surface",
+            BOUNDARY_OBJECT = "PartBox_PartB",
+            POINT_NO = 0:3,
+            POINT_X = c(2, 2, 2, 2),
+            POINT_Y = c(1, 1, 3, 3),
+            POINT_Z = c(3, 0, 0, 3)
+        ),
+        data.table::data.table(
+            OUTPUT_ID = 399L,
+            NAME = "PartBox_PartB",
+            ROOM = "PartBox",
+            TYPE = "Wall",
+            BOUNDARY = "Surface",
+            BOUNDARY_OBJECT = "PartBox_PartA",
+            POINT_NO = 0:3,
+            POINT_X = c(2, 2, 2, 2),
+            POINT_Y = c(3, 3, 1, 1),
+            POINT_Z = c(3, 0, 0, 3)
+        )
+    )
+
+    all_s <- rbind(s_box, s_l, s_open, s_part)
+    res <- geom__zone_convexity(
+        all_s,
+        zones = c("Box", "LRoom", "OpenBox", "PartBox", "MissingRoom")
+    )
+
+    expect_equal(
+        res$ZONE,
+        c("Box", "LRoom", "OpenBox", "PartBox", "MissingRoom")
+    )
+    expect_equal(res$CONVEX, c(TRUE, FALSE, FALSE, FALSE, FALSE))
+    expect_equal(
+        res$REASON,
+        c(
+            "convex",
+            "non_convex_3d",
+            "unclosed",
+            "non_convex_3d",
+            "too_few_surfaces"
+        )
+    )
+    expect_true(res$MAX_OUTSIDE_DIST_M[[1L]] <= 0.01)
+    expect_true(res$MAX_OUTSIDE_DIST_M[[2L]] > 1.5)
+    expect_true(res$MAX_OUTSIDE_DIST_M[[4L]] > 1.5)
+
+    # Known unclosed room flag rejects even a geometrically closed shell
+    res_unclosed <- geom__zone_convexity(
+        s_box,
+        zones = "Box",
+        unclosed_rooms = "Box"
+    )
+    expect_false(res_unclosed$CONVEX[[1L]])
+    expect_identical(res_unclosed$REASON[[1L]], "unclosed")
+
+    # Empty zone input returns typed 0-row table
+    empty_res <- geom__zone_convexity(s_box, zones = character())
+    expect_identical(nrow(empty_res), 0L)
+    expect_named(empty_res, c("ZONE", "CONVEX", "REASON", "MAX_OUTSIDE_DIST_M"))
+})

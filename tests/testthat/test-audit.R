@@ -313,10 +313,10 @@ test_that("conv__build_idf_audit() enforces curated ventilation, deduplication, 
     expect_s3_class(empty_audit$storey_expansion$storeys, "data.table")
     expect_equal(nrow(empty_audit$storey_expansion$storeys), 0L)
 
-    # Solar always carries all 4 keys.
+    # Solar always carries all 5 keys.
     expect_named(
         empty_audit$solar,
-        c("bindings", "receivers", "target", "limits")
+        c("bindings", "receivers", "target", "distribution", "limits")
     )
     expect_true(nzchar(empty_audit$solar$target))
     expect_gt(length(empty_audit$solar$limits), 0L)
@@ -407,7 +407,7 @@ test_that("real fixture conversions preserve invariant typed audit across window
     expect_s3_class(aud_win, c("destep_idf_audit", "destep_audit"))
     expect_named(
         aud_win$solar,
-        c("bindings", "receivers", "target", "limits")
+        c("bindings", "receivers", "target", "distribution", "limits")
     )
     expect_gt(nrow(aud_win$windows), 0L)
     expect_gt(nrow(aud_win$solar$bindings), 0L)

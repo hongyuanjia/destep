@@ -149,8 +149,12 @@ database or unrelated consumers of the original schedule. A
 availability schedule IDs, rooms, clamped hours and derived schedule name;
 the same table is retained in
 \code{destep_audit(idf)$schedules$temperature_conflicts}.
-Terrain, solar distribution and shading-update settings retain EnergyPlus
-defaults. Edit the returned \link[eplusr:Idf]{eplusr::Idf} to change target simulation settings.
+Terrain and shading-update settings retain EnergyPlus defaults. Building
+\verb{Solar Distribution} defaults to \code{solar_distribution = "auto"} in
+\code{\link[=destep_opts]{destep_opts()}}, automatically selecting \code{"FullInteriorAndExterior"} when
+at least one exterior window exists and every solar-receiving zone is closed
+and 3-D convex, or safely retaining \code{"FullExterior"} otherwise. Edit the
+returned \link[eplusr:Idf]{eplusr::Idf} to customize other target simulation settings.
 }
 
 \examples{

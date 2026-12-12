@@ -163,14 +163,40 @@ solar__source_audit <- function(dest) {
     })
 }
 
+# Combine source DeST solar-mode audit metadata with the target Building Solar
+# Distribution resolution so all solar diagnostics live under audit$solar.
+solar__audit <- function(dest, distribution = NULL) {
+    audit <- solar__source_audit(dest)
+    if (!is.null(distribution)) {
+        audit$target <- sprintf(
+            "EnergyPlus building-level solar algorithm (%s)",
+            distribution$effective
+        )
+        audit$distribution <- distribution
+    }
+    audit
+}
+
 # Keep solar approximation identity readable after the R attribute is lost on
 # IDF save/reload. Source weights are labelled as weights, never percentages.
 solar__comments <- function(audit) {
+    dist_line <- if (!is.null(audit$distribution)) {
+        sd <- audit$distribution
+        sprintf(
+            "destep solar distribution: requested=%s; effective=%s; selection=%s; solar_zones=%d; nonconvex_zones=%d.",
+            sd$requested,
+            sd$effective,
+            sd$selection,
+            sd$n_solar_zones,
+            sd$n_nonconvex_zones
+        )
+    }
     if (!nrow(audit$bindings)) {
-        return(character())
+        return(if (is.null(dist_line)) character() else dist_line)
     }
     bindings <- audit$bindings
     c(
+        dist_line,
         "destep solar approximation: target uses EnergyPlus solar distribution; saved DeST weights are audit-only.",
         sprintf(
             "WINDOW.ID=%s mode=%s status=%s; saved air/roof/floor/around weights=%s/%s/%s/%s; surface sum=%s.",

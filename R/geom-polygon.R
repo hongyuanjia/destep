@@ -1024,3 +1024,282 @@ geom__polygon_caliper_width <- function(coords, frame = NULL) {
     proj <- as.vector(xy %*% perp_vec)
     max(proj) - min(proj)
 }
+
+# Test whether one ordered 3-D planar polygon is convex in its own outward
+# tangent plane. Normalizing each consecutive turn by edge length yields a
+# signed perpendicular offset in meters so collinear jitter within `tolerance`
+# is tolerated regardless of wall length while real re-entrant notches fail.
+geom__polygon_is_convex_3d <- function(
+    coords,
+    normal,
+    tolerance = 0.01,
+    edge_tolerance = 1e-12
+) {
+    coords <- geom__coordinates(coords)
+    n <- nrow(coords)
+    if (n < 3L) {
+        return(FALSE)
+    }
+    if (n == 3L) {
+        return(TRUE)
+    }
+
+    # Build an orthonormal right-handed basis (u, v) spanning the face plane so
+    # u x v aligns with the outward normal (positive 2-D turns = convex CCW).
+    ref <- if (abs(normal[[3L]]) < 0.9) c(0.0, 0.0, 1.0) else c(1.0, 0.0, 0.0)
+    u <- c(
+        ref[[2L]] * normal[[3L]] - ref[[3L]] * normal[[2L]],
+        ref[[3L]] * normal[[1L]] - ref[[1L]] * normal[[3L]],
+        ref[[1L]] * normal[[2L]] - ref[[2L]] * normal[[1L]]
+    )
+    u_norm <- sqrt(sum(u * u))
+    if (!is.finite(u_norm) || u_norm <= edge_tolerance) {
+        return(FALSE)
+    }
+    u <- u / u_norm
+    v <- c(
+        normal[[2L]] * u[[3L]] - normal[[3L]] * u[[2L]],
+        normal[[3L]] * u[[1L]] - normal[[1L]] * u[[3L]],
+        normal[[1L]] * u[[2L]] - normal[[2L]] * u[[1L]]
+    )
+
+    centered <- sweep(coords, 2L, coords[1L, ], "-")
+    px <- as.vector(centered %*% u)
+    py <- as.vector(centered %*% v)
+
+    nxt <- seq_len(n) %% n + 1L
+    dx <- px[nxt] - px
+    dy <- py[nxt] - py
+    edge_len <- sqrt(dx * dx + dy * dy)
+    keep <- which(edge_len > edge_tolerance)
+    nk <- length(keep)
+    if (nk < 3L) {
+        return(FALSE)
+    }
+    if (nk == 3L) {
+        return(TRUE)
+    }
+
+    px <- px[keep]
+    py <- py[keep]
+    nxt_k <- seq_len(nk) %% nk + 1L
+    nxt2_k <- nxt_k %% nk + 1L
+    ex <- px[nxt_k] - px
+    ey <- py[nxt_k] - py
+    elen <- sqrt(ex * ex + ey * ey)
+    cross <- ex * (py[nxt2_k] - py[nxt_k]) - ey * (px[nxt2_k] - px[nxt_k])
+    perp_dist <- cross / elen
+    all(is.finite(perp_dist)) && min(perp_dist) >= -tolerance
+}
+
+# Diagnose 3-D polyhedron convexity and shell closure for a target set of zones
+# using EnergyPlus's outward-normal half-space criterion (matching CHKBKS):
+# every vertex of a closed, positive-volume zone must lie on or behind every
+# heat-transfer surface's outward normal plane within `profile$coordinate_distance`,
+# and every individual face polygon must be convex in its own plane.
+geom__zone_convexity <- function(
+    surface_table,
+    zones,
+    unclosed_rooms = character(),
+    profile = eplus_geom__profile()
+) {
+    zones <- collapse::funique(as.character(zones))
+    zones <- zones[!is.na(zones) & nzchar(zones)]
+    n_zones <- length(zones)
+    if (n_zones == 0L) {
+        return(data.table::data.table(
+            ZONE = character(),
+            CONVEX = logical(),
+            REASON = character(),
+            MAX_OUTSIDE_DIST_M = numeric()
+        ))
+    }
+
+    convex_tol <- profile$coordinate_distance
+    area_tol <- profile$area
+    vol_tol <- 1e-6
+
+    out_convex <- logical(n_zones)
+    out_reason <- rep.int("too_few_surfaces", n_zones)
+    out_max_dist <- rep.int(NA_real_, n_zones)
+
+    if (is.null(surface_table) || nrow(surface_table) == 0L) {
+        return(data.table::data.table(
+            ZONE = zones,
+            CONVEX = out_convex,
+            REASON = out_reason,
+            MAX_OUTSIDE_DIST_M = out_max_dist
+        ))
+    }
+
+    ht_idx <- which(
+        surface_table$ROOM %in%
+            zones &
+            surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
+    )
+    if (length(ht_idx) == 0L) {
+        return(data.table::data.table(
+            ZONE = zones,
+            CONVEX = out_convex,
+            REASON = out_reason,
+            MAX_OUTSIDE_DIST_M = out_max_dist
+        ))
+    }
+
+    ht <- collapse::ss(
+        surface_table,
+        ht_idx,
+        c("OUTPUT_ID", "ROOM", "POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
+    )
+    ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
+    ht <- collapse::ss(ht, ord)
+
+    g_zone <- collapse::GRP(ht$ROOM, sort = FALSE)
+    zone_rows <- collapse::gsplit(seq_len(nrow(ht)), g_zone)
+    zone_match <- collapse::fmatch(zones, g_zone$groups[[1L]])
+    unclosed_set <- unique(as.character(unclosed_rooms))
+
+    for (i in seq_len(n_zones)) {
+        z_name <- zones[[i]]
+        if (z_name %in% unclosed_set) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "unclosed"
+            next
+        }
+        slot <- zone_match[[i]]
+        if (is.na(slot)) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "too_few_surfaces"
+            next
+        }
+
+        ridx <- zone_rows[[slot]]
+        zx <- as.double(ht$POINT_X[ridx])
+        zy <- as.double(ht$POINT_Y[ridx])
+        zz <- as.double(ht$POINT_Z[ridx])
+        zoid <- ht$OUTPUT_ID[ridx]
+
+        g_face <- collapse::GRP(zoid, sort = FALSE)
+        n_faces <- g_face$N.groups
+        if (n_faces < 4L) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "too_few_surfaces"
+            next
+        }
+
+        newell <- geom__newell_by_group(zx, zy, zz, g_face)
+        if (
+            any(!is.finite(newell$area)) ||
+                any(newell$area <= area_tol) ||
+                any(newell$magnitude <= profile$normal_magnitude)
+        ) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "degenerate_surface"
+            next
+        }
+
+        nx <- newell$nx / newell$magnitude
+        ny <- newell$ny / newell$magnitude
+        nz <- newell$nz / newell$magnitude
+
+        # A closed 3-D polyhedron satisfies the divergence identity sum(N_s) = 0
+        # and must have both upward- and downward-facing boundary components.
+        total_area <- sum(newell$area)
+        net_flux <- sqrt(
+            sum(newell$nx)^2 + sum(newell$ny)^2 + sum(newell$nz)^2
+        ) /
+            2.0
+        if (
+            !any(nz > 1e-3) ||
+                !any(nz < -1e-3) ||
+                net_flux > max(area_tol, 1e-3 * total_area)
+        ) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "unclosed"
+            next
+        }
+
+        # Shift coordinates to the zone centroid before computing signed volume
+        # so large site-offset coordinates do not lose precision.
+        cx <- mean(zx)
+        cy <- mean(zy)
+        cz <- mean(zz)
+        fmeans <- collapse::fmean(
+            list(x = zx, y = zy, z = zz),
+            g = g_face,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+        fx <- fmeans$x
+        fy <- fmeans$y
+        fz <- fmeans$z
+
+        signed_vol <- sum(
+            (fx - cx) *
+                newell$nx +
+                (fy - cy) * newell$ny +
+                (fz - cz) * newell$nz
+        ) /
+            6.0
+        if (!is.finite(signed_vol) || signed_vol <= vol_tol) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "non_positive_volume"
+            next
+        }
+
+        # Evaluate outward half-space distance n_s . (v - p_s) for every unique
+        # vertex in the zone against every surface plane in one BLAS product.
+        vkeys <- geom__coord_key(zx, zy, zz)
+        uniq_idx <- which(!collapse::fduplicated(vkeys))
+        verts <- cbind(zx[uniq_idx], zy[uniq_idx], zz[uniq_idx])
+        normals <- cbind(nx, ny, nz)
+        plane_d <- nx * fx + ny * fy + nz * fz
+        dist_mat <- normals %*% t(verts) - plane_d
+        max_dist <- max(dist_mat)
+        out_max_dist[[i]] <- max_dist
+
+        if (!is.finite(max_dist) || max_dist > convex_tol) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "non_convex_3d"
+            next
+        }
+
+        # Guard against a coplanar non-convex individual face polygon.
+        face_starts <- g_face$group.starts
+        face_sizes <- g_face$group.sizes
+        face_convex <- TRUE
+        for (f in seq_len(n_faces)) {
+            if (face_sizes[[f]] <= 3L) {
+                next
+            }
+            s0 <- face_starts[[f]]
+            fidx <- seq.int(s0, s0 + face_sizes[[f]] - 1L)
+            fcoords <- cbind(zx[fidx], zy[fidx], zz[fidx])
+            if (
+                !geom__polygon_is_convex_3d(
+                    fcoords,
+                    normals[f, ],
+                    tolerance = convex_tol
+                )
+            ) {
+                face_convex <- FALSE
+                break
+            }
+        }
+        if (!face_convex) {
+            out_convex[[i]] <- FALSE
+            out_reason[[i]] <- "non_convex_face"
+            next
+        }
+
+        out_convex[[i]] <- TRUE
+        out_reason[[i]] <- "convex"
+    }
+
+    data.table::data.table(
+        ZONE = zones,
+        CONVEX = out_convex,
+        REASON = out_reason,
+        MAX_OUTSIDE_DIST_M = out_max_dist
+    )
+}

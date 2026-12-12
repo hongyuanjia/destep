@@ -75,7 +75,9 @@
 #'         `response` singleton simulation settings and boundaries.}
 #'       \item{`solar`}{Named list always containing `bindings` (typed
 #'         `data.table`), `receivers` (typed `data.table`), `target` (character
-#'         scalar), and `limits` (character vector).}
+#'         scalar), `distribution` (requested/effective Building Solar
+#'         Distribution, selection provenance, zone counts, and typed per-zone
+#'         3-D convexity `data.table`), and `limits` (character vector).}
 #'       \item{`auxiliary_energy`}{Named list recording non-heat-balance
 #'         auxiliary electricity tables (`ENERGY_LIFT_ESCALATOR`,
 #'         `ENERGY_PUMP_FAN`, `ENERGY_PUMP_GROUP`) with `records` (typed
@@ -298,9 +300,10 @@ print.destep_idf_audit <- function(x, ...) {
             x$versions$transition
         ),
         sprintf(
-            "  Options:      storey=%s | convection=%s | vent_density=%s | vent_control=%s | occupant_sensible=%s | thermostat_tol=%s",
+            "  Options:      storey=%s | convection=%s | solar=%s | vent_density=%s | vent_control=%s | occupant_sensible=%s | thermostat_tol=%s",
             x$options$storey_multiplier,
             x$options$surface_convection,
+            x$options$solar_distribution,
             x$options$ventilation_density,
             x$options$ventilation_control,
             x$options$occupant_sensible,
@@ -555,6 +558,7 @@ summary.destep_audit <- function(object, ...) {
                     schedule_format = object$schedules$format,
                     storey_multiplier = object$options$storey_multiplier,
                     surface_convection = object$options$surface_convection,
+                    solar_distribution = object$options$solar_distribution,
                     ventilation_density = object$options$ventilation_density,
                     ventilation_control = object$options$ventilation_control,
                     occupant_sensible = object$options$occupant_sensible,
@@ -650,12 +654,13 @@ print.summary_destep_audit <- function(x, ...) {
                 x$versions$transition
             ),
             sprintf(
-                "  Modes:     hvac=%s->%s | schedules=%s | storey=%s | convection=%s | vent=%s/%s | occupant=%s | tol=%s",
+                "  Modes:     hvac=%s->%s | schedules=%s | storey=%s | convection=%s | solar=%s | vent=%s/%s | occupant=%s | tol=%s",
                 x$modes$hvac_requested,
                 x$modes$hvac_resolved,
                 x$modes$schedule_format,
                 x$modes$storey_multiplier,
                 x$modes$surface_convection,
+                x$modes$solar_distribution,
                 x$modes$ventilation_density,
                 x$modes$ventilation_control,
                 x$modes$occupant_sensible,
@@ -951,6 +956,19 @@ audit__empty_solar <- function() {
             SCOPE = character()
         ),
         target = "EnergyPlus building-level solar algorithm",
+        distribution = list(
+            requested = "auto",
+            effective = "FullExterior",
+            selection = "auto_no_exterior_windows",
+            n_solar_zones = 0L,
+            n_nonconvex_zones = 0L,
+            zones = data.table::data.table(
+                ZONE = character(),
+                CONVEX = logical(),
+                REASON = character(),
+                MAX_OUTSIDE_DIST_M = numeric()
+            )
+        ),
         limits = c(
             "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",
             "Weights are not normalized to one; a non-unit sum is not evidence of whole-model energy loss.",
@@ -1463,6 +1481,27 @@ conv__build_idf_audit <- function(
             } else {
                 as.character(solar$target)
             },
+            distribution = if (
+                is.null(solar$distribution) || !is.list(solar$distribution)
+            ) {
+                empty_solar$distribution
+            } else {
+                list(
+                    requested = as.character(solar$distribution$requested),
+                    effective = as.character(solar$distribution$effective),
+                    selection = as.character(solar$distribution$selection),
+                    n_solar_zones = as.integer(
+                        solar$distribution$n_solar_zones
+                    ),
+                    n_nonconvex_zones = as.integer(
+                        solar$distribution$n_nonconvex_zones
+                    ),
+                    zones = audit__or_empty(
+                        solar$distribution$zones,
+                        function() empty_solar$distribution$zones
+                    )
+                )
+            },
             limits = if (is.null(solar$limits)) {
                 empty_solar$limits
             } else {
@@ -1647,6 +1686,7 @@ conv__mode_audit <- function(
     effective <- unclass(options[c(
         "storey_multiplier",
         "surface_convection",
+        "solar_distribution",
         "ventilation_density",
         "occupant_sensible",
         "ventilation_control",
@@ -1670,6 +1710,7 @@ conv__mode_comments <- function(audit) {
         unclass(audit$options[c(
             "storey_multiplier",
             "surface_convection",
+            "solar_distribution",
             "ventilation_density",
             "occupant_sensible",
             "ventilation_control",

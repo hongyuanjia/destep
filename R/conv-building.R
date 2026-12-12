@@ -32,10 +32,202 @@ building__north_axis <- function(dest) {
     (building__south_direction(dest) + 90.0) %% 360.0
 }
 
+# Identify every thermal zone that receives exterior beam solar radiation
+# directly (through an exterior window) or indirectly (by propagating across
+# interior windows linked to another zone). EnergyPlus only enforces zone
+# convexity under FullInteriorAndExterior on these solar-receiving enclosures.
+building__solar_receiving_zones <- function(surface_table, window_table) {
+    if (
+        is.null(surface_table) ||
+            nrow(surface_table) == 0L ||
+            is.null(window_table) ||
+            nrow(window_table) == 0L
+    ) {
+        return(character())
+    }
+    ht_idx <- which(
+        surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
+    )
+    if (length(ht_idx) == 0L) {
+        return(character())
+    }
+    ht <- collapse::ss(
+        surface_table,
+        ht_idx,
+        c("OUTPUT_ID", "NAME", "ROOM", "BOUNDARY", "BOUNDARY_OBJECT")
+    )
+    g_surf <- collapse::GRP(ht$OUTPUT_ID, sort = FALSE)
+    hosts <- collapse::ss(ht, g_surf$group.starts)
+
+    w_hosts <- collapse::funique(as.character(window_table$SURFACE_NAME))
+    w_hosts <- w_hosts[!is.na(w_hosts) & nzchar(w_hosts)]
+    if (length(w_hosts) == 0L) {
+        return(character())
+    }
+    h_idx <- collapse::fmatch(w_hosts, hosts$NAME)
+    valid <- collapse::whichNA(h_idx, invert = TRUE)
+    if (length(valid) == 0L) {
+        return(character())
+    }
+    matched <- collapse::ss(hosts, h_idx[valid])
+
+    seed_zones <- collapse::funique(as.character(
+        matched$ROOM[matched$BOUNDARY == "Outdoors"]
+    ))
+    seed_zones <- seed_zones[!is.na(seed_zones) & nzchar(seed_zones)]
+    if (length(seed_zones) == 0L) {
+        return(character())
+    }
+
+    # Propagate through interior-window links so attached sunspaces and inner
+    # rooms receiving beam solar through interior glazing are checked together.
+    int_idx <- which(
+        matched$BOUNDARY == "Surface" &
+            !is.na(matched$BOUNDARY_OBJECT) &
+            nzchar(matched$BOUNDARY_OBJECT)
+    )
+    if (length(int_idx) == 0L) {
+        return(sort(seed_zones))
+    }
+    int_matched <- collapse::ss(matched, int_idx)
+    peer_idx <- collapse::fmatch(int_matched$BOUNDARY_OBJECT, hosts$NAME)
+    peer_ok <- collapse::whichNA(peer_idx, invert = TRUE)
+    if (length(peer_ok) == 0L) {
+        return(sort(seed_zones))
+    }
+    edge_from <- as.character(int_matched$ROOM[peer_ok])
+    edge_to <- as.character(hosts$ROOM[peer_idx[peer_ok]])
+    keep_edge <- !is.na(edge_from) & !is.na(edge_to) & edge_from != edge_to
+    if (!any(keep_edge)) {
+        return(sort(seed_zones))
+    }
+    edge_from <- edge_from[keep_edge]
+    edge_to <- edge_to[keep_edge]
+
+    visited <- seed_zones
+    repeat {
+        reach_fwd <- edge_to[edge_from %in% visited]
+        reach_bwd <- edge_from[edge_to %in% visited]
+        nxt <- setdiff(collapse::funique(c(reach_fwd, reach_bwd)), visited)
+        if (length(nxt) == 0L) {
+            break
+        }
+        visited <- c(visited, nxt)
+    }
+    sort(visited)
+}
+
+# Map source-level unclosed room names onto final (possibly storey-expanded)
+# zone names so expanded ::L<k> copies inherit an unclosed-shell diagnosis.
+building__expand_unclosed_rooms <- function(unclosed_rooms, surface_table) {
+    unclosed_rooms <- unique(as.character(unclosed_rooms))
+    unclosed_rooms <- unclosed_rooms[
+        !is.na(unclosed_rooms) & nzchar(unclosed_rooms)
+    ]
+    if (
+        length(unclosed_rooms) == 0L ||
+            is.null(surface_table) ||
+            nrow(surface_table) == 0L
+    ) {
+        return(character())
+    }
+    final_rooms <- collapse::funique(as.character(surface_table$ROOM))
+    base_rooms <- sub("::L[0-9]+$", "", final_rooms)
+    final_rooms[
+        final_rooms %in% unclosed_rooms | base_rooms %in% unclosed_rooms
+    ]
+}
+
+# Resolve target EnergyPlus Building Solar Distribution from the requested
+# destep_opts(solar_distribution = ...) setting and final zone geometry.
+building__resolve_solar_distribution <- function(
+    requested,
+    surface_table,
+    window_table,
+    unclosed_rooms = character(),
+    profile = eplus_geom__profile()
+) {
+    requested <- match.arg(
+        requested,
+        c("auto", "full_exterior", "full_interior_and_exterior")
+    )
+    solar_zones <- building__solar_receiving_zones(surface_table, window_table)
+    expanded_unclosed <- building__expand_unclosed_rooms(
+        unclosed_rooms,
+        surface_table
+    )
+    zones_dt <- geom__zone_convexity(
+        surface_table = surface_table,
+        zones = solar_zones,
+        unclosed_rooms = expanded_unclosed,
+        profile = profile
+    )
+    n_solar <- nrow(zones_dt)
+    nonconvex_idx <- which(!zones_dt$CONVEX)
+    n_nonconvex <- length(nonconvex_idx)
+
+    if (identical(requested, "auto")) {
+        if (n_solar == 0L) {
+            effective <- "FullExterior"
+            selection <- "auto_no_exterior_windows"
+        } else if (n_nonconvex == 0L) {
+            effective <- "FullInteriorAndExterior"
+            selection <- "auto_convex"
+        } else {
+            effective <- "FullExterior"
+            selection <- "auto_nonconvex_fallback"
+        }
+    } else if (identical(requested, "full_exterior")) {
+        effective <- "FullExterior"
+        selection <- "explicit_option"
+    } else {
+        effective <- "FullInteriorAndExterior"
+        selection <- "explicit_option"
+        if (n_nonconvex > 0L) {
+            bad_dt <- collapse::ss(zones_dt, nonconvex_idx)
+            warn(
+                sprintf(
+                    paste(
+                        "solar_distribution = 'full_interior_and_exterior' was",
+                        "explicitly requested, but %d solar-receiving zone(s)",
+                        "failed 3-D convexity/closure checks (%s); EnergyPlus",
+                        "may emit CHKBKS warnings or fall back to FullExterior."
+                    ),
+                    n_nonconvex,
+                    paste(utils::head(bad_dt$ZONE, 10L), collapse = ", ")
+                ),
+                class = "destep_nonconvex_solar_distribution",
+                zones = data.table::copy(bad_dt)
+            )
+        }
+    }
+
+    list(
+        requested = requested,
+        effective = effective,
+        selection = selection,
+        n_solar_zones = as.integer(n_solar),
+        n_nonconvex_zones = as.integer(n_nonconvex),
+        zones = zones_dt
+    )
+}
+
 # BUILDING -> Building
 # TODO: one IDF per BUILDING?
-building__convert <- function(dest, ep, which = NULL, compile = TRUE) {
+building__convert <- function(
+    dest,
+    ep,
+    which = NULL,
+    solar_distribution = NULL,
+    compile = TRUE
+) {
     checkmate::assert_flag(compile)
+    if (!is.null(solar_distribution)) {
+        checkmate::assert_choice(
+            solar_distribution,
+            c("FullExterior", "FullInteriorAndExterior")
+        )
+    }
     bld <- DBI::dbGetQuery(dest, "SELECT BUILDING_ID AS ID, NAME FROM BUILDING")
     assert_unique_name(bld$NAME, "building")
     data.table::setDT(bld)
@@ -89,16 +281,20 @@ building__convert <- function(dest, ep, which = NULL, compile = TRUE) {
     # model +Y axis. DeST stores the drawing-space south-vector angle from +X,
     # which gives the equivalent rotation after a 90-degree offset.
     north_axis <- building__north_axis(dest)
+    spec <- list(
+        name = bld$NAME,
+        north_axis = north_axis,
+        # Keep the maintained 9.0.1 generation baseline's six-day warmup
+        # minimum when selected features require a newer generation IDD.
+        minimum_number_of_warmup_days = 6L
+    )
+    if (!is.null(solar_distribution)) {
+        spec$solar_distribution <- solar_distribution
+    }
     records <- conv__spec_records(
         ep,
         "Building",
-        list(
-            name = bld$NAME,
-            north_axis = north_axis,
-            # Keep the maintained 9.0.1 generation baseline's six-day warmup
-            # minimum when selected features require a newer generation IDD.
-            minimum_number_of_warmup_days = 6L
-        )
+        spec
     )
 
     if (!compile) {
