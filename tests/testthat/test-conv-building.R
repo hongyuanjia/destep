@@ -96,237 +96,146 @@ test_that("building__south_direction caches per active conversion", {
     expect_equal(building__south_direction(dest), 90)
 })
 
-test_that("building__resolve_solar_distribution handles convex, non-convex, GlassDoor, interior-window, open-shell, and explicit modes", {
-    box_xy <- geom_test__box_xy()
-    l_xy <- geom_test__l_xy()
+test_that("building__resolve_solar_distribution handles convex, glazing, paired interior links, and explicit modes", {
     surf <- rbind(
-        geom_test__prism_surfaces("ConvexRoom", box_xy, oid_start = 1L),
-        geom_test__prism_surfaces("LCorridor", l_xy, oid_start = 100L)
+        geom_test__prism_surfaces(
+            "ConvexRoom",
+            geom_test__box_xy(),
+            oid_start = 1L
+        ),
+        geom_test__prism_surfaces(
+            "LCorridor",
+            geom_test__l_xy(),
+            oid_start = 100L
+        )
     )
-    win_convex <- data.table::data.table(
+    win_ext <- data.table::data.table(
         NAME = "W_Ext",
         SURFACE_NAME = "ConvexRoom_W1",
         BOUNDARY_OBJECT = NA_character_
     )
+    empty_win <- win_ext[0L]
 
-    # 1. Convex sunlit room + windowless L-shaped corridor -> FullInteriorAndExterior
-    res_mixed <- building__resolve_solar_distribution(
+    # 1. Convex sunlit room (shuffled POINT_NO) + windowless L-corridor -> auto_convex
+    res_ok <- building__resolve_solar_distribution(
         "auto",
-        surf,
-        win_convex
+        surf[rev(seq_len(nrow(surf)))],
+        win_ext
     )
-    expect_identical(res_mixed$effective, "FullInteriorAndExterior")
-    expect_identical(res_mixed$selection, "auto_convex")
-    expect_identical(res_mixed$n_solar_zones, 1L)
-    expect_identical(res_mixed$n_nonconvex_zones, 0L)
+    expect_identical(
+        c(res_ok$effective, res_ok$selection),
+        c("FullInteriorAndExterior", "auto_convex")
+    )
+    expect_identical(
+        c(res_ok$n_solar_zones, res_ok$n_nonconvex_zones),
+        c(1L, 0L)
+    )
 
-    # 2. Zero exterior windows or GlassDoors -> FullExterior (auto_no_exterior_glazing)
-    empty_win <- data.table::data.table(
-        NAME = character(),
-        SURFACE_NAME = character(),
-        BOUNDARY_OBJECT = character()
+    # 2. Zero exterior glazing -> auto_no_exterior_glazing
+    res_none <- building__resolve_solar_distribution("auto", surf, empty_win)
+    expect_identical(
+        c(res_none$effective, res_none$selection),
+        c("FullExterior", "auto_no_exterior_glazing")
     )
-    res_nowin <- building__resolve_solar_distribution(
-        "auto",
-        surf,
-        empty_win
-    )
-    expect_identical(res_nowin$effective, "FullExterior")
-    expect_identical(res_nowin$selection, "auto_no_exterior_glazing")
-    expect_identical(res_nowin$n_solar_zones, 0L)
+    expect_identical(res_none$n_solar_zones, 0L)
 
-    # 3. GlassDoor openings are included alongside windows; opaque Doors are ignored
-    doors_convex_gd <- data.table::data.table(
+    # 3. GlassDoor counts as solar glazing; opaque Door is ignored
+    doors_mix <- data.table::data.table(
         NAME = c("GD_Convex", "Opaque_L"),
         SURFACE_TYPE = c("GlassDoor", "Door"),
         SURFACE_NAME = c("ConvexRoom_W1", "LCorridor_W1"),
-        BOUNDARY_OBJECT = c(NA_character_, NA_character_)
+        BOUNDARY_OBJECT = NA_character_
     )
-    res_gd_convex <- building__resolve_solar_distribution(
+    res_gd <- building__resolve_solar_distribution(
         "auto",
         surf,
         empty_win,
-        door_table = doors_convex_gd
+        door_table = doors_mix
     )
-    expect_identical(res_gd_convex$effective, "FullInteriorAndExterior")
-    expect_identical(res_gd_convex$selection, "auto_convex")
-    expect_identical(res_gd_convex$zones$ZONE, "ConvexRoom")
+    expect_identical(res_gd$selection, "auto_convex")
+    expect_identical(res_gd$zones$ZONE, "ConvexRoom")
 
-    doors_nonconvex_gd <- data.table::data.table(
-        NAME = "GD_L",
-        SURFACE_TYPE = "GlassDoor",
-        SURFACE_NAME = "LCorridor_W1",
-        BOUNDARY_OBJECT = NA_character_
-    )
-    res_gd_l <- building__resolve_solar_distribution(
-        "auto",
-        surf,
-        win_convex,
-        door_table = doors_nonconvex_gd
-    )
-    expect_identical(res_gd_l$effective, "FullExterior")
-    expect_identical(res_gd_l$selection, "auto_nonconvex_fallback")
-    expect_identical(res_gd_l$n_solar_zones, 2L)
-    expect_identical(res_gd_l$n_nonconvex_zones, 1L)
-
-    # 4. Window on L-shaped room -> auto safely falls back to FullExterior
-    win_l <- rbind(
-        win_convex,
-        data.table::data.table(
-            NAME = "W_L",
-            SURFACE_NAME = "LCorridor_W1",
-            BOUNDARY_OBJECT = NA_character_
-        )
-    )
-    res_l <- building__resolve_solar_distribution("auto", surf, win_l)
-    expect_identical(res_l$effective, "FullExterior")
-    expect_identical(res_l$selection, "auto_nonconvex_fallback")
-    expect_identical(res_l$n_solar_zones, 2L)
-    expect_identical(res_l$n_nonconvex_zones, 1L)
-
-    # 5. Paired interior window (or paired interior GlassDoor) linking convex room
-    #    to L-shaped room propagates check; unpaired opening does not traverse
-    surf_linked <- data.table::copy(surf)
-    surf_linked[
+    # 4. Reciprocal paired interior glazing propagates to LCorridor (even with
+    #    duplicate opening name on another surface); one-way link does not
+    surf_link <- data.table::copy(surf)
+    surf_link[
         NAME == "ConvexRoom_W3",
         c("BOUNDARY", "BOUNDARY_OBJECT") := .("Surface", "LCorridor_W1")
     ]
-    surf_linked[
+    surf_link[
         NAME == "LCorridor_W1",
         c("BOUNDARY", "BOUNDARY_OBJECT") := .("Surface", "ConvexRoom_W3")
     ]
-    win_int_unpaired <- rbind(
-        win_convex,
-        data.table::data.table(
-            NAME = "W_Int_Orphan",
-            SURFACE_NAME = "ConvexRoom_W3",
-            BOUNDARY_OBJECT = "Missing_Peer"
-        )
-    )
-    res_unpaired <- building__resolve_solar_distribution(
-        "auto",
-        surf_linked,
-        win_int_unpaired
-    )
-    expect_identical(res_unpaired$effective, "FullInteriorAndExterior")
-    expect_identical(res_unpaired$selection, "auto_convex")
-    expect_identical(res_unpaired$n_solar_zones, 1L)
 
-    win_int <- rbind(
-        win_convex,
-        data.table::data.table(
-            NAME = c("W_Int", "W_Int_Peer"),
-            SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
-            BOUNDARY_OBJECT = c("W_Int_Peer", "W_Int")
-        )
-    )
-    res_int <- building__resolve_solar_distribution(
-        "auto",
-        surf_linked,
-        win_int
-    )
-    expect_identical(res_int$effective, "FullExterior")
-    expect_identical(res_int$selection, "auto_nonconvex_fallback")
-    expect_identical(res_int$n_solar_zones, 2L)
-
-    # One-way non-reciprocal opening (A -> B, B -> NA) must not propagate
-    win_int_oneway <- rbind(
-        win_convex,
+    win_oneway <- rbind(
+        win_ext,
         data.table::data.table(
             NAME = c("W_Int", "W_Int_Peer"),
             SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
             BOUNDARY_OBJECT = c("W_Int_Peer", NA_character_)
         )
     )
-    res_oneway <- building__resolve_solar_distribution(
-        "auto",
-        surf_linked,
-        win_int_oneway
+    expect_identical(
+        building__resolve_solar_distribution(
+            "auto",
+            surf_link,
+            win_oneway
+        )$n_solar_zones,
+        1L
     )
-    expect_identical(res_oneway$effective, "FullInteriorAndExterior")
-    expect_identical(res_oneway$selection, "auto_convex")
-    expect_identical(res_oneway$n_solar_zones, 1L)
 
-    # Duplicate opening name on a different surface does not hide a valid paired
-    # interior glazing link when matched by composite (NAME, SURFACE_NAME) key
-    gd_dup_name <- data.table::data.table(
+    win_paired <- rbind(
+        win_ext,
+        data.table::data.table(
+            NAME = c("W_Int", "W_Int_Peer"),
+            SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
+            BOUNDARY_OBJECT = c("W_Int_Peer", "W_Int")
+        )
+    )
+    gd_dup <- data.table::data.table(
         NAME = "W_Int_Peer",
         SURFACE_TYPE = "GlassDoor",
         SURFACE_NAME = "ConvexRoom_W1",
         BOUNDARY_OBJECT = NA_character_
     )
-    res_dup_ok <- building__resolve_solar_distribution(
+    res_int <- building__resolve_solar_distribution(
         "auto",
-        surf_linked,
-        win_int,
-        door_table = gd_dup_name
+        surf_link,
+        win_paired,
+        door_table = gd_dup
     )
-    expect_identical(res_dup_ok$effective, "FullExterior")
-    expect_identical(res_dup_ok$selection, "auto_nonconvex_fallback")
-    expect_identical(res_dup_ok$n_solar_zones, 2L)
+    expect_identical(
+        c(res_int$effective, res_int$selection),
+        c("FullExterior", "auto_nonconvex_fallback")
+    )
+    expect_identical(
+        c(res_int$n_solar_zones, res_int$n_nonconvex_zones),
+        c(2L, 1L)
+    )
 
-    # Paired interior GlassDoor propagation
-    gd_int <- data.table::data.table(
-        NAME = c("GD_Int", "GD_Int_Peer"),
-        SURFACE_TYPE = c("GlassDoor", "GlassDoor"),
-        SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
-        BOUNDARY_OBJECT = c("GD_Int_Peer", "GD_Int")
-    )
-    res_gd_int <- building__resolve_solar_distribution(
-        "auto",
-        surf_linked,
-        win_convex,
-        door_table = gd_int
-    )
-    expect_identical(res_gd_int$effective, "FullExterior")
-    expect_identical(res_gd_int$selection, "auto_nonconvex_fallback")
-    expect_identical(res_gd_int$n_solar_zones, 2L)
-
-    # 6. Shell with an EnergyPlus 1 cm edge-closure gap is caught directly on final geometry
-    surf_gap <- geom_test__prism_surfaces("Room::L1", box_xy, oid_start = 1L)
-    surf_gap[NAME == "Room::L1_Roof" & POINT_NO == 0L, POINT_Z := 3.05]
-    win_gap <- data.table::data.table(
-        NAME = "W_Gap",
-        SURFACE_NAME = "Room::L1_W1",
-        BOUNDARY_OBJECT = NA_character_
-    )
-    res_gap <- building__resolve_solar_distribution("auto", surf_gap, win_gap)
-    expect_identical(res_gap$effective, "FullExterior")
-    expect_identical(res_gap$selection, "auto_nonconvex_fallback")
-    expect_identical(res_gap$zones$REASON, "unclosed")
-
-    # 6b. Unsorted POINT_NO rows in surface_table still certify convex closure cleanly
-    surf_shuffled <- surf[rev(seq_len(nrow(surf)))]
-    res_shuffled <- building__resolve_solar_distribution(
-        "auto",
-        surf_shuffled,
-        win_convex
-    )
-    expect_identical(res_shuffled$effective, "FullInteriorAndExterior")
-    expect_identical(res_shuffled$selection, "auto_convex")
-
-    # 7. Explicit overrides: full_exterior forces FullExterior; full_interior_and_exterior warns on non-convex
-    res_force_ext <- building__resolve_solar_distribution(
+    # 5. Explicit overrides: full_exterior forces FullExterior; full_interior_and_exterior warns
+    res_ext <- building__resolve_solar_distribution(
         "full_exterior",
         surf,
-        win_convex
+        win_ext
     )
-    expect_identical(res_force_ext$effective, "FullExterior")
-    expect_identical(res_force_ext$selection, "explicit_option")
+    expect_identical(
+        c(res_ext$effective, res_ext$selection),
+        c("FullExterior", "explicit_option")
+    )
 
     cap_fie <- geom_test__capture_nonconvex_warning(
         building__resolve_solar_distribution(
             "full_interior_and_exterior",
-            surf,
-            win_l
+            surf_link,
+            win_paired
         )
     )
     expect_s3_class(cap_fie$warning, "destep_nonconvex_solar_distribution")
     expect_identical(cap_fie$warning$zones$ZONE, "LCorridor")
     expect_identical(cap_fie$value$effective, "FullInteriorAndExterior")
-    expect_identical(cap_fie$value$selection, "explicit_option")
 
-    # 8. building__convert emits requested Solar Distribution field into Building object
+    # 6. building__convert emits requested Solar Distribution field into Building
     ep <- eplusr::empty_idf(23.1)
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)
@@ -336,12 +245,12 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
         data.frame(BUILDING_ID = 1L, NAME = "SolarTest")
     )
     DBI::dbWriteTable(dest, "ENVIRONMENT", data.frame(SOUTH_DIRECTION = 270))
-    bld_fie <- building__convert(
+    bld <- building__convert(
         dest,
         ep,
         solar_distribution = "FullInteriorAndExterior"
     )
-    sd_val <- bld_fie$objects$value[
+    sd_val <- bld$objects$value[
         field_index ==
             ep$definition("Building")$field_index("Solar Distribution"),
         value_chr

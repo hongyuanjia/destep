@@ -66,24 +66,7 @@ geom_test__box_xy <- function(x0 = 0, y0 = 0, dx = 4, dy = 4) {
 
 # Return a 6-vertex CCW concave L-shaped footprint matrix for non-convex tests.
 geom_test__l_xy <- function(x0 = 10, y0 = 0) {
-    matrix(
-        c(
-            x0,
-            y0,
-            x0 + 4,
-            y0,
-            x0 + 4,
-            y0 + 2,
-            x0 + 2,
-            y0 + 2,
-            x0 + 2,
-            y0 + 4,
-            x0,
-            y0 + 4
-        ),
-        ncol = 2L,
-        byrow = TRUE
-    )
+    cbind(x0 + c(0, 4, 4, 2, 2, 0), y0 + c(0, 0, 2, 2, 4, 4))
 }
 
 # Capture and muffle destep_nonconvex_solar_distribution warnings in tests.

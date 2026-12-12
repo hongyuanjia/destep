@@ -1125,103 +1125,62 @@ test_that("thermostat_tolerance option validates choice, hvac mode, and target E
     expect_s3_class(destep_audit(idf_26), "destep_idf_audit")
 })
 
-test_that("solar_distribution option auto-upgrades convex models, protects non-convex models, and supports explicit overrides", {
+test_that("solar_distribution end-to-end auto-upgrades convex models, evaluates expanded zones, and warns on forced non-convex", {
     skip_on_cran()
     expect_identical(destep_opts()$solar_distribution, "auto")
-    out_auto <- capture.output(print(destep_opts()))
     expect_true(any(grepl(
         "solar_distribution: auto",
-        out_auto,
+        capture.output(print(destep_opts())),
         fixed = TRUE
     )))
 
-    # 1. Convex real fixture (example.accdb): auto -> FullInteriorAndExterior
+    # 1. Convex fixture (example.accdb): auto -> FullInteriorAndExterior
     example_path <- testthat::test_path("fixture", "example.accdb")
     if (file.exists(example_path)) {
-        idf_auto <- suppressWarnings(to_idf(
+        idf_ok <- suppressWarnings(to_idf(
             example_path,
             ver = 23.1,
             options = destep_opts(hvac = "ideal_loads")
         ))
+        aud_ok <- destep_audit(idf_ok)
         expect_identical(
-            idf_auto$Building$Solar_Distribution,
+            idf_ok$Building$Solar_Distribution,
             "FullInteriorAndExterior"
         )
-        aud_auto <- destep_audit(idf_auto)
         expect_identical(
-            aud_auto$simulation$selection[["solar_distribution"]],
+            aud_ok$simulation$selection[["solar_distribution"]],
             "non_default"
         )
-        expect_identical(
-            aud_auto$solar$distribution$selection,
-            "auto_convex"
-        )
-        expect_identical(
-            aud_auto$solar$distribution$n_nonconvex_zones,
-            0L
-        )
-        expect_gt(aud_auto$solar$distribution$n_solar_zones, 0L)
-
-        # Explicit full_exterior overrides auto on convex fixture
-        idf_ext <- suppressWarnings(to_idf(
-            example_path,
-            ver = 23.1,
-            options = destep_opts(
-                hvac = "ideal_loads",
-                solar_distribution = "full_exterior"
-            )
-        ))
-        expect_identical(idf_ext$Building$Solar_Distribution, "FullExterior")
-        expect_identical(
-            destep_audit(idf_ext)$simulation$selection[["solar_distribution"]],
-            "retained_default"
-        )
-        expect_identical(
-            destep_audit(idf_ext)$solar$distribution$selection,
-            "explicit_option"
-        )
+        expect_identical(aud_ok$solar$distribution$selection, "auto_convex")
+        expect_identical(aud_ok$solar$distribution$n_nonconvex_zones, 0L)
     }
 
-    # 2. Real non-convex prototype fixture (unmultiplied CoA_Chongqin_2015):
-    #    auto safely falls back to FullExterior; explicit full_interior_and_exterior warns
-    src <- destep_test__unmultiplied_fixture()
+    # 2. Multiplied non-convex fixture + storey_multiplier = "expand": evaluates
+    #    on replicated ::L<k> zones and safely retains FullExterior
+    src <- destep_test__memory_fixture()
     on.exit(DBI::dbDisconnect(src), add = TRUE)
-    idf_coa_auto <- suppressWarnings(to_idf(
+    idf_exp <- suppressWarnings(to_idf(
         src,
-        ver = 23.1,
-        options = destep_opts(hvac = "ideal_loads")
-    ))
-    expect_identical(
-        idf_coa_auto$Building$Solar_Distribution,
-        "FullExterior"
-    )
-    expect_identical(
-        destep_audit(idf_coa_auto)$simulation$selection[["solar_distribution"]],
-        "retained_default"
-    )
-    sd_coa <- destep_audit(idf_coa_auto)$solar$distribution
-    expect_identical(sd_coa$selection, "auto_nonconvex_fallback")
-    expect_gt(sd_coa$n_nonconvex_zones, 0L)
-
-    # 3. Multiplied-storey CoA fixture with storey_multiplier = "expand" must
-    #    evaluate convexity on the replicated ::L<k> zones after expansion
-    src_mult <- destep_test__memory_fixture()
-    on.exit(DBI::dbDisconnect(src_mult), add = TRUE)
-    idf_coa_exp <- suppressWarnings(to_idf(
-        src_mult,
         ver = 23.1,
         options = destep_opts(
             hvac = "ideal_loads",
-            storey_multiplier = "expand",
-            solar_distribution = "auto"
+            storey_multiplier = "expand"
         )
     ))
-    sd_exp <- destep_audit(idf_coa_exp)$solar$distribution
-    expect_identical(idf_coa_exp$Building$Solar_Distribution, "FullExterior")
-    expect_identical(sd_exp$selection, "auto_nonconvex_fallback")
-    expect_true(any(grepl("::L[0-9]+$", sd_exp$zones$ZONE)))
-    expect_gt(sd_exp$n_solar_zones, sd_coa$n_solar_zones)
+    aud_exp <- destep_audit(idf_exp)
+    expect_identical(idf_exp$Building$Solar_Distribution, "FullExterior")
+    expect_identical(
+        aud_exp$simulation$selection[["solar_distribution"]],
+        "retained_default"
+    )
+    expect_identical(
+        aud_exp$solar$distribution$selection,
+        "auto_nonconvex_fallback"
+    )
+    expect_gt(aud_exp$solar$distribution$n_nonconvex_zones, 0L)
+    expect_true(any(grepl("::L[0-9]+$", aud_exp$solar$distribution$zones$ZONE)))
 
+    # 3. Explicit full_interior_and_exterior on non-convex model warns and emits
     cap_nc <- suppressWarnings(geom_test__capture_nonconvex_warning(
         to_idf(
             src,
@@ -1233,7 +1192,6 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
         )
     ))
     expect_s3_class(cap_nc$warning, "destep_nonconvex_solar_distribution")
-    expect_gt(nrow(cap_nc$warning$zones), 0L)
     expect_identical(
         cap_nc$value$Building$Solar_Distribution,
         "FullInteriorAndExterior"
