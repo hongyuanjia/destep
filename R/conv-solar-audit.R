@@ -183,6 +183,28 @@ solar__distribution_record <- function(
     )
 }
 
+# Normalize an optional solar-distribution audit slot into the canonical record.
+solar__coerce_distribution <- function(distribution) {
+    if (is.null(distribution) || !is.list(distribution)) {
+        return(solar__distribution_record())
+    }
+    zones <- if (
+        is.data.frame(distribution$zones) && nrow(distribution$zones) > 0L
+    ) {
+        data.table::copy(data.table::as.data.table(distribution$zones))
+    } else {
+        geom__zone_convexity_table()
+    }
+    solar__distribution_record(
+        requested = distribution$requested,
+        effective = distribution$effective,
+        selection = distribution$selection,
+        n_solar_zones = distribution$n_solar_zones,
+        n_nonconvex_zones = distribution$n_nonconvex_zones,
+        zones = zones
+    )
+}
+
 # Combine source DeST solar-mode audit metadata with the target Building Solar
 # Distribution resolution so all solar diagnostics live under audit$solar.
 solar__audit <- function(dest, distribution = NULL) {

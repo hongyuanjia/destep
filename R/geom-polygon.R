@@ -1072,12 +1072,49 @@ geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
     c(build_chain(ord), build_chain(rev(ord)))
 }
 
+# Return the four EnergyPlus heat-transfer surface types used in zone shell
+# closure and 3-D convexity checks.
+geom__heat_transfer_types <- function() {
+    c("Wall", "Floor", "Ceiling", "Roof")
+}
+
+# Filter heat-transfer surfaces for a target set of zones and radix-sort once by
+# (ROOM, OUTPUT_ID, POINT_NO) so closure and convexity checks share ordered rows.
+geom__ordered_heat_transfer_surfaces <- function(
+    surface_table,
+    zones,
+    cols = NULL
+) {
+    if (
+        is.null(surface_table) ||
+            nrow(surface_table) == 0L ||
+            length(zones) == 0L
+    ) {
+        return(NULL)
+    }
+    ht_idx <- which(
+        surface_table$ROOM %in%
+            zones &
+            surface_table$TYPE %in% geom__heat_transfer_types()
+    )
+    if (length(ht_idx) == 0L) {
+        return(NULL)
+    }
+    ht <- if (is.null(cols)) {
+        collapse::ss(surface_table, ht_idx)
+    } else {
+        collapse::ss(surface_table, ht_idx, cols)
+    }
+    ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
+    collapse::ss(ht, ord)
+}
+
 # Test whether one ordered 3-D planar polygon is convex relative to its outward
 # normal via exact per-spanning-edge 2-D convex-hull boundary depth in meters.
 # Each non-hull vertex is measured strictly against its own spanning hull edge
 # (and checked for monotonic progression along that edge), rejecting deep U-/V-
-# notches, self-intersecting notches, gradual concave arcs, and 180-degree
-# foldback slits while tolerating sub-cm collinear jitter on short split edges.
+# notches, self-intersecting notches, gradual concave arcs, and exact 180-degree
+# foldback slits while tolerating sub-cm collinear jitter and acute convex angles.
 geom__polygon_is_convex_hull_depth <- function(
     coords,
     normal,
@@ -1089,9 +1126,18 @@ geom__polygon_is_convex_hull_depth <- function(
     if (n < 3L) {
         return(FALSE)
     }
+    if (length(normal) != 3L || any(!is.finite(normal))) {
+        return(FALSE)
+    }
+    normal <- as.double(normal)
+    n_norm <- sqrt(sum(normal * normal))
+    if (!is.finite(n_norm) || n_norm <= edge_tolerance) {
+        return(FALSE)
+    }
+    normal <- normal / n_norm
 
     # Build an orthonormal right-handed basis (u, v) spanning the face plane so
-    # u x v aligns with the outward normal (positive 2-D area = convex CCW).
+    # u x v aligns with the unit outward normal (positive 2-D area = convex CCW).
     ref <- if (abs(normal[[3L]]) < 0.9) c(0.0, 0.0, 1.0) else c(1.0, 0.0, 0.0)
     u <- c(
         ref[[2L]] * normal[[3L]] - ref[[3L]] * normal[[2L]],
@@ -1133,21 +1179,29 @@ geom__polygon_is_convex_hull_depth <- function(
         return(FALSE)
     }
 
-    # Require positive CCW signed area relative to outward normal.
+    # Require positive CCW signed area relative to outward normal. Any
+    # positive-area 3-vertex polygon in 2-D is strictly convex regardless of how
+    # acute its interior angles are.
     signed_area2 <- sum(px * py[nxt_k] - px[nxt_k] * py)
     if (!is.finite(signed_area2) || signed_area2 <= 0.0) {
         return(FALSE)
     }
+    if (nk == 3L) {
+        return(TRUE)
+    }
 
-    # Reject 180-degree foldback slits where consecutive edges reverse direction.
+    # Reject exact 180-degree foldback slits (collinear reversal with near-zero
+    # sine) while preserving valid acute convex corners (< 1 degree).
     tx <- ex / elen
     ty <- ey / elen
     dot_consec <- tx * tx[nxt_k] + ty * ty[nxt_k]
-    if (any(!is.finite(dot_consec)) || any(dot_consec < -0.9999)) {
+    cross_consec <- tx * ty[nxt_k] - ty * tx[nxt_k]
+    if (
+        any(!is.finite(dot_consec)) ||
+            any(!is.finite(cross_consec)) ||
+            any(dot_consec < -0.9999 & abs(cross_consec) <= 1e-6)
+    ) {
         return(FALSE)
-    }
-    if (nk == 3L) {
-        return(TRUE)
     }
 
     # Compute the CCW 2-D convex hull and verify strictly increasing cyclic order.
@@ -1187,28 +1241,30 @@ geom__polygon_is_convex_hull_depth <- function(
         }
         ax <- px[[i0]]
         ay <- py[[i0]]
-        sex <- px[[i1]] - ax
-        sey <- py[[i1]] - ay
-        slen <- sqrt(sex * sex + sey * sey)
-        if (!is.finite(slen) || slen <= edge_tolerance) {
+        span_dx <- px[[i1]] - ax
+        span_dy <- py[[i1]] - ay
+        span_len <- sqrt(span_dx * span_dx + span_dy * span_dy)
+        if (!is.finite(span_len) || span_len <= edge_tolerance) {
             return(FALSE)
         }
-        stx <- sex / slen
-        sty <- sey / slen
+        span_tx <- span_dx / span_len
+        span_ty <- span_dy / span_len
 
         vx <- px[mid] - ax
         vy <- py[mid] - ay
-        proj <- vx * stx + vy * sty
+        proj <- vx * span_tx + vy * span_ty
         if (
             any(!is.finite(proj)) ||
                 any(proj < -tolerance) ||
-                any(proj > slen + tolerance) ||
-                any(diff(c(0.0, proj, slen)) < -tolerance)
+                any(proj > span_len + tolerance) ||
+                any(diff(c(0.0, proj, span_len)) < -tolerance)
         ) {
             return(FALSE)
         }
-        clamped <- pmin(pmax(proj, 0.0), slen)
-        dist <- sqrt((vx - clamped * stx)^2 + (vy - clamped * sty)^2)
+        clamped <- pmin(pmax(proj, 0.0), span_len)
+        dist <- sqrt(
+            (vx - clamped * span_tx)^2 + (vy - clamped * span_ty)^2
+        )
         if (any(!is.finite(dist)) || any(dist > tolerance)) {
             return(FALSE)
         }
@@ -1225,7 +1281,8 @@ geom__zone_convexity <- function(
     surface_table,
     zones,
     unclosed_rooms = character(),
-    profile = eplus_geom__profile()
+    profile = eplus_geom__profile(),
+    preordered = FALSE
 ) {
     zones <- collapse::funique(as.character(zones))
     zones <- zones[!is.na(zones) & nzchar(zones)]
@@ -1242,7 +1299,27 @@ geom__zone_convexity <- function(
     out_reason <- rep.int("too_few_surfaces", n_zones)
     out_max_dist <- rep.int(NA_real_, n_zones)
 
-    if (is.null(surface_table) || nrow(surface_table) == 0L) {
+    ht <- if (isTRUE(preordered)) {
+        if (is.null(surface_table) || nrow(surface_table) == 0L) {
+            NULL
+        } else {
+            surface_table
+        }
+    } else {
+        geom__ordered_heat_transfer_surfaces(
+            surface_table,
+            zones = zones,
+            cols = c(
+                "OUTPUT_ID",
+                "ROOM",
+                "POINT_NO",
+                "POINT_X",
+                "POINT_Y",
+                "POINT_Z"
+            )
+        )
+    }
+    if (is.null(ht)) {
         return(geom__zone_convexity_table(
             zones,
             out_convex,
@@ -1250,34 +1327,14 @@ geom__zone_convexity <- function(
             out_max_dist
         ))
     }
-
-    ht_idx <- which(
-        surface_table$ROOM %in%
-            zones &
-            surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
-    )
-    if (length(ht_idx) == 0L) {
-        return(geom__zone_convexity_table(
-            zones,
-            out_convex,
-            out_reason,
-            out_max_dist
-        ))
-    }
-
-    ht <- collapse::ss(
-        surface_table,
-        ht_idx,
-        c("OUTPUT_ID", "ROOM", "POINT_NO", "POINT_X", "POINT_Y", "POINT_Z")
-    )
-    ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
-    ht <- collapse::ss(ht, ord)
 
     g_zone <- collapse::GRP(ht$ROOM, sort = FALSE)
     zone_rows <- collapse::gsplit(seq_len(nrow(ht)), g_zone)
     zone_match <- collapse::fmatch(zones, g_zone$groups[[1L]])
     unclosed_set <- unique(as.character(unclosed_rooms))
 
+    # Per-zone loop cannot be vectorized across zones because each zone has
+    # variable face/vertex counts, a 3x3 eigen() rank check, and early exits.
     for (i in seq_len(n_zones)) {
         z_name <- zones[[i]]
         if (z_name %in% unclosed_set) {
@@ -1391,7 +1448,9 @@ geom__zone_convexity <- function(
             next
         }
 
-        # Guard against a coplanar non-convex individual face polygon.
+        # Guard against a coplanar non-convex individual face polygon. Per-face
+        # loop cannot be vectorized because each polygon has variable vertex
+        # counts and runs a 2-D convex-hull check with early break on failure.
         face_starts <- g_face$group.starts
         face_sizes <- g_face$group.sizes
         face_convex <- TRUE

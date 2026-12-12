@@ -1469,23 +1469,7 @@ conv__build_idf_audit <- function(
             } else {
                 as.character(solar$target)
             },
-            distribution = if (
-                is.null(solar$distribution) || !is.list(solar$distribution)
-            ) {
-                empty_solar$distribution
-            } else {
-                solar__distribution_record(
-                    requested = solar$distribution$requested,
-                    effective = solar$distribution$effective,
-                    selection = solar$distribution$selection,
-                    n_solar_zones = solar$distribution$n_solar_zones,
-                    n_nonconvex_zones = solar$distribution$n_nonconvex_zones,
-                    zones = audit__or_empty(
-                        solar$distribution$zones,
-                        function() empty_solar$distribution$zones
-                    )
-                )
-            },
+            distribution = solar__coerce_distribution(solar$distribution),
             limits = if (is.null(solar$limits)) {
                 empty_solar$limits
             } else {

@@ -71,7 +71,7 @@ building__solar_receiving_zones <- function(
     }
 
     ht_idx <- which(
-        surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
+        surface_table$TYPE %in% geom__heat_transfer_types()
     )
     if (length(ht_idx) == 0L) {
         return(character())
@@ -161,39 +161,22 @@ building__resolve_solar_distribution <- function(
         window_table,
         door_table = door_table
     )
-    # Run the exact EnergyPlus 1 cm shell-closure diagnostic on the final
-    # solar-receiving surfaces sorted by (ROOM, OUTPUT_ID, POINT_NO) so both
-    # source-open rooms, 1 cm tolerance failures (engine_open), missing opposing
-    # walls, and storey-expanded ::L<k> copies are evaluated directly on their
-    # ordered emitted geometry.
-    detected_unclosed <- if (
-        length(solar_zones) > 0L &&
-            !is.null(surface_table) &&
-            nrow(surface_table) > 0L
-    ) {
-        solar_rows <- which(surface_table$ROOM %in% solar_zones)
-        if (length(solar_rows) > 0L) {
-            solar_surf <- collapse::ss(surface_table, solar_rows)
-            ord <- collapse::radixorderv(list(
-                solar_surf$ROOM,
-                solar_surf$OUTPUT_ID,
-                solar_surf$POINT_NO
-            ))
-            surface__energyplus_unclosed_rooms(
-                collapse::ss(solar_surf, ord),
-                profile = profile
-            )
-        } else {
-            character()
-        }
+    # Filter and sort heat-transfer surfaces once for both the EnergyPlus 1 cm
+    # shell-closure check and 3-D zone convexity diagnostics so source-open
+    # rooms, 1 cm tolerance failures (engine_open), missing opposing walls, and
+    # storey-expanded ::L<k> copies are evaluated on identical ordered geometry.
+    solar_ht <- geom__ordered_heat_transfer_surfaces(surface_table, solar_zones)
+    detected_unclosed <- if (!is.null(solar_ht)) {
+        surface__energyplus_unclosed_rooms(solar_ht, profile = profile)
     } else {
         character()
     }
     zones_dt <- geom__zone_convexity(
-        surface_table = surface_table,
+        surface_table = solar_ht,
         zones = solar_zones,
         unclosed_rooms = detected_unclosed,
-        profile = profile
+        profile = profile,
+        preordered = TRUE
     )
     n_solar <- nrow(zones_dt)
     nonconvex_idx <- which(!zones_dt$CONVEX)

@@ -703,6 +703,60 @@ test_that("geom__polygon_is_convex_hull_depth handles jitter, slits, concave arc
         tolerance = 0.01
     ))
 
+    # Exact 180-degree shallow 5 mm foldback slit is still rejected
+    shallow_slit <- matrix(
+        c(0, 0, 0, 4, 0, 0, 4, 2, 0, 3.995, 2, 0, 4, 2, 0, 4, 4, 0, 0, 4, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_false(geom__polygon_is_convex_hull_depth(
+        shallow_slit,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
+
+    # Acute convex triangle and 4-vertex sliver (< 0.81 deg) stay convex
+    acute_tri <- matrix(
+        c(0, 0, 0, 10, 0, 0, 10, 0.1, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    acute_quad <- matrix(
+        c(0, 0, 0, 10, 0, 0, 10, 0.1, 0, 9.5, 0.1, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_true(geom__polygon_is_convex_hull_depth(acute_tri, c(0, 0, 1)))
+    expect_true(geom__polygon_is_convex_hull_depth(acute_quad, c(0, 0, 1)))
+
+    # Non-unit outward normals preserve orthonormal tangent basis and meter tol
+    small_concavity <- matrix(
+        c(0, 0, 0, 2, 0.02, 0, 4, 0, 0, 4, 3, 0, 0, 3, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_true(geom__polygon_is_convex_hull_depth(
+        short_edge_jitter,
+        c(0, 0, 0.5),
+        tolerance = 0.01
+    ))
+    expect_false(geom__polygon_is_convex_hull_depth(
+        small_concavity,
+        c(0, 0, 0.5),
+        tolerance = 0.01
+    ))
+    expect_true(geom__polygon_is_convex_hull_depth(
+        short_edge_jitter,
+        c(0, 0, 50),
+        tolerance = 0.01
+    ))
+    expect_false(geom__polygon_is_convex_hull_depth(
+        small_concavity,
+        c(0, 0, 50),
+        tolerance = 0.01
+    ))
+    expect_false(geom__polygon_is_convex_hull_depth(rect, c(0, 0, 0)))
+
     expect_false(geom__polygon_is_convex_hull_depth(rect[1:2, ], c(0, 0, 1)))
 })
 
