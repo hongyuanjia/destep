@@ -14,6 +14,7 @@ destep_opts(
   hvac_options = NULL,
   storey_multiplier = "group",
   surface_convection = "dest",
+  solar_distribution = "auto",
   ventilation_density = "outdoor",
   occupant_sensible = "nominal",
   ventilation_control = "outdoor_band",
@@ -148,6 +149,23 @@ retains fixed source coefficients on walls, floors, roofs, windows and
 doors using ordinary EnergyPlus surface-property objects. \code{"energyplus"}
 omits these overrides so EnergyPlus selects its own coefficients.
 Furniture's internal-mass exchange definition is retained separately.}
+
+\item{solar_distribution}{[string] Target EnergyPlus \code{Building}
+\verb{Solar Distribution} selection. \code{"auto"} (default) evaluates 3-D zone
+convexity and shell closure across all solar-receiving zones (zones
+with exterior windows or \code{GlassDoor}s plus any zones linked through
+interior windows or \code{GlassDoor}s, evaluated on the final expanded
+geometry when \code{storey_multiplier = "expand"}): when at least one
+exterior window or \code{GlassDoor} exists and every solar-receiving zone
+is closed and convex, conversion selects \code{"FullInteriorAndExterior"};
+otherwise it safely retains \code{"FullExterior"}. \code{"full_exterior"} always
+writes \code{"FullExterior"}. \code{"full_interior_and_exterior"} always writes
+\code{"FullInteriorAndExterior"} and emits a
+\code{destep_nonconvex_solar_distribution} warning when any solar-receiving
+zone fails the convexity or closure check. The effective setting is
+recorded in \code{destep_audit(idf)$simulation$effective$solar_distribution},
+and the selection provenance and per-zone diagnostics are recorded in
+\code{destep_audit(idf)$solar$distribution}.}
 
 \item{ventilation_density}{[string] \code{"outdoor"} retains EnergyPlus's
 outdoor-density convention; \code{"standard"} uses its site standard

@@ -93,7 +93,9 @@ and \code{calendar}.}
 \code{response} singleton simulation settings and boundaries.}
 \item{\code{solar}}{Named list always containing \code{bindings} (typed
 \code{data.table}), \code{receivers} (typed \code{data.table}), \code{target} (character
-scalar), and \code{limits} (character vector).}
+scalar), \code{distribution} (requested/effective Building Solar
+Distribution, selection provenance, zone counts, and typed per-zone
+3-D convexity \code{data.table}), and \code{limits} (character vector).}
 \item{\code{auxiliary_energy}}{Named list recording non-heat-balance
 auxiliary electricity tables (\code{ENERGY_LIFT_ESCALATOR},
 \code{ENERGY_PUMP_FAN}, \code{ENERGY_PUMP_GROUP}) with \code{records} (typed

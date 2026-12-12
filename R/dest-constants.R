@@ -155,5 +155,16 @@ EP_EMS_PREFIXES <- list(
     vent_predict = "DeST_Vent_Predict_"
 )
 
+# EnergyPlus heat-transfer surface types participating in zone shell closure
+# and 3-D solar convexity diagnostics.
+EP_HEAT_TRANSFER_SURFACE_TYPES <- c("Wall", "Floor", "Ceiling", "Roof")
+
+# Supported values for destep_opts(solar_distribution = ...).
+DEST_SOLAR_DISTRIBUTION_MODES <- c(
+    "auto",
+    "full_exterior",
+    "full_interior_and_exterior"
+)
+
 # Shared Schedule:Constant name used for constant-1 minimum internal gains.
 DEST_INTERNAL_GAIN_ALWAYS_ON <- "Always On - DeST Minimum Internal Gains"

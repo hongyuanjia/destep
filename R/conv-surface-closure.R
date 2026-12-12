@@ -187,7 +187,7 @@ surface__energyplus_unclosed_rooms <- function(
     vertex_tolerance <- profile$closure_vertex_distance
     rooms <- collapse::funique(surface$ROOM)
     valid_rows <- which(
-        surface$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
+        surface$TYPE %in% EP_HEAT_TRANSFER_SURFACE_TYPES
     )
     filtered <- collapse::ss(surface, valid_rows)
     filt_oid <- filtered$OUTPUT_ID

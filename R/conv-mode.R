@@ -185,6 +185,22 @@
 #'       doors using ordinary EnergyPlus surface-property objects. `"energyplus"`
 #'       omits these overrides so EnergyPlus selects its own coefficients.
 #'       Furniture's internal-mass exchange definition is retained separately.
+#' @param solar_distribution \[string\] Target EnergyPlus `Building`
+#'       `Solar Distribution` selection. `"auto"` (default) evaluates 3-D zone
+#'       convexity and shell closure across all solar-receiving zones (zones
+#'       with exterior windows or `GlassDoor`s plus any zones linked through
+#'       interior windows or `GlassDoor`s, evaluated on the final expanded
+#'       geometry when `storey_multiplier = "expand"`): when at least one
+#'       exterior window or `GlassDoor` exists and every solar-receiving zone
+#'       is closed and convex, conversion selects `"FullInteriorAndExterior"`;
+#'       otherwise it safely retains `"FullExterior"`. `"full_exterior"` always
+#'       writes `"FullExterior"`. `"full_interior_and_exterior"` always writes
+#'       `"FullInteriorAndExterior"` and emits a
+#'       `destep_nonconvex_solar_distribution` warning when any solar-receiving
+#'       zone fails the convexity or closure check. The effective setting is
+#'       recorded in `destep_audit(idf)$simulation$effective$solar_distribution`,
+#'       and the selection provenance and per-zone diagnostics are recorded in
+#'       `destep_audit(idf)$solar$distribution`.
 #' @param ventilation_density \[string\] `"outdoor"` retains EnergyPlus's
 #'       outdoor-density convention; `"standard"` uses its site standard
 #'       density, closer to the audited DeST fixed-density air exchange.
@@ -262,6 +278,7 @@ destep_opts <- function(
     hvac_options = NULL,
     storey_multiplier = "group",
     surface_convection = "dest",
+    solar_distribution = "auto",
     ventilation_density = "outdoor",
     occupant_sensible = "nominal",
     ventilation_control = "outdoor_band",
@@ -331,6 +348,13 @@ destep_opts <- function(
     assert_option(
         checkmate::check_choice(surface_convection, c("dest", "energyplus")),
         "surface_convection"
+    )
+    assert_option(
+        checkmate::check_choice(
+            solar_distribution,
+            DEST_SOLAR_DISTRIBUTION_MODES
+        ),
+        "solar_distribution"
     )
     assert_option(
         checkmate::check_choice(ventilation_density, c("outdoor", "standard")),
@@ -416,6 +440,7 @@ destep_opts <- function(
             hvac_options = hvac_options,
             storey_multiplier = storey_multiplier,
             surface_convection = surface_convection,
+            solar_distribution = solar_distribution,
             ventilation_density = ventilation_density,
             occupant_sensible = occupant_sensible,
             ventilation_control = ventilation_control,
@@ -460,6 +485,7 @@ print.destep_options <- function(x, ...) {
     ))
     cat(sprintf("  storey_multiplier: %s\n", x$storey_multiplier))
     cat(sprintf("  surface_convection: %s\n", x$surface_convection))
+    cat(sprintf("  solar_distribution: %s\n", x$solar_distribution))
     cat(sprintf(
         "  ventilation: density=%s, control=%s\n",
         x$ventilation_density,
