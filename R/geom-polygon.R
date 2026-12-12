@@ -1025,11 +1025,75 @@ geom__polygon_caliper_width <- function(coords, frame = NULL) {
     max(proj) - min(proj)
 }
 
+# Construct the typed per-zone 3-D convexity diagnostic table used by
+# geom__zone_convexity() and audit__empty_solar().
+geom__zone_convexity_table <- function(
+    zone = character(),
+    convex = logical(),
+    reason = character(),
+    max_outside_dist_m = numeric()
+) {
+    data.table::data.table(
+        ZONE = as.character(zone),
+        CONVEX = as.logical(convex),
+        REASON = as.character(reason),
+        MAX_OUTSIDE_DIST_M = as.numeric(max_outside_dist_m)
+    )
+}
+
+# Compute the CCW 2-D convex hull vertex indices of (px, py) using Andrew's
+# monotone chain with preallocated index stacks (no grDevices dependency).
+geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
+    n <- length(px)
+    if (n < 3L) {
+        return(seq_len(n))
+    }
+    ord <- collapse::radixorderv(list(px, py))
+    lower <- integer(n)
+    nl <- 0L
+    for (k in seq_len(n)) {
+        idx <- ord[[k]]
+        while (nl >= 2L) {
+            a <- lower[[nl - 1L]]
+            b <- lower[[nl]]
+            cross <- (px[[b]] - px[[a]]) *
+                (py[[idx]] - py[[a]]) -
+                (py[[b]] - py[[a]]) * (px[[idx]] - px[[a]])
+            if (cross > tol) {
+                break
+            }
+            nl <- nl - 1L
+        }
+        nl <- nl + 1L
+        lower[[nl]] <- idx
+    }
+    upper <- integer(n)
+    nu <- 0L
+    for (k in rev(seq_len(n))) {
+        idx <- ord[[k]]
+        while (nu >= 2L) {
+            a <- upper[[nu - 1L]]
+            b <- upper[[nu]]
+            cross <- (px[[b]] - px[[a]]) *
+                (py[[idx]] - py[[a]]) -
+                (py[[b]] - py[[a]]) * (px[[idx]] - px[[a]])
+            if (cross > tol) {
+                break
+            }
+            nu <- nu - 1L
+        }
+        nu <- nu + 1L
+        upper[[nu]] <- idx
+    }
+    c(lower[seq_len(max(0L, nl - 1L))], upper[seq_len(max(0L, nu - 1L))])
+}
+
 # Test whether one ordered 3-D planar polygon is convex in its own outward
-# tangent plane. Normalizing each consecutive turn by edge length yields a
-# signed perpendicular offset in meters so collinear jitter within `tolerance`
-# is tolerated regardless of wall length while real re-entrant notches fail.
-geom__polygon_is_convex_3d <- function(
+# tangent plane via exact 2-D convex-hull boundary depth in meters. Every
+# non-hull vertex must lie within `tolerance` of the convex hull boundary,
+# hull vertices must preserve cyclic CCW order (rejecting self-intersections),
+# and 180-degree foldback slits are explicitly rejected.
+geom__polygon_is_convex_in_plane <- function(
     coords,
     normal,
     tolerance = 0.01,
@@ -1040,12 +1104,9 @@ geom__polygon_is_convex_3d <- function(
     if (n < 3L) {
         return(FALSE)
     }
-    if (n == 3L) {
-        return(TRUE)
-    }
 
     # Build an orthonormal right-handed basis (u, v) spanning the face plane so
-    # u x v aligns with the outward normal (positive 2-D turns = convex CCW).
+    # u x v aligns with the outward normal (positive 2-D area = convex CCW).
     ref <- if (abs(normal[[3L]]) < 0.9) c(0.0, 0.0, 1.0) else c(1.0, 0.0, 0.0)
     u <- c(
         ref[[2L]] * normal[[3L]] - ref[[3L]] * normal[[2L]],
@@ -1076,20 +1137,77 @@ geom__polygon_is_convex_3d <- function(
     if (nk < 3L) {
         return(FALSE)
     }
-    if (nk == 3L) {
-        return(TRUE)
-    }
 
     px <- px[keep]
     py <- py[keep]
     nxt_k <- seq_len(nk) %% nk + 1L
-    nxt2_k <- nxt_k %% nk + 1L
     ex <- px[nxt_k] - px
     ey <- py[nxt_k] - py
     elen <- sqrt(ex * ex + ey * ey)
-    cross <- ex * (py[nxt2_k] - py[nxt_k]) - ey * (px[nxt2_k] - px[nxt_k])
-    perp_dist <- cross / elen
-    all(is.finite(perp_dist)) && min(perp_dist) >= -tolerance
+    if (any(!is.finite(elen)) || any(elen <= edge_tolerance)) {
+        return(FALSE)
+    }
+
+    # Require positive CCW signed area relative to outward normal.
+    signed_area2 <- sum(px * py[nxt_k] - px[nxt_k] * py)
+    if (!is.finite(signed_area2) || signed_area2 <= 0.0) {
+        return(FALSE)
+    }
+
+    # Reject 180-degree foldback slits where consecutive edges reverse direction.
+    tx <- ex / elen
+    ty <- ey / elen
+    dot_consec <- tx * tx[nxt_k] + ty * ty[nxt_k]
+    if (any(!is.finite(dot_consec)) || any(dot_consec < -0.9999)) {
+        return(FALSE)
+    }
+    if (nk == 3L) {
+        return(TRUE)
+    }
+
+    # Compute the CCW 2-D convex hull and check cyclic order + boundary depth.
+    hull <- geom__convex_hull_2d(px, py)
+    nh <- length(hull)
+    if (nh < 3L) {
+        return(FALSE)
+    }
+    # Hull vertices must appear in strictly increasing cyclic polygon order.
+    min_pos <- which.min(hull)
+    hull_rot <- if (min_pos == 1L) {
+        hull
+    } else {
+        c(hull[seq.int(min_pos, nh)], hull[seq_len(min_pos - 1L)])
+    }
+    if (any(diff(hull_rot) <= 0L)) {
+        return(FALSE)
+    }
+    if (nh == nk) {
+        return(TRUE)
+    }
+
+    # Exact Euclidean distance from every non-hull vertex to every hull edge.
+    inner <- setdiff(seq_len(nk), hull)
+    hx <- px[hull]
+    hy <- py[hull]
+    h_nxt <- seq_len(nh) %% nh + 1L
+    hex <- hx[h_nxt] - hx
+    hey <- hy[h_nxt] - hy
+    hlen <- sqrt(hex * hex + hey * hey)
+    htx <- hex / hlen
+    hty <- hey / hlen
+
+    max_depth <- 0.0
+    for (idx in inner) {
+        vx <- px[[idx]] - hx
+        vy <- py[[idx]] - hy
+        proj <- pmin(pmax(vx * htx + vy * hty, 0.0), hlen)
+        dist2 <- (vx - proj * htx)^2 + (vy - proj * hty)^2
+        depth <- sqrt(min(dist2))
+        if (!is.finite(depth) || depth > max_depth) {
+            max_depth <- depth
+        }
+    }
+    is.finite(max_depth) && max_depth <= tolerance
 }
 
 # Diagnose 3-D polyhedron convexity and shell closure for a target set of zones
@@ -1107,12 +1225,7 @@ geom__zone_convexity <- function(
     zones <- zones[!is.na(zones) & nzchar(zones)]
     n_zones <- length(zones)
     if (n_zones == 0L) {
-        return(data.table::data.table(
-            ZONE = character(),
-            CONVEX = logical(),
-            REASON = character(),
-            MAX_OUTSIDE_DIST_M = numeric()
-        ))
+        return(geom__zone_convexity_table())
     }
 
     convex_tol <- profile$coordinate_distance
@@ -1124,11 +1237,11 @@ geom__zone_convexity <- function(
     out_max_dist <- rep.int(NA_real_, n_zones)
 
     if (is.null(surface_table) || nrow(surface_table) == 0L) {
-        return(data.table::data.table(
-            ZONE = zones,
-            CONVEX = out_convex,
-            REASON = out_reason,
-            MAX_OUTSIDE_DIST_M = out_max_dist
+        return(geom__zone_convexity_table(
+            zones,
+            out_convex,
+            out_reason,
+            out_max_dist
         ))
     }
 
@@ -1138,11 +1251,11 @@ geom__zone_convexity <- function(
             surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
     )
     if (length(ht_idx) == 0L) {
-        return(data.table::data.table(
-            ZONE = zones,
-            CONVEX = out_convex,
-            REASON = out_reason,
-            MAX_OUTSIDE_DIST_M = out_max_dist
+        return(geom__zone_convexity_table(
+            zones,
+            out_convex,
+            out_reason,
+            out_max_dist
         ))
     }
 
@@ -1202,17 +1315,22 @@ geom__zone_convexity <- function(
         ny <- newell$ny / newell$magnitude
         nz <- newell$nz / newell$magnitude
 
-        # A closed 3-D polyhedron satisfies the divergence identity sum(N_s) = 0
-        # and must have both upward- and downward-facing boundary components.
+        # A closed 3-D polyhedron satisfies sum(N_s) = 0 and its outward normals
+        # must positively span all three coordinate axes (catching shells missing
+        # a single face or an opposing pair of equal-area walls).
         total_area <- sum(newell$area)
         net_flux <- sqrt(
             sum(newell$nx)^2 + sum(newell$ny)^2 + sum(newell$nz)^2
         ) /
             2.0
         if (
-            !any(nz > 1e-3) ||
+            !any(nx > 1e-3) ||
+                !any(nx < -1e-3) ||
+                !any(ny > 1e-3) ||
+                !any(ny < -1e-3) ||
+                !any(nz > 1e-3) ||
                 !any(nz < -1e-3) ||
-                net_flux > max(area_tol, 1e-3 * total_area)
+                net_flux > max(area_tol, 1e-5 * total_area)
         ) {
             out_convex[[i]] <- FALSE
             out_reason[[i]] <- "unclosed"
@@ -1269,14 +1387,11 @@ geom__zone_convexity <- function(
         face_sizes <- g_face$group.sizes
         face_convex <- TRUE
         for (f in seq_len(n_faces)) {
-            if (face_sizes[[f]] <= 3L) {
-                next
-            }
             s0 <- face_starts[[f]]
             fidx <- seq.int(s0, s0 + face_sizes[[f]] - 1L)
             fcoords <- cbind(zx[fidx], zy[fidx], zz[fidx])
             if (
-                !geom__polygon_is_convex_3d(
+                !geom__polygon_is_convex_in_plane(
                     fcoords,
                     normals[f, ],
                     tolerance = convex_tol
@@ -1296,10 +1411,5 @@ geom__zone_convexity <- function(
         out_reason[[i]] <- "convex"
     }
 
-    data.table::data.table(
-        ZONE = zones,
-        CONVEX = out_convex,
-        REASON = out_reason,
-        MAX_OUTSIDE_DIST_M = out_max_dist
-    )
+    geom__zone_convexity_table(zones, out_convex, out_reason, out_max_dist)
 }

@@ -67,8 +67,8 @@ test_that("simulation__audit distinguishes explicit singleton fields from retain
         audit$effective$solar_distribution,
         "FullInteriorAndExterior"
     )
-    expect_identical(audit$selection[["terrain"]], "explicit")
-    expect_identical(audit$selection[["solar_distribution"]], "explicit")
+    expect_identical(audit$selection[["terrain"]], "non_default")
+    expect_identical(audit$selection[["solar_distribution"]], "non_default")
     expect_identical(
         audit$selection[["shadow_update_days"]],
         "retained_default"

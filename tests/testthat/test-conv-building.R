@@ -96,63 +96,12 @@ test_that("building__south_direction caches per active conversion", {
     expect_equal(building__south_direction(dest), 90)
 })
 
-test_that("building__resolve_solar_distribution handles convex, non-convex, mixed, interior-window, and explicit modes", {
-    make_prism <- function(room, xy, oid_start = 1L) {
-        n <- nrow(xy)
-        rows <- vector("list", n + 2L)
-        fl <- xy[rev(seq_len(n)), , drop = FALSE]
-        rows[[1L]] <- data.table::data.table(
-            OUTPUT_ID = oid_start,
-            NAME = paste0(room, "_Floor"),
-            ROOM = room,
-            TYPE = "Floor",
-            BOUNDARY = "Outdoors",
-            BOUNDARY_OBJECT = NA_character_,
-            POINT_NO = seq_len(n) - 1L,
-            POINT_X = fl[, 1L],
-            POINT_Y = fl[, 2L],
-            POINT_Z = rep(0, n)
-        )
-        rows[[2L]] <- data.table::data.table(
-            OUTPUT_ID = oid_start + 1L,
-            NAME = paste0(room, "_Roof"),
-            ROOM = room,
-            TYPE = "Roof",
-            BOUNDARY = "Outdoors",
-            BOUNDARY_OBJECT = NA_character_,
-            POINT_NO = seq_len(n) - 1L,
-            POINT_X = xy[, 1L],
-            POINT_Y = xy[, 2L],
-            POINT_Z = rep(3, n)
-        )
-        for (k in seq_len(n)) {
-            p1 <- xy[k, ]
-            p2 <- xy[(k %% n) + 1L, ]
-            rows[[k + 2L]] <- data.table::data.table(
-                OUTPUT_ID = oid_start + 1L + k,
-                NAME = sprintf("%s_W%d", room, k),
-                ROOM = room,
-                TYPE = "Wall",
-                BOUNDARY = "Outdoors",
-                BOUNDARY_OBJECT = NA_character_,
-                POINT_NO = 0:3,
-                POINT_X = c(p1[[1L]], p1[[1L]], p2[[1L]], p2[[1L]]),
-                POINT_Y = c(p1[[2L]], p1[[2L]], p2[[2L]], p2[[2L]]),
-                POINT_Z = c(3, 0, 0, 3)
-            )
-        }
-        data.table::rbindlist(rows)
-    }
-
-    box_xy <- matrix(c(0, 0, 4, 0, 4, 4, 0, 4), ncol = 2L, byrow = TRUE)
-    l_xy <- matrix(
-        c(10, 0, 14, 0, 14, 2, 12, 2, 12, 4, 10, 4),
-        ncol = 2L,
-        byrow = TRUE
-    )
+test_that("building__resolve_solar_distribution handles convex, non-convex, GlassDoor, interior-window, open-shell, and explicit modes", {
+    box_xy <- geom_test__box_xy()
+    l_xy <- geom_test__l_xy()
     surf <- rbind(
-        make_prism("ConvexRoom", box_xy, 1L),
-        make_prism("LCorridor", l_xy, 100L)
+        geom_test__prism_surfaces("ConvexRoom", box_xy, oid_start = 1L),
+        geom_test__prism_surfaces("LCorridor", l_xy, oid_start = 100L)
     )
     win_convex <- data.table::data.table(
         NAME = "W_Ext",
@@ -171,21 +120,56 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, mixe
     expect_identical(res_mixed$n_solar_zones, 1L)
     expect_identical(res_mixed$n_nonconvex_zones, 0L)
 
-    # 2. Zero exterior windows -> FullExterior (auto_no_exterior_windows)
+    # 2. Zero exterior windows or GlassDoors -> FullExterior (auto_no_exterior_windows)
+    empty_win <- data.table::data.table(
+        NAME = character(),
+        SURFACE_NAME = character(),
+        BOUNDARY_OBJECT = character()
+    )
     res_nowin <- building__resolve_solar_distribution(
         "auto",
         surf,
-        data.table::data.table(
-            NAME = character(),
-            SURFACE_NAME = character(),
-            BOUNDARY_OBJECT = character()
-        )
+        empty_win
     )
     expect_identical(res_nowin$effective, "FullExterior")
     expect_identical(res_nowin$selection, "auto_no_exterior_windows")
     expect_identical(res_nowin$n_solar_zones, 0L)
 
-    # 3. Window on L-shaped room -> auto safely falls back to FullExterior
+    # 3. GlassDoor openings are included alongside windows; opaque Doors are ignored
+    doors_convex_gd <- data.table::data.table(
+        NAME = c("GD_Convex", "Opaque_L"),
+        SURFACE_TYPE = c("GlassDoor", "Door"),
+        SURFACE_NAME = c("ConvexRoom_W1", "LCorridor_W1"),
+        BOUNDARY_OBJECT = c(NA_character_, NA_character_)
+    )
+    res_gd_convex <- building__resolve_solar_distribution(
+        "auto",
+        surf,
+        empty_win,
+        door_table = doors_convex_gd
+    )
+    expect_identical(res_gd_convex$effective, "FullInteriorAndExterior")
+    expect_identical(res_gd_convex$selection, "auto_convex")
+    expect_identical(res_gd_convex$zones$ZONE, "ConvexRoom")
+
+    doors_nonconvex_gd <- data.table::data.table(
+        NAME = "GD_L",
+        SURFACE_TYPE = "GlassDoor",
+        SURFACE_NAME = "LCorridor_W1",
+        BOUNDARY_OBJECT = NA_character_
+    )
+    res_gd_l <- building__resolve_solar_distribution(
+        "auto",
+        surf,
+        win_convex,
+        door_table = doors_nonconvex_gd
+    )
+    expect_identical(res_gd_l$effective, "FullExterior")
+    expect_identical(res_gd_l$selection, "auto_nonconvex_fallback")
+    expect_identical(res_gd_l$n_solar_zones, 2L)
+    expect_identical(res_gd_l$n_nonconvex_zones, 1L)
+
+    # 4. Window on L-shaped room -> auto safely falls back to FullExterior
     win_l <- rbind(
         win_convex,
         data.table::data.table(
@@ -200,7 +184,7 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, mixe
     expect_identical(res_l$n_solar_zones, 2L)
     expect_identical(res_l$n_nonconvex_zones, 1L)
 
-    # 4. Interior window linking sunlit convex room to L-shaped room propagates check
+    # 5. Interior window (or interior GlassDoor) linking convex room to L-shaped room propagates check
     surf_linked <- data.table::copy(surf)
     surf_linked[
         NAME == "ConvexRoom_W3",
@@ -227,23 +211,37 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, mixe
     expect_identical(res_int$selection, "auto_nonconvex_fallback")
     expect_identical(res_int$n_solar_zones, 2L)
 
-    # 5. Expanded ::L<k> zone inherits source unclosed-room flag
-    surf_exp <- make_prism("Room::L1", box_xy, 1L)
-    win_exp <- data.table::data.table(
-        NAME = "W_Exp",
+    # Interior GlassDoor propagation
+    gd_int <- data.table::data.table(
+        NAME = "GD_Int",
+        SURFACE_TYPE = "GlassDoor",
+        SURFACE_NAME = "ConvexRoom_W3",
+        BOUNDARY_OBJECT = "GD_Int_Peer"
+    )
+    res_gd_int <- building__resolve_solar_distribution(
+        "auto",
+        surf_linked,
+        win_convex,
+        door_table = gd_int
+    )
+    expect_identical(res_gd_int$effective, "FullExterior")
+    expect_identical(res_gd_int$selection, "auto_nonconvex_fallback")
+    expect_identical(res_gd_int$n_solar_zones, 2L)
+
+    # 6. Shell with an EnergyPlus 1 cm edge-closure gap is caught directly on final geometry
+    surf_gap <- geom_test__prism_surfaces("Room::L1", box_xy, oid_start = 1L)
+    surf_gap[NAME == "Room::L1_Roof" & POINT_NO == 0L, POINT_Z := 3.05]
+    win_gap <- data.table::data.table(
+        NAME = "W_Gap",
         SURFACE_NAME = "Room::L1_W1",
         BOUNDARY_OBJECT = NA_character_
     )
-    res_exp_unclosed <- building__resolve_solar_distribution(
-        "auto",
-        surf_exp,
-        win_exp,
-        unclosed_rooms = "Room"
-    )
-    expect_identical(res_exp_unclosed$effective, "FullExterior")
-    expect_identical(res_exp_unclosed$selection, "auto_nonconvex_fallback")
+    res_gap <- building__resolve_solar_distribution("auto", surf_gap, win_gap)
+    expect_identical(res_gap$effective, "FullExterior")
+    expect_identical(res_gap$selection, "auto_nonconvex_fallback")
+    expect_identical(res_gap$zones$REASON, "unclosed")
 
-    # 6. Explicit overrides: full_exterior forces FullExterior; full_interior_and_exterior warns on non-convex
+    # 7. Explicit overrides: full_exterior forces FullExterior; full_interior_and_exterior warns on non-convex
     res_force_ext <- building__resolve_solar_distribution(
         "full_exterior",
         surf,
@@ -269,7 +267,7 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, mixe
     expect_identical(res_force_fie$effective, "FullInteriorAndExterior")
     expect_identical(res_force_fie$selection, "explicit_option")
 
-    # 7. building__convert emits requested Solar Distribution field into Building object
+    # 8. building__convert emits requested Solar Distribution field into Building object
     ep <- eplusr::empty_idf(23.1)
     dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     on.exit(DBI::dbDisconnect(dest), add = TRUE)

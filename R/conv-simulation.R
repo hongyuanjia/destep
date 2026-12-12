@@ -63,7 +63,7 @@ simulation__audit <- function(ep) {
         val <- value[[1L]]
         # eplusr materializes IDD defaults on added Building objects, so match
         # against the target IDD default to distinguish retained defaults from
-        # non-default overrides without extra per-field parameters.
+        # non-default values without extra per-field parameters.
         sel <- if (
             !is.na(default_val) &&
                 identical(
@@ -73,7 +73,7 @@ simulation__audit <- function(ep) {
         ) {
             "retained_default"
         } else {
-            "explicit"
+            "non_default"
         }
         list(value = val, selection = sel)
     }

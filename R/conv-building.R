@@ -33,18 +33,43 @@ building__north_axis <- function(dest) {
 }
 
 # Identify every thermal zone that receives exterior beam solar radiation
-# directly (through an exterior window) or indirectly (by propagating across
-# interior windows linked to another zone). EnergyPlus only enforces zone
-# convexity under FullInteriorAndExterior on these solar-receiving enclosures.
-building__solar_receiving_zones <- function(surface_table, window_table) {
-    if (
-        is.null(surface_table) ||
-            nrow(surface_table) == 0L ||
-            is.null(window_table) ||
-            nrow(window_table) == 0L
-    ) {
+# directly (through an exterior window or GlassDoor) or indirectly (by
+# propagating across interior windows or GlassDoors linked to another zone).
+# EnergyPlus enforces zone convexity under FullInteriorAndExterior on these
+# solar-receiving enclosures.
+building__solar_receiving_zones <- function(
+    surface_table,
+    window_table,
+    door_table = NULL
+) {
+    if (is.null(surface_table) || nrow(surface_table) == 0L) {
         return(character())
     }
+    win_hosts <- if (!is.null(window_table) && nrow(window_table) > 0L) {
+        as.character(window_table$SURFACE_NAME)
+    } else {
+        character()
+    }
+    glass_door_hosts <- if (
+        !is.null(door_table) &&
+            nrow(door_table) > 0L &&
+            "SURFACE_TYPE" %in% names(door_table)
+    ) {
+        gd_idx <- which(door_table$SURFACE_TYPE == "GlassDoor")
+        if (length(gd_idx) > 0L) {
+            as.character(door_table$SURFACE_NAME[gd_idx])
+        } else {
+            character()
+        }
+    } else {
+        character()
+    }
+    w_hosts <- collapse::funique(c(win_hosts, glass_door_hosts))
+    w_hosts <- w_hosts[!is.na(w_hosts) & nzchar(w_hosts)]
+    if (length(w_hosts) == 0L) {
+        return(character())
+    }
+
     ht_idx <- which(
         surface_table$TYPE %in% c("Wall", "Floor", "Ceiling", "Roof")
     )
@@ -59,11 +84,6 @@ building__solar_receiving_zones <- function(surface_table, window_table) {
     g_surf <- collapse::GRP(ht$OUTPUT_ID, sort = FALSE)
     hosts <- collapse::ss(ht, g_surf$group.starts)
 
-    w_hosts <- collapse::funique(as.character(window_table$SURFACE_NAME))
-    w_hosts <- w_hosts[!is.na(w_hosts) & nzchar(w_hosts)]
-    if (length(w_hosts) == 0L) {
-        return(character())
-    }
     h_idx <- collapse::fmatch(w_hosts, hosts$NAME)
     valid <- collapse::whichNA(h_idx, invert = TRUE)
     if (length(valid) == 0L) {
@@ -79,8 +99,8 @@ building__solar_receiving_zones <- function(surface_table, window_table) {
         return(character())
     }
 
-    # Propagate through interior-window links so attached sunspaces and inner
-    # rooms receiving beam solar through interior glazing are checked together.
+    # Propagate through interior-window / interior-GlassDoor links with a
+    # preallocated boolean mask (no dynamic vector growth inside the loop).
     int_idx <- which(
         matched$BOUNDARY == "Surface" &
             !is.na(matched$BOUNDARY_OBJECT) &
@@ -104,38 +124,23 @@ building__solar_receiving_zones <- function(surface_table, window_table) {
     edge_from <- edge_from[keep_edge]
     edge_to <- edge_to[keep_edge]
 
-    visited <- seed_zones
+    all_zones <- collapse::funique(c(seed_zones, edge_from, edge_to))
+    from_id <- collapse::fmatch(edge_from, all_zones)
+    to_id <- collapse::fmatch(edge_to, all_zones)
+    visited <- logical(length(all_zones))
+    visited[collapse::fmatch(seed_zones, all_zones)] <- TRUE
+
     repeat {
-        reach_fwd <- edge_to[edge_from %in% visited]
-        reach_bwd <- edge_from[edge_to %in% visited]
-        nxt <- setdiff(collapse::funique(c(reach_fwd, reach_bwd)), visited)
-        if (length(nxt) == 0L) {
+        newly_reached <- unique(c(
+            to_id[visited[from_id] & !visited[to_id]],
+            from_id[visited[to_id] & !visited[from_id]]
+        ))
+        if (length(newly_reached) == 0L) {
             break
         }
-        visited <- c(visited, nxt)
+        visited[newly_reached] <- TRUE
     }
-    sort(visited)
-}
-
-# Map source-level unclosed room names onto final (possibly storey-expanded)
-# zone names so expanded ::L<k> copies inherit an unclosed-shell diagnosis.
-building__expand_unclosed_rooms <- function(unclosed_rooms, surface_table) {
-    unclosed_rooms <- unique(as.character(unclosed_rooms))
-    unclosed_rooms <- unclosed_rooms[
-        !is.na(unclosed_rooms) & nzchar(unclosed_rooms)
-    ]
-    if (
-        length(unclosed_rooms) == 0L ||
-            is.null(surface_table) ||
-            nrow(surface_table) == 0L
-    ) {
-        return(character())
-    }
-    final_rooms <- collapse::funique(as.character(surface_table$ROOM))
-    base_rooms <- sub("::L[0-9]+$", "", final_rooms)
-    final_rooms[
-        final_rooms %in% unclosed_rooms | base_rooms %in% unclosed_rooms
-    ]
+    sort(all_zones[visited])
 }
 
 # Resolve target EnergyPlus Building Solar Distribution from the requested
@@ -144,6 +149,7 @@ building__resolve_solar_distribution <- function(
     requested,
     surface_table,
     window_table,
+    door_table = NULL,
     unclosed_rooms = character(),
     profile = eplus_geom__profile()
 ) {
@@ -151,15 +157,40 @@ building__resolve_solar_distribution <- function(
         requested,
         c("auto", "full_exterior", "full_interior_and_exterior")
     )
-    solar_zones <- building__solar_receiving_zones(surface_table, window_table)
-    expanded_unclosed <- building__expand_unclosed_rooms(
-        unclosed_rooms,
-        surface_table
+    solar_zones <- building__solar_receiving_zones(
+        surface_table,
+        window_table,
+        door_table = door_table
     )
+    # Run the exact EnergyPlus 1 cm shell-closure diagnostic on the final
+    # solar-receiving surfaces so both source-open rooms, 1 cm tolerance
+    # failures (engine_open), missing opposing walls, and storey-expanded
+    # ::L<k> copies are evaluated directly on their emitted geometry.
+    detected_unclosed <- if (
+        length(solar_zones) > 0L &&
+            !is.null(surface_table) &&
+            nrow(surface_table) > 0L
+    ) {
+        solar_rows <- which(surface_table$ROOM %in% solar_zones)
+        if (length(solar_rows) > 0L) {
+            surface__energyplus_unclosed_rooms(
+                collapse::ss(surface_table, solar_rows),
+                profile = profile
+            )
+        } else {
+            character()
+        }
+    } else {
+        character()
+    }
+    all_unclosed <- collapse::funique(c(
+        as.character(unclosed_rooms),
+        detected_unclosed
+    ))
     zones_dt <- geom__zone_convexity(
         surface_table = surface_table,
         zones = solar_zones,
-        unclosed_rooms = expanded_unclosed,
+        unclosed_rooms = all_unclosed,
         profile = profile
     )
     n_solar <- nrow(zones_dt)

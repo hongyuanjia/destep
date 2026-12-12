@@ -1150,7 +1150,7 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
         aud_auto <- destep_audit(idf_auto)
         expect_identical(
             aud_auto$simulation$selection[["solar_distribution"]],
-            "explicit"
+            "non_default"
         )
         expect_identical(
             aud_auto$solar$distribution$selection,

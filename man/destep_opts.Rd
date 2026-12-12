@@ -153,13 +153,13 @@ Furniture's internal-mass exchange definition is retained separately.}
 \item{solar_distribution}{[string] Target EnergyPlus \code{Building}
 \verb{Solar Distribution} selection. \code{"auto"} (default) evaluates 3-D zone
 convexity and shell closure across all solar-receiving zones (zones
-with exterior windows plus any zones linked through interior windows,
-evaluated on the final expanded geometry when
-\code{storey_multiplier = "expand"}): when at least one exterior window
-exists and every solar-receiving zone is closed and convex, conversion
-selects \code{"FullInteriorAndExterior"}; otherwise it safely retains
-\code{"FullExterior"}. \code{"full_exterior"} always writes \code{"FullExterior"}.
-\code{"full_interior_and_exterior"} always writes
+with exterior windows or \code{GlassDoor}s plus any zones linked through
+interior windows or \code{GlassDoor}s, evaluated on the final expanded
+geometry when \code{storey_multiplier = "expand"}): when at least one
+exterior window or \code{GlassDoor} exists and every solar-receiving zone
+is closed and convex, conversion selects \code{"FullInteriorAndExterior"};
+otherwise it safely retains \code{"FullExterior"}. \code{"full_exterior"} always
+writes \code{"FullExterior"}. \code{"full_interior_and_exterior"} always writes
 \code{"FullInteriorAndExterior"} and emits a
 \code{destep_nonconvex_solar_distribution} warning when any solar-receiving
 zone fails the convexity or closure check. The effective setting is

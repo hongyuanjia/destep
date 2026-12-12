@@ -481,36 +481,17 @@ to_idf <- function(
         internal_gains <- expanded$internal_gains
         storey_expansion_audit <- expanded$audit
     }
-    unclosed_source_rooms <- if (
-        !is.null(surface) &&
-            !is.null(surface$audit$geometry_repairs$unclosed_source_rooms)
-    ) {
-        surface$audit$geometry_repairs$unclosed_source_rooms$room
-    } else {
-        character()
-    }
     solar_distribution_res <- building__resolve_solar_distribution(
         requested = options$solar_distribution,
         surface_table = surface_table,
         window_table = window_table,
-        unclosed_rooms = unclosed_source_rooms,
+        door_table = door_table,
         profile = geometry_profile
     )
-    # Omit Building Solar Distribution when auto retains EnergyPlus's default
-    # FullExterior so simulation__audit(ep) accurately distinguishes retained
-    # IDD defaults from upgraded or explicitly requested settings.
-    emit_solar_dist <- if (
-        identical(solar_distribution_res$requested, "auto") &&
-            identical(solar_distribution_res$effective, "FullExterior")
-    ) {
-        NULL
-    } else {
-        solar_distribution_res$effective
-    }
     building <- building__convert(
         tmpdb,
         ep,
-        solar_distribution = emit_solar_dist,
+        solar_distribution = solar_distribution_res$effective,
         compile = FALSE
     )
     const <- const__convert(

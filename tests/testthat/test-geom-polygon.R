@@ -583,22 +583,22 @@ test_that("profile closure/warp tolerances and edge/caliper helpers behave as sp
     )
 })
 
-test_that("geom__polygon_is_convex_3d distinguishes convex faces, collinear jitter, and re-entrant notches", {
+test_that("geom__polygon_is_convex_in_plane handles short-edge jitter, foldback slits, and concave arcs", {
     rect <- matrix(
         c(0, 0, 0, 10, 0, 0, 10, 3, 0, 0, 3, 0),
         ncol = 3L,
         byrow = TRUE
     )
-    expect_true(geom__polygon_is_convex_3d(rect, c(0, 0, 1)))
+    expect_true(geom__polygon_is_convex_in_plane(rect, c(0, 0, 1)))
 
-    # 1 mm inward collinear jitter on a 100 m wall stays within the 1 cm metric tolerance
-    long_jitter <- matrix(
-        c(0, 0, 0, 50, 0.001, 0, 100, 0, 0, 100, 3, 0, 0, 3, 0),
+    # 0.5 mm collinear jitter on a 2 cm split edge before a 5 m edge stays convex
+    short_edge_jitter <- matrix(
+        c(0, 0, 0, 0.02, 0.0005, 0, 5.02, 0, 0, 5.02, 3, 0, 0, 3, 0),
         ncol = 3L,
         byrow = TRUE
     )
-    expect_true(geom__polygon_is_convex_3d(
-        long_jitter,
+    expect_true(geom__polygon_is_convex_in_plane(
+        short_edge_jitter,
         c(0, 0, 1),
         tolerance = 0.01
     ))
@@ -609,76 +609,53 @@ test_that("geom__polygon_is_convex_3d distinguishes convex faces, collinear jitt
         ncol = 3L,
         byrow = TRUE
     )
-    expect_false(geom__polygon_is_convex_3d(l_poly, c(0, 0, 1)))
-    expect_false(geom__polygon_is_convex_3d(rect[1:2, ], c(0, 0, 1)))
+    expect_false(geom__polygon_is_convex_in_plane(l_poly, c(0, 0, 1)))
+
+    # 180-degree foldback slit (cross = 0, dot = -1) is rejected
+    slit_poly <- matrix(
+        c(0, 0, 0, 4, 0, 0, 4, 2, 0, 2, 2, 0, 4, 2, 0, 4, 4, 0, 0, 4, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_false(geom__polygon_is_convex_in_plane(slit_poly, c(0, 0, 1)))
+
+    # Multi-segment gradual concave arc (< 0.01 m per-step turn, 0.20 m total sag)
+    xs <- seq(0, 4, length.out = 25L)
+    ys <- 0.20 * sin(pi * xs / 4)
+    arc_poly <- rbind(
+        cbind(xs, ys, 0),
+        matrix(c(4, 3, 0, 0, 3, 0), ncol = 3L, byrow = TRUE)
+    )
+    expect_false(geom__polygon_is_convex_in_plane(
+        arc_poly,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
+
+    expect_false(geom__polygon_is_convex_in_plane(rect[1:2, ], c(0, 0, 1)))
 })
 
 test_that("geom__zone_convexity certifies closed convex shells and catches non-convex or open zones", {
-    make_prism_surfaces <- function(room, xy, z0 = 0, z1 = 3, oid_start = 1L) {
-        n <- nrow(xy)
-        rows <- vector("list", n + 2L)
-        # Floor (clockwise from above -> outward normal -Z)
-        fl <- xy[rev(seq_len(n)), , drop = FALSE]
-        rows[[1L]] <- data.table::data.table(
-            OUTPUT_ID = oid_start,
-            NAME = paste0(room, "_Floor"),
-            ROOM = room,
-            TYPE = "Floor",
-            BOUNDARY = "Outdoors",
-            BOUNDARY_OBJECT = NA_character_,
-            POINT_NO = seq_len(n) - 1L,
-            POINT_X = fl[, 1L],
-            POINT_Y = fl[, 2L],
-            POINT_Z = rep(z0, n)
-        )
-        # Roof (CCW from above -> outward normal +Z)
-        rows[[2L]] <- data.table::data.table(
-            OUTPUT_ID = oid_start + 1L,
-            NAME = paste0(room, "_Roof"),
-            ROOM = room,
-            TYPE = "Roof",
-            BOUNDARY = "Outdoors",
-            BOUNDARY_OBJECT = NA_character_,
-            POINT_NO = seq_len(n) - 1L,
-            POINT_X = xy[, 1L],
-            POINT_Y = xy[, 2L],
-            POINT_Z = rep(z1, n)
-        )
-        for (k in seq_len(n)) {
-            p1 <- xy[k, ]
-            p2 <- xy[(k %% n) + 1L, ]
-            rows[[k + 2L]] <- data.table::data.table(
-                OUTPUT_ID = oid_start + 1L + k,
-                NAME = sprintf("%s_W%d", room, k),
-                ROOM = room,
-                TYPE = "Wall",
-                BOUNDARY = "Outdoors",
-                BOUNDARY_OBJECT = NA_character_,
-                POINT_NO = 0:3,
-                POINT_X = c(p1[[1L]], p1[[1L]], p2[[1L]], p2[[1L]]),
-                POINT_Y = c(p1[[2L]], p1[[2L]], p2[[2L]], p2[[2L]]),
-                POINT_Z = c(z1, z0, z0, z1)
-            )
-        }
-        data.table::rbindlist(rows)
-    }
+    box_xy <- geom_test__box_xy()
+    l_xy <- geom_test__l_xy()
 
-    box_xy <- matrix(c(0, 0, 4, 0, 4, 4, 0, 4), ncol = 2L, byrow = TRUE)
-    l_xy <- matrix(
-        c(10, 0, 14, 0, 14, 2, 12, 2, 12, 4, 10, 4),
-        ncol = 2L,
-        byrow = TRUE
-    )
-
-    s_box <- make_prism_surfaces("Box", box_xy, oid_start = 1L)
-    s_l <- make_prism_surfaces("LRoom", l_xy, oid_start = 100L)
-    s_open <- make_prism_surfaces("OpenBox", box_xy, oid_start = 200L)[
+    s_box <- geom_test__prism_surfaces("Box", box_xy, oid_start = 1L)
+    s_l <- geom_test__prism_surfaces("LRoom", l_xy, oid_start = 100L)
+    s_open <- geom_test__prism_surfaces("OpenBox", box_xy, oid_start = 200L)[
         TYPE != "Roof"
+    ]
+    # Box missing two opposite equal-area walls (zero net flux, positive signed vol)
+    s_opp_open <- geom_test__prism_surfaces(
+        "OppOpen",
+        box_xy,
+        oid_start = 250L
+    )[
+        !NAME %in% c("OppOpen_W1", "OppOpen_W3")
     ]
     # Add a double-sided interior freestanding partition wall inside a convex shell
     # (opposite faces cancel net flux so closure holds while 3-D convexity fails)
     s_part <- rbind(
-        make_prism_surfaces("PartBox", box_xy, oid_start = 300L),
+        geom_test__prism_surfaces("PartBox", box_xy, oid_start = 300L),
         data.table::data.table(
             OUTPUT_ID = 398L,
             NAME = "PartBox_PartA",
@@ -705,22 +682,30 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
         )
     )
 
-    all_s <- rbind(s_box, s_l, s_open, s_part)
+    all_s <- rbind(s_box, s_l, s_open, s_opp_open, s_part)
     res <- geom__zone_convexity(
         all_s,
-        zones = c("Box", "LRoom", "OpenBox", "PartBox", "MissingRoom")
+        zones = c(
+            "Box",
+            "LRoom",
+            "OpenBox",
+            "OppOpen",
+            "PartBox",
+            "MissingRoom"
+        )
     )
 
     expect_equal(
         res$ZONE,
-        c("Box", "LRoom", "OpenBox", "PartBox", "MissingRoom")
+        c("Box", "LRoom", "OpenBox", "OppOpen", "PartBox", "MissingRoom")
     )
-    expect_equal(res$CONVEX, c(TRUE, FALSE, FALSE, FALSE, FALSE))
+    expect_equal(res$CONVEX, c(TRUE, FALSE, FALSE, FALSE, FALSE, FALSE))
     expect_equal(
         res$REASON,
         c(
             "convex",
             "non_convex_3d",
+            "unclosed",
             "unclosed",
             "non_convex_3d",
             "too_few_surfaces"
@@ -728,7 +713,7 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
     )
     expect_true(res$MAX_OUTSIDE_DIST_M[[1L]] <= 0.01)
     expect_true(res$MAX_OUTSIDE_DIST_M[[2L]] > 1.5)
-    expect_true(res$MAX_OUTSIDE_DIST_M[[4L]] > 1.5)
+    expect_true(res$MAX_OUTSIDE_DIST_M[[5L]] > 1.5)
 
     # Known unclosed room flag rejects even a geometrically closed shell
     res_unclosed <- geom__zone_convexity(

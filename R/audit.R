@@ -962,12 +962,7 @@ audit__empty_solar <- function() {
             selection = "auto_no_exterior_windows",
             n_solar_zones = 0L,
             n_nonconvex_zones = 0L,
-            zones = data.table::data.table(
-                ZONE = character(),
-                CONVEX = logical(),
-                REASON = character(),
-                MAX_OUTSIDE_DIST_M = numeric()
-            )
+            zones = geom__zone_convexity_table()
         ),
         limits = c(
             "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",

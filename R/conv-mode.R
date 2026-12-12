@@ -188,13 +188,13 @@
 #' @param solar_distribution \[string\] Target EnergyPlus `Building`
 #'       `Solar Distribution` selection. `"auto"` (default) evaluates 3-D zone
 #'       convexity and shell closure across all solar-receiving zones (zones
-#'       with exterior windows plus any zones linked through interior windows,
-#'       evaluated on the final expanded geometry when
-#'       `storey_multiplier = "expand"`): when at least one exterior window
-#'       exists and every solar-receiving zone is closed and convex, conversion
-#'       selects `"FullInteriorAndExterior"`; otherwise it safely retains
-#'       `"FullExterior"`. `"full_exterior"` always writes `"FullExterior"`.
-#'       `"full_interior_and_exterior"` always writes
+#'       with exterior windows or `GlassDoor`s plus any zones linked through
+#'       interior windows or `GlassDoor`s, evaluated on the final expanded
+#'       geometry when `storey_multiplier = "expand"`): when at least one
+#'       exterior window or `GlassDoor` exists and every solar-receiving zone
+#'       is closed and convex, conversion selects `"FullInteriorAndExterior"`;
+#'       otherwise it safely retains `"FullExterior"`. `"full_exterior"` always
+#'       writes `"FullExterior"`. `"full_interior_and_exterior"` always writes
 #'       `"FullInteriorAndExterior"` and emits a
 #'       `destep_nonconvex_solar_distribution` warning when any solar-receiving
 #'       zone fails the convexity or closure check. The effective setting is
