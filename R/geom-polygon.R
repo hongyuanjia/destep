@@ -1076,11 +1076,7 @@ geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
 
 # Filter heat-transfer surfaces for a target set of zones and radix-sort once by
 # (ROOM, OUTPUT_ID, POINT_NO) so closure and convexity checks share ordered rows.
-geom__ordered_heat_transfer_surfaces <- function(
-    surface_table,
-    zones,
-    cols = NULL
-) {
+geom__ordered_heat_transfer_surfaces <- function(surface_table, zones) {
     if (
         is.null(surface_table) ||
             nrow(surface_table) == 0L ||
@@ -1096,11 +1092,19 @@ geom__ordered_heat_transfer_surfaces <- function(
     if (length(ht_idx) == 0L) {
         return(NULL)
     }
-    ht <- if (is.null(cols)) {
-        collapse::ss(surface_table, ht_idx)
-    } else {
-        collapse::ss(surface_table, ht_idx, cols)
-    }
+    ht <- collapse::ss(
+        surface_table,
+        ht_idx,
+        c(
+            "OUTPUT_ID",
+            "ROOM",
+            "TYPE",
+            "POINT_NO",
+            "POINT_X",
+            "POINT_Y",
+            "POINT_Z"
+        )
+    )
     ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
     collapse::ss(ht, ord)
 }
@@ -1113,6 +1117,8 @@ geom__polygon_2d_self_intersects <- function(px, py, tol = 1e-12) {
         return(FALSE)
     }
     nxt <- seq_len(nk) %% nk + 1L
+    # Test whether point (cx, cy) lies within the axis-aligned bounding box of
+    # collinear segment (ax, ay)-(bx, by) within floating-point tolerance `tol`.
     on_seg <- function(ax, ay, bx, by, cx, cy) {
         cx >= min(ax, bx) - tol &&
             cx <= max(ax, bx) + tol &&
@@ -1341,7 +1347,9 @@ geom__polygon_is_convex_hull_depth <- function(
         dist <- sqrt(
             (vx - clamped * span_tx)^2 + (vy - clamped * span_ty)^2
         )
-        if (any(!is.finite(dist)) || any(dist > tolerance)) {
+        # Allow edge_tolerance ULP slack so exact boundary jitter (e.g. 0.01 m)
+        # stays translation-invariant under IEEE-754 coordinate offsets.
+        if (any(!is.finite(dist)) || any(dist > tolerance + edge_tolerance)) {
             return(FALSE)
         }
     }
@@ -1349,14 +1357,15 @@ geom__polygon_is_convex_hull_depth <- function(
 }
 
 # Diagnose 3-D polyhedron convexity and shell closure for a target set of zones
-# using both EnergyPlus's exact SolarShading.cc CHKBKS fan-vector dot-product
-# criterion (DOTP <= 0.0009) and unit-normal half-space distance (<= 0.01 m),
-# plus edge-pairing shell closure (`surface__energyplus_unclosed_rooms()`) and
-# per-face 2-D convexity in each face's tangent plane.
+# using EnergyPlus's SolarShading.cc CHKBKS criterion (post-simplification fan
+# cross-product for >= 9.4 and unscaled 3-vertex cross product for < 9.4, with
+# DOTP <= 0.0009 across shell and opening vertices), unit-normal half-space
+# distance (<= 0.01 m), internal edge-pairing shell closure, and per-face 2-D
+# convexity in each face's tangent plane.
 geom__zone_convexity <- function(
     surface_table,
     zones,
-    unclosed_rooms = NULL,
+    opening_table = NULL,
     profile = eplus_geom__profile()
 ) {
     zones <- collapse::funique(as.character(zones))
@@ -1369,37 +1378,25 @@ geom__zone_convexity <- function(
     convex_tol <- profile$coordinate_distance
     area_tol <- profile$area
     # EnergyPlus SolarShading.cc CHKBKS raises a Severe error whenever
-    # dot(CVec, Vertex_back - Vertex_1_rec) > 0.0009 (where CVec is the average
-    # fan cross-product vector divided by NVRS).
+    # dot(CVec, Vertex_back - Vertex_ref) > 0.0009.
     chkbks_tol <- 0.0009
+    use_legacy_chkbks <- profile$version < numeric_version("9.4")
     # Positive-volume cutoff (1 cm^3) rejects collapsed/inverted shells without
     # flagging tiny valid closets.
     vol_tol <- 1e-6
-    # Normal-Gram minimum eigenvalue cutoff rejects coplanar or 2-D-rank open
-    # shells (e.g. rotated prisms missing opposing walls) across arbitrary
-    # orientations while staying well below unit-rank closed shells (~2.0).
-    rank_eig_tol <- 1e-6
-    # Relative net-flux imbalance cutoff (0.001% of total shell area) catches
-    # missing faces on large rooms where absolute area_tol alone is too tight.
-    rel_flux_tol <- 1e-5
+    # Normal-Gram minimum eigenvalue cutoff (6 orders above ~1e-16 machine zero)
+    # rejects coplanar or 2-D-rank open shells while accepting skewed closed
+    # rank-3 parallelogram prisms.
+    rank_eig_tol <- 1e-10
+    # Relative net-flux roundoff cutoff (1e-9 of total area) catches sub-cm open
+    # gaps on large halls while absorbing IEEE-754 cancellation noise.
+    rel_flux_tol <- 1e-9
 
     out_convex <- logical(n_zones)
     out_reason <- rep.int("too_few_surfaces", n_zones)
     out_max_dist <- rep.int(NA_real_, n_zones)
 
-    ht <- geom__ordered_heat_transfer_surfaces(
-        surface_table,
-        zones = zones,
-        cols = c(
-            "OUTPUT_ID",
-            "ROOM",
-            "TYPE",
-            "POINT_NO",
-            "POINT_X",
-            "POINT_Y",
-            "POINT_Z"
-        )
-    )
+    ht <- geom__ordered_heat_transfer_surfaces(surface_table, zones = zones)
     if (is.null(ht)) {
         return(geom__zone_convexity_table(
             zones,
@@ -1409,15 +1406,58 @@ geom__zone_convexity <- function(
         ))
     }
 
-    # Always enforce EnergyPlus 1 cm edge-pairing shell closure unless the
-    # caller explicitly passed a precomputed unclosed-room vector.
-    unclosed_set <- if (is.null(unclosed_rooms)) {
-        unique(as.character(surface__energyplus_unclosed_rooms(
-            ht,
-            profile = profile
-        )))
-    } else {
-        unique(as.character(unclosed_rooms))
+    # Always enforce EnergyPlus 1 cm edge-pairing shell closure on the ordered
+    # heat-transfer shell; no override can bypass closure verification.
+    unclosed_set <- unique(as.character(surface__energyplus_unclosed_rooms(
+        ht,
+        profile = profile
+    )))
+
+    # Map optional back-surface opening vertices (Window, GlassDoor, Door) to
+    # their owning zone so EnergyPlus CHKBKS checks on opening vertices are
+    # included alongside shell vertices.
+    open_by_zone <- NULL
+    open_match <- rep.int(NA_integer_, n_zones)
+    if (
+        !is.null(opening_table) &&
+            nrow(opening_table) > 0L &&
+            all(
+                c("SURFACE_NAME", "POINT_X", "POINT_Y", "POINT_Z") %in%
+                    names(opening_table)
+            ) &&
+            "NAME" %in% names(surface_table)
+    ) {
+        host_idx <- which(
+            surface_table$ROOM %in%
+                zones &
+                surface_table$TYPE %in% EP_HEAT_TRANSFER_SURFACE_TYPES
+        )
+        if (length(host_idx) > 0L) {
+            hosts_sub <- collapse::ss(
+                surface_table,
+                host_idx,
+                c("OUTPUT_ID", "NAME", "ROOM")
+            )
+            g_h <- collapse::GRP(hosts_sub$OUTPUT_ID, sort = FALSE)
+            hosts_u <- collapse::ss(hosts_sub, g_h$group.starts)
+            o_idx <- collapse::fmatch(opening_table$SURFACE_NAME, hosts_u$NAME)
+            o_ok <- collapse::whichNA(o_idx, invert = TRUE)
+            if (length(o_ok) > 0L) {
+                o_room <- as.character(hosts_u$ROOM[o_idx[o_ok]])
+                o_dt <- data.table::data.table(
+                    ROOM = o_room,
+                    POINT_X = as.double(opening_table$POINT_X[o_ok]),
+                    POINT_Y = as.double(opening_table$POINT_Y[o_ok]),
+                    POINT_Z = as.double(opening_table$POINT_Z[o_ok])
+                )
+                g_open <- collapse::GRP(o_dt$ROOM, sort = FALSE)
+                open_by_zone <- list(
+                    dt = o_dt,
+                    rows = collapse::gsplit(seq_len(nrow(o_dt)), g_open)
+                )
+                open_match <- collapse::fmatch(zones, g_open$groups[[1L]])
+            }
+        }
     }
 
     g_zone <- collapse::GRP(ht$ROOM, sort = FALSE)
@@ -1523,44 +1563,121 @@ geom__zone_convexity <- function(
             next
         }
 
-        # Evaluate outward half-space distance n_s . (v - p_s) AND EnergyPlus
-        # SolarShading.cc CHKBKS dot-product indicator CVec_s . (v - v1_s) for
-        # every unique zone vertex against every surface plane via BLAS.
-        vkeys <- geom__coord_key(zx, zy, zz)
+        # Combine unique shell vertices with any zone opening vertices before
+        # evaluating unit-normal half-space distance and EnergyPlus CHKBKS.
+        all_vx <- zx
+        all_vy <- zy
+        all_vz <- zz
+        oslot <- open_match[[i]]
+        if (!is.na(oslot)) {
+            orows <- open_by_zone$rows[[oslot]]
+            all_vx <- c(all_vx, open_by_zone$dt$POINT_X[orows])
+            all_vy <- c(all_vy, open_by_zone$dt$POINT_Y[orows])
+            all_vz <- c(all_vz, open_by_zone$dt$POINT_Z[orows])
+        }
+        vkeys <- geom__coord_key(all_vx, all_vy, all_vz)
         uniq_idx <- which(!collapse::fduplicated(vkeys))
-        verts <- cbind(zx[uniq_idx], zy[uniq_idx], zz[uniq_idx])
+        verts <- cbind(all_vx[uniq_idx], all_vy[uniq_idx], all_vz[uniq_idx])
         plane_d <- nx * fx + ny * fy + nz * fz
         dist_mat <- normals %*% t(verts) - plane_d
         max_dist <- max(dist_mat)
         out_max_dist[[i]] <- max_dist
 
+        # Compute EnergyPlus CHKBKS CVec using vectorized grouped fsum():
+        # EnergyPlus removes collinear vertices in SurfaceGeometry.cc before
+        # CHKBKS, reducing NVRS to the effective non-collinear count `nv_eff`.
         face_starts <- g_face$group.starts
         face_sizes <- g_face$group.sizes
-        cvec <- matrix(0.0, nrow = n_faces, ncol = 3L)
+        n_zrows <- length(zx)
+        face_id <- rep.int(seq_len(n_faces), face_sizes)
+        f_start <- rep.int(face_starts, face_sizes)
+        f_size <- rep.int(face_sizes, face_sizes)
+        pos <- seq_len(n_zrows) - f_start
+        idx_prev <- f_start + ((pos - 1L) %% f_size)
+        idx_next <- f_start + ((pos + 1L) %% f_size)
+        e1x <- zx - zx[idx_prev]
+        e1y <- zy - zy[idx_prev]
+        e1z <- zz - zz[idx_prev]
+        e2x <- zx[idx_next] - zx
+        e2y <- zy[idx_next] - zy
+        e2z <- zz[idx_next] - zz
+        l1 <- sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        l2 <- sqrt(e2x * e2x + e2y * e2y + e2z * e2z)
+        cmag <- sqrt(
+            (e1y * e2z - e1z * e2y)^2 +
+                (e1z * e2x - e1x * e2z)^2 +
+                (e1x * e2y - e1y * e2x)^2
+        )
+        keep_v <- l1 > profile$zero_distance &
+            l2 > profile$zero_distance &
+            cmag > 1e-4 * l1 * l2
+        nv_eff <- pmax(
+            as.integer(collapse::fsum(
+                as.integer(keep_v),
+                g = face_id,
+                use.g.names = FALSE
+            )),
+            3L
+        )
+
+        tri_idx <- which(pos >= 1L & pos < (f_size - 1L))
+        v1_idx <- f_start[tri_idx]
+        ax <- zx[tri_idx] - zx[v1_idx]
+        ay <- zy[tri_idx] - zy[v1_idx]
+        az <- zz[tri_idx] - zz[v1_idx]
+        bx <- zx[tri_idx + 1L] - zx[v1_idx]
+        by <- zy[tri_idx + 1L] - zy[v1_idx]
+        bz <- zz[tri_idx + 1L] - zz[v1_idx]
+        cvec_sum <- collapse::fsum(
+            list(
+                x = ay * bz - az * by,
+                y = az * bx - ax * bz,
+                z = ax * by - ay * bx
+            ),
+            g = face_id[tri_idx],
+            use.g.names = FALSE
+        )
+        cvec <- cbind(
+            cvec_sum$x / nv_eff,
+            cvec_sum$y / nv_eff,
+            cvec_sum$z / nv_eff
+        )
         v1_mat <- cbind(zx[face_starts], zy[face_starts], zz[face_starts])
-        # Compute EnergyPlus CHKBKS fan cross-product sum per face (variable
-        # vertex counts per face prevent direct matrix vectorization).
-        for (f in seq_len(n_faces)) {
-            nv <- face_sizes[[f]]
-            if (nv < 3L) {
-                next
+        max_chkbks <- max(cvec %*% t(verts) - rowSums(cvec * v1_mat))
+
+        # EnergyPlus < 9.4 CHKBKS uses the unscaled 3-vertex cross product
+        # cross(V3 - V2, V1 - V2) on the first three post-simplification vertices.
+        if (isTRUE(use_legacy_chkbks)) {
+            keep_idx <- which(keep_v)
+            if (length(keep_idx) >= 3L * n_faces) {
+                g_keep <- collapse::GRP(face_id[keep_idx], sort = FALSE)
+                if (
+                    g_keep$N.groups == n_faces &&
+                        all(g_keep$group.sizes >= 3L)
+                ) {
+                    ks <- g_keep$group.starts
+                    i1 <- keep_idx[ks]
+                    i2 <- keep_idx[ks + 1L]
+                    i3 <- keep_idx[ks + 2L]
+                    lax <- zx[i1] - zx[i2]
+                    lay <- zy[i1] - zy[i2]
+                    laz <- zz[i1] - zz[i2]
+                    lbx <- zx[i3] - zx[i2]
+                    lby <- zy[i3] - zy[i2]
+                    lbz <- zz[i3] - zz[i2]
+                    cvec_leg <- cbind(
+                        lby * laz - lbz * lay,
+                        lbz * lax - lbx * laz,
+                        lbx * lay - lby * lax
+                    )
+                    v2_mat <- cbind(zx[i2], zy[i2], zz[i2])
+                    max_chkbks <- max(
+                        max_chkbks,
+                        max(cvec_leg %*% t(verts) - rowSums(cvec_leg * v2_mat))
+                    )
+                }
             }
-            s0 <- face_starts[[f]]
-            idx2 <- seq.int(s0 + 1L, s0 + nv - 2L)
-            idx3 <- idx2 + 1L
-            ax <- zx[idx2] - v1_mat[f, 1L]
-            ay <- zy[idx2] - v1_mat[f, 2L]
-            az <- zz[idx2] - v1_mat[f, 3L]
-            bx <- zx[idx3] - v1_mat[f, 1L]
-            by <- zy[idx3] - v1_mat[f, 2L]
-            bz <- zz[idx3] - v1_mat[f, 3L]
-            denom <- max(nv, 3L)
-            cvec[f, 1L] <- sum(ay * bz - az * by) / denom
-            cvec[f, 2L] <- sum(az * bx - ax * bz) / denom
-            cvec[f, 3L] <- sum(ax * by - ay * bx) / denom
         }
-        chkbks_d <- rowSums(cvec * v1_mat)
-        max_chkbks <- max(cvec %*% t(verts) - chkbks_d)
 
         if (
             !is.finite(max_dist) ||

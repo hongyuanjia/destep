@@ -175,12 +175,20 @@ solar__distribution_record <- function(
     n_nonconvex_zones = NA_integer_,
     zones = geom__zone_convexity_table()
 ) {
+    # Coerce scalar audit fields to typed NA when omitted or empty.
+    scalar_chr <- function(x) {
+        if (is.null(x) || length(x) == 0L) NA_character_ else as.character(x)
+    }
+    # Coerce integer audit counts to typed NA when omitted or empty.
+    scalar_int <- function(x) {
+        if (is.null(x) || length(x) == 0L) NA_integer_ else as.integer(x)
+    }
     list(
-        requested = as.character(requested),
-        effective = as.character(effective),
-        selection = as.character(selection),
-        n_solar_zones = as.integer(n_solar_zones),
-        n_nonconvex_zones = as.integer(n_nonconvex_zones),
+        requested = scalar_chr(requested),
+        effective = scalar_chr(effective),
+        selection = scalar_chr(selection),
+        n_solar_zones = scalar_int(n_solar_zones),
+        n_nonconvex_zones = scalar_int(n_nonconvex_zones),
         zones = zones
     )
 }
@@ -189,12 +197,6 @@ solar__distribution_record <- function(
 solar__coerce_distribution <- function(distribution) {
     if (is.null(distribution) || !is.list(distribution)) {
         return(solar__distribution_record())
-    }
-    or_na_chr <- function(x) {
-        if (is.null(x) || length(x) == 0L) NA_character_ else as.character(x)
-    }
-    or_na_int <- function(x) {
-        if (is.null(x) || length(x) == 0L) NA_integer_ else as.integer(x)
     }
     # data.table::as.data.table() already copies data.table inputs.
     zones <- if (
@@ -205,11 +207,11 @@ solar__coerce_distribution <- function(distribution) {
         geom__zone_convexity_table()
     }
     solar__distribution_record(
-        requested = or_na_chr(distribution$requested),
-        effective = or_na_chr(distribution$effective),
-        selection = or_na_chr(distribution$selection),
-        n_solar_zones = or_na_int(distribution$n_solar_zones),
-        n_nonconvex_zones = or_na_int(distribution$n_nonconvex_zones),
+        requested = distribution$requested,
+        effective = distribution$effective,
+        selection = distribution$selection,
+        n_solar_zones = distribution$n_solar_zones,
+        n_nonconvex_zones = distribution$n_nonconvex_zones,
         zones = zones
     )
 }

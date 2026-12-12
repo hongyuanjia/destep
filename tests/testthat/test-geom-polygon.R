@@ -827,6 +827,18 @@ test_that("geom__polygon_is_convex_hull_depth handles jitter, slits, concave arc
     ))
     expect_false(geom__polygon_is_convex_hull_depth(rect, c(0, 0, 0)))
 
+    # Exact 10 mm boundary jitter stays translation-invariant at Y = 1
+    exact_10mm <- matrix(
+        c(0, 1, 0, 2, 1.01, 0, 4, 1, 0, 4, 4, 0, 0, 4, 0),
+        ncol = 3L,
+        byrow = TRUE
+    )
+    expect_true(geom__polygon_is_convex_hull_depth(
+        exact_10mm,
+        c(0, 0, 1),
+        tolerance = 0.01
+    ))
+
     expect_false(geom__polygon_is_convex_hull_depth(rect[1:2, ], c(0, 0, 1)))
 })
 
@@ -972,14 +984,91 @@ test_that("geom__zone_convexity certifies closed convex shells and catches non-c
     expect_true(res$MAX_OUTSIDE_DIST_M[[7L]] < 0.01)
     expect_true(res$MAX_OUTSIDE_DIST_M[[8L]] > 1.5)
 
-    # Known unclosed room flag rejects even a geometrically closed shell
-    res_unclosed <- geom__zone_convexity(
+    # 1. 5-vertex wall with collinear midpoint + 0.17 mm inward kink: passes
+    #    unsimplified /5 denominator (~0.00082) but fails EnergyPlus post-removal
+    #    /4 CHKBKS (~0.00102 > 0.0009)
+    kink5_xy <- matrix(
+        c(0, 0, 4, 0, 3.99983, 2, 4, 4, 0, 4),
+        ncol = 2L,
+        byrow = TRUE
+    )
+    s_kink5 <- geom_test__prism_surfaces("Kink5", kink5_xy, oid_start = 400L)
+    w2_rows <- s_kink5[NAME == "Kink5_W2"]
+    w2_extra <- data.table::data.table(
+        OUTPUT_ID = w2_rows$OUTPUT_ID[[1L]],
+        NAME = "Kink5_W2",
+        ROOM = "Kink5",
+        TYPE = "Wall",
+        BOUNDARY = "Outdoors",
+        BOUNDARY_OBJECT = NA_character_,
+        POINT_NO = 0:4,
+        POINT_X = c(4, 4, 3.999915, 3.99983, 3.99983),
+        POINT_Y = c(0, 0, 1, 2, 2),
+        POINT_Z = c(3, 0, 0, 0, 3)
+    )
+    s_kink5 <- rbind(s_kink5[NAME != "Kink5_W2"], w2_extra)
+    res_kink5 <- geom__zone_convexity(s_kink5, zones = "Kink5")
+    expect_false(res_kink5$CONVEX[[1L]])
+    expect_identical(res_kink5$REASON[[1L]], "non_convex_3d")
+
+    # 2. Back-surface opening vertex slightly outside receiving plane triggers CHKBKS
+    open_displaced <- data.table::data.table(
+        SURFACE_NAME = "Box_W3",
+        POINT_X = c(1, 1, 3, 3),
+        POINT_Y = c(4.0002, 4.0002, 4.0002, 4.0002),
+        POINT_Z = c(2, 1, 1, 2)
+    )
+    res_open_v <- geom__zone_convexity(
         s_box,
         zones = "Box",
-        unclosed_rooms = "Box"
+        opening_table = open_displaced
     )
-    expect_false(res_unclosed$CONVEX[[1L]])
-    expect_identical(res_unclosed$REASON[[1L]], "unclosed")
+    expect_false(res_open_v$CONVEX[[1L]])
+    expect_identical(res_open_v$REASON[[1L]], "non_convex_3d")
+
+    # 3. 0.1 mm kink passes EnergyPlus 23.1 CHKBKS (0.0006 <= 0.0009) but fails
+    #    EnergyPlus 9.2 unscaled 3-vertex CHKBKS (0.0012 > 0.0009)
+    kink01_xy <- matrix(
+        c(0, 0, 4, 0, 3.9999, 2, 4, 4, 0, 4),
+        ncol = 2L,
+        byrow = TRUE
+    )
+    s_kink01 <- geom_test__prism_surfaces("Kink01", kink01_xy, oid_start = 420L)
+    expect_true(geom__zone_convexity(
+        s_kink01,
+        zones = "Kink01",
+        profile = eplus_geom__profile("23.1")
+    )$CONVEX[[1L]])
+    res_kink01_92 <- geom__zone_convexity(
+        s_kink01,
+        zones = "Kink01",
+        profile = suppressWarnings(eplus_geom__profile("9.2"))
+    )
+    expect_false(res_kink01_92$CONVEX[[1L]])
+    expect_identical(res_kink01_92$REASON[[1L]], "non_convex_3d")
+
+    # 4. Large 100 x 100 m room with roof shortened by 2 mm (0.2 m^2 open gap)
+    #    must be caught by tight net Newell flux check
+    s_big <- geom_test__prism_surfaces(
+        "BigOpen",
+        geom_test__box_xy(dx = 100, dy = 100),
+        oid_start = 450L
+    )
+    s_big[NAME == "BigOpen_Roof" & POINT_X == 100, POINT_X := 99.998]
+    res_big <- geom__zone_convexity(s_big, zones = "BigOpen")
+    expect_false(res_big$CONVEX[[1L]])
+    expect_identical(res_big$REASON[[1L]], "unclosed")
+
+    # 5. Closed skewed rank-3 parallelogram prism (min_eig ~ 5e-7 < 1e-6) stays convex
+    skew_xy <- matrix(
+        c(0, 0, 2000, 0, 4000, 1, 2000, 1),
+        ncol = 2L,
+        byrow = TRUE
+    )
+    s_skew <- geom_test__prism_surfaces("SkewBox", skew_xy, oid_start = 470L)
+    res_skew <- geom__zone_convexity(s_skew, zones = "SkewBox")
+    expect_true(res_skew$CONVEX[[1L]])
+    expect_identical(res_skew$REASON[[1L]], "convex")
 
     # Empty zone input returns typed 0-row table
     empty_res <- geom__zone_convexity(s_box, zones = character())

@@ -229,6 +229,42 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_int$selection, "auto_nonconvex_fallback")
     expect_identical(res_int$n_solar_zones, 2L)
 
+    # One-way non-reciprocal opening (A -> B, B -> NA) must not propagate
+    win_int_oneway <- rbind(
+        win_convex,
+        data.table::data.table(
+            NAME = c("W_Int", "W_Int_Peer"),
+            SURFACE_NAME = c("ConvexRoom_W3", "LCorridor_W1"),
+            BOUNDARY_OBJECT = c("W_Int_Peer", NA_character_)
+        )
+    )
+    res_oneway <- building__resolve_solar_distribution(
+        "auto",
+        surf_linked,
+        win_int_oneway
+    )
+    expect_identical(res_oneway$effective, "FullInteriorAndExterior")
+    expect_identical(res_oneway$selection, "auto_convex")
+    expect_identical(res_oneway$n_solar_zones, 1L)
+
+    # Duplicate opening name on a different surface does not hide a valid paired
+    # interior glazing link when matched by composite (NAME, SURFACE_NAME) key
+    gd_dup_name <- data.table::data.table(
+        NAME = "W_Int_Peer",
+        SURFACE_TYPE = "GlassDoor",
+        SURFACE_NAME = "ConvexRoom_W1",
+        BOUNDARY_OBJECT = NA_character_
+    )
+    res_dup_ok <- building__resolve_solar_distribution(
+        "auto",
+        surf_linked,
+        win_int,
+        door_table = gd_dup_name
+    )
+    expect_identical(res_dup_ok$effective, "FullExterior")
+    expect_identical(res_dup_ok$selection, "auto_nonconvex_fallback")
+    expect_identical(res_dup_ok$n_solar_zones, 2L)
+
     # Paired interior GlassDoor propagation
     gd_int <- data.table::data.table(
         NAME = c("GD_Int", "GD_Int_Peer"),
@@ -278,22 +314,17 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_force_ext$effective, "FullExterior")
     expect_identical(res_force_ext$selection, "explicit_option")
 
-    w_nonconvex <- NULL
-    res_force_fie <- withCallingHandlers(
+    cap_fie <- geom_test__capture_nonconvex_warning(
         building__resolve_solar_distribution(
             "full_interior_and_exterior",
             surf,
             win_l
-        ),
-        destep_nonconvex_solar_distribution = function(w) {
-            w_nonconvex <<- w
-            invokeRestart("muffleWarning")
-        }
+        )
     )
-    expect_s3_class(w_nonconvex, "destep_nonconvex_solar_distribution")
-    expect_identical(w_nonconvex$zones$ZONE, "LCorridor")
-    expect_identical(res_force_fie$effective, "FullInteriorAndExterior")
-    expect_identical(res_force_fie$selection, "explicit_option")
+    expect_s3_class(cap_fie$warning, "destep_nonconvex_solar_distribution")
+    expect_identical(cap_fie$warning$zones$ZONE, "LCorridor")
+    expect_identical(cap_fie$value$effective, "FullInteriorAndExterior")
+    expect_identical(cap_fie$value$selection, "explicit_option")
 
     # 8. building__convert emits requested Solar Distribution field into Building object
     ep <- eplusr::empty_idf(23.1)

@@ -85,3 +85,16 @@ geom_test__l_xy <- function(x0 = 10, y0 = 0) {
         byrow = TRUE
     )
 }
+
+# Capture and muffle destep_nonconvex_solar_distribution warnings in tests.
+geom_test__capture_nonconvex_warning <- function(expr) {
+    caught <- NULL
+    value <- withCallingHandlers(
+        expr,
+        destep_nonconvex_solar_distribution = function(w) {
+            caught <<- w
+            invokeRestart("muffleWarning")
+        }
+    )
+    list(value = value, warning = caught)
+}

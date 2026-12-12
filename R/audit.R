@@ -1644,6 +1644,17 @@ epw__build_audit <- function(audit) {
     )
 }
 
+# Effective option keys persisted by conv__mode_audit() and conv__mode_comments().
+AUDIT__MODE_OPTION_NAMES <- c(
+    "storey_multiplier",
+    "surface_convection",
+    "solar_distribution",
+    "ventilation_density",
+    "occupant_sensible",
+    "ventilation_control",
+    "thermostat_tolerance"
+)
+
 # Inventory converter-owned EMS programs from structured provenance for
 # standalone mode/EMS diagnostics and comment generation.
 conv__mode_audit <- function(
@@ -1651,15 +1662,7 @@ conv__mode_audit <- function(
     ems_provenance = NULL
 ) {
     options <- conv__resolve_options(options)
-    effective <- unclass(options[c(
-        "storey_multiplier",
-        "surface_convection",
-        "solar_distribution",
-        "ventilation_density",
-        "occupant_sensible",
-        "ventilation_control",
-        "thermostat_tolerance"
-    )])
+    effective <- unclass(options[AUDIT__MODE_OPTION_NAMES])
     prov <- ems__combine_provenance(ems_provenance)
     list(
         effective = effective,
@@ -1675,15 +1678,7 @@ conv__mode_comments <- function(audit) {
     effective <- if (!is.null(audit$effective)) {
         audit$effective
     } else if (!is.null(audit$options)) {
-        unclass(audit$options[c(
-            "storey_multiplier",
-            "surface_convection",
-            "solar_distribution",
-            "ventilation_density",
-            "occupant_sensible",
-            "ventilation_control",
-            "thermostat_tolerance"
-        )])
+        unclass(audit$options[AUDIT__MODE_OPTION_NAMES])
     } else {
         list()
     }

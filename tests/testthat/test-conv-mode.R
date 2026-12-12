@@ -1222,8 +1222,7 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
     expect_true(any(grepl("::L[0-9]+$", sd_exp$zones$ZONE)))
     expect_gt(sd_exp$n_solar_zones, sd_coa$n_solar_zones)
 
-    warn_nc <- NULL
-    idf_coa_fie <- suppressWarnings(withCallingHandlers(
+    cap_nc <- suppressWarnings(geom_test__capture_nonconvex_warning(
         to_idf(
             src,
             ver = 23.1,
@@ -1231,16 +1230,12 @@ test_that("solar_distribution option auto-upgrades convex models, protects non-c
                 hvac = "ideal_loads",
                 solar_distribution = "full_interior_and_exterior"
             )
-        ),
-        destep_nonconvex_solar_distribution = function(w) {
-            warn_nc <<- w
-            invokeRestart("muffleWarning")
-        }
+        )
     ))
-    expect_s3_class(warn_nc, "destep_nonconvex_solar_distribution")
-    expect_gt(nrow(warn_nc$zones), 0L)
+    expect_s3_class(cap_nc$warning, "destep_nonconvex_solar_distribution")
+    expect_gt(nrow(cap_nc$warning$zones), 0L)
     expect_identical(
-        idf_coa_fie$Building$Solar_Distribution,
+        cap_nc$value$Building$Solar_Distribution,
         "FullInteriorAndExterior"
     )
 })

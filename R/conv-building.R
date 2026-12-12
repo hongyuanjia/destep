@@ -45,6 +45,8 @@ building__solar_receiving_zones <- function(
     if (is.null(surface_table) || nrow(surface_table) == 0L) {
         return(character())
     }
+    # Extract unique (NAME, SURFACE_NAME, BOUNDARY_OBJECT) glazing opening rows
+    # from a window or door table so multi-vertex rows collapse to one record.
     extract_openings <- function(tbl, filter_glass_door = FALSE) {
         if (
             is.null(tbl) || nrow(tbl) == 0L || !"SURFACE_NAME" %in% names(tbl)
@@ -128,11 +130,13 @@ building__solar_receiving_zones <- function(
         return(character())
     }
 
-    # Propagate only through paired interior-window / interior-GlassDoor links
-    # whose opening BOUNDARY_OBJECT resolves to an existing peer glazing opening
-    # on the reciprocal interzone host surface.
+    # Propagate only through reciprocally paired interior-window / GlassDoor
+    # links. Matching on the composite key (NAME, SURFACE_NAME) avoids name
+    # collisions across window/door tables and enforces host-wall reciprocity.
     int_idx <- which(
         matched_host$BOUNDARY == "Surface" &
+            !is.na(matched_open$NAME) &
+            nzchar(matched_open$NAME) &
             !is.na(matched_open$BOUNDARY_OBJECT) &
             nzchar(matched_open$BOUNDARY_OBJECT) &
             !is.na(matched_host$BOUNDARY_OBJECT) &
@@ -145,10 +149,27 @@ building__solar_receiving_zones <- function(
     if (length(named_idx) == 0L) {
         return(sort(seed_zones))
     }
-    peer_rel <- collapse::fmatch(
+    src_key <- paste0(
         matched_open$BOUNDARY_OBJECT[int_idx],
-        matched_open$NAME[named_idx]
+        "\r",
+        matched_host$BOUNDARY_OBJECT[int_idx]
     )
+    dst_key <- paste0(
+        matched_open$NAME[named_idx],
+        "\r",
+        matched_open$SURFACE_NAME[named_idx]
+    )
+    # Reject ambiguous duplicate (NAME, SURFACE_NAME) keys rather than silently
+    # matching the first row.
+    if (collapse::any_duplicated(dst_key)) {
+        dup_mask <- collapse::fduplicated(dst_key, all = TRUE)
+        named_idx <- named_idx[!dup_mask]
+        dst_key <- dst_key[!dup_mask]
+    }
+    if (length(dst_key) == 0L) {
+        return(sort(seed_zones))
+    }
+    peer_rel <- collapse::fmatch(src_key, dst_key)
     peer_ok <- collapse::whichNA(peer_rel, invert = TRUE)
     if (length(peer_ok) == 0L) {
         return(sort(seed_zones))
@@ -157,9 +178,13 @@ building__solar_receiving_zones <- function(
     dst_rows <- named_idx[peer_rel[peer_ok]]
     edge_from <- as.character(matched_host$ROOM[src_rows])
     edge_to <- as.character(matched_host$ROOM[dst_rows])
-    host_match <- matched_open$SURFACE_NAME[dst_rows] ==
-        matched_host$BOUNDARY_OBJECT[src_rows]
-    keep_edge <- host_match &
+    # Require strict opening- and host-surface reciprocity (A -> B and B -> A).
+    reciprocal <- !is.na(matched_open$BOUNDARY_OBJECT[dst_rows]) &
+        matched_open$BOUNDARY_OBJECT[dst_rows] == matched_open$NAME[src_rows] &
+        !is.na(matched_host$BOUNDARY_OBJECT[dst_rows]) &
+        matched_host$BOUNDARY_OBJECT[dst_rows] ==
+            matched_open$SURFACE_NAME[src_rows]
+    keep_edge <- reciprocal &
         !is.na(edge_from) &
         !is.na(edge_to) &
         edge_from != edge_to
@@ -175,6 +200,9 @@ building__solar_receiving_zones <- function(
     visited <- logical(length(all_zones))
     visited[collapse::fmatch(seed_zones, all_zones)] <- TRUE
 
+    # Expand frontier across paired interior glazing links until no new zone is
+    # reached; terminates in at most length(all_zones) iterations because each
+    # step strictly increases sum(visited) on a finite zone graph.
     repeat {
         newly_reached <- unique(c(
             to_id[visited[from_id] & !visited[to_id]],
@@ -203,9 +231,35 @@ building__resolve_solar_distribution <- function(
         window_table,
         door_table = door_table
     )
+    # Pass all window and door coordinates (when present) into convexity checks
+    # so EnergyPlus CHKBKS checks on back-surface opening vertices are enforced.
+    coord_cols <- c("SURFACE_NAME", "POINT_X", "POINT_Y", "POINT_Z")
+    opening_parts <- Filter(
+        Negate(is.null),
+        list(
+            if (
+                !is.null(window_table) &&
+                    nrow(window_table) > 0L &&
+                    all(coord_cols %in% names(window_table))
+            ) {
+                collapse::get_vars(window_table, coord_cols)
+            },
+            if (
+                !is.null(door_table) &&
+                    nrow(door_table) > 0L &&
+                    all(coord_cols %in% names(door_table))
+            ) {
+                collapse::get_vars(door_table, coord_cols)
+            }
+        )
+    )
+    opening_table <- if (length(opening_parts) > 0L) {
+        data.table::rbindlist(opening_parts)
+    }
     zones_dt <- geom__zone_convexity(
         surface_table = surface_table,
         zones = solar_zones,
+        opening_table = opening_table,
         profile = profile
     )
     n_solar <- nrow(zones_dt)
