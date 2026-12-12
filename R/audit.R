@@ -956,14 +956,7 @@ audit__empty_solar <- function() {
             SCOPE = character()
         ),
         target = "EnergyPlus building-level solar algorithm",
-        distribution = list(
-            requested = "auto",
-            effective = "FullExterior",
-            selection = "auto_no_exterior_windows",
-            n_solar_zones = 0L,
-            n_nonconvex_zones = 0L,
-            zones = geom__zone_convexity_table()
-        ),
+        distribution = solar__distribution_record(),
         limits = c(
             "Saved weights and raw receiver metadata are retained, not applied as target heat sources.",
             "Weights are not normalized to one; a non-unit sum is not evidence of whole-model energy loss.",
@@ -1481,16 +1474,12 @@ conv__build_idf_audit <- function(
             ) {
                 empty_solar$distribution
             } else {
-                list(
-                    requested = as.character(solar$distribution$requested),
-                    effective = as.character(solar$distribution$effective),
-                    selection = as.character(solar$distribution$selection),
-                    n_solar_zones = as.integer(
-                        solar$distribution$n_solar_zones
-                    ),
-                    n_nonconvex_zones = as.integer(
-                        solar$distribution$n_nonconvex_zones
-                    ),
+                solar__distribution_record(
+                    requested = solar$distribution$requested,
+                    effective = solar$distribution$effective,
+                    selection = solar$distribution$selection,
+                    n_solar_zones = solar$distribution$n_solar_zones,
+                    n_nonconvex_zones = solar$distribution$n_nonconvex_zones,
                     zones = audit__or_empty(
                         solar$distribution$zones,
                         function() empty_solar$distribution$zones

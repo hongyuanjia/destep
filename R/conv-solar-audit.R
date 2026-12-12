@@ -163,6 +163,26 @@ solar__source_audit <- function(dest) {
     })
 }
 
+# Construct the canonical 6-field target Building Solar Distribution audit
+# record shared by building__resolve_solar_distribution() and audit builders.
+solar__distribution_record <- function(
+    requested = "auto",
+    effective = "FullExterior",
+    selection = "auto_no_exterior_glazing",
+    n_solar_zones = 0L,
+    n_nonconvex_zones = 0L,
+    zones = geom__zone_convexity_table()
+) {
+    list(
+        requested = as.character(requested),
+        effective = as.character(effective),
+        selection = as.character(selection),
+        n_solar_zones = as.integer(n_solar_zones),
+        n_nonconvex_zones = as.integer(n_nonconvex_zones),
+        zones = zones
+    )
+}
+
 # Combine source DeST solar-mode audit metadata with the target Building Solar
 # Distribution resolution so all solar diagnostics live under audit$solar.
 solar__audit <- function(dest, distribution = NULL) {

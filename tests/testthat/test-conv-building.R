@@ -120,7 +120,7 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_mixed$n_solar_zones, 1L)
     expect_identical(res_mixed$n_nonconvex_zones, 0L)
 
-    # 2. Zero exterior windows or GlassDoors -> FullExterior (auto_no_exterior_windows)
+    # 2. Zero exterior windows or GlassDoors -> FullExterior (auto_no_exterior_glazing)
     empty_win <- data.table::data.table(
         NAME = character(),
         SURFACE_NAME = character(),
@@ -132,7 +132,7 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
         empty_win
     )
     expect_identical(res_nowin$effective, "FullExterior")
-    expect_identical(res_nowin$selection, "auto_no_exterior_windows")
+    expect_identical(res_nowin$selection, "auto_no_exterior_glazing")
     expect_identical(res_nowin$n_solar_zones, 0L)
 
     # 3. GlassDoor openings are included alongside windows; opaque Doors are ignored
@@ -240,6 +240,16 @@ test_that("building__resolve_solar_distribution handles convex, non-convex, Glas
     expect_identical(res_gap$effective, "FullExterior")
     expect_identical(res_gap$selection, "auto_nonconvex_fallback")
     expect_identical(res_gap$zones$REASON, "unclosed")
+
+    # 6b. Unsorted POINT_NO rows in surface_table still certify convex closure cleanly
+    surf_shuffled <- surf[rev(seq_len(nrow(surf)))]
+    res_shuffled <- building__resolve_solar_distribution(
+        "auto",
+        surf_shuffled,
+        win_convex
+    )
+    expect_identical(res_shuffled$effective, "FullInteriorAndExterior")
+    expect_identical(res_shuffled$selection, "auto_convex")
 
     # 7. Explicit overrides: full_exterior forces FullExterior; full_interior_and_exterior warns on non-convex
     res_force_ext <- building__resolve_solar_distribution(

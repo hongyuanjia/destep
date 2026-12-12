@@ -152,9 +152,10 @@ the same table is retained in
 Terrain and shading-update settings retain EnergyPlus defaults. Building
 \verb{Solar Distribution} defaults to \code{solar_distribution = "auto"} in
 \code{\link[=destep_opts]{destep_opts()}}, automatically selecting \code{"FullInteriorAndExterior"} when
-at least one exterior window exists and every solar-receiving zone is closed
-and 3-D convex, or safely retaining \code{"FullExterior"} otherwise. Edit the
-returned \link[eplusr:Idf]{eplusr::Idf} to customize other target simulation settings.
+at least one exterior window or \code{GlassDoor} exists and every solar-receiving
+zone is closed and 3-D convex, or safely retaining \code{"FullExterior"}
+otherwise. Edit the returned \link[eplusr:Idf]{eplusr::Idf} to customize other target
+simulation settings.
 }
 
 \examples{

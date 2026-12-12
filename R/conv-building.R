@@ -150,7 +150,6 @@ building__resolve_solar_distribution <- function(
     surface_table,
     window_table,
     door_table = NULL,
-    unclosed_rooms = character(),
     profile = eplus_geom__profile()
 ) {
     requested <- match.arg(
@@ -163,9 +162,10 @@ building__resolve_solar_distribution <- function(
         door_table = door_table
     )
     # Run the exact EnergyPlus 1 cm shell-closure diagnostic on the final
-    # solar-receiving surfaces so both source-open rooms, 1 cm tolerance
-    # failures (engine_open), missing opposing walls, and storey-expanded
-    # ::L<k> copies are evaluated directly on their emitted geometry.
+    # solar-receiving surfaces sorted by (ROOM, OUTPUT_ID, POINT_NO) so both
+    # source-open rooms, 1 cm tolerance failures (engine_open), missing opposing
+    # walls, and storey-expanded ::L<k> copies are evaluated directly on their
+    # ordered emitted geometry.
     detected_unclosed <- if (
         length(solar_zones) > 0L &&
             !is.null(surface_table) &&
@@ -173,8 +173,14 @@ building__resolve_solar_distribution <- function(
     ) {
         solar_rows <- which(surface_table$ROOM %in% solar_zones)
         if (length(solar_rows) > 0L) {
+            solar_surf <- collapse::ss(surface_table, solar_rows)
+            ord <- collapse::radixorderv(list(
+                solar_surf$ROOM,
+                solar_surf$OUTPUT_ID,
+                solar_surf$POINT_NO
+            ))
             surface__energyplus_unclosed_rooms(
-                collapse::ss(surface_table, solar_rows),
+                collapse::ss(solar_surf, ord),
                 profile = profile
             )
         } else {
@@ -183,14 +189,10 @@ building__resolve_solar_distribution <- function(
     } else {
         character()
     }
-    all_unclosed <- collapse::funique(c(
-        as.character(unclosed_rooms),
-        detected_unclosed
-    ))
     zones_dt <- geom__zone_convexity(
         surface_table = surface_table,
         zones = solar_zones,
-        unclosed_rooms = all_unclosed,
+        unclosed_rooms = detected_unclosed,
         profile = profile
     )
     n_solar <- nrow(zones_dt)
@@ -200,7 +202,7 @@ building__resolve_solar_distribution <- function(
     if (identical(requested, "auto")) {
         if (n_solar == 0L) {
             effective <- "FullExterior"
-            selection <- "auto_no_exterior_windows"
+            selection <- "auto_no_exterior_glazing"
         } else if (n_nonconvex == 0L) {
             effective <- "FullInteriorAndExterior"
             selection <- "auto_convex"
@@ -233,12 +235,12 @@ building__resolve_solar_distribution <- function(
         }
     }
 
-    list(
+    solar__distribution_record(
         requested = requested,
         effective = effective,
         selection = selection,
-        n_solar_zones = as.integer(n_solar),
-        n_nonconvex_zones = as.integer(n_nonconvex),
+        n_solar_zones = n_solar,
+        n_nonconvex_zones = n_nonconvex,
         zones = zones_dt
     )
 }

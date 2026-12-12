@@ -1048,52 +1048,37 @@ geom__convex_hull_2d <- function(px, py, tol = 1e-12) {
     if (n < 3L) {
         return(seq_len(n))
     }
+    build_chain <- function(indices) {
+        stack <- integer(n)
+        m <- 0L
+        for (idx in indices) {
+            while (m >= 2L) {
+                a <- stack[[m - 1L]]
+                b <- stack[[m]]
+                cross <- (px[[b]] - px[[a]]) *
+                    (py[[idx]] - py[[a]]) -
+                    (py[[b]] - py[[a]]) * (px[[idx]] - px[[a]])
+                if (cross > tol) {
+                    break
+                }
+                m <- m - 1L
+            }
+            m <- m + 1L
+            stack[[m]] <- idx
+        }
+        stack[seq_len(max(0L, m - 1L))]
+    }
     ord <- collapse::radixorderv(list(px, py))
-    lower <- integer(n)
-    nl <- 0L
-    for (k in seq_len(n)) {
-        idx <- ord[[k]]
-        while (nl >= 2L) {
-            a <- lower[[nl - 1L]]
-            b <- lower[[nl]]
-            cross <- (px[[b]] - px[[a]]) *
-                (py[[idx]] - py[[a]]) -
-                (py[[b]] - py[[a]]) * (px[[idx]] - px[[a]])
-            if (cross > tol) {
-                break
-            }
-            nl <- nl - 1L
-        }
-        nl <- nl + 1L
-        lower[[nl]] <- idx
-    }
-    upper <- integer(n)
-    nu <- 0L
-    for (k in rev(seq_len(n))) {
-        idx <- ord[[k]]
-        while (nu >= 2L) {
-            a <- upper[[nu - 1L]]
-            b <- upper[[nu]]
-            cross <- (px[[b]] - px[[a]]) *
-                (py[[idx]] - py[[a]]) -
-                (py[[b]] - py[[a]]) * (px[[idx]] - px[[a]])
-            if (cross > tol) {
-                break
-            }
-            nu <- nu - 1L
-        }
-        nu <- nu + 1L
-        upper[[nu]] <- idx
-    }
-    c(lower[seq_len(max(0L, nl - 1L))], upper[seq_len(max(0L, nu - 1L))])
+    c(build_chain(ord), build_chain(rev(ord)))
 }
 
-# Test whether one ordered 3-D planar polygon is convex in its own outward
-# tangent plane via exact 2-D convex-hull boundary depth in meters. Every
-# non-hull vertex must lie within `tolerance` of the convex hull boundary,
-# hull vertices must preserve cyclic CCW order (rejecting self-intersections),
-# and 180-degree foldback slits are explicitly rejected.
-geom__polygon_is_convex_in_plane <- function(
+# Test whether one ordered 3-D planar polygon is convex relative to its outward
+# normal via exact per-spanning-edge 2-D convex-hull boundary depth in meters.
+# Each non-hull vertex is measured strictly against its own spanning hull edge
+# (and checked for monotonic progression along that edge), rejecting deep U-/V-
+# notches, self-intersecting notches, gradual concave arcs, and 180-degree
+# foldback slits while tolerating sub-cm collinear jitter on short split edges.
+geom__polygon_is_convex_hull_depth <- function(
     coords,
     normal,
     tolerance = 0.01,
@@ -1165,13 +1150,12 @@ geom__polygon_is_convex_in_plane <- function(
         return(TRUE)
     }
 
-    # Compute the CCW 2-D convex hull and check cyclic order + boundary depth.
+    # Compute the CCW 2-D convex hull and verify strictly increasing cyclic order.
     hull <- geom__convex_hull_2d(px, py)
     nh <- length(hull)
     if (nh < 3L) {
         return(FALSE)
     }
-    # Hull vertices must appear in strictly increasing cyclic polygon order.
     min_pos <- which.min(hull)
     hull_rot <- if (min_pos == 1L) {
         hull
@@ -1185,29 +1169,51 @@ geom__polygon_is_convex_in_plane <- function(
         return(TRUE)
     }
 
-    # Exact Euclidean distance from every non-hull vertex to every hull edge.
-    inner <- setdiff(seq_len(nk), hull)
-    hx <- px[hull]
-    hy <- py[hull]
-    h_nxt <- seq_len(nh) %% nh + 1L
-    hex <- hx[h_nxt] - hx
-    hey <- hy[h_nxt] - hy
-    hlen <- sqrt(hex * hex + hey * hey)
-    htx <- hex / hlen
-    hty <- hey / hlen
+    # Check every non-hull vertex strictly against its own spanning hull edge
+    # (hull_rot[j] -> hull_rot[j + 1]) plus monotonic progression along that edge.
+    for (j in seq_len(nh)) {
+        i0 <- hull_rot[[j]]
+        i1 <- hull_rot[[(j %% nh) + 1L]]
+        mid <- if (j < nh) {
+            if (i1 - i0 > 1L) seq.int(i0 + 1L, i1 - 1L) else integer()
+        } else {
+            c(
+                if (i0 < nk) seq.int(i0 + 1L, nk),
+                if (i1 > 1L) seq_len(i1 - 1L)
+            )
+        }
+        if (length(mid) == 0L) {
+            next
+        }
+        ax <- px[[i0]]
+        ay <- py[[i0]]
+        sex <- px[[i1]] - ax
+        sey <- py[[i1]] - ay
+        slen <- sqrt(sex * sex + sey * sey)
+        if (!is.finite(slen) || slen <= edge_tolerance) {
+            return(FALSE)
+        }
+        stx <- sex / slen
+        sty <- sey / slen
 
-    max_depth <- 0.0
-    for (idx in inner) {
-        vx <- px[[idx]] - hx
-        vy <- py[[idx]] - hy
-        proj <- pmin(pmax(vx * htx + vy * hty, 0.0), hlen)
-        dist2 <- (vx - proj * htx)^2 + (vy - proj * hty)^2
-        depth <- sqrt(min(dist2))
-        if (!is.finite(depth) || depth > max_depth) {
-            max_depth <- depth
+        vx <- px[mid] - ax
+        vy <- py[mid] - ay
+        proj <- vx * stx + vy * sty
+        if (
+            any(!is.finite(proj)) ||
+                any(proj < -tolerance) ||
+                any(proj > slen + tolerance) ||
+                any(diff(c(0.0, proj, slen)) < -tolerance)
+        ) {
+            return(FALSE)
+        }
+        clamped <- pmin(pmax(proj, 0.0), slen)
+        dist <- sqrt((vx - clamped * stx)^2 + (vy - clamped * sty)^2)
+        if (any(!is.finite(dist)) || any(dist > tolerance)) {
+            return(FALSE)
         }
     }
-    is.finite(max_depth) && max_depth <= tolerance
+    TRUE
 }
 
 # Diagnose 3-D polyhedron convexity and shell closure for a target set of zones
@@ -1314,22 +1320,26 @@ geom__zone_convexity <- function(
         nx <- newell$nx / newell$magnitude
         ny <- newell$ny / newell$magnitude
         nz <- newell$nz / newell$magnitude
+        normals <- cbind(nx, ny, nz)
 
         # A closed 3-D polyhedron satisfies sum(N_s) = 0 and its outward normals
-        # must positively span all three coordinate axes (catching shells missing
-        # a single face or an opposing pair of equal-area walls).
+        # have full rotation-invariant 3-D rank (positive spanning of R^3), which
+        # rejects both single-face holes and rotated prisms missing opposite walls.
         total_area <- sum(newell$area)
         net_flux <- sqrt(
             sum(newell$nx)^2 + sum(newell$ny)^2 + sum(newell$nz)^2
         ) /
             2.0
+        min_eig <- min(
+            eigen(
+                crossprod(normals),
+                symmetric = TRUE,
+                only.values = TRUE
+            )$values
+        )
         if (
-            !any(nx > 1e-3) ||
-                !any(nx < -1e-3) ||
-                !any(ny > 1e-3) ||
-                !any(ny < -1e-3) ||
-                !any(nz > 1e-3) ||
-                !any(nz < -1e-3) ||
+            !is.finite(min_eig) ||
+                min_eig <= 1e-6 ||
                 net_flux > max(area_tol, 1e-5 * total_area)
         ) {
             out_convex[[i]] <- FALSE
@@ -1370,7 +1380,6 @@ geom__zone_convexity <- function(
         vkeys <- geom__coord_key(zx, zy, zz)
         uniq_idx <- which(!collapse::fduplicated(vkeys))
         verts <- cbind(zx[uniq_idx], zy[uniq_idx], zz[uniq_idx])
-        normals <- cbind(nx, ny, nz)
         plane_d <- nx * fx + ny * fy + nz * fz
         dist_mat <- normals %*% t(verts) - plane_d
         max_dist <- max(dist_mat)
@@ -1391,7 +1400,7 @@ geom__zone_convexity <- function(
             fidx <- seq.int(s0, s0 + face_sizes[[f]] - 1L)
             fcoords <- cbind(zx[fidx], zy[fidx], zz[fidx])
             if (
-                !geom__polygon_is_convex_in_plane(
+                !geom__polygon_is_convex_hull_depth(
                     fcoords,
                     normals[f, ],
                     tolerance = convex_tol

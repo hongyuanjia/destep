@@ -138,9 +138,10 @@
 #' Terrain and shading-update settings retain EnergyPlus defaults. Building
 #' `Solar Distribution` defaults to `solar_distribution = "auto"` in
 #' [destep_opts()], automatically selecting `"FullInteriorAndExterior"` when
-#' at least one exterior window exists and every solar-receiving zone is closed
-#' and 3-D convex, or safely retaining `"FullExterior"` otherwise. Edit the
-#' returned [eplusr::Idf] to customize other target simulation settings.
+#' at least one exterior window or `GlassDoor` exists and every solar-receiving
+#' zone is closed and 3-D convex, or safely retaining `"FullExterior"`
+#' otherwise. Edit the returned [eplusr::Idf] to customize other target
+#' simulation settings.
 #'
 #' @examples
 #' \dontrun{
