@@ -58,17 +58,19 @@
 
 ### Geometry & Shading
 
-- Preserved complete source surfaces with necessary local cuts only,
-  preferring planar convex faces and direct diagonal partitions for
-  concave faces or required room-shell junctions before opening-aware
-  and center-fan fallbacks; normalized surface and window vertex starts
-  to EnergyPlus’s upper-left corner, retained shared-wall ownership and
-  coordinates, rejected opening-area loss, and reported source-shell
-  tolerance limits
+- Preserved complete source surfaces where possible. When an orthogonal
+  concave surface needs splitting, [`to_idf()`](../reference/to_idf.md)
+  now prefers rectangles aligned with its edges and keeps shared edges
+  consistent across rooms. Diagonal, opening-aware and center-fan
+  partitions remain available when no safe rectangular cut exists.
+  Retained shared-wall ownership and coordinates, normalized surface and
+  window vertex starts to EnergyPlus’s upper-left corner, rejected
+  opening-area loss, and reported source-shell tolerance limits
   ([\#24](https://github.com/hongyuanjia/destep/issues/24),
   [\#32](https://github.com/hongyuanjia/destep/issues/32),
   [\#47](https://github.com/hongyuanjia/destep/issues/47),
-  [\#49](https://github.com/hongyuanjia/destep/issues/49)).
+  [\#49](https://github.com/hongyuanjia/destep/issues/49),
+  [\#83](https://github.com/hongyuanjia/destep/issues/83)).
 - Retained full double-precision `POINT` coordinates (removing SQL
   `ROUND(..., 3)` truncation), supported non-window structural slab
   inner holes (`LOOP_POINT.OF_GEOMETRY`) with synchronized net area,
