@@ -1836,7 +1836,7 @@ surface__normalize_topology <- function(
     # new edge endpoint. All other planes keep the existing decomposition.
     convex_planes <- surface__convex_planes(surface, window, profile)
     if (length(pt_planes)) {
-        rectangles <- surface__closed_l_cuts(
+        rectangles <- surface__closed_rectangles(
             point,
             surface,
             meta_real,

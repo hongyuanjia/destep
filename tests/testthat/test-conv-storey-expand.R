@@ -15,7 +15,8 @@ storey_expand_test__build_db <- function(
     bottom_airfloor = FALSE,
     skew_middle_ceiling_x = 0.0,
     ground_on_middle = FALSE,
-    void_across_middle = FALSE
+    void_across_middle = FALSE,
+    middle_west_panels = NULL
 ) {
     con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     n_s <- length(multiples)
@@ -29,7 +30,7 @@ storey_expand_test__build_db <- function(
     DBI::dbWriteTable(
         con,
         "BUILDING",
-        data.frame(BUILDING_ID = 1L, NAME = "Bldg", SOUTH_DIRECTION = 90)
+        data.frame(BUILDING_ID = 1L, NAME = "Bldg")
     )
     DBI::dbWriteTable(
         con,
@@ -37,6 +38,8 @@ storey_expand_test__build_db <- function(
         data.frame(
             ENVIRONMENT_ID = 1L,
             NAME = "Env1",
+            # The wall labelled South at Y = 0 faces local negative Y.
+            SOUTH_DIRECTION = 90,
             CITY_ID = 1L,
             CITY_NAME = "Test City",
             PROVINCE = "P",
@@ -101,7 +104,8 @@ storey_expand_test__build_db <- function(
             "Sch_VentMin",
             "Sch_VentMax"
         ),
-        TYPE = c(2L, 1L, 1L, 3L, 3L),
+        # The 20 and 26 degree setpoints exceed the 0–1 limits of fractions.
+        TYPE = c(2L, 4L, 4L, 3L, 3L),
         stringsAsFactors = FALSE
     )
     sched_df$DATA <- I(list(
@@ -430,12 +434,22 @@ storey_expand_test__build_db <- function(
         if (s == 2L) {
             win_south_f2 <- e_south_A
         }
-        add_encl(
-            rbind(c(0, 0, z0), c(0, 4, z0), c(0, 4, z1_A), c(0, 0, z1_A)),
-            1L,
-            list(paste0("S", s, "A_West"), 0L, rA, 90, 90),
-            list(paste0("Out_S", s, "A_W"), 1L, 0L, -90, 90, 23.3)
-        )
+        # Optional panels tile the west wall in local (Y, height) coordinates.
+        west <- if (s == 2L && !is.null(middle_west_panels)) {
+            middle_west_panels
+        } else {
+            list(cbind(c(0, 4, 4, 0), c(0, 0, z1_A - z0, z1_A - z0)))
+        }
+        for (i in seq_along(west)) {
+            panel <- west[[i]]
+            suffix <- if (i == 1L) "" else paste0("_", i)
+            add_encl(
+                cbind(0, panel[, 1L], z0 + panel[, 2L]),
+                1L,
+                list(paste0("S", s, "A_West", suffix), 0L, rA, 90, 90),
+                list(paste0("Out_S", s, "A_W", suffix), 1L, 0L, -90, 90, 23.3)
+            )
+        }
         add_encl(
             rbind(c(0, 4, z0), c(5, 4, z0), c(5, 4, z1_A), c(0, 4, z1_A)),
             1L,
@@ -626,8 +640,9 @@ storey_expand_test__build_db <- function(
             c(1, 0, zw1)
         ))
         w_geom_id <- g_id
-        w_s1 <- add_surf("Win_F2A_S1", 0L, 3L, 180, 90)
-        w_s2 <- add_surf("Win_F2A_Out", 1L, 0L, 0, 90, 23.3)
+        # Match each side of the south window to its own host orientation.
+        w_s1 <- add_surf("Win_F2A_S1", 0L, 3L, 0, 90)
+        w_s2 <- add_surf("Win_F2A_Out", 1L, 0L, 180, 90, 23.3)
         surf_list[[w_s2]]$GEOMETRY <- w_geom_id
         DBI::dbWriteTable(
             con,
@@ -743,6 +758,94 @@ storey_expand_test__build_db <- function(
     DBI::dbWriteTable(con, "MAIN_ENCLOSURE", do.call(rbind, encl_list))
     con
 }
+
+# Resolve the source identifiers by wall name so earlier fixture additions
+# cannot silently redirect a geometry check to another enclosure.
+storey_expand_test__west_model <- function(panels, expand = FALSE) {
+    con <- storey_expand_test__build_db(
+        multiples = if (expand) c(1L, 3L, 1L) else rep(1L, 3L),
+        middle_west_panels = panels
+    )
+    on.exit(DBI::dbDisconnect(con))
+    west <- DBI::dbGetQuery(
+        con,
+        "
+        SELECT SIDE1, MIDDLE_PLANE FROM MAIN_ENCLOSURE
+        JOIN SURFACE ON SIDE1 = SURFACE_ID WHERE SURFACE.NAME = 'S2A_West'
+    "
+    )
+    opts <- destep_opts(storey_multiplier = if (expand) "expand" else "group")
+    idf <- suppressWarnings(to_idf(con, "26.1", options = opts))
+    parts <- destep_audit(idf)$surface_geometry[
+        source_surface == west$SIDE1 & source_plane == west$MIDDLE_PLANE
+    ]
+    list(idf = idf, parts = parts)
+}
+
+test_that("expanded U-shaped walls retain both wings and the shorter pair of cuts", {
+    # The notch belongs to a separate panel. The vertical cuts total 1.5 m,
+    # compared with 2 m for the two horizontal cuts.
+    wall <- cbind(c(0, 4, 4, 3, 3, 1, 1, 0), c(0, 0, 3, 3, 0.75, 0.75, 3, 3))
+    model <- storey_expand_test__west_model(
+        list(wall, wall[c(6, 5, 4, 7), ]),
+        expand = TRUE
+    )
+    parts <- model$parts
+    expect_equal(parts$area, rep(c(3, 3, 1.5), 3L))
+    # Read the named rings on the second copy, six metres above ground.
+    # Directed corners distinguish the two wings from a filled notch.
+    panels <- parts[room == "R2A::L2"]
+    surfaces <- model$idf$to_table(class = "BuildingSurface:Detailed")
+    rings <- lapply(panels$target_name, function(target) {
+        xyz <- surfaces[name == target & grepl("coordinate", field), value]
+        matrix(as.numeric(xyz), ncol = 3L, byrow = TRUE)
+    })
+    expect_equal(
+        rings,
+        list(
+            cbind(0, c(1, 1, 0, 0), c(9, 6, 6, 9)),
+            cbind(0, c(4, 4, 3, 3), c(9, 6, 6, 9)),
+            cbind(0, c(3, 3, 1, 1), c(6.75, 6, 6, 6.75))
+        )
+    )
+})
+
+test_that("a shared cut between reflex corners takes priority over shorter cuts", {
+    # Across two notches, a 1 m chord between reflex corners and two 0.5 m
+    # cuts give four rectangles. Four 0.25 m cuts would give five.
+    wall <- cbind(
+        c(0, 4, 4, 3.5, 3.5, 2.5, 2.5, 1.5, 1.5, 0.5, 0.5, 0),
+        c(0, 0, 3, 3, 0.25, 0.25, 3, 3, 0.25, 0.25, 3, 3)
+    )
+    model <- storey_expand_test__west_model(list(
+        wall,
+        wall[c(6, 5, 4, 7), ],
+        wall[c(10, 9, 8, 11), ]
+    ))
+    expect_equal(sort(model$parts$area), c(1, 1.375, 1.375, 2.75))
+})
+
+test_that("reversing a cross preserves the partition when both directions tie", {
+    # Both partitions use the same twelve corners, with two 1 m cuts.
+    cross <- cbind(
+        c(0, 1.5, 1.5, 2.5, 2.5, 4, 4, 2.5, 2.5, 1.5, 1.5, 0),
+        c(1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2)
+    )
+    panel <- function(y, z) {
+        cbind(c(y, y + 1.5, y + 1.5, y), c(z, z, z + 1, z + 1))
+    }
+    areas <- function(wall) {
+        model <- storey_expand_test__west_model(list(
+            wall,
+            panel(0, 0),
+            panel(2.5, 0),
+            panel(2.5, 2),
+            panel(0, 2)
+        ))
+        model$parts$area
+    }
+    expect_identical(areas(cross), areas(cross[c(1, 12:2), ]))
+})
 
 test_that("storey_multiplier = 'expand' handles MULTIPLE = 1 without Z-shift or ::L suffixes", {
     con <- storey_expand_test__build_db(multiples = c(1L, 1L, 1L))

@@ -719,10 +719,10 @@ surface__energyplus_unclosed_rooms <- function(
     out
 }
 
-# Try the two wall-aligned cuts before ordinary decomposition. Validate only
+# Try complete wall-aligned partitions before ordinary decomposition. Validate only
 # incident rooms, with earlier accepted cuts visible and no edits to neighbours.
 # A rejected trial never reaches the point table or the shared cleanup caches.
-surface__closed_l_cuts <- function(
+surface__closed_rectangles <- function(
     point,
     source,
     metadata,
@@ -731,7 +731,11 @@ surface__closed_l_cuts <- function(
     profile
 ) {
     idx <- which(frames$planes %in% eligible)
-    candidates <- lapply(frames$frames[idx], surface__l_cuts, profile = profile)
+    candidates <- lapply(
+        frames$frames[idx],
+        surface__rectangular_partitions,
+        profile = profile
+    )
     keep <- lengths(candidates) > 0L
     if (!any(keep)) {
         return(data.table::data.table())
@@ -773,23 +777,30 @@ surface__closed_l_cuts <- function(
             if (nrow(neighbours)) geom__coordinates(neighbours)
         )
         for (cut in candidates[[i]]) {
-            hit <- cut$hit
-            delta <- sqrt(rowSums(sweep(vertices, 2L, hit)^2))
-            if (
-                any(
-                    delta > profile$plane_distance &
-                        delta < profile$coordinate_distance
-                )
-            ) {
+            # Test every endpoint against the source and the other cuts.
+            # One short residual invalidates the entire partition.
+            points <- rbind(vertices, cut$hits)
+            short <- vapply(
+                seq_len(nrow(cut$hits)),
+                function(j) {
+                    delta <- sqrt(rowSums(sweep(points, 2L, cut$hits[j, ])^2))
+                    any(
+                        delta > profile$plane_distance &
+                            delta < profile$coordinate_distance
+                    )
+                },
+                logical(1L)
+            )
+            if (any(short)) {
                 next
             }
             parts <- data.table::data.table(
                 PLANE = plane,
-                POINT_NO = rep(0:3, 2L),
+                POINT_NO = rep(0:3, cut$count),
                 POINT_X = cut$xyz[, 1L],
                 POINT_Y = cut$xyz[, 2L],
                 POINT_Z = cut$xyz[, 3L],
-                PART = rep(1:2, each = 4L)
+                PART = rep(seq_len(cut$count), each = 4L)
             )
             trial <- collapse::join(
                 local,
