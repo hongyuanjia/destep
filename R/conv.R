@@ -345,7 +345,8 @@ to_idf <- function(
                 ep,
                 geometry_profile,
                 surface_convection,
-                compile = FALSE
+                compile = FALSE,
+                expand_storeys = TRUE
             ),
             destep_unequal_storey_multipliers = function(w) {
                 invokeRestart("muffleWarning")

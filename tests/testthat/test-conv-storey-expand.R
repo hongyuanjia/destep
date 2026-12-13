@@ -16,6 +16,8 @@ storey_expand_test__build_db <- function(
     skew_middle_ceiling_x = 0.0,
     ground_on_middle = FALSE,
     void_across_middle = FALSE,
+    lower_west_panel = NULL,
+    middle_west_x = 0,
     middle_west_panels = NULL
 ) {
     con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
@@ -435,7 +437,9 @@ storey_expand_test__build_db <- function(
             win_south_f2 <- e_south_A
         }
         # Optional panels tile the west wall in local (Y, height) coordinates.
-        west <- if (s == 2L && !is.null(middle_west_panels)) {
+        west <- if (s == 1L && !is.null(lower_west_panel)) {
+            list(lower_west_panel)
+        } else if (s == 2L && !is.null(middle_west_panels)) {
             middle_west_panels
         } else {
             list(cbind(c(0, 4, 4, 0), c(0, 0, z1_A - z0, z1_A - z0)))
@@ -444,7 +448,11 @@ storey_expand_test__build_db <- function(
             panel <- west[[i]]
             suffix <- if (i == 1L) "" else paste0("_", i)
             add_encl(
-                cbind(0, panel[, 1L], z0 + panel[, 2L]),
+                cbind(
+                    if (s == 2L) middle_west_x else 0,
+                    panel[, 1L],
+                    z0 + panel[, 2L]
+                ),
                 1L,
                 list(paste0("S", s, "A_West", suffix), 0L, rA, 90, 90),
                 list(paste0("Out_S", s, "A_W", suffix), 1L, 0L, -90, 90, 23.3)
@@ -761,9 +769,10 @@ storey_expand_test__build_db <- function(
 
 # Resolve the source identifiers by wall name so earlier fixture additions
 # cannot silently redirect a geometry check to another enclosure.
-storey_expand_test__west_model <- function(panels, expand = FALSE) {
+storey_expand_test__west_model <- function(panels, expand = FALSE, ...) {
     con <- storey_expand_test__build_db(
         multiples = if (expand) c(1L, 3L, 1L) else rep(1L, 3L),
+        ...,
         middle_west_panels = panels
     )
     on.exit(DBI::dbDisconnect(con))
@@ -781,6 +790,64 @@ storey_expand_test__west_model <- function(panels, expand = FALSE) {
     ]
     list(idf = idf, parts = parts)
 }
+
+# Corners match per axis at 1 mm but the new T is 1.13 mm from the
+# slab edge. Neither the slab nor the offset wall may move.
+storey_expand_test__offset_wall <- function(expand = FALSE, lower = NULL) {
+    wall <- cbind(c(0, 4, 4, 3, 3, 0), c(0.0008, 0.0008, 3, 3, 1, 1))
+    storey_expand_test__west_model(
+        list(wall, cbind(c(0, 3, 3, 0), c(1, 1, 3, 3))),
+        expand = expand,
+        middle_west_x = 0.0008,
+        lower_west_panel = lower
+    )
+}
+
+test_that("a missed wall junction is synchronized on both sides of one slab", {
+    model <- storey_expand_test__offset_wall()
+    sg <- destep_audit(model$idf)$surface_geometry
+    expect_equal(model$parts$area, c(2.9992, 2.9976))
+    slab <- sg[room == "R2A" & peer %in% sg[room == "R1A", target_name]]
+    expect_equal(slab$area, c(17.5, 2.5))
+    surfaces <- model$idf$to_table(class = "BuildingSurface:Detailed")
+    ring <- function(target) {
+        xyz <- surfaces[name == target & grepl("coordinate", field), value]
+        pts <- matrix(as.numeric(xyz), ncol = 3L, byrow = TRUE)
+        start <- order(pts[, 1L], pts[, 2L])[[1L]]
+        pts[c(start:nrow(pts), seq_len(start - 1L)), ]
+    }
+    expect_equal(
+        lapply(slab$target_name, ring),
+        lapply(slab$peer, function(nm) {
+            pts <- ring(nm)
+            pts[c(1L, nrow(pts):2L), ]
+        })
+    )
+    expect_identical(
+        surfaces[
+            field == "Outside Boundary Condition Object" &
+                name %in% slab$peer,
+            value
+        ],
+        slab$target_name
+    )
+    # A straight source vertex just 5 mm away on the floor below is
+    # invisible after cleanup. Reject the entire trial, including the
+    # provisional slab split, and use the horizontal wall cut instead.
+    fallback <- storey_expand_test__offset_wall(
+        lower = cbind(c(0, 4, 4, 3.005, 0), c(0, 0, 3, 3, 3))
+    )
+    restored <- destep_audit(fallback$idf)$surface_geometry
+    expect_equal(fallback$parts$area, c(3.9968, 2))
+    expect_equal(restored[source_plane %in% slab$source_plane, area], c(20, 20))
+})
+
+test_that("expanded walls keep matching subsegments on every internal floor", {
+    # The repeated storey's internal slab template would lose the bottom
+    # junction. The horizontal cut is safe on every wall copy.
+    model <- storey_expand_test__offset_wall(expand = TRUE)
+    expect_equal(model$parts$area, rep(c(3.9968, 2), 3L))
+})
 
 test_that("expanded U-shaped walls retain both wings and the shorter pair of cuts", {
     # The notch belongs to a separate panel. The vertical cuts total 1.5 m,

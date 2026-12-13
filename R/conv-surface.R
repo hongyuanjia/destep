@@ -1051,7 +1051,8 @@ surface__convert <- function(
     ep,
     geometry_profile = eplus_geom__profile(ep$version()),
     surface_convection = "dest",
-    compile = TRUE
+    compile = TRUE,
+    expand_storeys = FALSE
 ) {
     checkmate::assert_flag(compile)
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
@@ -1069,7 +1070,8 @@ surface__convert <- function(
         geometry_profile,
         cleanup_cache = cleanup_cache,
         holes = holes,
-        return_diagnostics = TRUE
+        return_diagnostics = TRUE,
+        expand_storeys = expand_storeys
     )
     if (data.table::is.data.table(norm)) {
         surface <- norm
@@ -1327,7 +1329,8 @@ surface__normalize_topology <- function(
     profile = eplus_geom__profile(),
     cleanup_cache = NULL,
     holes = NULL,
-    return_diagnostics = FALSE
+    return_diagnostics = FALSE,
+    expand_storeys = FALSE
 ) {
     coordinate_columns <- geom__coordinate_columns()
     # Separate per-surface metadata from middle-plane coordinates so a shared
@@ -1836,13 +1839,22 @@ surface__normalize_topology <- function(
     # new edge endpoint. All other planes keep the existing decomposition.
     convex_planes <- surface__convex_planes(surface, window, profile)
     if (length(pt_planes)) {
+        # Expansion can replace a repeated floor or ceiling with the opposite
+        # template. Never rely on a physical junction that a copy could lose.
+        protected <- c(window_plane, pre_split_planes)
+        if (expand_storeys) {
+            repeated <- meta_real$STOREY_MULTIPLIER > 1L &
+                meta_real$TYPE %in% c("Floor", "Ceiling", "Roof")
+            protected <- c(protected, meta_real$PLANE[repeated])
+        }
         rectangles <- surface__closed_rectangles(
             point,
             surface,
             meta_real,
             plane_frames,
             setdiff(convex_planes, window_plane),
-            profile
+            profile,
+            protected = protected
         )
         if (nrow(rectangles) > 0L) {
             selected <- unique(rectangles$PLANE)
