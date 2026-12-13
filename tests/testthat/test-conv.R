@@ -1266,13 +1266,6 @@ test_that("conv__source_tables() and conv__mutable_tables() gate SCHEDULE_YEAR c
     expect_true("SYS_OUTWALL" %in% mut_ascii)
 })
 
-# Read audited IDF targets in metres relative to plane 46601's SW corner.
-conv_test__coa_vertices <- function(surfaces, targets) {
-    xyz <- surfaces[name %in% targets & grepl("coordinate", field), value]
-    xyz <- matrix(as.numeric(xyz), ncol = 3L, byrow = TRUE)
-    sweep(xyz, 2L, c(32.2241368828, 25.1254344868, 9))
-}
-
 test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and unified audit on real fixtures", {
     skip_on_cran()
     sql_path <- destep_test_fixture_file(
@@ -1304,64 +1297,6 @@ test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and 
         c("relation_id", "room_name", "status") %in% names(audit$ventilation)
     ))
     expect_false("START_POINT_ID" %in% names(audit$ventilation))
-
-    # The two counterclockwise rings, relative to plane 46601's SW corner,
-    # tile the original L exactly. Checking the cycles also catches a slanted
-    # common edge, overlap, a filled notch or a reversed roof normal.
-    sg <- audit$surface_geometry
-    roof <- sg[source_surface == 46607 & source_plane == 46601][order(-area)]
-    expect_equal(roof$area, c(45.2325, 2.0000), tolerance = 1e-8)
-    surfaces <- idf$to_table(class = "BuildingSurface:Detailed")
-    rings <- lapply(roof$target_name, function(target) {
-        xyz <- conv_test__coa_vertices(surfaces, target)
-        start <- order(xyz[, 1L], xyz[, 2L])[[1L]]
-        xyz[c(start:nrow(xyz), seq_len(start - 1L)), ]
-    })
-    expect_identical(roof$vertices, c(4L, 4L))
-    expect_equal(
-        rings,
-        list(
-            cbind(c(0, 8.15, 8.15, 0), c(0, 0, 5.55, 5.55), 0),
-            cbind(c(8.15, 8.55, 8.55, 8.15), c(0.55, 0.55, 5.55, 5.55), 0)
-        ),
-        tolerance = 1e-8
-    )
-
-    # Only the overlapping subsegment of the long edge is shared. Its
-    # north-south span matches the adjacent 5 m wall, not the 5.55 m edge.
-    wall <- conv_test__coa_vertices(
-        surfaces,
-        sg[source_surface == 19616, target_name]
-    )
-    span <- range(rings[[1L]][2:3, 2L])
-    strip <- range(rings[[2L]][c(1L, 4L), 2L])
-    expect_equal(min(span[2L], strip[2L]) - max(span[1L], strip[1L]), 5)
-    expect_equal(diff(range(wall[, 1L])), 0)
-    expect_equal(diff(range(wall[, 2L])), 5)
-
-    fields <- surfaces[name %in% roof$target_name]
-    expect_equal(fields[field == "Construction Name", value], roof$construction)
-    expect_match(
-        roof$construction,
-        "Roof - GB50189-2015-Shanghai",
-        fixed = TRUE
-    )
-    expect_identical(fields[field == "Zone Name", value], rep("2-N-3", 2L))
-    expect_identical(
-        fields[field == "Outside Boundary Condition", value],
-        rep("Outdoors", 2L)
-    )
-    expect_identical(
-        fields[field == "Sun Exposure", value],
-        rep("SunExposed", 2L)
-    )
-    expect_identical(
-        fields[field == "Wind Exposure", value],
-        rep("WindExposed", 2L)
-    )
-    convection <- idf$to_table(class = "SurfaceProperty:ConvectionCoefficients")
-    refs <- convection[field == "Surface Name" & value %in% roof$target_name]
-    expect_identical(sort(refs$value), sort(roof$target_name))
 
     # Scoped .accdb ingest with zero-copy working copy emits identical structure.
     accdb_path <- destep_test_fixture_file(
@@ -1398,50 +1333,6 @@ test_that("to_idf() uses demand-driven schedules, attach_temp working copy, and 
         ideal_comp <- destep_audit(idf_accdb_ideal)$hvac$source$components
         expect_false(any(ideal_comp$PRESENT))
     }
-})
-
-test_that("a roof cut cannot leave short segments at straight source junctions", {
-    skip_on_cran()
-    src <- destep_test__memory_fixture()
-    on.exit(DBI::dbDisconnect(src))
-
-    # Put a straight vertex 5 mm from each possible cut on plane 46601.
-    # Ordinary polygon cleanup removes both, but neither cut is safe.
-    DBI::dbExecute(
-        src,
-        "
-        INSERT INTO POINT (POINT_ID, X, Y, Z) VALUES
-            (9999998, 40.3791368828, 30.6754344868, 9),
-            (9999999, 32.2241368828, 25.6804344868, 9)"
-    )
-    DBI::dbExecute(
-        src,
-        "
-        UPDATE LOOP_POINT SET POINT_NO = POINT_NO + (POINT_NO >= 3) + (POINT_NO >= 4)
-        WHERE LOOP_ID = 46610"
-    )
-    DBI::dbExecute(
-        src,
-        "
-        INSERT INTO LOOP_POINT (LOOP_ID, POINT_NO, POINT, OF_GEOMETRY) VALUES
-            (46610, 3, 9999998, 46603), (46610, 5, 9999999, 46603)"
-    )
-
-    idf <- suppressWarnings(to_idf(src, "23.1"))
-    roof <- destep_audit(idf)$surface_geometry[
-        source_surface == 46607 & source_plane == 46601
-    ]
-    expect_equal(sort(roof$area), c(22.375, 24.8575))
-    tbl <- idf$to_table(class = "BuildingSurface:Detailed")
-    xy <- unique(conv_test__coa_vertices(tbl, roof$target_name)[, 1:2])
-    expect_equal(
-        xy[order(xy[, 1L], xy[, 2L]), ],
-        cbind(
-            c(0, 0, 8.15, 8.15, 8.55, 8.55),
-            c(0, 5.55, 0, 0.55, 0.55, 5.55)
-        )
-    )
-    expect_true(idf$is_valid(level = "final"))
 })
 
 test_that("deferred compile = FALSE matches eager compilation for surface, subsurface, and state controls", {

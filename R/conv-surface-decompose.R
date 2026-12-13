@@ -288,121 +288,6 @@ surface__convex_planes <- function(surface, window, profile) {
     unique(c(forced, candidates[required]))
 }
 
-# A simple orthogonal loop with one reflex turn has exactly six corners after
-# straight junctions are removed. Measure angles in 3-D: dropping a coordinate
-# for the winding test does not preserve right angles on an inclined plane.
-surface__l_cuts <- function(frame, profile) {
-    xyz <- frame$coordinates
-    if (
-        nrow(xyz) != 6L ||
-            !frame$valid ||
-            frame$planarity_error > profile$planarity_distance
-    ) {
-        return(list())
-    }
-    # Apply the same minimum length and angular limits to the cleaned outline
-    # and both output cycles. A cut may leave a short edge on either side.
-    orthogonal_width <- function(points, following) {
-        edge <- points[following, ] - points
-        size <- sqrt(rowSums(edge^2))
-        if (any(size < profile$coordinate_distance)) {
-            return(0.0)
-        }
-        unit <- edge / size
-        if (any(abs(rowSums(unit * unit[following, ])) > sin(profile$angle))) {
-            return(0.0)
-        }
-        min(size)
-    }
-    following <- c(2:6, 1L)
-    if (orthogonal_width(xyz, following) == 0.0) {
-        return(list())
-    }
-    xy <- frame$xy
-    incoming <- xy - xy[c(6L, 1:5), ]
-    outgoing <- xy[following, ] - xy
-    turn <- incoming[, 1L] * outgoing[, 2L] - incoming[, 2L] * outgoing[, 1L]
-    reflex <- which(turn * sign(frame$signed_area) < 0)
-    if (length(reflex) != 1L) {
-        return(list())
-    }
-
-    # In either traversal start at the reflex (1) and extend 6 -> 1. Vertices
-    # 2,3 and 4,5 must be strictly on opposite sides, so only edge 3 -> 4
-    # can meet the open ray. Interpolate on that edge, never snap its ends.
-    candidate <- function(step) {
-        idx <- (reflex - 1L + step * (0:5)) %% 6L + 1L
-        p <- xyz[idx, ]
-        offset <- xy[idx, ] - xy[rep(reflex, 6L), ]
-        side <- offset[, 1L] * offset[6L, 2L] - offset[, 2L] * offset[6L, 1L]
-        if (
-            side[2L] * side[3L] <= 0 ||
-                side[4L] * side[5L] <= 0 ||
-                side[3L] * side[4L] >= 0
-        ) {
-            return(NULL)
-        }
-        fraction <- side[3L] / (side[3L] - side[4L])
-        hit <- p[3L, ] + fraction * (p[4L, ] - p[3L, ])
-        cut <- hit - p[1L, ]
-        # Recheck the projected intersection in 3-D so a slightly warped
-        # source cannot leave a gap where vertex 1 meets the longer side.
-        ray <- p[1L, ] - p[6L, ]
-        along <- sum(cut * ray) / sum(ray^2)
-        if (
-            along <= 0 ||
-                sqrt(sum((cut - along * ray)^2)) > profile$plane_distance
-        ) {
-            return(NULL)
-        }
-
-        # The reflex is a corner of the first rectangle and lies inside the
-        # second's straight edge. The two opposite half-planes exclude overlap.
-        first <- rbind(p[1:3, ], hit)
-        second <- rbind(hit, p[4:6, ])
-        parts <- rbind(first, second)
-        width <- orthogonal_width(parts, c(2:4, 1L, 6:8, 5L))
-        if (width == 0.0) {
-            return(NULL)
-        }
-        # An acceptable Newell plane for the whole roof can mask a warped
-        # corner on a smaller part. Check each rectangle in its own plane.
-        a <- geom__polygon_frame(first, profile$normal_magnitude)
-        b <- geom__polygon_frame(second, profile$normal_magnitude)
-        areas <- c(a$area, b$area)
-        if (
-            max(a$planarity_error, b$planarity_error) >
-                profile$planarity_distance ||
-                any(areas <= profile$area) ||
-                abs(sum(areas) - frame$area) > profile$area
-        ) {
-            return(NULL)
-        }
-        list(
-            xyz = if (areas[1L] < areas[2L]) rbind(second, first) else parts,
-            hit = hit,
-            length = sqrt(sum(cut^2)),
-            width = width
-        )
-    }
-    cuts <- Filter(Negate(is.null), list(candidate(1L), candidate(-1L)))
-    if (length(cuts) < 2L) {
-        return(cuts)
-    }
-    # Treat roundoff in equal lengths as a tie. The endpoint is independent
-    # of the source cycle's winding and starting vertex.
-    rank <- order(
-        round(vapply(cuts, `[[`, numeric(1L), "length") / profile$intersection),
-        -round(vapply(cuts, `[[`, numeric(1L), "width") / profile$intersection),
-        vapply(
-            cuts,
-            function(x) geom__coord_key(x$hit[1L], x$hit[2L], x$hit[3L]),
-            character(1L)
-        )
-    )
-    cuts[rank]
-}
-
 # Partition a simple polygon by safe diagonals before considering triangulation.
 # Resolve concave vertices after removing harmless straight points. NULL
 # requests the established fallback for openings, crowded or unsupported input.
@@ -1858,11 +1743,11 @@ surface__decompose_planes <- function(
     window = data.table::data.table(),
     profile = eplus_geom__profile(),
     plane_frames = NULL,
-    pre_split_planes = integer(),
-    convex_planes = surface__convex_planes(surface, window, profile)
+    pre_split_planes = integer()
 ) {
     coordinate_columns <- geom__coordinate_columns()
     point <- data.table::copy(point)
+    convex_planes <- surface__convex_planes(surface, window, profile)
 
     # Non-candidate planes never require convexity tests or decomposition; mark
     # PART = 1L in place unless PART is already populated for pre-split planes.
