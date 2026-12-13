@@ -163,14 +163,97 @@ solar__source_audit <- function(dest) {
     })
 }
 
+# Construct the canonical 6-field target Building Solar Distribution audit
+# record shared by building__resolve_solar_distribution() and audit builders.
+# Unevaluated audits use typed NA values rather than fabricating a verified
+# windowless or FullExterior result.
+solar__distribution_record <- function(
+    requested = NA_character_,
+    effective = NA_character_,
+    selection = NA_character_,
+    n_solar_zones = NA_integer_,
+    n_nonconvex_zones = NA_integer_,
+    zones = geom__zone_convexity_table()
+) {
+    # Coerce scalar audit fields to typed NA when omitted or empty.
+    scalar_chr <- function(x) {
+        if (is.null(x) || length(x) == 0L) NA_character_ else as.character(x)
+    }
+    # Coerce integer audit counts to typed NA when omitted or empty.
+    scalar_int <- function(x) {
+        if (is.null(x) || length(x) == 0L) NA_integer_ else as.integer(x)
+    }
+    list(
+        requested = scalar_chr(requested),
+        effective = scalar_chr(effective),
+        selection = scalar_chr(selection),
+        n_solar_zones = scalar_int(n_solar_zones),
+        n_nonconvex_zones = scalar_int(n_nonconvex_zones),
+        zones = zones
+    )
+}
+
+# Normalize an optional solar-distribution audit slot into the canonical record.
+solar__coerce_distribution <- function(distribution) {
+    if (is.null(distribution) || !is.list(distribution)) {
+        return(solar__distribution_record())
+    }
+    # data.table::as.data.table() already copies data.table inputs.
+    zones <- if (
+        is.data.frame(distribution$zones) && nrow(distribution$zones) > 0L
+    ) {
+        data.table::as.data.table(distribution$zones)
+    } else {
+        geom__zone_convexity_table()
+    }
+    solar__distribution_record(
+        requested = distribution$requested,
+        effective = distribution$effective,
+        selection = distribution$selection,
+        n_solar_zones = distribution$n_solar_zones,
+        n_nonconvex_zones = distribution$n_nonconvex_zones,
+        zones = zones
+    )
+}
+
+# Combine source DeST solar-mode audit metadata with the target Building Solar
+# Distribution resolution so all solar diagnostics live under audit$solar.
+solar__audit <- function(dest, distribution = NULL) {
+    audit <- solar__source_audit(dest)
+    if (!is.null(distribution)) {
+        audit$target <- sprintf(
+            "EnergyPlus building-level solar algorithm (%s)",
+            distribution$effective
+        )
+        audit$distribution <- distribution
+    }
+    audit
+}
+
 # Keep solar approximation identity readable after the R attribute is lost on
 # IDF save/reload. Source weights are labelled as weights, never percentages.
 solar__comments <- function(audit) {
+    dist_line <- if (
+        !is.null(audit$distribution) &&
+            length(audit$distribution$effective) == 1L &&
+            !is.na(audit$distribution$effective)
+    ) {
+        sd <- audit$distribution
+        sprintf(
+            "destep solar distribution: requested=%s; effective=%s; selection=%s; solar_zones=%d; nonconvex_zones=%d.",
+            sd$requested,
+            sd$effective,
+            sd$selection,
+            sd$n_solar_zones,
+            sd$n_nonconvex_zones
+        )
+    }
     if (!nrow(audit$bindings)) {
-        return(character())
+        return(if (is.null(dist_line)) character() else dist_line)
     }
     bindings <- audit$bindings
     c(
+        dist_line,
         "destep solar approximation: target uses EnergyPlus solar distribution; saved DeST weights are audit-only.",
         sprintf(
             "WINDOW.ID=%s mode=%s status=%s; saved air/roof/floor/around weights=%s/%s/%s/%s; surface sum=%s.",

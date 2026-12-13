@@ -135,8 +135,13 @@
 #' availability schedule IDs, rooms, clamped hours and derived schedule name;
 #' the same table is retained in
 #' `destep_audit(idf)$schedules$temperature_conflicts`.
-#' Terrain, solar distribution and shading-update settings retain EnergyPlus
-#' defaults. Edit the returned [eplusr::Idf] to change target simulation settings.
+#' Terrain and shading-update settings retain EnergyPlus defaults. Building
+#' `Solar Distribution` defaults to `solar_distribution = "auto"` in
+#' [destep_opts()], automatically selecting `"FullInteriorAndExterior"` when
+#' at least one exterior window or `GlassDoor` exists and every solar-receiving
+#' zone is closed and 3-D convex, or safely retaining `"FullExterior"`
+#' otherwise. Edit the returned [eplusr::Idf] to customize other target
+#' simulation settings.
 #'
 #' @examples
 #' \dontrun{
@@ -421,7 +426,6 @@ to_idf <- function(
         ep,
         compile = FALSE
     )
-    building <- building__convert(tmpdb, ep, compile = FALSE)
     zone <- zone__convert(tmpdb, ep, compile = FALSE)
     furniture <- furniture__convert(tmpdb, ep, compile = FALSE)
     thermostat <- if (hvac == "ideal_loads") {
@@ -478,6 +482,19 @@ to_idf <- function(
         internal_gains <- expanded$internal_gains
         storey_expansion_audit <- expanded$audit
     }
+    solar_distribution_res <- building__resolve_solar_distribution(
+        requested = options$solar_distribution,
+        surface_table = surface_table,
+        window_table = window_table,
+        door_table = door_table,
+        profile = geometry_profile
+    )
+    building <- building__convert(
+        tmpdb,
+        ep,
+        solar_distribution = solar_distribution_res$effective,
+        compile = FALSE
+    )
     const <- const__convert(
         tmpdb,
         ep,
@@ -677,7 +694,7 @@ to_idf <- function(
             conv$schedule$audit
         },
         simulation = simulation__audit(ep),
-        solar = solar__source_audit(tmpdb),
+        solar = solar__audit(tmpdb, distribution = solar_distribution_res),
         auxiliary_energy = auxiliary_energy,
         heating_system = heating_system,
         storey_expansion = storey_expansion_audit

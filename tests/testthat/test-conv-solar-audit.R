@@ -145,3 +145,49 @@ test_that("receiver metadata includes native floor and roof room-face types", {
     expect_equal(sum(receivers$RAW_AREA), 123.6)
     expect_true(all(receivers$SCOPE == "single_room_group_saved_receivers"))
 })
+
+test_that("solar__audit attaches target Building solar distribution resolution and comments", {
+    db <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(db), add = TRUE)
+
+    dist_res <- list(
+        requested = "auto",
+        effective = "FullInteriorAndExterior",
+        selection = "auto_convex",
+        n_solar_zones = 2L,
+        n_nonconvex_zones = 0L,
+        zones = data.table::data.table(
+            ZONE = c("Z1", "Z2"),
+            CONVEX = c(TRUE, TRUE),
+            REASON = c("convex", "convex"),
+            MAX_OUTSIDE_DIST_M = c(0, 0)
+        )
+    )
+    audit <- solar__audit(db, distribution = dist_res)
+    expect_identical(
+        audit$target,
+        "EnergyPlus building-level solar algorithm (FullInteriorAndExterior)"
+    )
+    expect_identical(audit$distribution, dist_res)
+    expect_true(any(grepl(
+        "destep solar distribution: requested=auto; effective=FullInteriorAndExterior; selection=auto_convex; solar_zones=2; nonconvex_zones=0.",
+        solar__comments(audit),
+        fixed = TRUE
+    )))
+
+    # Unevaluated distribution defaults to typed NAs and emits no summary line.
+    uneval <- solar__coerce_distribution(NULL)
+    expect_identical(uneval$requested, NA_character_)
+    expect_identical(uneval$effective, NA_character_)
+    expect_identical(uneval$selection, NA_character_)
+    expect_identical(uneval$n_solar_zones, NA_integer_)
+    expect_identical(uneval$n_nonconvex_zones, NA_integer_)
+    expect_identical(nrow(uneval$zones), 0L)
+    expect_identical(
+        solar__comments(list(
+            bindings = data.table::data.table(),
+            distribution = uneval
+        )),
+        character()
+    )
+})
