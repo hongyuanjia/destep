@@ -1832,13 +1832,38 @@ surface__normalize_topology <- function(
         sliver_adjusted_rooms <- unique(sliver_rooms_acc)
     }
 
+    # Only clean, single-loop clipping consumers without openings can add a
+    # new edge endpoint. All other planes keep the existing decomposition.
+    convex_planes <- surface__convex_planes(surface, window, profile)
+    if (length(pt_planes)) {
+        rectangles <- surface__closed_l_cuts(
+            point,
+            surface,
+            meta_real,
+            plane_frames,
+            setdiff(convex_planes, window_plane),
+            profile
+        )
+        if (nrow(rectangles) > 0L) {
+            selected <- unique(rectangles$PLANE)
+            point <- data.table::rbindlist(
+                list(
+                    collapse::ss(point, which(!point$PLANE %in% selected)),
+                    rectangles
+                ),
+                use.names = TRUE
+            )
+            pre_split_planes <- c(pre_split_planes, selected)
+        }
+    }
     point <- surface__decompose_planes(
         point,
         surface,
         window,
         profile,
         plane_frames = plane_frames,
-        pre_split_planes = pre_split_planes
+        pre_split_planes = pre_split_planes,
+        convex_planes = convex_planes
     )
     if (!is.null(cleanup_cache) && nrow(point) > 0L && length(pt_planes) > 0L) {
         # Only planes left unsplit (PART_COUNT == 1L) still match their
