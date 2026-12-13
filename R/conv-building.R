@@ -146,9 +146,6 @@ building__solar_receiving_zones <- function(
         return(sort(seed_zones))
     }
     named_idx <- which(!is.na(matched_open$NAME) & nzchar(matched_open$NAME))
-    if (length(named_idx) == 0L) {
-        return(sort(seed_zones))
-    }
     src_key <- paste0(
         matched_open$BOUNDARY_OBJECT[int_idx],
         "\r",
@@ -234,24 +231,19 @@ building__resolve_solar_distribution <- function(
     # Pass all window and door coordinates (when present) into convexity checks
     # so EnergyPlus CHKBKS checks on back-surface opening vertices are enforced.
     coord_cols <- c("SURFACE_NAME", "POINT_X", "POINT_Y", "POINT_Z")
+    # Return the four coordinate columns when a subsurface table carries them.
+    extract_coords <- function(tbl) {
+        if (
+            !is.null(tbl) &&
+                nrow(tbl) > 0L &&
+                all(coord_cols %in% names(tbl))
+        ) {
+            collapse::get_vars(tbl, coord_cols)
+        }
+    }
     opening_parts <- Filter(
         Negate(is.null),
-        list(
-            if (
-                !is.null(window_table) &&
-                    nrow(window_table) > 0L &&
-                    all(coord_cols %in% names(window_table))
-            ) {
-                collapse::get_vars(window_table, coord_cols)
-            },
-            if (
-                !is.null(door_table) &&
-                    nrow(door_table) > 0L &&
-                    all(coord_cols %in% names(door_table))
-            ) {
-                collapse::get_vars(door_table, coord_cols)
-            }
-        )
+        list(extract_coords(window_table), extract_coords(door_table))
     )
     opening_table <- if (length(opening_parts) > 0L) {
         data.table::rbindlist(opening_parts)

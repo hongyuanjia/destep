@@ -1092,19 +1092,19 @@ geom__ordered_heat_transfer_surfaces <- function(surface_table, zones) {
     if (length(ht_idx) == 0L) {
         return(NULL)
     }
-    ht <- collapse::ss(
-        surface_table,
-        ht_idx,
-        c(
-            "OUTPUT_ID",
-            "ROOM",
-            "TYPE",
-            "POINT_NO",
-            "POINT_X",
-            "POINT_Y",
-            "POINT_Z"
-        )
+    cols <- c(
+        "OUTPUT_ID",
+        "ROOM",
+        "TYPE",
+        "POINT_NO",
+        "POINT_X",
+        "POINT_Y",
+        "POINT_Z"
     )
+    if ("NAME" %in% names(surface_table)) {
+        cols <- c(cols, "NAME")
+    }
+    ht <- collapse::ss(surface_table, ht_idx, cols)
     ord <- collapse::radixorderv(list(ht$ROOM, ht$OUTPUT_ID, ht$POINT_NO))
     collapse::ss(ht, ord)
 }
@@ -1269,10 +1269,10 @@ geom__polygon_is_convex_hull_depth <- function(
         return(TRUE)
     }
 
-    # Reject exact 180-degree foldback slits (collinear reversal or reflex sharp
-    # turn where signed cross <= edge_tolerance) while preserving any strictly
-    # convex acute corner (positive CCW cross_consec > edge_tolerance), and
-    # reject any non-adjacent edge self-intersection or touch regardless of scale.
+    # Reject exact 180-degree foldback slits (unit-tangent dot < -0.9999,
+    # within 0.81 deg of antiparallel, and non-positive CCW cross <= edge_tolerance)
+    # while preserving any strictly convex acute corner (cross > edge_tolerance),
+    # and reject any non-adjacent edge self-intersection or touch at any scale.
     tx <- ex / elen
     ty <- ey / elen
     dot_consec <- tx * tx[nxt_k] + ty * ty[nxt_k]
@@ -1412,10 +1412,11 @@ geom__zone_convexity <- function(
         ht,
         profile = profile
     )))
+    is_unclosed <- zones %in% unclosed_set
 
     # Map optional back-surface opening vertices (Window, GlassDoor, Door) to
-    # their owning zone so EnergyPlus CHKBKS checks on opening vertices are
-    # included alongside shell vertices.
+    # their owning zone using the already-filtered `ht` table so EnergyPlus
+    # CHKBKS checks on opening vertices run without rescanning `surface_table`.
     open_by_zone <- NULL
     open_match <- rep.int(NA_integer_, n_zones)
     if (
@@ -1425,38 +1426,26 @@ geom__zone_convexity <- function(
                 c("SURFACE_NAME", "POINT_X", "POINT_Y", "POINT_Z") %in%
                     names(opening_table)
             ) &&
-            "NAME" %in% names(surface_table)
+            "NAME" %in% names(ht)
     ) {
-        host_idx <- which(
-            surface_table$ROOM %in%
-                zones &
-                surface_table$TYPE %in% EP_HEAT_TRANSFER_SURFACE_TYPES
-        )
-        if (length(host_idx) > 0L) {
-            hosts_sub <- collapse::ss(
-                surface_table,
-                host_idx,
-                c("OUTPUT_ID", "NAME", "ROOM")
+        g_h <- collapse::GRP(ht$OUTPUT_ID, sort = FALSE)
+        hosts_u <- collapse::ss(ht, g_h$group.starts, c("NAME", "ROOM"))
+        o_idx <- collapse::fmatch(opening_table$SURFACE_NAME, hosts_u$NAME)
+        o_ok <- collapse::whichNA(o_idx, invert = TRUE)
+        if (length(o_ok) > 0L) {
+            o_room <- as.character(hosts_u$ROOM[o_idx[o_ok]])
+            o_dt <- data.table::data.table(
+                ROOM = o_room,
+                POINT_X = as.double(opening_table$POINT_X[o_ok]),
+                POINT_Y = as.double(opening_table$POINT_Y[o_ok]),
+                POINT_Z = as.double(opening_table$POINT_Z[o_ok])
             )
-            g_h <- collapse::GRP(hosts_sub$OUTPUT_ID, sort = FALSE)
-            hosts_u <- collapse::ss(hosts_sub, g_h$group.starts)
-            o_idx <- collapse::fmatch(opening_table$SURFACE_NAME, hosts_u$NAME)
-            o_ok <- collapse::whichNA(o_idx, invert = TRUE)
-            if (length(o_ok) > 0L) {
-                o_room <- as.character(hosts_u$ROOM[o_idx[o_ok]])
-                o_dt <- data.table::data.table(
-                    ROOM = o_room,
-                    POINT_X = as.double(opening_table$POINT_X[o_ok]),
-                    POINT_Y = as.double(opening_table$POINT_Y[o_ok]),
-                    POINT_Z = as.double(opening_table$POINT_Z[o_ok])
-                )
-                g_open <- collapse::GRP(o_dt$ROOM, sort = FALSE)
-                open_by_zone <- list(
-                    dt = o_dt,
-                    rows = collapse::gsplit(seq_len(nrow(o_dt)), g_open)
-                )
-                open_match <- collapse::fmatch(zones, g_open$groups[[1L]])
-            }
+            g_open <- collapse::GRP(o_dt$ROOM, sort = FALSE)
+            open_by_zone <- list(
+                dt = o_dt,
+                rows = collapse::gsplit(seq_len(nrow(o_dt)), g_open)
+            )
+            open_match <- collapse::fmatch(zones, g_open$groups[[1L]])
         }
     }
 
@@ -1467,8 +1456,7 @@ geom__zone_convexity <- function(
     # Per-zone loop cannot be vectorized across zones because each zone has
     # variable face/vertex counts, a 3x3 eigen() rank check, and early exits.
     for (i in seq_len(n_zones)) {
-        z_name <- zones[[i]]
-        if (z_name %in% unclosed_set) {
+        if (is_unclosed[[i]]) {
             out_convex[[i]] <- FALSE
             out_reason[[i]] <- "unclosed"
             next
@@ -1583,9 +1571,13 @@ geom__zone_convexity <- function(
         max_dist <- max(dist_mat)
         out_max_dist[[i]] <- max_dist
 
-        # Compute EnergyPlus CHKBKS CVec using vectorized grouped fsum():
-        # EnergyPlus removes collinear vertices in SurfaceGeometry.cc before
-        # CHKBKS, reducing NVRS to the effective non-collinear count `nv_eff`.
+        # Compute EnergyPlus CHKBKS CVec on post-simplification vertices using
+        # vectorized grouped fsum(). EnergyPlus SurfaceGeometry.cc removes
+        # collinear vertices where consecutive edges align in the same direction
+        # (dot > 0) within ~1e-6 rad before CHKBKS; acute corners (dot <= 0) are
+        # never dropped. Any face that would fall below 3 vertices retains its
+        # raw vertices so every face remains valid for both modern and < 9.4
+        # CHKBKS checks.
         face_starts <- g_face$group.starts
         face_sizes <- g_face$group.sizes
         n_zrows <- length(zx)
@@ -1603,6 +1595,7 @@ geom__zone_convexity <- function(
         e2z <- zz[idx_next] - zz
         l1 <- sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
         l2 <- sqrt(e2x * e2x + e2y * e2y + e2z * e2z)
+        edot <- e1x * e2x + e1y * e2y + e1z * e2z
         cmag <- sqrt(
             (e1y * e2z - e1z * e2y)^2 +
                 (e1z * e2x - e1x * e2z)^2 +
@@ -1610,73 +1603,79 @@ geom__zone_convexity <- function(
         )
         keep_v <- l1 > profile$zero_distance &
             l2 > profile$zero_distance &
-            cmag > 1e-4 * l1 * l2
-        nv_eff <- pmax(
-            as.integer(collapse::fsum(
-                as.integer(keep_v),
-                g = face_id,
-                use.g.names = FALSE
-            )),
-            3L
-        )
+            (edot <= 0.0 | cmag > 1e-6 * l1 * l2)
+        nv_kept <- as.integer(collapse::fsum(
+            as.integer(keep_v),
+            g = g_face,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        ))
+        if (any(nv_kept < 3L)) {
+            keep_v[face_id %in% which(nv_kept < 3L)] <- TRUE
+        }
 
-        tri_idx <- which(pos >= 1L & pos < (f_size - 1L))
-        v1_idx <- f_start[tri_idx]
-        ax <- zx[tri_idx] - zx[v1_idx]
-        ay <- zy[tri_idx] - zy[v1_idx]
-        az <- zz[tri_idx] - zz[v1_idx]
-        bx <- zx[tri_idx + 1L] - zx[v1_idx]
-        by <- zy[tri_idx + 1L] - zy[v1_idx]
-        bz <- zz[tri_idx + 1L] - zz[v1_idx]
+        keep_idx <- which(keep_v)
+        sx <- zx[keep_idx]
+        sy <- zy[keep_idx]
+        sz <- zz[keep_idx]
+        s_fid <- face_id[keep_idx]
+        g_simp <- collapse::GRP(s_fid, sort = FALSE)
+        s_starts <- g_simp$group.starts
+        s_sizes <- g_simp$group.sizes
+        s_start_rep <- rep.int(s_starts, s_sizes)
+        s_size_rep <- rep.int(s_sizes, s_sizes)
+        s_pos <- seq_along(sx) - s_start_rep
+
+        tri_idx <- which(s_pos >= 1L & s_pos < (s_size_rep - 1L))
+        v1_idx <- s_start_rep[tri_idx]
+        ax <- sx[tri_idx] - sx[v1_idx]
+        ay <- sy[tri_idx] - sy[v1_idx]
+        az <- sz[tri_idx] - sz[v1_idx]
+        bx <- sx[tri_idx + 1L] - sx[v1_idx]
+        by <- sy[tri_idx + 1L] - sy[v1_idx]
+        bz <- sz[tri_idx + 1L] - sz[v1_idx]
         cvec_sum <- collapse::fsum(
             list(
                 x = ay * bz - az * by,
                 y = az * bx - ax * bz,
                 z = ax * by - ay * bx
             ),
-            g = face_id[tri_idx],
+            g = s_fid[tri_idx],
+            na.rm = FALSE,
             use.g.names = FALSE
         )
         cvec <- cbind(
-            cvec_sum$x / nv_eff,
-            cvec_sum$y / nv_eff,
-            cvec_sum$z / nv_eff
+            cvec_sum$x / s_sizes,
+            cvec_sum$y / s_sizes,
+            cvec_sum$z / s_sizes
         )
-        v1_mat <- cbind(zx[face_starts], zy[face_starts], zz[face_starts])
+        v1_mat <- cbind(sx[s_starts], sy[s_starts], sz[s_starts])
         max_chkbks <- max(cvec %*% t(verts) - rowSums(cvec * v1_mat))
 
         # EnergyPlus < 9.4 CHKBKS uses the unscaled 3-vertex cross product
-        # cross(V3 - V2, V1 - V2) on the first three post-simplification vertices.
+        # cross(V3 - V2, V1 - V2) on each simplified face's first 3 vertices;
+        # taking the maximum with the >= 9.4 fan metric keeps legacy models safe
+        # both on the requested engine and if transitioned forward.
         if (isTRUE(use_legacy_chkbks)) {
-            keep_idx <- which(keep_v)
-            if (length(keep_idx) >= 3L * n_faces) {
-                g_keep <- collapse::GRP(face_id[keep_idx], sort = FALSE)
-                if (
-                    g_keep$N.groups == n_faces &&
-                        all(g_keep$group.sizes >= 3L)
-                ) {
-                    ks <- g_keep$group.starts
-                    i1 <- keep_idx[ks]
-                    i2 <- keep_idx[ks + 1L]
-                    i3 <- keep_idx[ks + 2L]
-                    lax <- zx[i1] - zx[i2]
-                    lay <- zy[i1] - zy[i2]
-                    laz <- zz[i1] - zz[i2]
-                    lbx <- zx[i3] - zx[i2]
-                    lby <- zy[i3] - zy[i2]
-                    lbz <- zz[i3] - zz[i2]
-                    cvec_leg <- cbind(
-                        lby * laz - lbz * lay,
-                        lbz * lax - lbx * laz,
-                        lbx * lay - lby * lax
-                    )
-                    v2_mat <- cbind(zx[i2], zy[i2], zz[i2])
-                    max_chkbks <- max(
-                        max_chkbks,
-                        max(cvec_leg %*% t(verts) - rowSums(cvec_leg * v2_mat))
-                    )
-                }
-            }
+            i1 <- s_starts
+            i2 <- s_starts + 1L
+            i3 <- s_starts + 2L
+            lax <- sx[i1] - sx[i2]
+            lay <- sy[i1] - sy[i2]
+            laz <- sz[i1] - sz[i2]
+            lbx <- sx[i3] - sx[i2]
+            lby <- sy[i3] - sy[i2]
+            lbz <- sz[i3] - sz[i2]
+            cvec_leg <- cbind(
+                lby * laz - lbz * lay,
+                lbz * lax - lbx * laz,
+                lbx * lay - lby * lax
+            )
+            v2_mat <- cbind(sx[i2], sy[i2], sz[i2])
+            max_chkbks <- max(
+                max_chkbks,
+                max(cvec_leg %*% t(verts) - rowSums(cvec_leg * v2_mat))
+            )
         }
 
         if (
