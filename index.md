@@ -6,6 +6,15 @@ existing DeST models without rebuilding their inputs manually. Converted
 models can be inspected, edited, and simulated with
 [eplusr](https://cran.r-project.org/package=eplusr).
 
+![Side-by-side comparison of the DeST Commercial office A (Chongqing,
+2015) building model in AutoCAD/DeST and its converted EnergyPlus 3D
+geometry rendered with
+eplusr](https://raw.githubusercontent.com/hongyuanjia/destep/main/man/figures/README-overview.png)
+
+*Conversion of the DeST “Commercial office A” (Chongqing, 2015)
+prototype model from AutoCAD/DeST to an EnergyPlus 3D model rendered
+with `eplusr`.*
+
 ## Features
 
 - Convert building geometry, materials, constructions, windows, doors,
@@ -69,7 +78,7 @@ idf
 #>
 #> Group: <Schedules>
 #> ├─ [003<O>] Class: <ScheduleTypeLimits>
-#> │─ [130<O>] Class: <Schedule:Compact>
+#> │─ [013<O>] Class: <Schedule:Compact>
 #> └─ [005<O>] Class: <Schedule:Constant>
 #>
 #> Group: <Surface Construction Elements>
@@ -82,12 +91,12 @@ idf
 #> │─ [036<O>] Class: <Zone>
 #> │─ [003<O>] Class: <ZoneList>
 #> │─ [003<O>] Class: <ZoneGroup>
-#> │─ [373<O>] Class: <BuildingSurface:Detailed>
+#> │─ [378<O>] Class: <BuildingSurface:Detailed>
 #> │─ [045<O>] Class: <FenestrationSurface:Detailed>
 #> └─ [032<O>] Class: <InternalMass>
 #>
 #> Group: <Advanced Construction, Surface, Zone Concepts>
-#> └─ [450<O>] Class: <SurfaceProperty:ConvectionCoefficients>
+#> └─ [455<O>] Class: <SurfaceProperty:ConvectionCoefficients>
 #>
 #> Group: <Internal Gains>
 #> ├─ [027<O>] Class: <People>
@@ -147,4 +156,10 @@ DBI::dbDisconnect(dest)
 # Save the EnergyPlus input and weather files
 idf$save(file.path(tempdir(), "model.idf"))
 epw$save(file.path(tempdir(), "weather.epw"))
+```
+
+``` r
+
+# Inspect the converted 3D geometry interactively with eplusr
+idf$view()
 ```

@@ -54,6 +54,8 @@
 <!-- badges: start -->
 
 <p><code>destep</code> is an R package for converting <a href="https://www.dest.net.cn/" class="external-link">DeST</a> building models to <a href="https://energyplus.net/" class="external-link">EnergyPlus</a>. It helps reuse existing DeST models without rebuilding their inputs manually. Converted models can be inspected, edited, and simulated with <a href="https://cran.r-project.org/package=eplusr" class="external-link">eplusr</a>.</p>
+<p><img src="https://raw.githubusercontent.com/hongyuanjia/destep/main/man/figures/README-overview.png" width="100%" alt="Side-by-side comparison of the DeST Commercial office A (Chongqing, 2015) building model in AutoCAD/DeST and its converted EnergyPlus 3D geometry rendered with eplusr"></p>
+<p><em>Conversion of the DeST “Commercial office A” (Chongqing, 2015) prototype model from AutoCAD/DeST to an EnergyPlus 3D model rendered with <code>eplusr</code>.</em></p>
 <div class="section level2">
 <h2 id="features">Features<a class="anchor" aria-label="anchor" href="#features"></a>
 </h2>
@@ -108,7 +110,7 @@
 <span><span class="co">#&gt;</span></span>
 <span><span class="co">#&gt; Group: &lt;Schedules&gt;</span></span>
 <span><span class="co">#&gt; ├─ [003&lt;O&gt;] Class: &lt;ScheduleTypeLimits&gt;</span></span>
-<span><span class="co">#&gt; │─ [130&lt;O&gt;] Class: &lt;Schedule:Compact&gt;</span></span>
+<span><span class="co">#&gt; │─ [013&lt;O&gt;] Class: &lt;Schedule:Compact&gt;</span></span>
 <span><span class="co">#&gt; └─ [005&lt;O&gt;] Class: &lt;Schedule:Constant&gt;</span></span>
 <span><span class="co">#&gt;</span></span>
 <span><span class="co">#&gt; Group: &lt;Surface Construction Elements&gt;</span></span>
@@ -121,12 +123,12 @@
 <span><span class="co">#&gt; │─ [036&lt;O&gt;] Class: &lt;Zone&gt;</span></span>
 <span><span class="co">#&gt; │─ [003&lt;O&gt;] Class: &lt;ZoneList&gt;</span></span>
 <span><span class="co">#&gt; │─ [003&lt;O&gt;] Class: &lt;ZoneGroup&gt;</span></span>
-<span><span class="co">#&gt; │─ [373&lt;O&gt;] Class: &lt;BuildingSurface:Detailed&gt;</span></span>
+<span><span class="co">#&gt; │─ [378&lt;O&gt;] Class: &lt;BuildingSurface:Detailed&gt;</span></span>
 <span><span class="co">#&gt; │─ [045&lt;O&gt;] Class: &lt;FenestrationSurface:Detailed&gt;</span></span>
 <span><span class="co">#&gt; └─ [032&lt;O&gt;] Class: &lt;InternalMass&gt;</span></span>
 <span><span class="co">#&gt;</span></span>
 <span><span class="co">#&gt; Group: &lt;Advanced Construction, Surface, Zone Concepts&gt;</span></span>
-<span><span class="co">#&gt; └─ [450&lt;O&gt;] Class: &lt;SurfaceProperty:ConvectionCoefficients&gt;</span></span>
+<span><span class="co">#&gt; └─ [455&lt;O&gt;] Class: &lt;SurfaceProperty:ConvectionCoefficients&gt;</span></span>
 <span><span class="co">#&gt;</span></span>
 <span><span class="co">#&gt; Group: &lt;Internal Gains&gt;</span></span>
 <span><span class="co">#&gt; ├─ [027&lt;O&gt;] Class: &lt;People&gt;</span></span>
@@ -186,6 +188,9 @@
 <span><span class="co"># Save the EnergyPlus input and weather files</span></span>
 <span><span class="va">idf</span><span class="op">$</span><span class="fu">save</span><span class="op">(</span><span class="fu"><a href="https://rdrr.io/r/base/file.path.html" class="external-link">file.path</a></span><span class="op">(</span><span class="fu"><a href="https://rdrr.io/r/base/tempfile.html" class="external-link">tempdir</a></span><span class="op">(</span><span class="op">)</span>, <span class="st">"model.idf"</span><span class="op">)</span><span class="op">)</span></span>
 <span><span class="va">epw</span><span class="op">$</span><span class="fu">save</span><span class="op">(</span><span class="fu"><a href="https://rdrr.io/r/base/file.path.html" class="external-link">file.path</a></span><span class="op">(</span><span class="fu"><a href="https://rdrr.io/r/base/tempfile.html" class="external-link">tempdir</a></span><span class="op">(</span><span class="op">)</span>, <span class="st">"weather.epw"</span><span class="op">)</span><span class="op">)</span></span></code></pre></div>
+<div class="sourceCode" id="cb4"><pre class="downlit sourceCode r">
+<code class="sourceCode R"><span><span class="co"># Inspect the converted 3D geometry interactively with eplusr</span></span>
+<span><span class="va">idf</span><span class="op">$</span><span class="fu">view</span><span class="op">(</span><span class="op">)</span></span></code></pre></div>
 </div>
 </div>
   </main><aside class="col-md-3"><div class="links">
