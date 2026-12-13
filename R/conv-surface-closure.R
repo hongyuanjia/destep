@@ -719,6 +719,108 @@ surface__energyplus_unclosed_rooms <- function(
     out
 }
 
+# Try the two wall-aligned cuts before ordinary decomposition. Validate only
+# incident rooms, with earlier accepted cuts visible and no edits to neighbours.
+# A rejected trial never reaches the point table or the shared cleanup caches.
+surface__closed_l_cuts <- function(
+    point,
+    source,
+    metadata,
+    frames,
+    eligible,
+    profile
+) {
+    idx <- which(frames$planes %in% eligible)
+    candidates <- lapply(frames$frames[idx], surface__l_cuts, profile = profile)
+    keep <- lengths(candidates) > 0L
+    if (!any(keep)) {
+        return(data.table::data.table())
+    }
+    planes <- frames$planes[idx[keep]]
+    candidates <- candidates[keep]
+    # Index only the shells in play. Each accepted cut replaces one list
+    # element, so later trials in that room see exactly the same endpoints.
+    rooms <- metadata$ROOM[metadata$PLANE %in% planes]
+    metadata <- collapse::ss(
+        metadata,
+        which(metadata$ROOM %in% rooms),
+        c("ID", "ROOM", "TYPE", "PLANE")
+    )
+    by_plane <- split(
+        collapse::ss(point, which(point$PLANE %in% metadata$PLANE)),
+        by = "PLANE"
+    )
+    # Keep the original vertices indexed by room, including straight
+    # junctions that disappeared when the source outlines were simplified.
+    rows <- which(source$ROOM %in% rooms)
+    raw_by_room <- split(
+        collapse::ss(source, rows, c("ROOM", "POINT_X", "POINT_Y", "POINT_Z")),
+        by = "ROOM"
+    )
+    source_profile <- profile
+    source_profile$closure_vertex_distance <- profile$source_closure_distance
+    accepted <- vector("list", length(planes))
+    for (i in seq_along(planes)) {
+        plane <- planes[[i]]
+        rooms <- metadata$ROOM[metadata$PLANE == plane]
+        local <- collapse::ss(metadata, which(metadata$ROOM %in% rooms))
+        adjacent <- setdiff(unique(local$PLANE), plane)
+        neighbours <- data.table::rbindlist(by_plane[as.character(adjacent)])
+        # Also check against endpoints accepted earlier in this shell.
+        raw <- data.table::rbindlist(raw_by_room[as.character(rooms)])
+        vertices <- rbind(
+            geom__coordinates(raw),
+            if (nrow(neighbours)) geom__coordinates(neighbours)
+        )
+        for (cut in candidates[[i]]) {
+            hit <- cut$hit
+            delta <- sqrt(rowSums(sweep(vertices, 2L, hit)^2))
+            if (
+                any(
+                    delta > profile$plane_distance &
+                        delta < profile$coordinate_distance
+                )
+            ) {
+                next
+            }
+            parts <- data.table::data.table(
+                PLANE = plane,
+                POINT_NO = rep(0:3, 2L),
+                POINT_X = cut$xyz[, 1L],
+                POINT_Y = cut$xyz[, 2L],
+                POINT_Z = cut$xyz[, 3L],
+                PART = rep(1:2, each = 4L)
+            )
+            trial <- collapse::join(
+                local,
+                data.table::rbindlist(list(neighbours, parts)),
+                on = "PLANE",
+                how = "inner",
+                multiple = TRUE,
+                verbose = 0L
+            )
+            data.table::setorderv(trial, c("ID", "PART", "POINT_NO"))
+            data.table::set(
+                trial,
+                j = "OUTPUT_ID",
+                value = sprintf("%s-%d", trial$ID, trial$PART)
+            )
+            if (
+                !length(surface__energyplus_unclosed_rooms(
+                    trial,
+                    source_profile
+                )) &&
+                    !length(surface__energyplus_unclosed_rooms(trial, profile))
+            ) {
+                accepted[[i]] <- parts
+                by_plane[[as.character(plane)]] <- parts
+                break
+            }
+        }
+    }
+    data.table::rbindlist(accepted)
+}
+
 # Insert zone-local junction coordinates that lie in the interior of a polygon
 # edge. This does not detect duplicate polygons; it only gives incident faces
 # the same edge segmentation. Candidate points are limited to incident rooms
