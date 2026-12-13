@@ -14,7 +14,7 @@ existing DeST models without rebuilding their inputs manually. Converted
 models can be inspected, edited, and simulated with
 [eplusr](https://cran.r-project.org/package=eplusr).
 
-<img src="man/figures/README-overview.png" width="100%" alt="Side-by-side comparison of the DeST Commercial office A (Chongqing, 2015) building model in AutoCAD/DeST and its converted EnergyPlus 3D geometry rendered with eplusr" />
+<img src="https://raw.githubusercontent.com/hongyuanjia/destep/main/man/figures/README-overview.png" width="100%" alt="Side-by-side comparison of the DeST Commercial office A (Chongqing, 2015) building model in AutoCAD/DeST and its converted EnergyPlus 3D geometry rendered with eplusr" />
 
 *Conversion of the DeST “Commercial office A” (Chongqing, 2015)
 prototype model from AutoCAD/DeST to an EnergyPlus 3D model rendered
