@@ -773,18 +773,19 @@ test_that("supply RH lower bounds use source schedules and existing humidifiers"
         ]]$value("rated_capacity"))),
         "Autosize"
     )
-    # Sharing solely with a room RH bound makes the original target schedule
-    # a percent schedule. Sharing with an ordinary schedule retains fractions.
+    # The room RH bound uses percentages, so EMS must convert back to a fraction.
     DBI::dbExecute(
         con,
         "UPDATE ROOM_TYPE_DATA SET SET_RH_MIN_SCHEDULE=?",
         params = list(id)
     )
     expect_equal(hvac__supply_rh_reference(con, id)$divisor, 100)
-    DBI::dbExecute(con, "CREATE TABLE PROBE_REFERENCE (OTHER_SCHEDULE INTEGER)")
+
+    # Lighting shares the original fraction schedule. Only the room RH bound
+    # uses a separate copy scaled to percent.
     DBI::dbExecute(
         con,
-        "INSERT INTO PROBE_REFERENCE VALUES (?)",
+        "UPDATE ROOM_TYPE_DATA SET L_SCHEDULE=?",
         params = list(id)
     )
     expect_equal(hvac__supply_rh_reference(con, id)$divisor, 1)
