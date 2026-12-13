@@ -6,10 +6,18 @@
 
 - Exported [`to_idf()`](../reference/to_idf.md) paired with
   [`to_epw()`](../reference/to_epw.md), with unified conversion settings
-  in [`destep_opts()`](../reference/destep_opts.md). Removed target
-  terrain, solar-distribution, and shadow-update overrides so EnergyPlus
-  defaults are retained and editable on the returned IDF
-  ([\#42](https://github.com/hongyuanjia/destep/issues/42)).
+  in [`destep_opts()`](../reference/destep_opts.md). Retained EnergyPlus
+  defaults for terrain and shadow-update settings while adding
+  `solar_distribution = c("auto", "full_exterior", "full_interior_and_exterior")`
+  (default `"auto"`), which automatically upgrades `Building`
+  `Solar Distribution` to `"FullInteriorAndExterior"` when at least one
+  exterior window or `GlassDoor` exists and all solar-receiving zones
+  (including paired interior glazing links and
+  `storey_multiplier = "expand"` geometry) pass 3-D convexity,
+  EnergyPlus `CHKBKS`, and shell-closure checks, recording per-zone
+  diagnostics in `destep_audit(idf)$solar$distribution`
+  ([\#42](https://github.com/hongyuanjia/destep/issues/42),
+  [\#78](https://github.com/hongyuanjia/destep/issues/78)).
 - Added opt-in `storey_multiplier = c("group", "expand")` (default
   `"group"`, matching native DeST `bshell` storey handling, with
   `"expand"` physically stacking representative storeys and rewiring

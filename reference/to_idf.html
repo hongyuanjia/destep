@@ -196,8 +196,13 @@ database or unrelated consumers of the original schedule. A
 availability schedule IDs, rooms, clamped hours and derived schedule name;
 the same table is retained in
 <code>destep_audit(idf)$schedules$temperature_conflicts</code>.
-Terrain, solar distribution and shading-update settings retain EnergyPlus
-defaults. Edit the returned <a href="https://hongyuanjia.github.io/eplusr/reference/Idf.html" class="external-link">eplusr::Idf</a> to change target simulation settings.</p>
+Terrain and shading-update settings retain EnergyPlus defaults. Building
+<code>Solar Distribution</code> defaults to <code>solar_distribution = "auto"</code> in
+<code><a href="destep_opts.html">destep_opts()</a></code>, automatically selecting <code>"FullInteriorAndExterior"</code> when
+at least one exterior window or <code>GlassDoor</code> exists and every solar-receiving
+zone is closed and 3-D convex, or safely retaining <code>"FullExterior"</code>
+otherwise. Edit the returned <a href="https://hongyuanjia.github.io/eplusr/reference/Idf.html" class="external-link">eplusr::Idf</a> to customize other target
+simulation settings.</p>
     </div>
     <div class="section level2">
     <h2 id="see-also">See also<a class="anchor" aria-label="anchor" href="#see-also"></a></h2>

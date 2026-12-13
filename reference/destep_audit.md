@@ -158,8 +158,10 @@ A classed list inheriting from `"destep_audit"`:
   - `solar`:
 
     Named list always containing `bindings` (typed `data.table`),
-    `receivers` (typed `data.table`), `target` (character scalar), and
-    `limits` (character vector).
+    `receivers` (typed `data.table`), `target` (character scalar),
+    `distribution` (requested/effective Building Solar Distribution,
+    selection provenance, zone counts, and typed per-zone 3-D convexity
+    `data.table`), and `limits` (character vector).
 
   - `auxiliary_energy`:
 

@@ -162,11 +162,16 @@ schedule copy without mutating the source database or unrelated
 consumers of the original schedule. A `destep_thermostat_conflict`
 warning identifies the heating, cooling and availability schedule IDs,
 rooms, clamped hours and derived schedule name; the same table is
-retained in `destep_audit(idf)$schedules$temperature_conflicts`.
-Terrain, solar distribution and shading-update settings retain
-EnergyPlus defaults. Edit the returned
+retained in `destep_audit(idf)$schedules$temperature_conflicts`. Terrain
+and shading-update settings retain EnergyPlus defaults. Building
+`Solar Distribution` defaults to `solar_distribution = "auto"` in
+[`destep_opts()`](destep_opts.md), automatically selecting
+`"FullInteriorAndExterior"` when at least one exterior window or
+`GlassDoor` exists and every solar-receiving zone is closed and 3-D
+convex, or safely retaining `"FullExterior"` otherwise. Edit the
+returned
 [eplusr::Idf](https://hongyuanjia.github.io/eplusr/reference/Idf.html)
-to change target simulation settings.
+to customize other target simulation settings.
 
 ## See also
 

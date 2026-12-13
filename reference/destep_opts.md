@@ -20,6 +20,7 @@ destep_opts(
   hvac_options = NULL,
   storey_multiplier = "group",
   surface_convection = "dest",
+  solar_distribution = "auto",
   ventilation_density = "outdoor",
   occupant_sensible = "nominal",
   ventilation_control = "outdoor_band",
@@ -176,6 +177,26 @@ print(x, ...)
   EnergyPlus selects its own coefficients. Furniture's internal-mass
   exchange definition is retained separately.
 
+- solar_distribution:
+
+  \[string\] Target EnergyPlus `Building` `Solar Distribution`
+  selection. `"auto"` (default) evaluates 3-D zone convexity and shell
+  closure across all solar-receiving zones (zones with exterior windows
+  or `GlassDoor`s plus any zones linked through interior windows or
+  `GlassDoor`s, evaluated on the final expanded geometry when
+  `storey_multiplier = "expand"`): when at least one exterior window or
+  `GlassDoor` exists and every solar-receiving zone is closed and
+  convex, conversion selects `"FullInteriorAndExterior"`; otherwise it
+  safely retains `"FullExterior"`. `"full_exterior"` always writes
+  `"FullExterior"`. `"full_interior_and_exterior"` always writes
+  `"FullInteriorAndExterior"` and emits a
+  `destep_nonconvex_solar_distribution` warning when any solar-receiving
+  zone fails the convexity or closure check. The effective setting is
+  recorded in
+  `destep_audit(idf)$simulation$effective$solar_distribution`, and the
+  selection provenance and per-zone diagnostics are recorded in
+  `destep_audit(idf)$solar$distribution`.
+
 - ventilation_density:
 
   \[string\] `"outdoor"` retains EnergyPlus's outdoor-density
@@ -326,6 +347,7 @@ destep_opts()
 #>   hvac: auto
 #>   storey_multiplier: group
 #>   surface_convection: dest
+#>   solar_distribution: auto
 #>   ventilation: density=outdoor, control=outdoor_band
 #>   occupant_sensible: nominal
 #>   thermostat_tolerance: none
@@ -338,6 +360,7 @@ destep_opts(schedule_format = "file", schedule_directory = "schedules",
 #>   hvac: auto
 #>   storey_multiplier: group
 #>   surface_convection: dest
+#>   solar_distribution: auto
 #>   ventilation: density=outdoor, control=outdoor_band
 #>   occupant_sensible: nominal
 #>   thermostat_tolerance: none
