@@ -1051,7 +1051,8 @@ surface__convert <- function(
     ep,
     geometry_profile = eplus_geom__profile(ep$version()),
     surface_convection = "dest",
-    compile = TRUE
+    compile = TRUE,
+    expand_storeys = FALSE
 ) {
     checkmate::assert_flag(compile)
     surface_convection <- match.arg(surface_convection, c("dest", "energyplus"))
@@ -1069,7 +1070,8 @@ surface__convert <- function(
         geometry_profile,
         cleanup_cache = cleanup_cache,
         holes = holes,
-        return_diagnostics = TRUE
+        return_diagnostics = TRUE,
+        expand_storeys = expand_storeys
     )
     if (data.table::is.data.table(norm)) {
         surface <- norm
@@ -1327,7 +1329,8 @@ surface__normalize_topology <- function(
     profile = eplus_geom__profile(),
     cleanup_cache = NULL,
     holes = NULL,
-    return_diagnostics = FALSE
+    return_diagnostics = FALSE,
+    expand_storeys = FALSE
 ) {
     coordinate_columns <- geom__coordinate_columns()
     # Separate per-surface metadata from middle-plane coordinates so a shared
@@ -1832,13 +1835,47 @@ surface__normalize_topology <- function(
         sliver_adjusted_rooms <- unique(sliver_rooms_acc)
     }
 
+    # Only clean, single-loop clipping consumers without openings can add a
+    # new edge endpoint. All other planes keep the existing decomposition.
+    convex_planes <- surface__convex_planes(surface, window, profile)
+    if (length(pt_planes)) {
+        # Expansion can replace a repeated floor or ceiling with the opposite
+        # template. Never rely on a physical junction that a copy could lose.
+        protected <- c(window_plane, pre_split_planes)
+        if (expand_storeys) {
+            repeated <- meta_real$STOREY_MULTIPLIER > 1L &
+                meta_real$TYPE %in% c("Floor", "Ceiling", "Roof")
+            protected <- c(protected, meta_real$PLANE[repeated])
+        }
+        rectangles <- surface__closed_rectangles(
+            point,
+            surface,
+            meta_real,
+            plane_frames,
+            setdiff(convex_planes, window_plane),
+            profile,
+            protected = protected
+        )
+        if (nrow(rectangles) > 0L) {
+            selected <- unique(rectangles$PLANE)
+            point <- data.table::rbindlist(
+                list(
+                    collapse::ss(point, which(!point$PLANE %in% selected)),
+                    rectangles
+                ),
+                use.names = TRUE
+            )
+            pre_split_planes <- c(pre_split_planes, selected)
+        }
+    }
     point <- surface__decompose_planes(
         point,
         surface,
         window,
         profile,
         plane_frames = plane_frames,
-        pre_split_planes = pre_split_planes
+        pre_split_planes = pre_split_planes,
+        convex_planes = convex_planes
     )
     if (!is.null(cleanup_cache) && nrow(point) > 0L && length(pt_planes) > 0L) {
         # Only planes left unsplit (PART_COUNT == 1L) still match their

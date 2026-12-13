@@ -719,6 +719,430 @@ surface__energyplus_unclosed_rooms <- function(
     out
 }
 
+# Match each new endpoint to a complete chain of incident edges. Distances
+# along the source edge define the common subdivision. Keep both outlines in
+# their own planes, even when CAD endpoints only agree per coordinate.
+surface__shared_junctions <- function(outline, hits, shell, profile) {
+    neighbours <- shell$neighbours
+    raw <- shell$raw
+    if (!nrow(neighbours)) {
+        return(NULL)
+    }
+    tol <- profile$source_closure_distance
+    exact <- profile$plane_distance
+    xyz <- geom__coordinates(outline)
+    edge <- xyz[c(2:nrow(xyz), 1L), ] - xyz
+    span <- sqrt(rowSums(edge^2))
+    unit <- edge / span
+    other <- geom__coordinates(neighbours)
+    # Each part is a separate ring, including previously accepted cuts.
+    rings <- collapse::GRP(
+        list(neighbours$PLANE, neighbours$PART),
+        sort = FALSE
+    )
+    ends <- rings$group.starts + rings$group.sizes - 1L
+    following <- seq_len(nrow(other)) + 1L
+    following[ends] <- rings$group.starts
+    pending <- vector("list", nrow(hits))
+    for (j in seq_len(nrow(hits))) {
+        hit <- hits[j, ]
+        delta <- -sweep(xyz, 2L, hit)
+        # A chord ending at another reflex adds no edge junction.
+        if (any(rowSums(delta^2) <= exact^2)) {
+            next
+        }
+        distance <- rowSums(delta * unit)
+        i <- which(
+            distance > 0 &
+                distance < span &
+                rowSums((delta - distance * unit)^2) <= exact^2
+        )
+        if (length(i) != 1L) {
+            return(NULL)
+        }
+
+        # Clip collinear intervals to the hit edge. Each open subsegment
+        # needs exactly one neighbour, even if a long edge spans several faces.
+        dir <- unit[i, ]
+        rel <- sweep(other, 2L, xyz[i, ])
+        along <- as.vector(rel %*% dir)
+        on_line <- rowSums(abs(rel - tcrossprod(along, dir)) >= tol) == 0L
+        lo <- pmax(0, pmin(along, along[following]))
+        hi <- pmin(span[i], pmax(along, along[following]))
+        rows <- which(on_line & on_line[following] & hi - lo > exact)
+        rows <- rows[order(lo[rows])]
+        if (
+            !length(rows) ||
+                any(abs(c(lo[rows], span[i]) - c(0, hi[rows])) >= tol)
+        ) {
+            return(NULL)
+        }
+
+        # Include straight source vertices removed by cleanup, but only on
+        # the corresponding edges. Never snap a nearby room point to a cut.
+        planes <- c(outline$PLANE[1L], neighbours$PLANE[rows])
+        vertices <- rbind(
+            geom__coordinates(collapse::ss(raw, which(raw$PLANE %in% planes))),
+            other[c(rows, following[rows]), , drop = FALSE],
+            hits
+        )
+        offset <- sweep(vertices, 2L, hit)
+        step <- as.vector(offset %*% dir)
+        short <- abs(step) > exact & abs(step) < profile$coordinate_distance
+        if (
+            any(
+                short &
+                    rowSums(abs(offset - tcrossprod(step, dir)) >= tol) == 0L
+            )
+        ) {
+            return(NULL)
+        }
+
+        # The closure pass measures perpendicular distance to the line in
+        # 3-D. At a missed T, interpolate on the neighbour's actual edge.
+        k <- rows[
+            lo[rows] + exact < distance[i] & hi[rows] - exact > distance[i]
+        ]
+        if (!length(k)) {
+            next
+        }
+        if (length(k) != 1L) {
+            return(NULL)
+        }
+        end <- following[k]
+        t <- (distance[i] - along[k]) / (along[end] - along[k])
+        point <- other[k, ] + t * (other[end, ] - other[k, ])
+        if (sum((point - hit)^2) >= tol^2) {
+            pending[[j]] <- data.table::data.table(
+                PLANE = neighbours$PLANE[k],
+                POINT_X = point[1L],
+                POINT_Y = point[2L],
+                POINT_Z = point[3L]
+            )
+        }
+    }
+    data.table::rbindlist(pending)
+}
+
+# Continue a junction across a rectangular neighbour in its own plane.
+# The ring starts at the new junction, followed by the four old corners.
+# Interpolate on the opposite edge without shifting either source outline.
+surface__perpendicular_cut <- function(ring, profile) {
+    if (nrow(ring) != 5L) {
+        return(NULL)
+    }
+    edges <- surface__orthogonal_edges(ring[-1L, ], profile)
+    if (is.null(edges)) {
+        return(NULL)
+    }
+    along <- edges$unit[4L, ]
+    opposite <- ring[4L, ] - ring[3L, ]
+    fraction <- sum((ring[1L, ] - ring[3L, ]) * along) / sum(opposite * along)
+    if (fraction <= 0 || fraction >= 1) {
+        return(NULL)
+    }
+    hit <- ring[3L, ] + fraction * opposite
+    list(rbind(ring[1:3, ], hit), rbind(hit, ring[c(4L, 5L, 1L), ]))
+}
+
+# Make missed junctions survive collinear cleanup. Both room sides use one
+# middle-plane partition, including any new points on the opposite edge.
+surface__sync_junctions <- function(face, junctions, profile, straight) {
+    if (
+        !collapse::allv(face$PART, 1L) ||
+            !geom__polygon_is_convex(face, profile$angle)
+    ) {
+        return(NULL)
+    }
+    parts <- vector("list", nrow(junctions) + 1L)
+    exits <- if (straight) matrix(0, nrow(junctions), 3L)
+    # Fix traversal before choosing diagonals so reversing the slab ring
+    # cannot swap the paired part names.
+    parts[[1L]] <- geom__canonicalize_polygon(face, profile$normal_magnitude)
+    exact <- profile
+    exact$source_closure_distance <- profile$plane_distance
+    for (j in seq_len(nrow(junctions))) {
+        point <- collapse::ss(junctions, j)
+        for (i in seq_len(j)) {
+            split <- surface__split_edges(parts[[i]], point, exact)
+            if (nrow(split) > nrow(parts[[i]])) break
+        }
+        if (nrow(split) != nrow(parts[[i]]) + 1L) {
+            return(NULL)
+        }
+
+        # Rotate to the junction so both strategies share the same winding.
+        xyz <- geom__coordinates(split)
+        d2 <- rowSums(sweep(xyz, 2L, geom__coordinates(point)[1L, ])^2)
+        n <- nrow(split)
+        idx <- (which.min(d2) + seq_len(n) - 2L) %% n + 1L
+        if (straight) {
+            pair <- surface__perpendicular_cut(xyz[idx, ], profile)
+            if (is.null(pair)) {
+                return(NULL)
+            }
+            exits[j, ] <- pair[[2L]][1L, ]
+        } else {
+            # The shortest diagonal to an existing corner introduces no
+            # further boundary vertices on a non-rectangular or blocked face.
+            corners <- idx[3:(n - 1L)]
+            best <- corners[order(
+                d2[corners],
+                xyz[corners, 1L],
+                xyz[corners, 2L],
+                xyz[corners, 3L]
+            )][1L]
+            k <- match(best, idx)
+            pair <- list(xyz[idx[1:k], ], xyz[idx[c(k:n, 1L)], ])
+        }
+        # Recheck both children in 3-D. An almost planar parent can
+        # otherwise hide a warped or degenerate sliver.
+        frames <- lapply(pair, geom__polygon_frame, profile$normal_magnitude)
+        valid <- vapply(
+            frames,
+            function(frame) {
+                frame$valid &&
+                    frame$area > profile$area &&
+                    frame$planarity_error <= profile$planarity_distance &&
+                    (!straight ||
+                        !is.null(surface__orthogonal_edges(
+                            frame$coordinates,
+                            profile
+                        ))) &&
+                    !any(surface__redundant_vertices(
+                        frame$coordinates,
+                        profile
+                    ))
+            },
+            logical(1L)
+        )
+        if (!all(valid)) {
+            return(NULL)
+        }
+        area <- frames[[1L]]$area + frames[[2L]]$area
+        if (abs(area - geom__polygon_area(parts[[i]])) > profile$area) {
+            return(NULL)
+        }
+        parts[[i]] <- pair[[1L]]
+        parts[[j + 1L]] <- pair[[2L]]
+    }
+    pieces <- data.table::rbindlist(lapply(seq_along(parts), function(i) {
+        part <- parts[[i]]
+        data.table::data.table(
+            PLANE = face$PLANE[1L],
+            POINT_NO = seq_len(nrow(part)) - 1L,
+            POINT_X = part[, 1L],
+            POINT_Y = part[, 2L],
+            POINT_Z = part[, 3L],
+            PART = i
+        )
+    }))
+    list(parts = pieces, exits = exits)
+}
+
+# Materialize a private trial for all rooms on either side of a changed plane.
+# This also checks the previously accepted partitions in those rooms.
+surface__rectangle_trial <- function(shell, changes) {
+    trial <- collapse::join(
+        shell$metadata,
+        data.table::rbindlist(
+            list(shell$neighbours, changes),
+            use.names = TRUE
+        ),
+        on = "PLANE",
+        how = "inner",
+        multiple = TRUE,
+        verbose = 0L
+    )
+    data.table::setorderv(trial, c("ID", "PART", "POINT_NO"))
+    data.table::set(
+        trial,
+        j = "OUTPUT_ID",
+        value = sprintf("%s-%d", trial$ID, trial$PART)
+    )
+    trial
+}
+
+# Try complete wall-aligned partitions before ordinary decomposition. Keep
+# compatible T-junctions virtual. Commit all affected planes together only
+# after the source and engine closure passes succeed in every touched room.
+surface__closed_rectangles <- function(
+    point,
+    source,
+    metadata,
+    frames,
+    eligible,
+    profile,
+    protected
+) {
+    idx <- which(frames$planes %in% eligible)
+    candidates <- lapply(
+        frames$frames[idx],
+        surface__rectangular_partitions,
+        profile = profile
+    )
+    keep <- lengths(candidates) > 0L
+    if (!any(keep)) {
+        return(data.table::data.table())
+    }
+    planes <- frames$planes[idx[keep]]
+    candidates <- candidates[keep]
+    # Include the far side of each incident plane for shared slab/wall trials.
+    rooms <- metadata$ROOM[metadata$PLANE %in% planes]
+    adjacent <- metadata$PLANE[metadata$ROOM %in% rooms]
+    touched <- metadata$ROOM[metadata$PLANE %in% adjacent]
+    metadata <- collapse::ss(
+        metadata,
+        which(metadata$ROOM %in% touched),
+        c("ID", "ROOM", "TYPE", "PLANE")
+    )
+    by_plane <- split(
+        collapse::ss(point, which(point$PLANE %in% metadata$PLANE)),
+        by = "PLANE"
+    )
+    rows <- which(source$ROOM %in% touched)
+    raw_by_room <- split(
+        collapse::ss(
+            source,
+            rows,
+            c("ROOM", "PLANE", "POINT_X", "POINT_Y", "POINT_Z")
+        ),
+        by = "ROOM"
+    )
+    source_profile <- profile
+    source_profile$closure_vertex_distance <- profile$source_closure_distance
+    # Reuse the same neighbours for coverage and both closure passes.
+    # Only a physical split requires gathering the other room as well.
+    shell_for <- function(
+        changed,
+        rooms = unique(metadata$ROOM[metadata$PLANE %in% changed])
+    ) {
+        local <- collapse::ss(metadata, which(metadata$ROOM %in% rooms))
+        adjacent <- setdiff(local$PLANE, changed)
+        list(
+            metadata = local,
+            neighbours = data.table::rbindlist(
+                by_plane[as.character(adjacent)],
+                use.names = TRUE
+            ),
+            raw = data.table::rbindlist(raw_by_room[as.character(rooms)])
+        )
+    }
+    # Each new point on the opposite edge must be a harmless T in
+    # every incident room. Never propagate a split to a second neighbour.
+    sync_plane <- function(hits, rooms, prefer_straight) {
+        neighbour <- hits$PLANE[1L]
+        face <- by_plane[[as.character(neighbour)]]
+        incident <- unique(metadata$ROOM[metadata$PLANE == neighbour])
+        compatible <- function(points, room) {
+            other <- surface__shared_junctions(
+                face,
+                points,
+                shell_for(neighbour, room),
+                profile
+            )
+            !is.null(other) && !nrow(other)
+        }
+        for (room in setdiff(incident, rooms)) {
+            if (!compatible(geom__coordinates(hits), room)) return(NULL)
+        }
+        if (prefer_straight) {
+            direct <- surface__sync_junctions(face, hits, profile, TRUE)
+            if (
+                !is.null(direct) &&
+                    all(vapply(
+                        incident,
+                        function(room) compatible(direct$exits, room),
+                        logical(1L)
+                    ))
+            ) {
+                return(direct)
+            }
+        }
+        surface__sync_junctions(face, hits, profile, FALSE)
+    }
+
+    # A failed closure pass discards all provisional edges. Retry the
+    # original wall cut with existing corners before changing direction.
+    sync_trial <- function(parts, junctions, rooms) {
+        by_neighbour <- split(junctions, by = "PLANE")
+        touched <- shell_for(c(parts$PLANE, junctions$PLANE))
+        for (prefer_straight in c(TRUE, FALSE)) {
+            synced <- lapply(
+                by_neighbour,
+                sync_plane,
+                rooms = rooms,
+                prefer_straight = prefer_straight
+            )
+            if (any(lengths(synced) == 0L)) {
+                return(NULL)
+            }
+            changes <- data.table::rbindlist(
+                c(list(parts), lapply(synced, "[[", "parts")),
+                use.names = TRUE
+            )
+            trial <- surface__rectangle_trial(touched, changes)
+            if (
+                !length(surface__energyplus_unclosed_rooms(
+                    trial,
+                    source_profile
+                )) &&
+                    !length(surface__energyplus_unclosed_rooms(trial, profile))
+            ) {
+                return(changes)
+            }
+            if (!any(lengths(lapply(synced, "[[", "exits")))) break
+        }
+        NULL
+    }
+    accepted <- vector("list", length(planes))
+    for (i in seq_along(planes)) {
+        plane <- planes[[i]]
+        shell <- shell_for(plane)
+        for (cut in candidates[[i]]) {
+            junctions <- surface__shared_junctions(
+                by_plane[[as.character(plane)]],
+                cut$hits,
+                shell,
+                profile
+            )
+            if (is.null(junctions)) {
+                next
+            }
+            parts <- data.table::data.table(
+                PLANE = plane,
+                POINT_NO = rep(0:3, cut$count),
+                POINT_X = cut$xyz[, 1L],
+                POINT_Y = cut$xyz[, 2L],
+                POINT_Z = cut$xyz[, 3L],
+                PART = rep(seq_len(cut$count), each = 4L)
+            )
+            trial <- surface__rectangle_trial(shell, parts)
+            if (
+                length(surface__energyplus_unclosed_rooms(
+                    trial,
+                    source_profile
+                ))
+            ) {
+                if (!nrow(junctions) || any(junctions$PLANE %in% protected)) {
+                    next
+                }
+                parts <- sync_trial(parts, junctions, shell$metadata$ROOM)
+                if (is.null(parts)) next
+            } else if (
+                length(surface__energyplus_unclosed_rooms(trial, profile))
+            ) {
+                next
+            }
+            accepted[[i]] <- parts
+            updates <- split(parts, by = "PLANE")
+            by_plane[names(updates)] <- updates
+            break
+        }
+    }
+    data.table::rbindlist(accepted)
+}
+
 # Insert zone-local junction coordinates that lie in the interior of a polygon
 # edge. This does not detect duplicate polygons; it only gives incident faces
 # the same edge segmentation. Candidate points are limited to incident rooms

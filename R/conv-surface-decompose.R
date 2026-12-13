@@ -288,6 +288,261 @@ surface__convex_planes <- function(surface, window, profile) {
     unique(c(forced, candidates[required]))
 }
 
+# Orthogonality is a 3-D property: dropping a coordinate for winding tests
+# does not preserve right angles on inclined walls or roofs.
+surface__orthogonal_edges <- function(xyz, profile) {
+    next_row <- c(2:nrow(xyz), 1L)
+    edges <- xyz[next_row, ] - xyz
+    size <- sqrt(rowSums(edges^2))
+    if (any(size < profile$coordinate_distance)) {
+        return(NULL)
+    }
+    unit <- edges / size
+    if (any(abs(rowSums(unit * unit[next_row, ])) > sin(profile$angle))) {
+        return(NULL)
+    }
+    list(unit = unit, width = min(size))
+}
+
+# A corner omitted from a child must lie on its new closing segment. Angular
+# tolerance alone can hide a gap on one side and equal excess on the other.
+surface__retains_corner <- function(part, corner, profile) {
+    offset <- corner - part[1L, ]
+    edge <- part[nrow(part), ] - part[1L, ]
+    length_sq <- sum(edge^2)
+    if (length_sq < profile$coordinate_distance^2) {
+        return(FALSE)
+    }
+    along <- sum(offset * edge) / length_sq
+    along > 0 &&
+        along < 1 &&
+        sum((offset - along * edge)^2) <= profile$plane_distance^2
+}
+
+# Split one current subpolygon along the chosen local axis. A parallel cut
+# cannot cross another one. A ray ending on a second reflex consumes both
+# turns immediately, before either child can request the same segment again.
+surface__rectangular_cut <- function(xyz, axis, frame, profile) {
+    n <- nrow(xyz)
+    xy <- xyz[, frame$projection]
+    incoming <- xy - xy[c(n, seq_len(n - 1L)), ]
+    outgoing <- xy[c(2:n, 1L), ] - xy
+    turn <- incoming[, 1L] * outgoing[, 2L] - incoming[, 2L] * outgoing[, 1L]
+    reflex <- which(turn * sign(frame$signed_area) < 0)
+    if (length(reflex) != (n - 4L) / 2L) {
+        return(NULL)
+    }
+
+    # Start at a deterministic reflex and traverse so n -> 1 extends inward.
+    # Use the actual edge direction even when the source has angular noise.
+    i <- reflex[order(xyz[reflex, 1L], xyz[reflex, 2L], xyz[reflex, 3L])[1L]]
+    edge <- xyz[i, ] - xyz[if (i == 1L) n else i - 1L, ]
+    step <- if (abs(sum(edge * axis)) > sqrt(sum(edge^2)) / 2) 1L else -1L
+    idx <- (i - 1L + step * (seq_len(n) - 1L)) %% n + 1L
+    p <- xyz[idx, ]
+    offset <- sweep(p, 2L, p[1L, ])
+    ray <- -offset[n, ] / sqrt(sum(offset[n, ]^2))
+    along <- as.vector(offset %*% ray)
+    uv <- offset[, frame$projection]
+    side <- (uv[, 1L] * uv[n, 2L] - uv[, 2L] * uv[n, 1L]) /
+        sqrt(sum(uv[n, ]^2))
+    side[abs(side) <= profile$intersection] <- 0
+
+    # Include transverse endpoints so a collinear boundary stops the ray at
+    # its near end. A nominally parallel edge crossing first (angular noise)
+    # is ambiguous and must not be skipped in favour of a farther edge.
+    edges <- 2:(n - 1L)
+    product <- side[edges] * side[edges + 1L]
+    edges <- edges[product < 0 | (product == 0 & edges %% 2L == 1L)]
+    if (!length(edges) || any(side[edges] == side[edges + 1L])) {
+        return(NULL)
+    }
+    fraction <- side[edges] / (side[edges] - side[edges + 1L])
+    distance <- along[edges] + fraction * (along[edges + 1L] - along[edges])
+    forward <- which(distance > 0)
+    if (!length(forward)) {
+        return(NULL)
+    }
+    nearest <- forward[which.min(distance[forward])]
+    hit_edge <- edges[nearest]
+    t <- fraction[nearest]
+    length_m <- distance[nearest]
+    if (hit_edge %% 2L == 0L || length_m < profile$coordinate_distance) {
+        return(NULL)
+    }
+    if (t == 0 || t == 1) {
+        # Each end of a reflex-to-reflex chord becomes straight in one
+        # child. Reuse the corner in the other, without a duplicate vertex.
+        end <- hit_edge + as.integer(t)
+        if (!idx[end] %in% reflex) {
+            return(NULL)
+        }
+        hit <- p[end, ]
+        last <- if (t == 0) hit_edge - 1L else hit_edge + 1L
+        first <- p[seq_len(last), , drop = FALSE]
+        second <- p[seq.int(last + 1L, n), , drop = FALSE]
+        straight <- if (t == 0) first else second
+        if (!surface__retains_corner(straight, hit, profile)) {
+            return(NULL)
+        }
+    } else {
+        hit <- p[hit_edge, ] + t * (p[hit_edge + 1L, ] - p[hit_edge, ])
+        first <- rbind(p[seq_len(hit_edge), ], hit)
+        second <- rbind(hit, p[(hit_edge + 1L):n, ])
+    }
+    # Reject a projected crossing that leaves a gap in 3-D. Never shorten
+    # the source edge or move the reflex to force the candidate to fit.
+    if (
+        min(nrow(first), nrow(second)) < 4L ||
+            !surface__retains_corner(second, p[1L, ], profile) ||
+            sqrt(sum((hit - p[1L, ] - length_m * ray)^2)) >
+                profile$plane_distance
+    ) {
+        return(NULL)
+    }
+    if (step < 0L) {
+        first <- first[nrow(first):1L, ]
+        second <- second[nrow(second):1L, ]
+    }
+    list(first = first, second = second, hit = hit, length = length_m)
+}
+
+# A direction is all-or-nothing. Each cut removes at least one reflex, so
+# (n - 4) / 2 bounds both the number of cuts and the pending stack depth.
+surface__rectangular_partition <- function(frame, axis, profile) {
+    limit <- (nrow(frame$coordinates) - 4L) %/% 2L
+    pending <- rectangles <- vector("list", limit + 1L)
+    hits <- matrix(0, limit, 3L)
+    areas <- numeric(limit + 1L)
+    count <- cuts <- 0L
+    total <- 0
+    width <- Inf
+    top <- 1L
+    pending[[top]] <- frame$coordinates
+    while (top > 0L) {
+        xyz <- pending[[top]]
+        top <- top - 1L
+        if (nrow(xyz) > 4L) {
+            cut <- surface__rectangular_cut(xyz, axis, frame, profile)
+            if (is.null(cut)) {
+                return(NULL)
+            }
+            cuts <- cuts + 1L
+            hits[cuts, ] <- cut$hit
+            total <- total + cut$length
+            pending[[top + 1L]] <- cut$first
+            pending[[top + 2L]] <- cut$second
+            top <- top + 2L
+            next
+        }
+
+        # A valid source plane can mask a warped or undersized rectangle.
+        edges <- surface__orthogonal_edges(xyz, profile)
+        part <- geom__polygon_frame(xyz, profile$normal_magnitude)
+        if (
+            is.null(edges) ||
+                !part$valid ||
+                part$planarity_error > profile$planarity_distance ||
+                part$area <= profile$area ||
+                sum(part$normal * frame$normal) <= 0
+        ) {
+            return(NULL)
+        }
+        count <- count + 1L
+        rectangles[[count]] <- xyz
+        areas[count] <- part$area
+        width <- min(width, edges$width)
+    }
+    if (abs(sum(areas) - frame$area) > profile$area) {
+        return(NULL)
+    }
+
+    # Keep the largest piece first as for L-shaped roofs. Equal areas and
+    # equal-cost partitions use geometry, never source traversal order.
+    rectangles <- rectangles[seq_len(count)]
+    centers <- vapply(rectangles, colMeans, numeric(3L))
+    rank <- order(
+        -round(areas[seq_len(count)] / profile$intersection),
+        centers[1L, ],
+        centers[2L, ],
+        centers[3L, ]
+    )
+    list(
+        xyz = do.call(rbind, rectangles[rank]),
+        hits = hits[seq_len(cuts), , drop = FALSE],
+        count = count,
+        length = total,
+        width = width
+    )
+}
+
+# Compare complete partitions along the two wall directions of a simple
+# orthogonal outline. The caller tries them in rank order against each shell.
+surface__rectangular_partitions <- function(frame, profile) {
+    xyz <- frame$coordinates
+    n <- nrow(xyz)
+    if (
+        n < 6L ||
+            n %% 2L != 0L ||
+            !frame$valid ||
+            frame$planarity_error > profile$planarity_distance
+    ) {
+        return(list())
+    }
+    edges <- surface__orthogonal_edges(xyz, profile)
+    if (
+        is.null(edges) ||
+            geom__polygon_2d_self_intersects(
+                frame$xy[, 1L],
+                frame$xy[, 2L],
+                profile$intersection
+            )
+    ) {
+        return(list())
+    }
+    # Anchor both edge families at the same geometric corner regardless of
+    # winding. Reject accumulated angular drift across a long contour.
+    start <- order(xyz[, 1L], xyz[, 2L], xyz[, 3L])[1L]
+    previous <- if (start == 1L) n else start - 1L
+    axes <- edges$unit[c(start, previous), ]
+    other <- 2L - (seq_len(n) - start) %% 2L
+    if (
+        any(
+            abs(rowSums(edges$unit * axes[other, ])) > sin(profile$angle)
+        )
+    ) {
+        return(list())
+    }
+    # Order axes by the two neighbours of the canonical corner. A stable
+    # sort then resolves full ties even if both partitions use exactly the
+    # same vertices (e.g. the two ways of dividing a cross).
+    ends <- xyz[c(start %% n + 1L, previous), ]
+    axes <- axes[order(ends[, 1L], ends[, 2L], ends[, 3L]), ]
+    candidates <- Filter(
+        Negate(is.null),
+        list(
+            surface__rectangular_partition(frame, axes[1L, ], profile),
+            surface__rectangular_partition(frame, axes[2L, ], profile)
+        )
+    )
+    if (length(candidates) < 2L) {
+        return(candidates)
+    }
+    rank <- order(
+        vapply(candidates, `[[`, integer(1L), "count"),
+        round(
+            vapply(candidates, `[[`, numeric(1L), "length") /
+                profile$intersection
+        ),
+        -round(
+            vapply(candidates, `[[`, numeric(1L), "width") /
+                profile$intersection
+        ),
+        method = "radix"
+    )
+    candidates[rank]
+}
+
 # Partition a simple polygon by safe diagonals before considering triangulation.
 # Resolve concave vertices after removing harmless straight points. NULL
 # requests the established fallback for openings, crowded or unsupported input.
@@ -1743,11 +1998,11 @@ surface__decompose_planes <- function(
     window = data.table::data.table(),
     profile = eplus_geom__profile(),
     plane_frames = NULL,
-    pre_split_planes = integer()
+    pre_split_planes = integer(),
+    convex_planes = surface__convex_planes(surface, window, profile)
 ) {
     coordinate_columns <- geom__coordinate_columns()
     point <- data.table::copy(point)
-    convex_planes <- surface__convex_planes(surface, window, profile)
 
     # Non-candidate planes never require convexity tests or decomposition; mark
     # PART = 1L in place unless PART is already populated for pre-split planes.
