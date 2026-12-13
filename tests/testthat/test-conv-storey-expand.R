@@ -16,6 +16,7 @@ storey_expand_test__build_db <- function(
     skew_middle_ceiling_x = 0.0,
     ground_on_middle = FALSE,
     void_across_middle = FALSE,
+    lower_partition_panel = NULL,
     lower_west_panel = NULL,
     middle_west_x = 0,
     middle_west_panels = NULL
@@ -466,8 +467,17 @@ storey_expand_test__build_db <- function(
         )
 
         # Shared partition wall between A and B at x = 5, y: 0..4
+        partition <- if (s == 1L && !is.null(lower_partition_panel)) {
+            cbind(
+                5,
+                lower_partition_panel[, 1L],
+                z0 + lower_partition_panel[, 2L]
+            )
+        } else {
+            rbind(c(5, 0, z0), c(5, 4, z0), c(5, 4, z1), c(5, 0, z1))
+        }
         add_encl(
-            rbind(c(5, 0, z0), c(5, 4, z0), c(5, 4, z1), c(5, 0, z1)),
+            partition,
             2L,
             list(paste0("S", s, "AB_1"), 0L, rA, -90, 90),
             list(paste0("S", s, "AB_2"), 0L, rB, 90, 90)
@@ -793,13 +803,18 @@ storey_expand_test__west_model <- function(panels, expand = FALSE, ...) {
 
 # Corners match per axis at 1 mm but the new T is 1.13 mm from the
 # slab edge. Neither the slab nor the offset wall may move.
-storey_expand_test__offset_wall <- function(expand = FALSE, lower = NULL) {
+storey_expand_test__offset_wall <- function(
+    expand = FALSE,
+    lower = NULL,
+    partition = NULL
+) {
     wall <- cbind(c(0, 4, 4, 3, 3, 0), c(0.0008, 0.0008, 3, 3, 1, 1))
     storey_expand_test__west_model(
         list(wall, cbind(c(0, 3, 3, 0), c(1, 1, 3, 3))),
         expand = expand,
         middle_west_x = 0.0008,
-        lower_west_panel = lower
+        lower_west_panel = lower,
+        lower_partition_panel = partition
     )
 }
 
@@ -808,7 +823,7 @@ test_that("a missed wall junction is synchronized on both sides of one slab", {
     sg <- destep_audit(model$idf)$surface_geometry
     expect_equal(model$parts$area, c(2.9992, 2.9976))
     slab <- sg[room == "R2A" & peer %in% sg[room == "R1A", target_name]]
-    expect_equal(slab$area, c(17.5, 2.5))
+    expect_equal(slab$area, c(15, 5))
     surfaces <- model$idf$to_table(class = "BuildingSurface:Detailed")
     ring <- function(target) {
         xyz <- surfaces[name == target & grepl("coordinate", field), value]
@@ -816,8 +831,17 @@ test_that("a missed wall junction is synchronized on both sides of one slab", {
         start <- order(pts[, 1L], pts[, 2L])[[1L]]
         pts[c(start:nrow(pts), seq_len(start - 1L)), ]
     }
+    # The wall cut continues across the slab at Y = 3 on both room sides.
+    slab_rings <- lapply(slab$target_name, ring)
     expect_equal(
-        lapply(slab$target_name, ring),
+        slab_rings,
+        list(
+            cbind(c(0, 0, 5, 5), c(0, 3, 3, 0), 3),
+            cbind(c(0, 0, 5, 5), c(3, 4, 4, 3), 3)
+        )
+    )
+    expect_equal(
+        slab_rings,
         lapply(slab$peer, function(nm) {
             pts <- ring(nm)
             pts[c(1L, nrow(pts):2L), ]
@@ -840,6 +864,17 @@ test_that("a missed wall junction is synchronized on both sides of one slab", {
     restored <- destep_audit(fallback$idf)$surface_geometry
     expect_equal(fallback$parts$area, c(3.9968, 2))
     expect_equal(restored[source_plane %in% slab$source_plane, area], c(20, 20))
+})
+
+test_that("a short residual on the opposite edge keeps the safe corner cut", {
+    # A vertex on the lower room's partition wall blocks only the far end
+    # of the straight cut. The original wall junction can still be kept.
+    model <- storey_expand_test__offset_wall(
+        partition = cbind(c(0, 4, 4, 3.005, 0), c(0, 0, 3, 3, 3))
+    )
+    sg <- destep_audit(model$idf)$surface_geometry
+    slab <- sg[room == "R2A" & peer %in% sg[room == "R1A", target_name]]
+    expect_equal(slab$area, c(17.5, 2.5))
 })
 
 test_that("expanded walls keep matching subsegments on every internal floor", {
