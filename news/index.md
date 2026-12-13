@@ -259,6 +259,9 @@
   unsupported active VAV dehumidification and multizone supply-RH bounds
   explicitly diagnosed
   ([\#41](https://github.com/hongyuanjia/destep/issues/41)).
+- Corrected the single-zone supply humidity fixture to use
+  `ROOM_TYPE_DATA.L_SCHEDULE` for a schedule shared with lighting
+  ([\#82](https://github.com/hongyuanjia/destep/issues/82)).
 - Reconciled tiny (\< 0.01%) type-1 terminal minimum-flow shortfalls
   against system minimum outdoor-air flow with a warning while rejecting
   larger air-balance conflicts, and validated integer system/water
