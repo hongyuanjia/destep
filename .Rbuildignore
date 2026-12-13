@@ -21,6 +21,7 @@
 ^AGENTS\.md$
 ^GLOSSARY\.md$
 ^man/figures/logo\.drawio$
+^man/figures/README-.*\.png$
 (^|/)\.DS_Store$
 
 ^tests/testthat/fixture/.*[.]accdb$

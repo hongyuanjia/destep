@@ -9,6 +9,7 @@ on:
       - 'README.Rmd'
       - 'LICENSE'
       - 'LICENSE.md'
+      - 'man/figures/README-*.png'
   # Include dependent PRs whose base is another feature branch.
   pull_request:
     paths-ignore:
@@ -17,6 +18,7 @@ on:
       - 'README.Rmd'
       - 'LICENSE'
       - 'LICENSE.md'
+      - 'man/figures/README-*.png'
 
 name: R-CMD-check
 

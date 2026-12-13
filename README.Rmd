@@ -32,6 +32,10 @@ existing DeST models without rebuilding their inputs manually. Converted
 models can be inspected, edited, and simulated with
 [eplusr](https://cran.r-project.org/package=eplusr).
 
+<img src="https://raw.githubusercontent.com/hongyuanjia/destep/main/man/figures/README-overview.png" width="100%" alt="Side-by-side comparison of the DeST Commercial office A (Chongqing, 2015) building model in AutoCAD/DeST and its converted EnergyPlus 3D geometry rendered with eplusr" />
+
+*Conversion of the DeST "Commercial office A" (Chongqing, 2015) prototype model from AutoCAD/DeST to an EnergyPlus 3D model rendered with `eplusr`.*
+
 ## Features
 
 * Convert building geometry, materials, constructions, windows, doors, and
@@ -82,4 +86,9 @@ DBI::dbDisconnect(dest)
 # Save the EnergyPlus input and weather files
 idf$save(file.path(tempdir(), "model.idf"))
 epw$save(file.path(tempdir(), "weather.epw"))
+```
+
+```r
+# Inspect the converted 3D geometry interactively with eplusr
+idf$view()
 ```
