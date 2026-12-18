@@ -158,8 +158,16 @@ interior windows or \code{GlassDoor}s, evaluated on the final expanded
 geometry when \code{storey_multiplier = "expand"}): when at least one
 exterior window or \code{GlassDoor} exists and every solar-receiving zone
 is closed and convex, conversion selects \code{"FullInteriorAndExterior"};
-otherwise it safely retains \code{"FullExterior"}. \code{"full_exterior"} always
-writes \code{"FullExterior"}. \code{"full_interior_and_exterior"} always writes
+otherwise it safely retains \code{"FullExterior"}. \code{"minimal_shadowing"}
+explicitly writes \code{"MinimalShadowing"} (for example, when pairing
+EnergyPlus runtime settings with DeST \code{bshell} runs executed without
+\code{BShadows.exe}) and emits a
+\code{destep_minimal_shadowing_with_exterior_shading} warning carrying the
+active shading table (\code{shading}) whenever the final model contains
+active exterior \code{Shading:Zone:Detailed} or \code{Shading:Building:Detailed}
+surfaces (evaluated after optional \code{storey_multiplier = "expand"}).
+\code{"full_exterior"} always writes \code{"FullExterior"}.
+\code{"full_interior_and_exterior"} always writes
 \code{"FullInteriorAndExterior"} and emits a
 \code{destep_nonconvex_solar_distribution} warning when any solar-receiving
 zone fails the convexity or closure check. The effective setting is

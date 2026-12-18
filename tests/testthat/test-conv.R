@@ -1904,3 +1904,656 @@ test_that("to_idf() audits auxiliary electricity without internal gains and warn
     expect_identical(aud_heat$heating_system$active_heating_pipe_rooms, 1L)
     expect_identical(aud_heat$heating_system$rooms$room_id, first_room)
 })
+
+test_that("to_idf() minimal_shadowing stays silent without shading and warns on active shading including post-expansion clones", {
+    # Build a self-contained 3-storey synthetic DeST SQLite database (F1: 1x
+    # ground storey [0, 3], F2: 3x multiplied storey [3, 6] with one exterior
+    # south window and optional overhang shading, F3: 1x top storey [6, 9],
+    # plus optional standalone shading below F2).
+    build_min_shadow_db <- function(
+        include_window_shading = FALSE,
+        include_standalone_shading = FALSE
+    ) {
+        con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+        DBI::dbWriteTable(
+            con,
+            "BUILDING",
+            data.frame(BUILDING_ID = 1L, NAME = "MinShadowBldg")
+        )
+        DBI::dbWriteTable(
+            con,
+            "ENVIRONMENT",
+            data.frame(
+                ENVIRONMENT_ID = 1L,
+                NAME = "Env1",
+                SOUTH_DIRECTION = 90,
+                CITY_ID = 1L,
+                CITY_NAME = "Test City",
+                PROVINCE = "P",
+                COUNTRY = "C",
+                LATITUDE = 40,
+                LONGITUDE = 116,
+                ELEVATION = 50,
+                PROPERTY = 12000L
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "SYS_CITY",
+            data.frame(
+                CITY_ID = 1L,
+                CNAME = "Test City",
+                T_MIN = -10,
+                T_MAX = 35
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "GROUND_DATA",
+            data.frame(ID = integer(), HOUR = integer(), T = numeric())
+        )
+        DBI::dbWriteTable(
+            con,
+            "OPTION",
+            data.frame(KEYWORD = "VARIANT_VENT", OPTION_STRING = "0")
+        )
+        DBI::dbWriteTable(
+            con,
+            "DEFAULT_SETTING",
+            data.frame(
+                TABLE_NAME = character(),
+                FIELD_NAME = character(),
+                TYPE = integer(),
+                KIND = integer(),
+                LONG = integer()
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "OUTSIDE",
+            data.frame(OUTSIDE_ID = 0L, NAME = "Outside")
+        )
+        DBI::dbWriteTable(
+            con,
+            "GROUND",
+            data.frame(GROUND_ID = 0L, NAME = "Ground")
+        )
+        DBI::dbWriteTable(
+            con,
+            "SYS_MATERIAL",
+            data.frame(
+                MATERIAL_ID = 1L,
+                CNAME = "Concrete",
+                CONDUCTIVITY = 1.74,
+                DENSITY = 2500,
+                SPECIFIC_HEAT = 920
+            )
+        )
+        for (tbl in c(
+            "SYS_OUTWALL",
+            "SYS_INWALL",
+            "SYS_ROOF",
+            "SYS_GROUNDFLOOR",
+            "SYS_MIDDLEFLOOR",
+            "SYS_AIRFLOOR"
+        )) {
+            DBI::dbWriteTable(
+                con,
+                tbl,
+                data.frame(STRUCT_ID = 1L, CNAME = paste0("C_", tbl))
+            )
+            DBI::dbWriteTable(
+                con,
+                paste0(tbl, "_MATERIAL"),
+                data.frame(
+                    STRUCT_ID = 1L,
+                    LAYER_NO = 1L,
+                    LENGTH = 200,
+                    MATERIAL_ID = 1L
+                )
+            )
+        }
+        DBI::dbWriteTable(
+            con,
+            "SYS_DOOR",
+            data.frame(
+                DOOR_ID = integer(),
+                CNAME = character(),
+                MATERIAL_ID = integer(),
+                GAP_LENGTH = numeric(),
+                APP_FLAG = integer(),
+                APP_ID = integer(),
+                GLASS_RAT = numeric()
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "DOOR",
+            data.frame(
+                ID = integer(),
+                NAME = character(),
+                DOOR_CONSTRUCTION = integer(),
+                OF_ENCLOSURE = integer(),
+                SIDE1 = integer(),
+                SIDE2 = integer(),
+                MIDDLE_PLANE = integer()
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "SYS_APP_MATERIAL",
+            data.frame(
+                APP_MATERIAL_ID = 1L,
+                CNAME = "Glass",
+                THICK = 6,
+                CONDUCTIVITY = 0.9,
+                DENSITY = 2500,
+                SPECIFIC_HEAT = 840,
+                GROUP_ID = 1L,
+                EX_COEF = 0.02,
+                RF_COEF = 1.526,
+                EMISSIVITY = 0.84
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "SYS_WINDOW",
+            data.frame(
+                WINDOW_ID = 1L,
+                CNAME = "WinConst",
+                CONDUCTIVITY = 2.8,
+                SHADING_COEF = 0.7
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "WINDOW_TYPE_DATA",
+            data.frame(
+                ID = 1L,
+                NAME = "WinType",
+                LAYER_NUM = 2L,
+                K = 2.8,
+                SC = 0.7,
+                ENERGY_TRANS_RATIO = 0.6,
+                ENERGY_REFLECT_RATIO_OUT = 0.1,
+                ENERGY_REFLECT_RATIO_IN = 0.1,
+                LIGHT_TRANS_RATIO = 0.7,
+                LIGHT_REFLECT_RATIO = 0.1
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "STOREY",
+            data.frame(
+                ID = c(1L, 2L, 3L),
+                NAME = c("F1", "F2", "F3"),
+                MULTIPLE = c(1L, 3L, 1L),
+                HEIGHT = c(3.0, 3.0, 3.0),
+                NO = c(0L, 1L, 2L),
+                OF_BUILDING = c(1L, 1L, 1L)
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "DIST_MODE",
+            data.frame(DIST_MODE_ID = 1L, NAME = "DefaultDist", DIST_AIR = 0.5)
+        )
+        DBI::dbWriteTable(
+            con,
+            "SCHEDULE_YEAR",
+            data.frame(
+                SCHEDULE_ID = integer(),
+                NAME = character(),
+                TYPE = integer()
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "ROOM_TYPE_DATA",
+            data.frame(
+                ID = 1L,
+                NAME = "UnconditionedType",
+                FURNITURE_COEF = 1.0,
+                O_MAXNUMBER = 0.0,
+                O_MINNUMBER = 0.0,
+                O_PER_AREA = 0L,
+                O_SCHEDULE = 0L,
+                O_DIST_MODE = 1L,
+                O_HEAT_PER_PERSON = 0.0,
+                O_DAMP_PER_PERSON = 0.0,
+                L_MAXPOWER = 0.0,
+                L_MINPOWER = 0.0,
+                L_PER_AREA = 1L,
+                L_SCHEDULE = 0L,
+                L_DIST_MODE = 1L,
+                L_HEAT_RATE = 0.9,
+                E_MAXPOWER = 0.0,
+                E_MINPOWER = 0.0,
+                E_PER_AREA = 1L,
+                E_SCHEDULE = 0L,
+                E_DIST_MODE = 1L,
+                E_MAX_HUM = 0.0,
+                E_MIN_HUM = 0.0,
+                O_MIN_REQUIRE_FRESH_AIR = 0.0,
+                AC_SCHEDULE_ID = 0L,
+                SET_T_MIN_SCHEDULE = 0L,
+                SET_T_MAX_SCHEDULE = 0L,
+                SET_RH_MIN_SCHEDULE = 0L,
+                SET_RH_MAX_SCHEDULE = 0L
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "ROOM_GROUP",
+            data.frame(
+                ROOM_GROUP_ID = 1L,
+                NAME = "Unconditioned",
+                OF_AC_SYS = 0L,
+                IS_AC_ROOM = 0L
+            )
+        )
+        DBI::dbWriteTable(
+            con,
+            "ROOM",
+            data.frame(
+                ID = c(1L, 2L, 3L),
+                NAME = c("R1", "R2", "R3"),
+                OF_STOREY = c(1L, 2L, 3L),
+                TYPE = c(1L, 1L, 1L),
+                OF_ROOM_GROUP = c(1L, 1L, 1L),
+                AREA = c(20.0, 20.0, 20.0),
+                VOLUME = c(60.0, 60.0, 60.0)
+            )
+        )
+
+        pts_list <- list()
+        lp_list <- list()
+        geom_list <- list()
+        plane_list <- list()
+        surf_list <- list()
+        encl_list <- list()
+        pt_id <- 0L
+        lp_id <- 0L
+        g_id <- 0L
+        pl_id <- 0L
+        sf_id <- 0L
+        en_id <- 0L
+
+        add_poly <- function(coords_mat) {
+            g_id <<- g_id + 1L
+            lp_id <<- lp_id + 1L
+            pl_id <<- pl_id + 1L
+            for (i in seq_len(nrow(coords_mat))) {
+                pt_id <<- pt_id + 1L
+                pts_list[[pt_id]] <<- data.frame(
+                    POINT_ID = pt_id,
+                    X = coords_mat[i, 1L],
+                    Y = coords_mat[i, 2L],
+                    Z = coords_mat[i, 3L]
+                )
+                lp_list[[length(lp_list) + 1L]] <<- data.frame(
+                    LOOP_ID = lp_id,
+                    POINT = pt_id,
+                    POINT_NO = i - 1L,
+                    OF_GEOMETRY = g_id
+                )
+            }
+            geom_list[[g_id]] <<- data.frame(
+                GEOMETRY_ID = g_id,
+                BOUNDARY_LOOP_ID = lp_id
+            )
+            plane_list[[pl_id]] <<- data.frame(
+                PLANE_ID = pl_id,
+                GEOMETRY = g_id
+            )
+            pl_id
+        }
+        add_surf <- function(name, type, of_room, az, tilt, vc = 8.7) {
+            sf_id <<- sf_id + 1L
+            surf_list[[sf_id]] <<- data.frame(
+                SURFACE_ID = sf_id,
+                NAME = name,
+                TYPE = as.integer(type),
+                OF_ROOM = as.integer(of_room),
+                AZIMUTH = as.numeric(az),
+                TILT = as.numeric(tilt),
+                ABSORB_COEF = 0.7,
+                BLACKNESS = 0.9,
+                VENTILATION_COEF = vc,
+                GEOMETRY = 0L,
+                OF_SHADING = 0L
+            )
+            sf_id
+        }
+        add_encl <- function(coords, kind, s1_args, s2_args) {
+            pl <- add_poly(coords)
+            s1 <- do.call(add_surf, s1_args)
+            s2 <- do.call(add_surf, s2_args)
+            en_id <<- en_id + 1L
+            encl_list[[en_id]] <<- data.frame(
+                ID = en_id,
+                KIND = as.integer(kind),
+                SIDE1 = s1,
+                SIDE2 = s2,
+                MIDDLE_PLANE = pl,
+                CONSTRUCTION = 1L
+            )
+            list(encl = en_id, plane = pl)
+        }
+
+        win_south_f2 <- NULL
+        for (s in 1:3) {
+            z0 <- (s - 1) * 3.0
+            z1 <- s * 3.0
+            e_south <- add_encl(
+                rbind(c(0, 0, z0), c(5, 0, z0), c(5, 0, z1), c(0, 0, z1)),
+                1L,
+                list(paste0("S", s, "_South"), 0L, s, 0, 90),
+                list(paste0("Out_S", s, "_S"), 1L, 0L, 180, 90, 23.3)
+            )
+            if (s == 2L) {
+                win_south_f2 <- e_south
+            }
+            add_encl(
+                rbind(c(5, 0, z0), c(5, 4, z0), c(5, 4, z1), c(5, 0, z1)),
+                1L,
+                list(paste0("S", s, "_East"), 0L, s, -90, 90),
+                list(paste0("Out_S", s, "_E"), 1L, 0L, 90, 90, 23.3)
+            )
+            add_encl(
+                rbind(c(0, 4, z0), c(5, 4, z0), c(5, 4, z1), c(0, 4, z1)),
+                1L,
+                list(paste0("S", s, "_North"), 0L, s, 180, 90),
+                list(paste0("Out_S", s, "_N"), 1L, 0L, 0, 90, 23.3)
+            )
+            add_encl(
+                rbind(c(0, 0, z0), c(0, 4, z0), c(0, 4, z1), c(0, 0, z1)),
+                1L,
+                list(paste0("S", s, "_West"), 0L, s, 90, 90),
+                list(paste0("Out_S", s, "_W"), 1L, 0L, -90, 90, 23.3)
+            )
+        }
+        # F1 ground floor (z = 0), F1/F2 and F2/F3 shared floors (z = 3, 6), F3 roof (z = 9).
+        add_encl(
+            rbind(c(0, 0, 0), c(5, 0, 0), c(5, 4, 0), c(0, 4, 0)),
+            4L,
+            list("F1_Floor", 0L, 1L, 999, 180),
+            list("Gnd_F1", 2L, 0L, -999, 0, 23.3)
+        )
+        add_encl(
+            rbind(c(0, 0, 3), c(5, 0, 3), c(5, 4, 3), c(0, 4, 3)),
+            5L,
+            list("F2_Floor", 0L, 2L, 999, 180),
+            list("F1_Ceiling", 0L, 1L, -999, 0)
+        )
+        add_encl(
+            rbind(c(0, 0, 6), c(5, 0, 6), c(5, 4, 6), c(0, 4, 6)),
+            5L,
+            list("F3_Floor", 0L, 3L, 999, 180),
+            list("F2_Ceiling", 0L, 2L, -999, 0)
+        )
+        add_encl(
+            rbind(c(0, 0, 9), c(5, 0, 9), c(5, 4, 9), c(0, 4, 9)),
+            3L,
+            list("F3_Roof", 0L, 3L, -999, 0),
+            list("Out_F3_Roof", 1L, 0L, 999, 180, 23.3)
+        )
+
+        # Exterior window on F2 South wall.
+        w_pl <- add_poly(rbind(
+            c(1, 0, 3.8),
+            c(4, 0, 3.8),
+            c(4, 0, 5.2),
+            c(1, 0, 5.2)
+        ))
+        w_geom_id <- g_id
+        w_s1 <- add_surf("Win_F2_S1", 0L, 2L, 0, 90)
+        w_s2 <- add_surf("Win_F2_Out", 1L, 0L, 180, 90, 23.3)
+        surf_list[[w_s2]]$GEOMETRY <- w_geom_id
+        DBI::dbWriteTable(
+            con,
+            "WINDOW",
+            data.frame(
+                ID = 1L,
+                NAME = "Win_F2",
+                TYPE = 1L,
+                WINDOW_CONSTRUCTION = 1L,
+                OF_ENCLOSURE = win_south_f2$encl,
+                SIDE1 = w_s1,
+                SIDE2 = w_s2,
+                MIDDLE_PLANE = w_pl,
+                SC = if (include_window_shading) 0.8 else 0.0,
+                SHADINGID = if (include_window_shading) 1L else 0L
+            )
+        )
+
+        sh_rows <- list()
+        if (include_window_shading) {
+            DBI::dbWriteTable(
+                con,
+                "LIB_SHADING",
+                data.frame(
+                    ID = 1L,
+                    NAME = "OverhangLib",
+                    GROUP = 0L,
+                    B0 = 0.2,
+                    B1 = 0.1,
+                    B2 = 0.1,
+                    DEG = 0,
+                    DIST = 0,
+                    W = 0.6,
+                    N = 1,
+                    HF = 0,
+                    HL = 0,
+                    WL = 0,
+                    DEGL = 0,
+                    HR = 0,
+                    WR = 0,
+                    DEGR = 0
+                )
+            )
+            sh_rows[[length(sh_rows) + 1L]] <- data.frame(
+                ID = 1L,
+                NAME = "Overhang1",
+                TAO = 0,
+                ROU = 0.3,
+                LIB_SHADING_ID = 1L
+            )
+            add_poly(rbind(
+                c(0.9, -0.6, 5.4),
+                c(0.9, 0.0, 5.4),
+                c(4.1, 0.0, 5.4),
+                c(4.1, -0.6, 5.4)
+            ))
+            ov_geom_id <- g_id
+            sf_id <- sf_id + 1L
+            surf_list[[sf_id]] <- data.frame(
+                SURFACE_ID = sf_id,
+                NAME = "Overhang1_Geom",
+                TYPE = 3L,
+                OF_ROOM = 1L,
+                AZIMUTH = 0,
+                TILT = 0,
+                ABSORB_COEF = 0.7,
+                BLACKNESS = 0.9,
+                VENTILATION_COEF = 23.3,
+                GEOMETRY = ov_geom_id,
+                OF_SHADING = 1L
+            )
+        }
+        if (include_standalone_shading) {
+            sh_rows[[length(sh_rows) + 1L]] <- data.frame(
+                ID = 2L,
+                NAME = "Neighbor Fence",
+                TAO = 0,
+                ROU = 0.2,
+                LIB_SHADING_ID = 0L
+            )
+            # Keep standalone shading below F2 (z <= 2 < 3) so storey expansion
+            # accepts it alongside expanded window overhangs.
+            add_poly(rbind(
+                c(0, -5, 2),
+                c(0, -5, 0),
+                c(5, -5, 0),
+                c(5, -5, 2)
+            ))
+            st_geom_id <- g_id
+            sf_id <- sf_id + 1L
+            surf_list[[sf_id]] <- data.frame(
+                SURFACE_ID = sf_id,
+                NAME = ".",
+                TYPE = 3L,
+                OF_ROOM = 0L,
+                AZIMUTH = 0,
+                TILT = 90,
+                ABSORB_COEF = 0.7,
+                BLACKNESS = 0.9,
+                VENTILATION_COEF = 23.3,
+                GEOMETRY = st_geom_id,
+                OF_SHADING = 2L
+            )
+        }
+        DBI::dbWriteTable(
+            con,
+            "SHADING",
+            if (length(sh_rows) > 0L) {
+                do.call(rbind, sh_rows)
+            } else {
+                data.frame(
+                    ID = integer(),
+                    NAME = character(),
+                    TAO = numeric(),
+                    ROU = numeric(),
+                    LIB_SHADING_ID = integer()
+                )
+            }
+        )
+
+        DBI::dbWriteTable(con, "POINT", do.call(rbind, pts_list))
+        DBI::dbWriteTable(con, "LOOP_POINT", do.call(rbind, lp_list))
+        DBI::dbWriteTable(con, "GEOMETRY", do.call(rbind, geom_list))
+        DBI::dbWriteTable(con, "PLANE", do.call(rbind, plane_list))
+        DBI::dbWriteTable(con, "SURFACE", do.call(rbind, surf_list))
+        DBI::dbWriteTable(con, "MAIN_ENCLOSURE", do.call(rbind, encl_list))
+        con
+    }
+
+    # Helper capturing destep_minimal_shadowing_with_exterior_shading while
+    # muffling unrelated conversion warnings (e.g. unequal storey multipliers).
+    run_capture_min_warn <- function(con, opts) {
+        caught <- NULL
+        idf <- withCallingHandlers(
+            to_idf(con, ver = "23.1", options = opts),
+            warning = function(w) {
+                if (
+                    inherits(
+                        w,
+                        "destep_minimal_shadowing_with_exterior_shading"
+                    )
+                ) {
+                    caught <<- w
+                }
+                invokeRestart("muffleWarning")
+            }
+        )
+        list(idf = idf, warning = caught)
+    }
+
+    # 1. No exterior shading -> zero minimal_shadowing shading warning.
+    con_none <- build_min_shadow_db(
+        include_window_shading = FALSE,
+        include_standalone_shading = FALSE
+    )
+    on.exit(DBI::dbDisconnect(con_none), add = TRUE)
+    res_none <- run_capture_min_warn(
+        con_none,
+        destep_opts(solar_distribution = "minimal_shadowing")
+    )
+    expect_null(res_none$warning)
+    expect_true(res_none$idf$is_valid("final"))
+    expect_identical(
+        res_none$idf$Building$Solar_Distribution,
+        "MinimalShadowing"
+    )
+    aud_none <- destep_audit(res_none$idf)
+    expect_identical(aud_none$solar$distribution$requested, "minimal_shadowing")
+    expect_identical(aud_none$solar$distribution$effective, "MinimalShadowing")
+    expect_identical(aud_none$solar$distribution$selection, "explicit_option")
+    expect_identical(
+        aud_none$simulation$effective$solar_distribution,
+        "MinimalShadowing"
+    )
+    expect_identical(
+        aud_none$simulation$selection[["solar_distribution"]],
+        "non_default"
+    )
+
+    # 2. Active window overhang + standalone shading under storey_multiplier =
+    #    "group" -> warns with 2 exterior shading surfaces.
+    con_shad <- build_min_shadow_db(
+        include_window_shading = TRUE,
+        include_standalone_shading = TRUE
+    )
+    on.exit(DBI::dbDisconnect(con_shad), add = TRUE)
+    res_grp <- run_capture_min_warn(
+        con_shad,
+        destep_opts(
+            storey_multiplier = "group",
+            solar_distribution = "minimal_shadowing"
+        )
+    )
+    expect_s3_class(
+        res_grp$warning,
+        "destep_minimal_shadowing_with_exterior_shading"
+    )
+    expect_s3_class(res_grp$warning, "destep_warning")
+    expect_identical(nrow(res_grp$warning$shading), 2L)
+    expect_setequal(
+        res_grp$warning$shading$KIND,
+        c("overhang", "standalone")
+    )
+    expect_true(res_grp$idf$is_valid("final"))
+    expect_identical(
+        res_grp$idf$Building$Solar_Distribution,
+        "MinimalShadowing"
+    )
+
+    # 3. Same DB under storey_multiplier = "expand" -> F2's overhang clones 3x
+    #    (::L1, ::L2, ::L3) alongside the standalone shade, so the warning
+    #    carries all 4 post-expansion shading rows.
+    res_exp <- run_capture_min_warn(
+        con_shad,
+        destep_opts(
+            storey_multiplier = "expand",
+            solar_distribution = "minimal_shadowing"
+        )
+    )
+    expect_s3_class(
+        res_exp$warning,
+        "destep_minimal_shadowing_with_exterior_shading"
+    )
+    expect_s3_class(res_exp$warning, "destep_warning")
+    expect_identical(nrow(res_exp$warning$shading), 4L)
+    expect_identical(
+        sum(grepl("::L[1-3]$", res_exp$warning$shading$SHADING_NAME)),
+        3L
+    )
+    expect_true(res_exp$idf$is_valid("final"))
+    expect_identical(
+        res_exp$idf$Building$Solar_Distribution,
+        "MinimalShadowing"
+    )
+    aud_exp <- destep_audit(res_exp$idf)
+    expect_identical(aud_exp$solar$distribution$requested, "minimal_shadowing")
+    expect_identical(aud_exp$solar$distribution$effective, "MinimalShadowing")
+    expect_identical(aud_exp$solar$distribution$selection, "explicit_option")
+    expect_identical(
+        aud_exp$solar$distribution$zones$ZONE,
+        c("R2::L1", "R2::L2", "R2::L3")
+    )
+    expect_true(any(grepl(
+        "destep solar distribution: requested=minimal_shadowing; effective=MinimalShadowing; selection=explicit_option;",
+        res_exp$idf$Version$comment(),
+        fixed = TRUE
+    )))
+})

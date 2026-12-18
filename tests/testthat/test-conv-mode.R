@@ -1197,3 +1197,78 @@ test_that("solar_distribution end-to-end auto-upgrades convex models, evaluates 
         "FullInteriorAndExterior"
     )
 })
+
+test_that("destep_opts accepts solar_distribution = 'minimal_shadowing' while keeping 'auto' default", {
+    expect_identical(destep_opts()$solar_distribution, "auto")
+
+    opts_min <- destep_opts(solar_distribution = "minimal_shadowing")
+    expect_s3_class(opts_min, "destep_options")
+    expect_identical(opts_min$solar_distribution, "minimal_shadowing")
+    expect_identical(
+        conv__resolve_options(opts_min)$solar_distribution,
+        "minimal_shadowing"
+    )
+    expect_true(any(grepl(
+        "solar_distribution: minimal_shadowing",
+        capture.output(print(opts_min)),
+        fixed = TRUE
+    )))
+})
+
+test_that("solar_distribution = 'minimal_shadowing' propagates through to_idf audit and comments", {
+    skip_on_cran()
+    src <- destep_test__unmultiplied_fixture()
+    on.exit(DBI::dbDisconnect(src), add = TRUE)
+
+    warn_classes <- character()
+    idf <- withCallingHandlers(
+        to_idf(
+            src,
+            ver = 23.1,
+            options = destep_opts(
+                hvac = "ideal_loads",
+                solar_distribution = "minimal_shadowing"
+            )
+        ),
+        warning = function(w) {
+            warn_classes <<- c(warn_classes, class(w)[[1L]])
+            invokeRestart("muffleWarning")
+        }
+    )
+    expect_false(
+        "destep_minimal_shadowing_with_exterior_shading" %in% warn_classes
+    )
+    expect_false("destep_nonconvex_solar_distribution" %in% warn_classes)
+    expect_identical(idf$Building$Solar_Distribution, "MinimalShadowing")
+
+    aud <- destep_audit(idf)
+    expect_identical(aud$options$solar_distribution, "minimal_shadowing")
+    expect_identical(aud$solar$distribution$requested, "minimal_shadowing")
+    expect_identical(aud$solar$distribution$effective, "MinimalShadowing")
+    expect_identical(aud$solar$distribution$selection, "explicit_option")
+    expect_identical(
+        aud$simulation$effective$solar_distribution,
+        "MinimalShadowing"
+    )
+    expect_identical(
+        aud$simulation$selection[["solar_distribution"]],
+        "non_default"
+    )
+
+    comments <- idf$Version$comment()
+    expect_true(any(grepl(
+        "solar_distribution=minimal_shadowing",
+        comments,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "solar_distribution=MinimalShadowing",
+        comments,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "destep solar distribution: requested=minimal_shadowing; effective=MinimalShadowing; selection=explicit_option;",
+        comments,
+        fixed = TRUE
+    )))
+})
