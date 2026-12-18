@@ -747,3 +747,209 @@ test_that("conv__combine_outputs Fast Path 1 compiles mixed spec and raw records
         c("Building note 1", "Building note 2")
     )
 })
+
+test_that("conv__added_object_ids resolves legacy $changed, modern $modified, and empty payloads", {
+    # Legacy eplusr payload ($changed only)
+    expect_identical(
+        conv__added_object_ids(list(changed = c(2L, 3L))),
+        c(2L, 3L)
+    )
+    # Modern eplusr 0.18.0.9001+ payload ($modified only)
+    expect_identical(
+        conv__added_object_ids(list(modified = c(4L, 5L))),
+        c(4L, 5L)
+    )
+    # Explicit $changed precedence when both fields are present
+    expect_identical(
+        conv__added_object_ids(list(changed = 2L, modified = 9L)),
+        2L
+    )
+    # Empty or missing payloads resolve to zero-length integer vector
+    expect_identical(conv__added_object_ids(NULL), integer())
+    expect_identical(conv__added_object_ids(list()), integer())
+    expect_identical(
+        conv__added_object_ids(list(changed = integer())),
+        integer()
+    )
+    expect_identical(
+        conv__added_object_ids(list(modified = integer())),
+        integer()
+    )
+})
+
+test_that("conv__commit_outputs commits expanded and deferred bundles atomically across legacy and modern eplusr payloads", {
+    # Real eplusr commit of pre-expanded object/value bundle preserves insertion
+    # order, comments, unsaved state, UUID rotation, and serialized IDF output.
+    ep_exp <- eplusr::empty_idf("23.1")
+    uuid_exp_before <- eplusr::get_priv_env(ep_exp)$uuid()
+    expect_false(ep_exp$is_unsaved())
+
+    expanded <- conv__add(
+        ep_exp,
+        "Schedule:Constant" := list(
+            name = c("FirstSched", "SecondSched"),
+            hourly_value = c(1, 2)
+        )
+    )
+    data.table::set(
+        expanded$object,
+        NULL,
+        "comment",
+        list("First expanded comment", c("Second line 1", "Second line 2"))
+    )
+
+    conv__commit_outputs(ep_exp, expanded)
+    expect_true(ep_exp$is_unsaved())
+    expect_false(identical(
+        eplusr::get_priv_env(ep_exp)$uuid(),
+        uuid_exp_before
+    ))
+    expect_identical(
+        ep_exp$object_name("Schedule:Constant", simplify = TRUE),
+        c("FirstSched", "SecondSched")
+    )
+    expect_identical(
+        ep_exp$object("FirstSched")$comment(),
+        "First expanded comment"
+    )
+    expect_identical(
+        ep_exp$object("SecondSched")$comment(),
+        c("Second line 1", "Second line 2")
+    )
+    idf_str_exp <- paste(ep_exp$to_string(header = FALSE), collapse = "\n")
+    expect_true(grepl("First expanded comment", idf_str_exp, fixed = TRUE))
+    expect_true(
+        regexpr("FirstSched", idf_str_exp, fixed = TRUE) <
+            regexpr("SecondSched", idf_str_exp, fixed = TRUE)
+    )
+
+    # Real eplusr commit of deferred long-table record bundle preserves order,
+    # comments, unsaved state, and UUID rotation.
+    ep_def <- eplusr::empty_idf("23.1")
+    uuid_def_before <- eplusr::get_priv_env(ep_def)$uuid()
+    rec_bundle <- list(
+        records = data.table::data.table(
+            id = c(1L, 1L, 2L, 2L, 3L),
+            class = c(
+                "Schedule:Constant",
+                "Schedule:Constant",
+                "Schedule:Constant",
+                "Schedule:Constant",
+                "Zone"
+            ),
+            index = c(1L, 3L, 1L, 3L, 1L),
+            value = c("DefFirst", "10", "DefSecond", "20", "ZoneOne")
+        ),
+        comments = list("Deferred first", NULL, c("Zone note A", "Zone note B"))
+    )
+
+    conv__commit_outputs(ep_def, conv__result(records = rec_bundle))
+    expect_true(ep_def$is_unsaved())
+    expect_false(identical(
+        eplusr::get_priv_env(ep_def)$uuid(),
+        uuid_def_before
+    ))
+    expect_identical(
+        ep_def$object_name("Schedule:Constant", simplify = TRUE),
+        c("DefFirst", "DefSecond")
+    )
+    expect_identical(ep_def$object_name("Zone", simplify = TRUE), "ZoneOne")
+    expect_identical(ep_def$object("DefFirst")$comment(), "Deferred first")
+    expect_null(ep_def$object("DefSecond")$comment())
+    expect_identical(
+        ep_def$object("ZoneOne")$comment(),
+        c("Zone note A", "Zone note B")
+    )
+    idf_str_def <- paste(ep_def$to_string(header = FALSE), collapse = "\n")
+    expect_true(grepl("Zone note B", idf_str_def, fixed = TRUE))
+    expect_true(
+        regexpr("DefFirst", idf_str_def, fixed = TRUE) <
+            regexpr("DefSecond", idf_str_def, fixed = TRUE)
+    )
+
+    # Empty and zero-row commits remain clean no-ops without flipping unsaved
+    # state, rotating UUID, or altering objects.
+    ep_noop <- eplusr::empty_idf("23.1")
+    uuid_noop_before <- eplusr::get_priv_env(ep_noop)$uuid()
+    zero_bundle <- list(
+        object = expanded$object[0L],
+        value = expanded$value[0L]
+    )
+
+    conv__commit_outputs(ep_noop, NULL)
+    conv__commit_outputs(ep_noop, conv__result())
+    conv__commit_outputs(ep_noop, zero_bundle)
+    expect_false(ep_noop$is_unsaved())
+    expect_identical(eplusr::get_priv_env(ep_noop)$uuid(), uuid_noop_before)
+    expect_identical(ep_noop$object_id(), list(Version = 1L))
+
+    # Exercise both legacy ($changed-only), modern ($modified-only), and empty
+    # eplusr::add_idf_object() return payloads through conv__commit_outputs().
+    orig_add <- eplusr::add_idf_object
+
+    ep_legacy <- eplusr::empty_idf("23.1")
+    legacy_input <- conv__add(
+        ep_legacy,
+        "Schedule:Constant" := list(name = "LegacySched", hourly_value = 5)
+    )
+    testthat::local_mocked_bindings(
+        add_idf_object = function(...) {
+            res <- orig_add(...)
+            ids <- if (!is.null(res$changed)) res$changed else res$modified
+            res$modified <- NULL
+            res$changed <- ids
+            res
+        },
+        .package = "eplusr"
+    )
+    conv__commit_outputs(ep_legacy, legacy_input)
+    expect_true(ep_legacy$is_unsaved())
+    expect_identical(
+        ep_legacy$object_name("Schedule:Constant", simplify = TRUE),
+        "LegacySched"
+    )
+
+    ep_modern <- eplusr::empty_idf("23.1")
+    modern_input <- conv__add(
+        ep_modern,
+        "Schedule:Constant" := list(name = "ModernSched", hourly_value = 6)
+    )
+    testthat::local_mocked_bindings(
+        add_idf_object = function(...) {
+            res <- orig_add(...)
+            ids <- if (!is.null(res$changed)) res$changed else res$modified
+            res$changed <- NULL
+            res$modified <- ids
+            res
+        },
+        .package = "eplusr"
+    )
+    conv__commit_outputs(ep_modern, modern_input)
+    expect_true(ep_modern$is_unsaved())
+    expect_identical(
+        ep_modern$object_name("Schedule:Constant", simplify = TRUE),
+        "ModernSched"
+    )
+
+    ep_empty_add <- eplusr::empty_idf("23.1")
+    uuid_empty_add <- eplusr::get_priv_env(ep_empty_add)$uuid()
+    empty_input <- conv__add(
+        ep_empty_add,
+        "Schedule:Constant" := list(name = "SkippedSched", hourly_value = 7)
+    )
+    testthat::local_mocked_bindings(
+        add_idf_object = function(idd_env, idf_env, ...) {
+            list(
+                object = idf_env$object,
+                value = idf_env$value,
+                reference = idf_env$reference,
+                modified = integer()
+            )
+        },
+        .package = "eplusr"
+    )
+    conv__commit_outputs(ep_empty_add, empty_input)
+    expect_false(ep_empty_add$is_unsaved())
+    expect_identical(eplusr::get_priv_env(ep_empty_add)$uuid(), uuid_empty_add)
+    expect_identical(ep_empty_add$object_id(), list(Version = 1L))
+})
