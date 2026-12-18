@@ -6,7 +6,10 @@ test_that("maps verified DeST outdoor-air control types", {
 })
 
 test_that("selects fan parameters for each operating mode", {
-    coefficients <- paste0("return_fan_power_coefficient_", seq_len(5L))
+    coefficients <- c(
+        paste0("supply_fan_power_coefficient_", seq_len(5L)),
+        paste0("return_fan_power_coefficient_", seq_len(5L))
+    )
 
     expect_false(any(
         coefficients %in% hvac__required_options("single_zone_cav")
@@ -854,7 +857,11 @@ test_that("hvac__convert assembles multizone CAV and VAV directly", {
     expect_equal(as.numeric(fans[["Fan Power Coefficient 1"]][[ret_row]]), 0.25)
     expect_equal(
         as.numeric(fans[["Fan Power Coefficient 1"]][[sup_row]]),
-        0.35071223
+        0
+    )
+    expect_equal(
+        as.numeric(fans[["Fan Power Coefficient 4"]][[sup_row]]),
+        1
     )
     expect_equal(
         direct_vav$object_num(class = "AirTerminal:SingleDuct:VAV:Reheat"),
@@ -991,10 +998,13 @@ test_that("hvac__read_airside_base() and hvac__system_sources() emit structured 
     expect_s3_class(err_alloc, "destep_error")
 })
 
-test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VAV and convection overrides align", {
-    vav_override <- destep_hvac_opts(return_fan_power_coefficient_1 = 0.25)
+test_that("CAV-only models reject VAV fan coefficients while mixed CAV+VAV and convection overrides align", {
+    vav_overrides <- list(
+        destep_hvac_opts(return_fan_power_coefficient_1 = 0.25),
+        destep_hvac_opts(supply_fan_power_coefficient_1 = 0.2)
+    )
 
-    # Single-zone CAV and multizone CAV reject VAV-only return-fan overrides.
+    # Single-zone CAV and multizone CAV reject VAV-only supply/return fan overrides.
     con_sz <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
         n_rooms = 1L,
@@ -1002,12 +1012,14 @@ test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VA
         water_type = 2L
     )
     on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
-    err_sz <- tryCatch(
-        hvac__system_sources(con_sz, options = vav_override),
-        destep_error = identity
-    )
-    expect_s3_class(err_sz, "destep_unused_hvac_equipment_options")
-    expect_s3_class(err_sz, "destep_error")
+    for (vav_override in vav_overrides) {
+        err_sz <- tryCatch(
+            hvac__system_sources(con_sz, options = vav_override),
+            destep_error = identity
+        )
+        expect_s3_class(err_sz, "destep_unused_hvac_equipment_options")
+        expect_s3_class(err_sz, "destep_error")
+    }
 
     con_mzcav <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
@@ -1016,12 +1028,14 @@ test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VA
         water_type = 2L
     )
     on.exit(DBI::dbDisconnect(con_mzcav), add = TRUE)
-    err_mzcav <- tryCatch(
-        hvac__system_sources(con_mzcav, options = vav_override),
-        destep_error = identity
-    )
-    expect_s3_class(err_mzcav, "destep_unused_hvac_equipment_options")
-    expect_s3_class(err_mzcav, "destep_error")
+    for (vav_override in vav_overrides) {
+        err_mzcav <- tryCatch(
+            hvac__system_sources(con_mzcav, options = vav_override),
+            destep_error = identity
+        )
+        expect_s3_class(err_mzcav, "destep_unused_hvac_equipment_options")
+        expect_s3_class(err_mzcav, "destep_error")
+    }
 
     # Multizone CAV emits and audits heating_coil_rated_air_water_convection_ratio
     # and never carries return_fan_power_coefficient_* in effective options.
@@ -1065,6 +1079,7 @@ test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VA
         con_multi,
         base_multi,
         options = destep_hvac_opts(
+            supply_fan_power_coefficient_1 = 0.15,
             return_fan_power_coefficient_1 = 0.25,
             heating_coil_rated_air_water_convection_ratio = 0.8
         )
@@ -1082,6 +1097,11 @@ test_that("CAV-only models reject VAV return-fan coefficients while mixed CAV+VA
     expect_false(any(
         hvac__option_spec()$vav_only_fields %in% names(eff_sys1$origins)
     ))
+    expect_equal(eff_sys2$options$supply_fan_power_coefficient_1, 0.15)
+    expect_identical(
+        unname(eff_sys2$origins["supply_fan_power_coefficient_1"]),
+        "user_override"
+    )
     expect_equal(eff_sys2$options$return_fan_power_coefficient_1, 0.25)
     expect_identical(
         unname(eff_sys2$origins["return_fan_power_coefficient_1"]),
@@ -1369,5 +1389,230 @@ test_that("physical HVAC rewires inverted heating setpoints to clamped derived s
     expect_identical(
         ds[["Heating Setpoint Temperature Schedule Name"]],
         repaired_name
+    )
+})
+
+test_that("Plan G1 source AHU fan powers propagate to fans, audit origins, and Version comments", {
+    # 1. Single-zone CAV with positive supply power (0.3 kW = 300 W) and 0 W return fan.
+    #    Room volume 100 m3 * 6 ACH = 600 m3/h = 1/6 m3/s supply; 120 m3/h OA -> 480/3600 return.
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        supply_fan_power_kw = 0.3,
+        return_fan_power_kw = 0
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+    out_sz <- hvac_test__commit(con_sz, hvac_test__base_idf(con_sz, "23.1.0"))
+    expect_true(out_sz$model$is_valid("final"))
+    expect_equal(out_sz$model$object_num(class = "Fan:ConstantVolume"), 2L)
+    expect_equal(out_sz$model$object_num(class = "Fan:VariableVolume"), 0L)
+
+    sz_fans <- out_sz$model$to_table(class = "Fan:ConstantVolume", wide = TRUE)
+    sz_sup <- which(grepl("Supply Fan$", sz_fans$Name))
+    sz_ret <- which(grepl("Return Fan$", sz_fans$Name))
+    expect_equal(
+        as.numeric(sz_fans[["Pressure Rise"]][[sz_sup]]),
+        300 * 0.7 / (600 / 3600)
+    )
+    expect_equal(as.numeric(sz_fans[["Motor Efficiency"]][[sz_sup]]), 1)
+    expect_equal(
+        as.numeric(sz_fans[["Motor In Airstream Fraction"]][[sz_sup]]),
+        0
+    )
+    expect_equal(as.numeric(sz_fans[["Pressure Rise"]][[sz_ret]]), 0)
+    expect_equal(as.numeric(sz_fans[["Motor Efficiency"]][[sz_ret]]), 1)
+    expect_equal(
+        as.numeric(sz_fans[["Motor In Airstream Fraction"]][[sz_ret]]),
+        0
+    )
+
+    eff_sz <- out_sz$result$audit$effective_options[[1L]]
+    expect_identical(
+        unname(eff_sz$origins[c(
+            "supply_fan_delta_pressure_pa",
+            "supply_fan_motor_efficiency",
+            "supply_fan_motor_in_air_fraction",
+            "return_fan_delta_pressure_pa",
+            "return_fan_motor_efficiency",
+            "return_fan_motor_in_air_fraction"
+        )]),
+        rep("source_ahu_fan_power", 6L)
+    )
+    expect_identical(
+        unname(eff_sz$origins[c(
+            "supply_fan_total_efficiency",
+            "return_fan_total_efficiency"
+        )]),
+        rep("target_representation_default", 2L)
+    )
+    water_comments <- hvac__water_comments(
+        out_sz$result$audit$water,
+        out_sz$result$audit$effective_options
+    )
+    expect_true(any(grepl(
+        "supply_fan_delta_pressure_pa=1260; origin=source_ahu_fan_power",
+        water_comments,
+        fixed = TRUE
+    )))
+    expect_true(any(grepl(
+        "return_fan_delta_pressure_pa=0; origin=source_ahu_fan_power",
+        water_comments,
+        fixed = TRUE
+    )))
+
+    # 2. Multizone VAV with Plan G1 supply+return powers and user overrides
+    #    (efficiency recalculation + explicit pressure override + supply curve override).
+    con_vav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        supply_fan_power_kw = 0.6,
+        return_fan_power_kw = 0.24
+    )
+    on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
+    out_vav <- hvac_test__commit(
+        con_vav,
+        hvac_test__base_idf(con_vav, "26.2.0"),
+        options = destep_hvac_opts(
+            supply_fan_total_efficiency = 0.6,
+            supply_fan_power_coefficient_1 = 0.25,
+            return_fan_delta_pressure_pa = 450
+        )
+    )
+    expect_true(out_vav$model$is_valid("final"))
+    vav_fans <- out_vav$model$to_table(
+        class = "Fan:VariableVolume",
+        wide = TRUE
+    )
+    vav_sup <- which(grepl("Supply Fan$", vav_fans$Name))
+    vav_ret <- which(grepl("Return Fan$", vav_fans$Name))
+    # Supply design flow = 2 * 100 * 6 / 3600 = 1/3 m3/s; dp = 600 * 0.6 / (1/3) = 1080 Pa
+    expect_equal(as.numeric(vav_fans[["Pressure Rise"]][[vav_sup]]), 1080)
+    expect_equal(as.numeric(vav_fans[["Fan Total Efficiency"]][[vav_sup]]), 0.6)
+    expect_equal(as.numeric(vav_fans[["Motor Efficiency"]][[vav_sup]]), 1)
+    expect_equal(
+        as.numeric(vav_fans[["Motor In Airstream Fraction"]][[vav_sup]]),
+        0
+    )
+    expect_equal(
+        as.numeric(unlist(vav_fans[
+            vav_sup,
+            paste("Fan Power Coefficient", 1:5),
+            with = FALSE
+        ])),
+        c(0.25, 0, 0, 0, 0)
+    )
+    expect_equal(as.numeric(vav_fans[["Pressure Rise"]][[vav_ret]]), 450)
+    expect_equal(as.numeric(vav_fans[["Motor Efficiency"]][[vav_ret]]), 1)
+    expect_equal(
+        as.numeric(vav_fans[["Motor In Airstream Fraction"]][[vav_ret]]),
+        0
+    )
+    expect_equal(
+        as.numeric(unlist(vav_fans[
+            vav_ret,
+            paste("Fan Power Coefficient", 1:5),
+            with = FALSE
+        ])),
+        c(1, 0, 0, 0, 0)
+    )
+
+    eff_vav <- out_vav$result$audit$effective_options[[1L]]
+    expect_identical(
+        unname(eff_vav$origins[c(
+            "supply_fan_total_efficiency",
+            "supply_fan_power_coefficient_1",
+            "return_fan_delta_pressure_pa"
+        )]),
+        rep("user_override", 3L)
+    )
+    expect_identical(
+        unname(eff_vav$origins[c(
+            "supply_fan_delta_pressure_pa",
+            "supply_fan_motor_efficiency",
+            "supply_fan_motor_in_air_fraction",
+            "supply_fan_power_coefficient_2",
+            "supply_fan_power_coefficient_4",
+            "return_fan_motor_efficiency",
+            "return_fan_motor_in_air_fraction",
+            "return_fan_power_coefficient_1",
+            "return_fan_power_coefficient_4"
+        )]),
+        rep("source_ahu_fan_power", 9L)
+    )
+
+    # 3. 100% outdoor-air VAV (return_air_capacity_m3_s == 0) with positive
+    #    source return power guards cleanly without Inf/NaN while mapping supply.
+    con_oa100 <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        min_fresh_air_m3_h = 600,
+        max_fresh_air_m3_h = 600,
+        supply_fan_power_kw = 0.25,
+        return_fan_power_kw = 0.1
+    )
+    on.exit(DBI::dbDisconnect(con_oa100), add = TRUE)
+    out_oa100 <- hvac_test__commit(
+        con_oa100,
+        hvac_test__base_idf(con_oa100, "26.2.0")
+    )
+    expect_true(out_oa100$model$is_valid("final"))
+    eff_oa <- out_oa100$result$audit$effective_options[[1L]]
+    expect_equal(
+        eff_oa$options$supply_fan_delta_pressure_pa,
+        250 * 0.7 / (600 / 3600)
+    )
+    expect_equal(eff_oa$options$return_fan_delta_pressure_pa, 300)
+    expect_identical(
+        unname(eff_oa$origins["supply_fan_delta_pressure_pa"]),
+        "source_ahu_fan_power"
+    )
+    expect_identical(
+        unname(eff_oa$origins["return_fan_delta_pressure_pa"]),
+        "target_representation_default"
+    )
+
+    # 4. Partial fan power presence (supply only on VAV): supply maps under Plan G1,
+    #    return falls back cleanly to target defaults with cubic VFD [0, 0, 0, 1, 0].
+    con_partial <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        supply_fan_power_kw = 0.4
+    )
+    on.exit(DBI::dbDisconnect(con_partial), add = TRUE)
+    out_partial <- hvac_test__commit(
+        con_partial,
+        hvac_test__base_idf(con_partial, "23.1.0")
+    )
+    expect_true(out_partial$model$is_valid("final"))
+    eff_part <- out_partial$result$audit$effective_options[[1L]]
+    expect_identical(
+        unname(eff_part$origins["supply_fan_power_coefficient_1"]),
+        "source_ahu_fan_power"
+    )
+    expect_identical(
+        unname(eff_part$origins["return_fan_power_coefficient_4"]),
+        "target_representation_default"
+    )
+    part_fans <- out_partial$model$to_table(
+        class = "Fan:VariableVolume",
+        wide = TRUE
+    )
+    p_sup <- which(grepl("Supply Fan$", part_fans$Name))
+    p_ret <- which(grepl("Return Fan$", part_fans$Name))
+    expect_equal(
+        as.numeric(unlist(part_fans[
+            p_sup,
+            paste("Fan Power Coefficient", 1:5),
+            with = FALSE
+        ])),
+        c(1, 0, 0, 0, 0)
+    )
+    expect_equal(
+        as.numeric(unlist(part_fans[
+            p_ret,
+            paste("Fan Power Coefficient", 1:5),
+            with = FALSE
+        ])),
+        c(0, 0, 0, 1, 0)
     )
 })

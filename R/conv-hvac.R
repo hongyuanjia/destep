@@ -141,8 +141,8 @@ hvac__system_sources <- function(dest, options = NULL) {
         )
     }
 
-    # Reject VAV-only return-fan power coefficient overrides when no converted
-    # system uses a variable-volume return fan.
+    # Reject VAV-only fan power coefficient overrides when no converted
+    # system uses variable-volume fans.
     vav_sources <- sources[vapply(
         sources,
         function(descriptor) descriptor$path == "multizone_vav",
@@ -155,7 +155,7 @@ hvac__system_sources <- function(dest, options = NULL) {
     if (!length(vav_sources) && length(supplied_vav_keys) > 0L) {
         abort(
             paste(
-                "Return-fan power coefficient overrides require a multizone VAV HVAC path:",
+                "Fan power coefficient overrides require a multizone VAV HVAC path:",
                 paste(supplied_vav_keys, collapse = ", ")
             ),
             class = "destep_unused_hvac_equipment_options"
@@ -337,6 +337,15 @@ hvac__convert <- function(
             rep("target_representation_default", length(item$options)),
             names(item$options)
         )
+        # Stamp Plan G1 source fan-power provenance before user overrides so
+        # explicit overrides still report "user_override".
+        source_fan_keys <- intersect(
+            hvac__source_fan_power_keys(item$system, item$path),
+            names(origins)
+        )
+        if (length(source_fan_keys) > 0L) {
+            origins[source_fan_keys] <- "source_ahu_fan_power"
+        }
         origins[intersect(
             names(boundary$overrides),
             names(origins)
