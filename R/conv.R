@@ -140,8 +140,11 @@
 #' [destep_opts()], automatically selecting `"FullInteriorAndExterior"` when
 #' at least one exterior window or `GlassDoor` exists and every solar-receiving
 #' zone is closed and 3-D convex, or safely retaining `"FullExterior"`
-#' otherwise. Edit the returned [eplusr::Idf] to customize other target
-#' simulation settings.
+#' otherwise. Passing `solar_distribution = "minimal_shadowing"` explicitly
+#' writes `"MinimalShadowing"` and emits a
+#' `destep_minimal_shadowing_with_exterior_shading` warning if the final model
+#' contains active exterior shading surfaces. Edit the returned [eplusr::Idf]
+#' to customize other target simulation settings.
 #'
 #' @examples
 #' \dontrun{
@@ -488,6 +491,7 @@ to_idf <- function(
         surface_table = surface_table,
         window_table = window_table,
         door_table = door_table,
+        shading_table = if (!is.null(shading)) shading$facts$table,
         profile = geometry_profile
     )
     building <- building__convert(

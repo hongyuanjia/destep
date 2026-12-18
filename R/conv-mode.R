@@ -201,8 +201,16 @@
 #'       geometry when `storey_multiplier = "expand"`): when at least one
 #'       exterior window or `GlassDoor` exists and every solar-receiving zone
 #'       is closed and convex, conversion selects `"FullInteriorAndExterior"`;
-#'       otherwise it safely retains `"FullExterior"`. `"full_exterior"` always
-#'       writes `"FullExterior"`. `"full_interior_and_exterior"` always writes
+#'       otherwise it safely retains `"FullExterior"`. `"minimal_shadowing"`
+#'       explicitly writes `"MinimalShadowing"` (for example, when pairing
+#'       EnergyPlus runtime settings with DeST `bshell` runs executed without
+#'       `BShadows.exe`) and emits a
+#'       `destep_minimal_shadowing_with_exterior_shading` warning carrying the
+#'       active shading table (`shading`) whenever the final model contains
+#'       active exterior `Shading:Zone:Detailed` or `Shading:Building:Detailed`
+#'       surfaces (evaluated after optional `storey_multiplier = "expand"`).
+#'       `"full_exterior"` always writes `"FullExterior"`.
+#'       `"full_interior_and_exterior"` always writes
 #'       `"FullInteriorAndExterior"` and emits a
 #'       `destep_nonconvex_solar_distribution` warning when any solar-receiving
 #'       zone fails the convexity or closure check. The effective setting is
