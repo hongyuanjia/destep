@@ -281,47 +281,58 @@ test_that("destep_hvac_opts() builds, validates, and prints typed HVAC override 
 })
 
 test_that("source AHU fan-power mapping handles fan powers independently with guards and user override precedence", {
-    # 1. Both supply and return powers present with AHURES = 0 on VAV:
-    #    exact pressure rise, motor_efficiency = 1, motor_in_air_fraction = 0,
-    #    and constant part-load curve [1, 0, 0, 0, 0].
-    vav_source <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = FALSE,
-            source_supply_fan_power_w = 500,
-            source_return_fan_power_w = 200,
-            maximum_supply_flow_m3_s = 1.0,
-            return_air_capacity_m3_s = 0.8
+    make_src <- function(
+        sup_w,
+        ret_w,
+        sup_flow = 0.5,
+        ret_flow = 0.4,
+        duct = FALSE
+    ) {
+        list(
+            system = data.table::data.table(
+                ac_system_id = 1L,
+                source_ahu_has_duct_network = duct,
+                source_supply_fan_power_w = sup_w,
+                source_return_fan_power_w = ret_w,
+                maximum_supply_flow_m3_s = sup_flow,
+                return_air_capacity_m3_s = ret_flow
+            )
+        )
+    }
+    fan_coeffs <- function(eff, side) {
+        unname(unlist(eff[paste0(
+            side,
+            "_fan_power_coefficient_",
+            seq_len(5L)
+        )]))
+    }
+    expect_fields <- function(eff, expected) {
+        expect_equal(unname(unlist(eff[names(expected)])), unname(expected))
+    }
+
+    # 1. Both supply and return powers with AHURES = 0 on VAV -> exact dp,
+    #    motor_eff = 1, motor_in_air = 0, constant curve [1, 0, 0, 0, 0].
+    vav_src <- make_src(500, 200, sup_flow = 1.0, ret_flow = 0.8)
+    eff_vav <- hvac__boundary_system_options(vav_src, "multizone_vav")
+    expect_fields(
+        eff_vav,
+        c(
+            supply_fan_total_efficiency = 0.7,
+            supply_fan_delta_pressure_pa = 350,
+            supply_fan_motor_efficiency = 1,
+            supply_fan_motor_in_air_fraction = 0,
+            return_fan_total_efficiency = 0.7,
+            return_fan_delta_pressure_pa = 175,
+            return_fan_motor_efficiency = 1,
+            return_fan_motor_in_air_fraction = 0
         )
     )
-    eff_vav <- hvac__boundary_system_options(vav_source, "multizone_vav")
-    expect_equal(eff_vav$supply_fan_total_efficiency, 0.7)
-    expect_equal(eff_vav$supply_fan_delta_pressure_pa, 500 * 0.7 / 1.0)
-    expect_equal(eff_vav$supply_fan_motor_efficiency, 1)
-    expect_equal(eff_vav$supply_fan_motor_in_air_fraction, 0)
-    expect_equal(
-        unname(unlist(eff_vav[paste0(
-            "supply_fan_power_coefficient_",
-            seq_len(5L)
-        )])),
-        c(1, 0, 0, 0, 0)
-    )
-    expect_equal(eff_vav$return_fan_total_efficiency, 0.7)
-    expect_equal(eff_vav$return_fan_delta_pressure_pa, 200 * 0.7 / 0.8)
-    expect_equal(eff_vav$return_fan_motor_efficiency, 1)
-    expect_equal(eff_vav$return_fan_motor_in_air_fraction, 0)
-    expect_equal(
-        unname(unlist(eff_vav[paste0(
-            "return_fan_power_coefficient_",
-            seq_len(5L)
-        )])),
-        c(1, 0, 0, 0, 0)
-    )
+    expect_equal(fan_coeffs(eff_vav, "supply"), c(1, 0, 0, 0, 0))
+    expect_equal(fan_coeffs(eff_vav, "return"), c(1, 0, 0, 0, 0))
 
-    # 2. User efficiency override recalculates mapped delta_pressure_pa so
-    #    design fan power remains exact; overriding delta_pressure_pa wins.
-    eff_override <- hvac__boundary_system_options(
-        vav_source,
+    # 2. Efficiency override recalculates dp; explicit dp and curve overrides win.
+    eff_ov <- hvac__boundary_system_options(
+        vav_src,
         "multizone_vav",
         destep_hvac_opts(
             supply_fan_total_efficiency = 0.6,
@@ -330,114 +341,87 @@ test_that("source AHU fan-power mapping handles fan powers independently with gu
             supply_fan_power_coefficient_1 = 0.25
         )
     )
-    expect_equal(eff_override$supply_fan_total_efficiency, 0.6)
-    expect_equal(eff_override$supply_fan_delta_pressure_pa, 500 * 0.6 / 1.0)
-    expect_equal(eff_override$supply_fan_power_coefficient_1, 0.25)
-    expect_equal(eff_override$supply_fan_power_coefficient_4, 0)
-    expect_equal(eff_override$return_fan_total_efficiency, 0.8)
-    expect_equal(eff_override$return_fan_delta_pressure_pa, 450)
-
-    # 3. Zero return-fan power (0 W) maps cleanly to 0 Pa even at zero return flow.
-    zero_ret_source <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = FALSE,
-            source_supply_fan_power_w = 240,
-            source_return_fan_power_w = 0,
-            maximum_supply_flow_m3_s = 0.5,
-            return_air_capacity_m3_s = 0
+    expect_fields(
+        eff_ov,
+        c(
+            supply_fan_total_efficiency = 0.6,
+            supply_fan_delta_pressure_pa = 300,
+            supply_fan_power_coefficient_1 = 0.25,
+            supply_fan_power_coefficient_4 = 0,
+            return_fan_total_efficiency = 0.8,
+            return_fan_delta_pressure_pa = 450
         )
     )
-    eff_zero <- hvac__boundary_system_options(zero_ret_source, "multizone_vav")
-    expect_equal(eff_zero$supply_fan_delta_pressure_pa, 240 * 0.7 / 0.5)
-    expect_equal(eff_zero$return_fan_delta_pressure_pa, 0)
-    expect_equal(eff_zero$return_fan_motor_efficiency, 1)
-    expect_equal(eff_zero$return_fan_motor_in_air_fraction, 0)
-    expect_equal(eff_zero$return_fan_power_coefficient_1, 1)
-    expect_equal(eff_zero$return_fan_power_coefficient_4, 0)
 
-    # 4. 100% OA zero-return-flow guard: positive return power with 0 return flow
-    #    falls back cleanly to target defaults without Inf/NaN while supply maps.
-    oa100_source <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = FALSE,
-            source_supply_fan_power_w = 300,
-            source_return_fan_power_w = 100,
-            maximum_supply_flow_m3_s = 0.5,
-            return_air_capacity_m3_s = 0
+    # 3. Zero return fan power (0 W) maps to 0 Pa even at zero return flow.
+    eff_zero <- hvac__boundary_system_options(
+        make_src(240, 0, ret_flow = 0),
+        "multizone_vav"
+    )
+    expect_fields(
+        eff_zero,
+        c(
+            supply_fan_delta_pressure_pa = 336,
+            return_fan_delta_pressure_pa = 0,
+            return_fan_motor_efficiency = 1,
+            return_fan_motor_in_air_fraction = 0
         )
     )
-    eff_oa100 <- hvac__boundary_system_options(oa100_source, "multizone_vav")
-    expect_equal(eff_oa100$supply_fan_delta_pressure_pa, 300 * 0.7 / 0.5)
-    expect_equal(eff_oa100$supply_fan_motor_efficiency, 1)
-    expect_equal(eff_oa100$supply_fan_motor_in_air_fraction, 0)
-    expect_equal(eff_oa100$return_fan_delta_pressure_pa, 500)
-    expect_equal(eff_oa100$return_fan_motor_efficiency, 0.9)
-    expect_equal(eff_oa100$return_fan_motor_in_air_fraction, 1)
-    expect_equal(
-        unname(unlist(eff_oa100[paste0(
-            "return_fan_power_coefficient_",
-            seq_len(5L)
-        )])),
-        c(0, 0, 0, 1, 0)
-    )
+    expect_equal(fan_coeffs(eff_zero, "return"), c(1, 0, 0, 0, 0))
 
-    # 5. Partial presence: supply only -> return keeps target defaults;
-    #    return only -> supply keeps target defaults.
-    sup_only <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = FALSE,
-            source_supply_fan_power_w = 300,
-            source_return_fan_power_w = NA_real_,
-            maximum_supply_flow_m3_s = 0.5,
-            return_air_capacity_m3_s = 0.4
+    # 4. 100% OA zero-return-flow guard: positive return power falls back cleanly.
+    eff_oa100 <- hvac__boundary_system_options(
+        make_src(300, 100, ret_flow = 0),
+        "multizone_vav"
+    )
+    expect_fields(
+        eff_oa100,
+        c(
+            supply_fan_delta_pressure_pa = 420,
+            supply_fan_motor_efficiency = 1,
+            return_fan_delta_pressure_pa = 500,
+            return_fan_motor_efficiency = 0.9,
+            return_fan_motor_in_air_fraction = 1
         )
     )
-    eff_sup_only <- hvac__boundary_system_options(sup_only, "single_zone_cav")
-    expect_equal(eff_sup_only$supply_fan_delta_pressure_pa, 300 * 0.7 / 0.5)
-    expect_equal(eff_sup_only$supply_fan_motor_efficiency, 1)
-    expect_equal(eff_sup_only$supply_fan_motor_in_air_fraction, 0)
-    expect_equal(eff_sup_only$return_fan_delta_pressure_pa, 300)
-    expect_equal(eff_sup_only$return_fan_motor_efficiency, 0.9)
-    expect_equal(eff_sup_only$return_fan_motor_in_air_fraction, 1)
+    expect_equal(fan_coeffs(eff_oa100, "return"), c(0, 0, 0, 1, 0))
 
-    ret_only <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = FALSE,
-            source_supply_fan_power_w = NA_real_,
-            source_return_fan_power_w = 120,
-            maximum_supply_flow_m3_s = 0.5,
-            return_air_capacity_m3_s = 0.4
+    # 5. Partial presence: supply-only and return-only leave the absent side on defaults.
+    expect_fields(
+        hvac__boundary_system_options(
+            make_src(300, NA_real_),
+            "single_zone_cav"
+        ),
+        c(
+            supply_fan_delta_pressure_pa = 420,
+            supply_fan_motor_efficiency = 1,
+            return_fan_delta_pressure_pa = 300,
+            return_fan_motor_efficiency = 0.9
         )
     )
-    eff_ret_only <- hvac__boundary_system_options(ret_only, "multizone_vav")
-    expect_equal(eff_ret_only$supply_fan_delta_pressure_pa, 1000)
-    expect_equal(eff_ret_only$supply_fan_motor_efficiency, 0.9)
-    expect_equal(eff_ret_only$supply_fan_motor_in_air_fraction, 1)
-    expect_equal(eff_ret_only$supply_fan_power_coefficient_4, 1)
-    expect_equal(eff_ret_only$return_fan_delta_pressure_pa, 120 * 0.7 / 0.4)
-    expect_equal(eff_ret_only$return_fan_motor_efficiency, 1)
-    expect_equal(eff_ret_only$return_fan_motor_in_air_fraction, 0)
-    expect_equal(eff_ret_only$return_fan_power_coefficient_1, 1)
-
-    # 6. Active duct network (AHURES > 0) disables source AHU fan-power mapping
-    #    even if power is present.
-    net_source <- list(
-        system = data.table::data.table(
-            ac_system_id = 1L,
-            source_ahu_has_duct_network = TRUE,
-            source_supply_fan_power_w = 500,
-            source_return_fan_power_w = 200,
-            maximum_supply_flow_m3_s = 1.0,
-            return_air_capacity_m3_s = 0.8
+    expect_fields(
+        hvac__boundary_system_options(make_src(NA_real_, 120), "multizone_vav"),
+        c(
+            supply_fan_delta_pressure_pa = 1000,
+            supply_fan_motor_efficiency = 0.9,
+            supply_fan_power_coefficient_4 = 1,
+            return_fan_delta_pressure_pa = 210,
+            return_fan_motor_efficiency = 1,
+            return_fan_power_coefficient_1 = 1
         )
     )
-    eff_net <- hvac__boundary_system_options(net_source, "multizone_vav")
-    expect_equal(eff_net$supply_fan_delta_pressure_pa, 1000)
-    expect_equal(eff_net$return_fan_delta_pressure_pa, 500)
-    expect_equal(eff_net$supply_fan_motor_efficiency, 0.9)
-    expect_equal(eff_net$return_fan_motor_efficiency, 0.9)
+
+    # 6. Active duct network (AHURES > 0) disables source fan-power mapping.
+    expect_fields(
+        hvac__boundary_system_options(
+            make_src(500, 200, sup_flow = 1.0, ret_flow = 0.8, duct = TRUE),
+            "multizone_vav"
+        ),
+        c(
+            supply_fan_delta_pressure_pa = 1000,
+            return_fan_delta_pressure_pa = 500,
+            supply_fan_motor_efficiency = 0.9,
+            return_fan_motor_efficiency = 0.9
+        )
+    )
 })

@@ -1428,3 +1428,67 @@ test_that("storey_multiplier = 'expand' preserves per-zone derived IdealLoads Mi
         il_tbl[field == "Dehumidification Control Type"]$value == "Humidistat"
     ))
 })
+
+test_that("storey_multiplier = 'expand' preserves minimal_shadowing warning behavior on active vs absent shading", {
+    # Capture destep_minimal_shadowing_with_exterior_shading while muffling
+    # unrelated conversion warnings.
+    run_capture <- function(con, opts) {
+        caught <- NULL
+        idf <- withCallingHandlers(
+            to_idf(con, ver = "23.1", options = opts),
+            warning = function(w) {
+                if (
+                    inherits(
+                        w,
+                        "destep_minimal_shadowing_with_exterior_shading"
+                    )
+                ) {
+                    caught <<- w
+                }
+                invokeRestart("muffleWarning")
+            }
+        )
+        list(idf = idf, warning = caught)
+    }
+
+    con_none <- storey_expand_test__build_db(include_shading = FALSE)
+    on.exit(DBI::dbDisconnect(con_none), add = TRUE)
+    res_none <- run_capture(
+        con_none,
+        destep_opts(solar_distribution = "minimal_shadowing")
+    )
+    expect_null(res_none$warning)
+    expect_true(res_none$idf$is_valid("final"))
+    expect_identical(
+        res_none$idf$Building$Solar_Distribution,
+        "MinimalShadowing"
+    )
+    expect_identical(
+        destep_audit(res_none$idf)$solar$distribution$selection,
+        "explicit_option"
+    )
+
+    con_shad <- storey_expand_test__build_db(include_shading = TRUE)
+    on.exit(DBI::dbDisconnect(con_shad), add = TRUE)
+    res_exp <- run_capture(
+        con_shad,
+        destep_opts(
+            storey_multiplier = "expand",
+            solar_distribution = "minimal_shadowing"
+        )
+    )
+    expect_s3_class(
+        res_exp$warning,
+        "destep_minimal_shadowing_with_exterior_shading"
+    )
+    expect_true(res_exp$idf$is_valid("final"))
+    expect_identical(
+        res_exp$idf$Building$Solar_Distribution,
+        "MinimalShadowing"
+    )
+    expect_identical(nrow(res_exp$warning$shading), 3L)
+    expect_identical(
+        sum(grepl("::L[1-3]$", res_exp$warning$shading$SHADING_NAME)),
+        3L
+    )
+})
