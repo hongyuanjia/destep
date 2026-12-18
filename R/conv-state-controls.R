@@ -382,7 +382,8 @@ state_controls__assert_prediction_physics <- function(model) {
 # loads, decisions or fitted factors enter generated controls. When active
 # AC startup tolerance rows are supplied in `tolerance_active`, coupled zones
 # relax the daytime unstarted ceiling to AC_T_MAX and nighttime lower bound to
-# AC_T_MIN while sharing one predictor and calling-manager sequence.
+# min(SET_T_MIN, AC_T_MIN) while sharing one predictor and calling-manager
+# sequence.
 state_controls__ventilation <- function(
     model,
     facts,
@@ -705,9 +706,12 @@ state_controls__ventilation <- function(
                 "ENDIF",
                 "ENDIF",
                 # Relax upper bound to AC_T_MAX when AC has not latched on and
-                # nighttime free cooling lower bound to AC_T_MIN when AC is off.
+                # gate nighttime AC-off free cooling on min(SET_T_MIN, AC_T_MIN)
+                # via a local Erl variable (Erl forbids @MIN inline in IF) so
+                # inverted startup tolerances (AC_T_MIN > SET_T_MIN) still flush.
                 "IF (P_Gate == 1) && (P_A > 0)",
-                "IF (P_Available <= 0.5) && (P_Tout >= TOL_AcMin)",
+                "SET P_NightMin = @MIN P_Heat TOL_AcMin",
+                "IF (P_Available <= 0.5) && (P_Tout >= P_NightMin)",
                 "SET P_Flow = P_Limit",
                 "ELSEIF P_Available > 0.5",
                 "SET P_Upper = P_Cool",

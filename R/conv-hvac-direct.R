@@ -1029,10 +1029,10 @@ hvac_direct__air_system_context <- function(descriptor, zone_nodes) {
         components = list(
             ret_fan_name = hvac__component_name(system_name, "Return Fan"),
             sup_fan_name = hvac__component_name(system_name, "Supply Fan"),
-            ret_fan_type = if (is_multi_cav) {
-                "Fan:ConstantVolume"
-            } else {
+            ret_fan_type = if (is_vav) {
                 "Fan:VariableVolume"
+            } else {
+                "Fan:ConstantVolume"
             },
             sup_fan_type = if (is_vav) {
                 "Fan:VariableVolume"
@@ -1094,15 +1094,13 @@ hvac_direct__air_fan_specs <- function(ctx) {
         air_outlet_node_name = nodes$sup_fan_out
     )
     if (comp$sup_fan_type == "Fan:VariableVolume") {
-        # Preserve native InletVaneDampers part-load curve independently of
-        # return-fan curve overrides.
         sup_fan_fields$fan_power_minimum_flow_rate_input_method <- "FixedFlowRate"
         sup_fan_fields$fan_power_minimum_air_flow_rate <- ctx$min_supply_flow
-        sup_fan_fields$fan_power_coefficient_1 <- 0.35071223
-        sup_fan_fields$fan_power_coefficient_2 <- 0.30850535
-        sup_fan_fields$fan_power_coefficient_3 <- -0.54137364
-        sup_fan_fields$fan_power_coefficient_4 <- 0.87198823
-        sup_fan_fields$fan_power_coefficient_5 <- 0
+        sup_fan_fields$fan_power_coefficient_1 <- options$supply_fan_power_coefficient_1
+        sup_fan_fields$fan_power_coefficient_2 <- options$supply_fan_power_coefficient_2
+        sup_fan_fields$fan_power_coefficient_3 <- options$supply_fan_power_coefficient_3
+        sup_fan_fields$fan_power_coefficient_4 <- options$supply_fan_power_coefficient_4
+        sup_fan_fields$fan_power_coefficient_5 <- options$supply_fan_power_coefficient_5
     }
 
     list(

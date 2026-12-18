@@ -11,6 +11,11 @@ destep_hvac_opts(
   supply_fan_delta_pressure_pa = NULL,
   supply_fan_motor_efficiency = NULL,
   supply_fan_motor_in_air_fraction = NULL,
+  supply_fan_power_coefficient_1 = NULL,
+  supply_fan_power_coefficient_2 = NULL,
+  supply_fan_power_coefficient_3 = NULL,
+  supply_fan_power_coefficient_4 = NULL,
+  supply_fan_power_coefficient_5 = NULL,
   return_fan_total_efficiency = NULL,
   return_fan_delta_pressure_pa = NULL,
   return_fan_motor_efficiency = NULL,
@@ -33,44 +38,86 @@ destep_hvac_opts(
 full names. Unused in \code{\link[=print]{print()}}.}
 
 \item{supply_fan_total_efficiency}{[number or NULL] Supply fan total
-efficiency in \verb{(0, 1]} (default \code{0.7}).}
+efficiency in \verb{(0, 1]} (default \code{0.7}). When source
+\code{AHU_POWER_OF_SUPPLY_FAN} is mapped without an explicit
+\code{supply_fan_delta_pressure_pa} override, the derived pressure rise is
+recalculated with this efficiency so design fan power stays exact.}
 
 \item{supply_fan_delta_pressure_pa}{[number or NULL] Supply fan pressure
-rise in Pa, \verb{>= 0} (default \code{600} for CAV, \code{1000} for VAV).}
+rise in Pa, \verb{>= 0} (mapped from \code{AHU_POWER_OF_SUPPLY_FAN} when
+\code{AHURES = 0}; otherwise default \code{600} for CAV, \code{1000} for VAV).}
 
 \item{supply_fan_motor_efficiency}{[number or NULL] Supply fan motor
-efficiency in \verb{(0, 1]} (default \code{0.9}).}
+efficiency in \verb{(0, 1]} (mapped to \code{1} when \code{AHU_POWER_OF_SUPPLY_FAN}
+is present with \code{AHURES = 0}; otherwise default \code{0.9}).}
 
 \item{supply_fan_motor_in_air_fraction}{[number or NULL] Supply fan motor
-heat fraction in airstream in \verb{[0, 1]} (default \code{1}).}
+heat fraction in airstream in \verb{[0, 1]} (mapped to \code{0} when
+\code{AHU_POWER_OF_SUPPLY_FAN} is present with \code{AHURES = 0}; otherwise
+default \code{1}).}
+
+\item{supply_fan_power_coefficient_1}{[number or NULL] Finite VAV supply
+fan part-load power coefficient 1 (mapped to \code{1} when
+\code{AHU_POWER_OF_SUPPLY_FAN} is present with \code{AHURES = 0}; otherwise
+cubic VFD default \code{0}). Applies only to multizone VAV systems;
+rejected on CAV-only models.}
+
+\item{supply_fan_power_coefficient_2}{[number or NULL] Finite VAV supply
+fan part-load power coefficient 2 (default \code{0}). Applies only to
+multizone VAV systems; rejected on CAV-only models.}
+
+\item{supply_fan_power_coefficient_3}{[number or NULL] Finite VAV supply
+fan part-load power coefficient 3 (default \code{0}). Applies only to
+multizone VAV systems; rejected on CAV-only models.}
+
+\item{supply_fan_power_coefficient_4}{[number or NULL] Finite VAV supply
+fan part-load power coefficient 4 (mapped to \code{0} when
+\code{AHU_POWER_OF_SUPPLY_FAN} is present with \code{AHURES = 0}; otherwise
+cubic VFD default \code{1}). Applies only to multizone VAV systems;
+rejected on CAV-only models.}
+
+\item{supply_fan_power_coefficient_5}{[number or NULL] Finite VAV supply
+fan part-load power coefficient 5 (default \code{0}). Applies only to
+multizone VAV systems; rejected on CAV-only models.}
 
 \item{return_fan_total_efficiency}{[number or NULL] Return fan total
-efficiency in \verb{(0, 1]} (default \code{0.7}).}
+efficiency in \verb{(0, 1]} (default \code{0.7}). When source
+\code{AHU_POWER_OF_RETURN_FAN} is mapped without an explicit
+\code{return_fan_delta_pressure_pa} override, the derived pressure rise is
+recalculated with this efficiency so design fan power stays exact.}
 
 \item{return_fan_delta_pressure_pa}{[number or NULL] Return fan pressure
-rise in Pa, \verb{>= 0} (default \code{300} for CAV, \code{500} for VAV).}
+rise in Pa, \verb{>= 0} (mapped from \code{AHU_POWER_OF_RETURN_FAN} when
+\code{AHURES = 0}; otherwise default \code{300} for CAV, \code{500} for VAV).}
 
 \item{return_fan_motor_efficiency}{[number or NULL] Return fan motor
-efficiency in \verb{(0, 1]} (default \code{0.9}).}
+efficiency in \verb{(0, 1]} (mapped to \code{1} when \code{AHU_POWER_OF_RETURN_FAN}
+is present with \code{AHURES = 0}; otherwise default \code{0.9}).}
 
 \item{return_fan_motor_in_air_fraction}{[number or NULL] Return fan motor
-heat fraction in airstream in \verb{[0, 1]} (default \code{1}).}
+heat fraction in airstream in \verb{[0, 1]} (mapped to \code{0} when
+\code{AHU_POWER_OF_RETURN_FAN} is present with \code{AHURES = 0}; otherwise
+default \code{1}).}
 
 \item{return_fan_power_coefficient_1}{[number or NULL] Finite VAV return
-fan part-load power coefficient 1 (default \code{0.35071223}). Applies only
-to multizone VAV systems; rejected on CAV-only models.}
+fan part-load power coefficient 1 (mapped to \code{1} when
+\code{AHU_POWER_OF_RETURN_FAN} is present with \code{AHURES = 0}; otherwise
+cubic VFD default \code{0}). Applies only to multizone VAV systems;
+rejected on CAV-only models.}
 
 \item{return_fan_power_coefficient_2}{[number or NULL] Finite VAV return
-fan part-load power coefficient 2 (default \code{0.30850535}). Applies only
-to multizone VAV systems; rejected on CAV-only models.}
+fan part-load power coefficient 2 (default \code{0}). Applies only to
+multizone VAV systems; rejected on CAV-only models.}
 
 \item{return_fan_power_coefficient_3}{[number or NULL] Finite VAV return
-fan part-load power coefficient 3 (default \code{-0.54137364}). Applies only
-to multizone VAV systems; rejected on CAV-only models.}
+fan part-load power coefficient 3 (default \code{0}). Applies only to
+multizone VAV systems; rejected on CAV-only models.}
 
 \item{return_fan_power_coefficient_4}{[number or NULL] Finite VAV return
-fan part-load power coefficient 4 (default \code{0.87198823}). Applies only
-to multizone VAV systems; rejected on CAV-only models.}
+fan part-load power coefficient 4 (mapped to \code{0} when
+\code{AHU_POWER_OF_RETURN_FAN} is present with \code{AHURES = 0}; otherwise
+cubic VFD default \code{1}). Applies only to multizone VAV systems;
+rejected on CAV-only models.}
 
 \item{return_fan_power_coefficient_5}{[number or NULL] Finite VAV return
 fan part-load power coefficient 5 (default \code{0}). Applies only to
@@ -100,8 +147,10 @@ An object of class \code{destep_hvac_options}, accepted by
 \description{
 Build a validated target-equipment override object for
 \code{destep_opts(hvac_options = ...)}. Only explicitly supplied (non-\code{NULL})
-parameters override the disclosed EnergyPlus target representation defaults;
-omitted parameters remain at their path-specific defaults. Source HVAC
+parameters override the source-derived fan parameters (when DeST \code{AHURES = 0}
+and \code{AHU_POWER_OF_SUPPLY_FAN} / \code{AHU_POWER_OF_RETURN_FAN} are present) or
+the disclosed EnergyPlus target representation defaults; omitted parameters
+remain at their source-mapped or path-specific default values. Source HVAC
 topology, coil technologies, water schedules, and plant selections cannot be
 overridden here.
 }

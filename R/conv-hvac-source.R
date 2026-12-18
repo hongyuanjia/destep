@@ -1327,6 +1327,46 @@ hvac__read_room_terminal_inputs <- function(dest, room_ids) {
     )
 }
 
+# Read AHU duct-network state and optional Plan G1 supply/return fan powers
+# (in W) for one referenced AHU. When AHURES > 0, fan powers remain NA_real_
+# because selected duct networks stay outside the Plan G1 mapping boundary.
+hvac__ahu_fan_power_source <- function(dest, air_handlers) {
+    has_duct_network <- if ("AHURES" %in% names(air_handlers)) {
+        isTRUE(hvac__has_duct_network(air_handlers$AHURES[[1L]]))
+    } else {
+        FALSE
+    }
+    supply_power_w <- NA_real_
+    return_power_w <- NA_real_
+    if (!has_duct_network) {
+        props <- hvac__read_ahu_properties(
+            dest,
+            as.integer(air_handlers$AHU_ID[[1L]])
+        )
+        if (nrow(props) > 0L) {
+            sup_idx <- collapse::whichv(
+                props$name,
+                "AHU_POWER_OF_SUPPLY_FAN"
+            )
+            if (length(sup_idx) == 1L) {
+                supply_power_w <- as.numeric(props$fan_power_w[[sup_idx]])
+            }
+            ret_idx <- collapse::whichv(
+                props$name,
+                "AHU_POWER_OF_RETURN_FAN"
+            )
+            if (length(ret_idx) == 1L) {
+                return_power_w <- as.numeric(props$fan_power_w[[ret_idx]])
+            }
+        }
+    }
+    list(
+        has_duct_network = has_duct_network,
+        supply_fan_power_w = supply_power_w,
+        return_fan_power_w = return_power_w
+    )
+}
+
 # Construct the strictly symmetric 1-row airside system descriptor shared by
 # single-zone CAV, multizone CAV, and multizone VAV so downstream graph
 # builders consume identical column names and types without path branching.
@@ -1338,6 +1378,9 @@ hvac__airside_system_record <- function(
     maximum_supply_flow_m3_s,
     outdoor_air_flow_m3_s,
     outdoor_air_capacity_m3_s,
+    source_ahu_has_duct_network = FALSE,
+    source_supply_fan_power_w = NA_real_,
+    source_return_fan_power_w = NA_real_,
     supply_temperature_schedule_id = NA_integer_,
     supply_temperature_schedule = NA_character_,
     cooling_design_supply_temperature_c = NA_real_,
@@ -1357,6 +1400,9 @@ hvac__airside_system_record <- function(
         outdoor_air_control_type = as.integer(systems$FRESH_AIR_TYPE[[1L]]),
         economizer_type = economizer_type,
         ahu_id = as.integer(air_handlers$AHU_ID[[1L]]),
+        source_ahu_has_duct_network = isTRUE(source_ahu_has_duct_network),
+        source_supply_fan_power_w = as.numeric(source_supply_fan_power_w),
+        source_return_fan_power_w = as.numeric(source_return_fan_power_w),
         source_heater_id = as.integer(air_handlers$HEATER[[1L]]),
         source_reheat_type = as.integer(air_handlers$REHEAT_TYPE[[1L]]),
         availability_schedule = as.character(availability_schedule),
@@ -1530,10 +1576,13 @@ hvac__read_airside_base <- function(
         data.table::set(zones, NULL, field, terminals[[field]])
     }
 
+    fan_power <- hvac__ahu_fan_power_source(dest, air_handlers)
+
     list(
         controls = controls,
         system = systems,
         ahu = air_handlers,
+        fan_power = fan_power,
         rooms = selected_rooms,
         terminals = terminals,
         zones = zones,
@@ -1637,6 +1686,9 @@ hvac__single_zone_cav_source <- function(dest, system_id) {
             maximum_supply_flow_m3_s = supply_flow,
             outdoor_air_flow_m3_s = outdoor_minimum,
             outdoor_air_capacity_m3_s = outdoor_maximum,
+            source_ahu_has_duct_network = base$fan_power$has_duct_network,
+            source_supply_fan_power_w = base$fan_power$supply_fan_power_w,
+            source_return_fan_power_w = base$fan_power$return_fan_power_w,
             cooling_design_supply_temperature_c = bounds[[1L]],
             heating_design_supply_temperature_c = bounds[[2L]]
         ),
@@ -1861,6 +1913,9 @@ hvac__multizone_airside_source <- function(dest, system_id) {
             maximum_supply_flow_m3_s = supply_maximum,
             outdoor_air_flow_m3_s = outdoor_minimum,
             outdoor_air_capacity_m3_s = outdoor_maximum,
+            source_ahu_has_duct_network = base$fan_power$has_duct_network,
+            source_supply_fan_power_w = base$fan_power$supply_fan_power_w,
+            source_return_fan_power_w = base$fan_power$return_fan_power_w,
             supply_temperature_schedule_id = supply_temperature$supply_temperature_schedule_id,
             supply_temperature_schedule = supply_temperature$supply_temperature_schedule,
             cooling_design_supply_temperature_c = supply_temperature$cooling_design_supply_temperature_c
