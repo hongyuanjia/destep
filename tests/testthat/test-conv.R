@@ -2166,12 +2166,19 @@ test_that("to_idf() minimal_shadowing stays silent without shading and warns on 
             )
         )
 
-        pts_list <- list()
-        lp_list <- list()
-        geom_list <- list()
-        plane_list <- list()
-        surf_list <- list()
-        encl_list <- list()
+        n_polys <- 17L +
+            as.integer(include_window_shading) +
+            as.integer(include_standalone_shading)
+        n_surfs <- 34L +
+            as.integer(include_window_shading) +
+            as.integer(include_standalone_shading)
+        n_encls <- 16L
+        pts_list <- vector("list", n_polys)
+        lp_list <- vector("list", n_polys)
+        geom_list <- vector("list", n_polys)
+        plane_list <- vector("list", n_polys)
+        surf_list <- vector("list", n_surfs)
+        encl_list <- vector("list", n_encls)
         pt_id <- 0L
         lp_id <- 0L
         g_id <- 0L
@@ -2183,21 +2190,21 @@ test_that("to_idf() minimal_shadowing stays silent without shading and warns on 
             g_id <<- g_id + 1L
             lp_id <<- lp_id + 1L
             pl_id <<- pl_id + 1L
-            for (i in seq_len(nrow(coords_mat))) {
-                pt_id <<- pt_id + 1L
-                pts_list[[pt_id]] <<- data.frame(
-                    POINT_ID = pt_id,
-                    X = coords_mat[i, 1L],
-                    Y = coords_mat[i, 2L],
-                    Z = coords_mat[i, 3L]
-                )
-                lp_list[[length(lp_list) + 1L]] <<- data.frame(
-                    LOOP_ID = lp_id,
-                    POINT = pt_id,
-                    POINT_NO = i - 1L,
-                    OF_GEOMETRY = g_id
-                )
-            }
+            n_pts <- nrow(coords_mat)
+            pt_ids <- pt_id + seq_len(n_pts)
+            pt_id <<- pt_id + n_pts
+            pts_list[[g_id]] <<- data.frame(
+                POINT_ID = pt_ids,
+                X = coords_mat[, 1L],
+                Y = coords_mat[, 2L],
+                Z = coords_mat[, 3L]
+            )
+            lp_list[[g_id]] <<- data.frame(
+                LOOP_ID = rep(lp_id, n_pts),
+                POINT = pt_ids,
+                POINT_NO = seq_len(n_pts) - 1L,
+                OF_GEOMETRY = rep(g_id, n_pts)
+            )
             geom_list[[g_id]] <<- data.frame(
                 GEOMETRY_ID = g_id,
                 BOUNDARY_LOOP_ID = lp_id
@@ -2327,7 +2334,10 @@ test_that("to_idf() minimal_shadowing stays silent without shading and warns on 
             )
         )
 
-        sh_rows <- list()
+        n_sh <- as.integer(include_window_shading) +
+            as.integer(include_standalone_shading)
+        sh_rows <- vector("list", n_sh)
+        sh_idx <- 0L
         if (include_window_shading) {
             DBI::dbWriteTable(
                 con,
@@ -2352,7 +2362,8 @@ test_that("to_idf() minimal_shadowing stays silent without shading and warns on 
                     DEGR = 0
                 )
             )
-            sh_rows[[length(sh_rows) + 1L]] <- data.frame(
+            sh_idx <- sh_idx + 1L
+            sh_rows[[sh_idx]] <- data.frame(
                 ID = 1L,
                 NAME = "Overhang1",
                 TAO = 0,
@@ -2382,7 +2393,8 @@ test_that("to_idf() minimal_shadowing stays silent without shading and warns on 
             )
         }
         if (include_standalone_shading) {
-            sh_rows[[length(sh_rows) + 1L]] <- data.frame(
+            sh_idx <- sh_idx + 1L
+            sh_rows[[sh_idx]] <- data.frame(
                 ID = 2L,
                 NAME = "Neighbor Fence",
                 TAO = 0,

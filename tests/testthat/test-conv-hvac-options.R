@@ -280,7 +280,7 @@ test_that("destep_hvac_opts() builds, validates, and prints typed HVAC override 
     )
 })
 
-test_that("Plan G1 maps source AHU fan powers independently with guards and user override precedence", {
+test_that("source AHU fan-power mapping handles fan powers independently with guards and user override precedence", {
     # 1. Both supply and return powers present with AHURES = 0 on VAV:
     #    exact pressure rise, motor_efficiency = 1, motor_in_air_fraction = 0,
     #    and constant part-load curve [1, 0, 0, 0, 0].
@@ -318,7 +318,7 @@ test_that("Plan G1 maps source AHU fan powers independently with guards and user
         c(1, 0, 0, 0, 0)
     )
 
-    # 2. User efficiency override recalculates Plan G1 delta_pressure_pa so
+    # 2. User efficiency override recalculates mapped delta_pressure_pa so
     #    design fan power remains exact; overriding delta_pressure_pa wins.
     eff_override <- hvac__boundary_system_options(
         vav_source,
@@ -423,7 +423,8 @@ test_that("Plan G1 maps source AHU fan powers independently with guards and user
     expect_equal(eff_ret_only$return_fan_motor_in_air_fraction, 0)
     expect_equal(eff_ret_only$return_fan_power_coefficient_1, 1)
 
-    # 6. Active duct network (AHURES > 0) disables Plan G1 even if power is present.
+    # 6. Active duct network (AHURES > 0) disables source AHU fan-power mapping
+    #    even if power is present.
     net_source <- list(
         system = data.table::data.table(
             ac_system_id = 1L,

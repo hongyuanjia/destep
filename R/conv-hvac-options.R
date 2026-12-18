@@ -544,16 +544,22 @@ hvac__boundary_options <- function(dest, overrides = NULL) {
     list(overrides = overrides, water_boundary = TRUE)
 }
 
-# Evaluate Plan G1 source AHU fan-power eligibility independently for one fan
+# Evaluate source AHU fan-power mapping eligibility independently for one fan
 # side ("supply" or "return"). Eligible only when AHURES = 0 (no active duct
 # network), source fan power is finite and >= 0, and either power == 0 or the
 # corresponding design airflow is strictly positive (guarding 100% OA zero
 # return flow against Inf/NaN pressure rise).
 hvac__source_fan_power_plan <- function(system, side = c("supply", "return")) {
     side <- match.arg(side)
-    has_duct_network <- is.data.frame(system) &&
-        "source_ahu_has_duct_network" %in% names(system) &&
-        nrow(system) >= 1L &&
+    if (!is.data.frame(system) || nrow(system) < 1L) {
+        return(list(
+            eligible = FALSE,
+            power_w = NA_real_,
+            flow_m3_s = NA_real_
+        ))
+    }
+    has_duct_network <- "source_ahu_has_duct_network" %in%
+        names(system) &&
         isTRUE(system$source_ahu_has_duct_network[[1L]])
     power_col <- if (side == "supply") {
         "source_supply_fan_power_w"
@@ -565,30 +571,20 @@ hvac__source_fan_power_plan <- function(system, side = c("supply", "return")) {
     } else {
         "return_air_capacity_m3_s"
     }
-    power_w <- if (
-        is.data.frame(system) &&
-            power_col %in% names(system) &&
-            nrow(system) >= 1L
-    ) {
+    power_w <- if (power_col %in% names(system)) {
         as.numeric(system[[power_col]][[1L]])
     } else {
         NA_real_
     }
-    flow_m3_s <- if (
-        is.data.frame(system) &&
-            flow_col %in% names(system) &&
-            nrow(system) >= 1L
-    ) {
+    flow_m3_s <- if (flow_col %in% names(system)) {
         as.numeric(system[[flow_col]][[1L]])
     } else {
         NA_real_
     }
     has_power <- length(power_w) == 1L &&
-        !is.na(power_w) &&
         is.finite(power_w) &&
         power_w >= 0
     has_positive_flow <- length(flow_m3_s) == 1L &&
-        !is.na(flow_m3_s) &&
         is.finite(flow_m3_s) &&
         flow_m3_s > 0
     eligible <- !has_duct_network &&
@@ -601,34 +597,45 @@ hvac__source_fan_power_plan <- function(system, side = c("supply", "return")) {
     )
 }
 
-# List option keys derived from source AHU_POWER_OF_* properties under Plan G1
-# for one system and path, shared by option resolution and audit provenance.
+# Return the option keys populated from source AHU fan power for one fan side
+# ("supply" or "return"), adding the five VAV part-load coefficients when
+# `variable` is TRUE. Shared by option resolution and audit provenance.
+hvac__source_fan_power_side_keys <- function(side, variable = FALSE) {
+    c(
+        paste0(side, "_fan_delta_pressure_pa"),
+        paste0(side, "_fan_motor_efficiency"),
+        paste0(side, "_fan_motor_in_air_fraction"),
+        if (isTRUE(variable)) {
+            paste0(side, "_fan_power_coefficient_", seq_len(5L))
+        }
+    )
+}
+
+# List option keys derived from source AHU_POWER_OF_* properties under source
+# AHU fan-power mapping for one system and path, shared by option resolution
+# and audit provenance.
 hvac__source_fan_power_keys <- function(system, path) {
     variable <- identical(path, "multizone_vav")
-    keys <- character()
-    for (side in c("supply", "return")) {
+    sides <- c("supply", "return")
+    chunks <- vector("list", 2L)
+    for (i in seq_along(sides)) {
+        side <- sides[[i]]
         if (hvac__source_fan_power_plan(system, side)$eligible) {
-            keys <- c(
-                keys,
-                paste0(side, "_fan_delta_pressure_pa"),
-                paste0(side, "_fan_motor_efficiency"),
-                paste0(side, "_fan_motor_in_air_fraction"),
-                if (variable) {
-                    paste0(side, "_fan_power_coefficient_", seq_len(5L))
-                }
-            )
+            chunks[[i]] <- hvac__source_fan_power_side_keys(side, variable)
         }
     }
-    keys
+    keys <- unlist(chunks, use.names = FALSE)
+    if (is.null(keys)) character() else keys
 }
 
 # Resolve defaults per system: a CAV system must not inherit VAV fan pressure
-# or VAV fan power coefficients. Under Plan G1 (AHURES = 0 with finite source
-# AHU fan power), each fan side maps its source power independently to exact
-# pressure rise with motor_efficiency = 1, motor_in_air_fraction = 0, and
-# constant VAV curve [1, 0, 0, 0, 0]; absent or guarded sides retain target
-# defaults and cubic VFD [0, 0, 0, 1, 0] on VAV. Pre-validated
-# destep_hvac_options objects skip redundant mid-pipeline re-validation.
+# or VAV fan power coefficients. Under source AHU fan-power mapping (AHURES = 0
+# with finite source AHU fan power), each fan side maps its source power
+# independently to exact pressure rise with motor_efficiency = 1,
+# motor_in_air_fraction = 0, and constant VAV curve [1, 0, 0, 0, 0]; absent or
+# guarded sides retain target defaults and cubic VFD [0, 0, 0, 1, 0] on VAV.
+# Pre-validated destep_hvac_options objects skip redundant mid-pipeline
+# re-validation.
 hvac__boundary_system_options <- function(source, path, overrides = list()) {
     if (is.null(overrides)) {
         overrides <- list()
@@ -686,9 +693,10 @@ hvac__boundary_system_options <- function(source, path, overrides = list()) {
             )]
         }
     }
-    # Apply Plan G1 independently per fan side using the effective total
-    # efficiency (respecting any user efficiency override so design fan power
-    # matches source power unless the user also overrides delta_pressure_pa).
+    # Apply source AHU fan-power mapping independently per fan side using the
+    # effective total efficiency (respecting any user efficiency override so
+    # design fan power matches source power unless the user also overrides
+    # delta_pressure_pa).
     sys <- if (is.list(source)) source$system else NULL
     for (side in c("supply", "return")) {
         fan_plan <- hvac__source_fan_power_plan(sys, side)
@@ -696,29 +704,23 @@ hvac__boundary_system_options <- function(source, path, overrides = list()) {
             next
         }
         eff_key <- paste0(side, "_fan_total_efficiency")
-        dp_key <- paste0(side, "_fan_delta_pressure_pa")
-        meff_key <- paste0(side, "_fan_motor_efficiency")
-        mia_key <- paste0(side, "_fan_motor_in_air_fraction")
         eff <- if (eff_key %in% names(applied_overrides)) {
             applied_overrides[[eff_key]]
         } else {
             defaults[[eff_key]]
         }
-        defaults[[dp_key]] <- if (fan_plan$power_w == 0) {
+        dp <- if (fan_plan$power_w == 0) {
             0
         } else {
             fan_plan$power_w * eff / fan_plan$flow_m3_s
         }
-        defaults[[meff_key]] <- 1
-        defaults[[mia_key]] <- 0
-        if (variable) {
-            coef_keys <- paste0(side, "_fan_power_coefficient_", seq_len(5L))
-            defaults[[coef_keys[[1L]]]] <- 1
-            defaults[[coef_keys[[2L]]]] <- 0
-            defaults[[coef_keys[[3L]]]] <- 0
-            defaults[[coef_keys[[4L]]]] <- 0
-            defaults[[coef_keys[[5L]]]] <- 0
+        side_keys <- hvac__source_fan_power_side_keys(side, variable)
+        side_vals <- if (variable) {
+            list(dp, 1, 0, 1, 0, 0, 0, 0)
+        } else {
+            list(dp, 1, 0)
         }
+        defaults[side_keys] <- side_vals
     }
     effective <- utils::modifyList(defaults, applied_overrides)
     effective$water_boundary <- TRUE

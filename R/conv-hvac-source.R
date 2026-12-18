@@ -1327,9 +1327,10 @@ hvac__read_room_terminal_inputs <- function(dest, room_ids) {
     )
 }
 
-# Read AHU duct-network state and optional Plan G1 supply/return fan powers
+# Read AHU duct-network state and optional source supply/return fan powers
 # (in W) for one referenced AHU. When AHURES > 0, fan powers remain NA_real_
-# because selected duct networks stay outside the Plan G1 mapping boundary.
+# because selected duct networks stay outside the source AHU fan-power mapping
+# boundary.
 hvac__ahu_fan_power_source <- function(dest, air_handlers) {
     has_duct_network <- if ("AHURES" %in% names(air_handlers)) {
         isTRUE(hvac__has_duct_network(air_handlers$AHURES[[1L]]))

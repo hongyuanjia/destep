@@ -477,7 +477,7 @@ test_that("airside source plans forward AHU duct-network state and fan powers sy
     )
 
     # When AHURES > 0 on a direct airside reader call, source_ahu_has_duct_network
-    # is TRUE and Plan G1 fan powers stay NA_real_.
+    # is TRUE and source AHU fan-power mapping inputs stay NA_real_.
     DBI::dbExecute(con_sz, "UPDATE AHU SET AHURES = 77")
     sz_net <- hvac__single_zone_cav_source(con_sz, 1L)$system
     expect_identical(sz_net$source_ahu_has_duct_network, TRUE)

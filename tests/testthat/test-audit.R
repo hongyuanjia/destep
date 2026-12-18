@@ -590,3 +590,383 @@ test_that("audit__auxiliary_energy() and audit__heating_system() enforce Ticket 
         "unconverted_active_heating"
     )
 })
+
+# Augment hvac_test__synthetic_dest() with minimal envelope/site metadata so
+# to_idf() runs end-to-end without external fixtures for HVAC audit tests.
+audit_test__physical_hvac_db <- function(
+    supply_fan_power_kw = 0.6,
+    return_fan_power_kw = 0.24
+) {
+    con <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        supply_fan_power_kw = supply_fan_power_kw,
+        return_fan_power_kw = return_fan_power_kw
+    )
+    DBI::dbWriteTable(
+        con,
+        "BUILDING",
+        data.frame(BUILDING_ID = 1L, NAME = "AuditBldg")
+    )
+    DBI::dbWriteTable(
+        con,
+        "STOREY",
+        data.frame(
+            ID = 1L,
+            NAME = "F1",
+            MULTIPLE = 1L,
+            HEIGHT = 3,
+            NO = 0L,
+            OF_BUILDING = 1L
+        )
+    )
+    DBI::dbExecute(
+        con,
+        "ALTER TABLE ROOM ADD COLUMN OF_STOREY INTEGER DEFAULT 1"
+    )
+    DBI::dbExecute(con, "ALTER TABLE ROOM ADD COLUMN AREA REAL DEFAULT 33.333")
+    DBI::dbExecute(
+        con,
+        "ALTER TABLE ROOM_GROUP ADD COLUMN NAME TEXT DEFAULT 'Grp1'"
+    )
+    DBI::dbExecute(
+        con,
+        "ALTER TABLE SCHEDULE_YEAR ADD COLUMN TYPE INTEGER DEFAULT 1"
+    )
+    DBI::dbWriteTable(
+        con,
+        "DIST_MODE",
+        data.frame(DIST_MODE_ID = 1L, NAME = "DefaultDist", DIST_AIR = 0.5)
+    )
+    DBI::dbWriteTable(
+        con,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1:2,
+            NAME = c("RT1", "RT2"),
+            FURNITURE_COEF = c(1, 1),
+            O_MAXNUMBER = c(0, 0),
+            O_MINNUMBER = c(0, 0),
+            O_PER_AREA = c(0L, 0L),
+            O_SCHEDULE = c(0L, 0L),
+            O_DIST_MODE = c(1L, 1L),
+            O_HEAT_PER_PERSON = c(0, 0),
+            O_DAMP_PER_PERSON = c(0, 0),
+            L_MAXPOWER = c(0, 0),
+            L_MINPOWER = c(0, 0),
+            L_PER_AREA = c(1L, 1L),
+            L_SCHEDULE = c(0L, 0L),
+            L_DIST_MODE = c(1L, 1L),
+            L_HEAT_RATE = c(0.9, 0.9),
+            E_MAXPOWER = c(0, 0),
+            E_MINPOWER = c(0, 0),
+            E_PER_AREA = c(1L, 1L),
+            E_SCHEDULE = c(0L, 0L),
+            E_DIST_MODE = c(1L, 1L),
+            E_MAX_HUM = c(0, 0),
+            E_MIN_HUM = c(0, 0),
+            O_MIN_REQUIRE_FRESH_AIR = c(0, 0),
+            AC_SCHEDULE_ID = c(1L, 1L),
+            SET_T_MIN_SCHEDULE = c(2L, 2L),
+            SET_T_MAX_SCHEDULE = c(3L, 3L),
+            SET_RH_MIN_SCHEDULE = c(4L, 4L),
+            SET_RH_MAX_SCHEDULE = c(5L, 5L)
+        ),
+        overwrite = TRUE
+    )
+    DBI::dbWriteTable(
+        con,
+        "ENVIRONMENT",
+        data.frame(
+            ENVIRONMENT_ID = 1L,
+            NAME = "Env1",
+            SOUTH_DIRECTION = 90,
+            CITY_ID = 1L,
+            CITY_NAME = "City",
+            PROVINCE = "P",
+            COUNTRY = "C",
+            LATITUDE = 40,
+            LONGITUDE = 116,
+            ELEVATION = 50,
+            PROPERTY = 12000L
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "SYS_CITY",
+        data.frame(CITY_ID = 1L, CNAME = "City", T_MIN = -10, T_MAX = 35)
+    )
+    DBI::dbWriteTable(
+        con,
+        "GROUND_DATA",
+        data.frame(ID = integer(), HOUR = integer(), T = numeric())
+    )
+    DBI::dbWriteTable(
+        con,
+        "DEFAULT_SETTING",
+        data.frame(
+            TABLE_NAME = character(),
+            FIELD_NAME = character(),
+            TYPE = integer(),
+            KIND = integer(),
+            LONG = integer()
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "SYS_MATERIAL",
+        data.frame(
+            MATERIAL_ID = 1:2,
+            CNAME = c("Concrete", "Plaster"),
+            CONDUCTIVITY = c(1.74, 0.87),
+            DENSITY = c(2500, 1700),
+            SPECIFIC_HEAT = c(920, 1050)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "SYS_APP_MATERIAL",
+        data.frame(
+            APP_MATERIAL_ID = 1L,
+            CNAME = "Glass",
+            THICK = 6,
+            CONDUCTIVITY = 0.9,
+            DENSITY = 2500,
+            SPECIFIC_HEAT = 840,
+            GROUP_ID = 1L,
+            EX_COEF = 0.02,
+            RF_COEF = 1.526,
+            EMISSIVITY = 0.84
+        )
+    )
+    for (tbl in c(
+        "SYS_OUTWALL",
+        "SYS_INWALL",
+        "SYS_ROOF",
+        "SYS_GROUNDFLOOR",
+        "SYS_MIDDLEFLOOR",
+        "SYS_AIRFLOOR"
+    )) {
+        DBI::dbWriteTable(
+            con,
+            tbl,
+            data.frame(STRUCT_ID = 1L, CNAME = paste0("C_", tbl))
+        )
+        DBI::dbWriteTable(
+            con,
+            paste0(tbl, "_MATERIAL"),
+            data.frame(
+                STRUCT_ID = c(1L, 1L),
+                LAYER_NO = c(1L, 2L),
+                LENGTH = c(200, 20),
+                MATERIAL_ID = c(1L, 2L)
+            )
+        )
+    }
+    DBI::dbWriteTable(
+        con,
+        "SYS_DOOR",
+        data.frame(
+            DOOR_ID = integer(),
+            CNAME = character(),
+            MATERIAL_ID = integer(),
+            GAP_LENGTH = numeric(),
+            APP_FLAG = integer(),
+            APP_ID = integer(),
+            GLASS_RAT = numeric()
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "SYS_WINDOW",
+        data.frame(
+            WINDOW_ID = 1L,
+            CNAME = "WinConst",
+            CONDUCTIVITY = 2.8,
+            SHADING_COEF = 0.7
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "WINDOW_TYPE_DATA",
+        data.frame(
+            ID = 1L,
+            NAME = "WinType",
+            LAYER_NUM = 2L,
+            K = 2.8,
+            SC = 0.7
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "POINT",
+        data.frame(
+            POINT_ID = 1:8,
+            X = c(0, 5, 5, 0, 5, 10, 10, 5),
+            Y = rep(0, 8),
+            Z = c(0, 0, 3, 3, 0, 0, 3, 3)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "LOOP_POINT",
+        data.frame(
+            LOOP_ID = c(rep(1L, 4L), rep(2L, 4L)),
+            POINT = 1:8,
+            POINT_NO = c(0:3, 0:3),
+            OF_GEOMETRY = c(rep(1L, 4L), rep(2L, 4L))
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "GEOMETRY",
+        data.frame(GEOMETRY_ID = 1:2, BOUNDARY_LOOP_ID = 1:2)
+    )
+    DBI::dbWriteTable(
+        con,
+        "PLANE",
+        data.frame(PLANE_ID = 1:2, GEOMETRY = 1:2)
+    )
+    DBI::dbWriteTable(
+        con,
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = 1:4,
+            NAME = c("Z1_South", "Out_Z1_South", "Z2_South", "Out_Z2_South"),
+            TYPE = c(0L, 1L, 0L, 1L),
+            OF_ROOM = c(1L, 0L, 2L, 0L),
+            AZIMUTH = c(0, 180, 0, 180),
+            TILT = c(90, 90, 90, 90),
+            ABSORB_COEF = rep(0.7, 4),
+            BLACKNESS = rep(0.9, 4),
+            VENTILATION_COEF = c(8.7, 23.3, 8.7, 23.3),
+            GEOMETRY = rep(0L, 4),
+            OF_SHADING = rep(0L, 4)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "MAIN_ENCLOSURE",
+        data.frame(
+            ID = 1:2,
+            KIND = c(1L, 1L),
+            SIDE1 = c(1L, 3L),
+            SIDE2 = c(2L, 4L),
+            MIDDLE_PLANE = 1:2,
+            CONSTRUCTION = c(1L, 1L)
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "WINDOW",
+        data.frame(
+            ID = integer(),
+            NAME = character(),
+            TYPE = integer(),
+            WINDOW_CONSTRUCTION = integer(),
+            OF_ENCLOSURE = integer(),
+            SIDE1 = integer(),
+            SIDE2 = integer(),
+            MIDDLE_PLANE = integer(),
+            SC = numeric(),
+            SHADINGID = integer()
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "DOOR",
+        data.frame(
+            ID = integer(),
+            NAME = character(),
+            DOOR_CONSTRUCTION = integer(),
+            OF_ENCLOSURE = integer(),
+            SIDE1 = integer(),
+            SIDE2 = integer(),
+            MIDDLE_PLANE = integer()
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "SHADING",
+        data.frame(
+            ID = integer(),
+            NAME = character(),
+            TAO = numeric(),
+            ROU = numeric(),
+            LIB_SHADING_ID = integer()
+        )
+    )
+    DBI::dbWriteTable(
+        con,
+        "OUTSIDE",
+        data.frame(OUTSIDE_ID = 0L, NAME = "Outside")
+    )
+    DBI::dbWriteTable(
+        con,
+        "GROUND",
+        data.frame(GROUND_ID = 0L, NAME = "Ground")
+    )
+    con
+}
+
+test_that("to_idf() records source_ahu_fan_power and user_override origins in destep_audit()", {
+    con <- audit_test__physical_hvac_db(
+        supply_fan_power_kw = 0.6,
+        return_fan_power_kw = 0.24
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    source_fan_fields <- c(
+        "supply_fan_delta_pressure_pa",
+        "supply_fan_motor_efficiency",
+        "supply_fan_motor_in_air_fraction",
+        paste0("supply_fan_power_coefficient_", seq_len(5L)),
+        "return_fan_delta_pressure_pa",
+        "return_fan_motor_efficiency",
+        "return_fan_motor_in_air_fraction",
+        paste0("return_fan_power_coefficient_", seq_len(5L))
+    )
+
+    idf_default <- suppressWarnings(to_idf(
+        con,
+        "23.1",
+        options = destep_opts(hvac = "physical")
+    ))
+    expect_true(idf_default$is_valid("final"))
+    eff_default <- destep_audit(idf_default)$hvac$effective_options[[1L]]
+    expect_identical(
+        unname(eff_default$origins[source_fan_fields]),
+        rep("source_ahu_fan_power", length(source_fan_fields))
+    )
+    expect_identical(
+        unname(eff_default$origins[c(
+            "supply_fan_total_efficiency",
+            "return_fan_total_efficiency"
+        )]),
+        rep("target_representation_default", 2L)
+    )
+
+    idf_override <- suppressWarnings(to_idf(
+        con,
+        "23.1",
+        options = destep_opts(
+            hvac = "physical",
+            hvac_options = destep_hvac_opts(supply_fan_delta_pressure_pa = 900)
+        )
+    ))
+    expect_true(idf_override$is_valid("final"))
+    eff_override <- destep_audit(idf_override)$hvac$effective_options[[1L]]
+    expect_equal(eff_override$options$supply_fan_delta_pressure_pa, 900)
+    expect_identical(
+        unname(eff_override$origins[["supply_fan_delta_pressure_pa"]]),
+        "user_override"
+    )
+    untouched_fields <- setdiff(
+        source_fan_fields,
+        "supply_fan_delta_pressure_pa"
+    )
+    expect_identical(
+        unname(eff_override$origins[untouched_fields]),
+        rep("source_ahu_fan_power", length(untouched_fields))
+    )
+})

@@ -113,32 +113,31 @@ hvac_test__synthetic_dest <- function(
         DATA_LONG = c(11L, 12L, as.integer(water_type), 8L, 9L, 10L),
         DATA_DOUBLE = rep(0, 6L)
     )
-    extra_fan_props <- list()
+    extra_ids <- integer()
+    extra_names <- character()
+    extra_vals <- numeric()
     if (!is.null(supply_fan_power_kw)) {
-        extra_fan_props[[length(extra_fan_props) + 1L]] <- list(
-            id = 204L,
-            name = "AHU_POWER_OF_SUPPLY_FAN",
-            value = as.numeric(supply_fan_power_kw)
-        )
+        extra_ids <- c(extra_ids, 204L)
+        extra_names <- c(extra_names, "AHU_POWER_OF_SUPPLY_FAN")
+        extra_vals <- c(extra_vals, as.numeric(supply_fan_power_kw))
     }
     if (!is.null(return_fan_power_kw)) {
-        extra_fan_props[[length(extra_fan_props) + 1L]] <- list(
-            id = 205L,
-            name = "AHU_POWER_OF_RETURN_FAN",
-            value = as.numeric(return_fan_power_kw)
-        )
+        extra_ids <- c(extra_ids, 205L)
+        extra_names <- c(extra_names, "AHU_POWER_OF_RETURN_FAN")
+        extra_vals <- c(extra_vals, as.numeric(return_fan_power_kw))
     }
-    for (prop in extra_fan_props) {
-        ext_props$NEXT_PROPERTY[[nrow(ext_props)]] <- prop$id
+    if (length(extra_ids) > 0L) {
+        ext_props$NEXT_PROPERTY[[nrow(ext_props)]] <- extra_ids[[1L]]
+        next_ids <- c(extra_ids[-1L], 0L)
         ext_props <- rbind(
             ext_props,
             data.frame(
-                PROPERTY_ID = prop$id,
-                NEXT_PROPERTY = 0L,
-                NAME = prop$name,
-                TYPE = 0L,
-                DATA_LONG = 0L,
-                DATA_DOUBLE = prop$value
+                PROPERTY_ID = extra_ids,
+                NEXT_PROPERTY = next_ids,
+                NAME = extra_names,
+                TYPE = rep(0L, length(extra_ids)),
+                DATA_LONG = rep(0L, length(extra_ids)),
+                DATA_DOUBLE = extra_vals
             )
         )
     }

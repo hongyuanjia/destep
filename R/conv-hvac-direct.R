@@ -386,6 +386,10 @@ hvac_direct__common_records <- function(
     }
 
     if (!"Sizing:Parameters" %in% existing_classes) {
+        # Apply a 1.25 heating sizing factor (standard EnergyPlus safety margin
+        # against cold-weather and morning pick-up coil under-sizing) while
+        # keeping cooling_sizing_factor = 1 so source design airflows and
+        # cooling capacities are preserved without artificial oversizing.
         push_spec(
             "Sizing:Parameters",
             list(
@@ -1632,6 +1636,9 @@ hvac_direct__cooling_sizing_air_state <- function(cool_design_t, options) {
     f_heat_ret <- options$return_fan_motor_efficiency +
         (1 - options$return_fan_motor_efficiency) *
             options$return_fan_motor_in_air_fraction
+    # Divide total airstream fan work per unit airflow [Pa = J/m3] by standard
+    # dry-air volumetric heat capacity rho * c_p = 1.204 kg/m3 * 1006 J/(kg*K)
+    # at 20 C / 101325 Pa to obtain the draw-through temperature rise [K].
     delta_t_fan <- ((options$supply_fan_delta_pressure_pa *
         f_heat_sup /
         options$supply_fan_total_efficiency) +
@@ -1646,6 +1653,9 @@ hvac_direct__cooling_sizing_air_state <- function(cool_design_t, options) {
             options$chilled_water_design_setpoint_c + 1.0
         )
     )
+    # Cap cooling design supply humidity at the 0.008 kg_w/kg_da EnergyPlus
+    # reference and at 0.9 * W_sat(cool_sizing_t) to guarantee a sub-saturated
+    # coil leaving state when fan-heat adjustment lowers cool_sizing_t.
     cool_sizing_w <- min(
         0.008,
         0.9 * hvac_direct__sat_humidity_ratio(cool_sizing_t)
@@ -1670,8 +1680,13 @@ hvac_direct__temp_setpoint_specs <- function(ctx) {
     oa_flow <- system$outdoor_air_flow_m3_s[[1L]]
     cool_design_t <- system$cooling_design_supply_temperature_c[[1L]]
     cool_sizing <- hvac_direct__cooling_sizing_air_state(cool_design_t, options)
+    # Size cooling coils for 100% outdoor air whenever an economizer can admit
+    # full outdoor air or fixed design OA reaches >= 99.9% of maximum supply
+    # flow (0.1% tolerance for unit-converted 100% OA systems).
     full_oa_cooling <- system$economizer_type[[1L]] != "NoEconomizer" ||
         oa_flow >= ctx$max_supply_flow * 0.999
+    # Size heating coils for 100% outdoor air when minimum supply flow is at or
+    # below minimum OA flow within a 0.1% floating-point boundary tolerance.
     full_oa_heating <- ctx$min_supply_flow <= oa_flow * 1.001
     heat_design_t <- if (ctx$is_single_cav) {
         options$heating_coil_design_setpoint_c

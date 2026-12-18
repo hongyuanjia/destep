@@ -1392,7 +1392,7 @@ test_that("physical HVAC rewires inverted heating setpoints to clamped derived s
     )
 })
 
-test_that("Plan G1 source AHU fan powers propagate to fans, audit origins, and Version comments", {
+test_that("source AHU fan-power mapping propagates to fans, audit origins, and Version comments", {
     # 1. Single-zone CAV with positive supply power (0.3 kW = 300 W) and 0 W return fan.
     #    Room volume 100 m3 * 6 ACH = 600 m3/h = 1/6 m3/s supply; 120 m3/h OA -> 480/3600 return.
     con_sz <- hvac_test__synthetic_dest(
@@ -1460,8 +1460,9 @@ test_that("Plan G1 source AHU fan powers propagate to fans, audit origins, and V
         fixed = TRUE
     )))
 
-    # 2. Multizone VAV with Plan G1 supply+return powers and user overrides
-    #    (efficiency recalculation + explicit pressure override + supply curve override).
+    # 2. Multizone VAV with source AHU supply+return fan powers and user
+    #    overrides (efficiency recalculation + explicit pressure override +
+    #    supply curve override).
     con_vav <- hvac_test__synthetic_dest(
         ac_sys_type = 1L,
         n_rooms = 2L,
@@ -1540,7 +1541,7 @@ test_that("Plan G1 source AHU fan powers propagate to fans, audit origins, and V
         rep("source_ahu_fan_power", 9L)
     )
 
-    # 3. 100% outdoor-air VAV (return_air_capacity_m3_s == 0) with positive
+    # 3. 100% outdoor-air CAV (return_air_capacity_m3_s == 0) with positive
     #    source return power guards cleanly without Inf/NaN while mapping supply.
     con_oa100 <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
@@ -1571,8 +1572,9 @@ test_that("Plan G1 source AHU fan powers propagate to fans, audit origins, and V
         "target_representation_default"
     )
 
-    # 4. Partial fan power presence (supply only on VAV): supply maps under Plan G1,
-    #    return falls back cleanly to target defaults with cubic VFD [0, 0, 0, 1, 0].
+    # 4. Partial fan power presence (supply only on VAV): supply maps via
+    #    source AHU fan-power mapping, return falls back cleanly to target
+    #    defaults with cubic VFD [0, 0, 0, 1, 0].
     con_partial <- hvac_test__synthetic_dest(
         ac_sys_type = 1L,
         n_rooms = 2L,

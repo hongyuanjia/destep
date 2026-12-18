@@ -806,7 +806,7 @@ test_that("hvac_direct__build performs zero in-place SimulationControl mutation 
     }
 })
 
-test_that("Plan G1 and symmetric VAV fan overrides validate across 9.0.1 to 26.2.0 with deferred parity", {
+test_that("source AHU fan-power mapping and symmetric VAV fan overrides validate across 9.0.1 to 26.2.0 with deferred parity", {
     versions <- c("9.0.1", "9.1.0", "9.2.0", "23.1.0", "26.2.0")
 
     con_sz <- hvac_test__synthetic_dest(
@@ -833,14 +833,17 @@ test_that("Plan G1 and symmetric VAV fan overrides validate across 9.0.1 to 26.2
 
     for (ver in versions) {
         out_sz <- hvac_test__commit(con_sz, hvac_test__base_idf(con_sz, ver))
-        expect_true(out_sz$model$is_valid("final"), info = paste("SZ G1", ver))
+        expect_true(
+            out_sz$model$is_valid("final"),
+            info = paste("SZ source-fan", ver)
+        )
         expect_equal(out_sz$model$object_num(class = "Fan:ConstantVolume"), 2L)
         expect_equal(out_sz$model$object_num(class = "Fan:VariableVolume"), 0L)
 
         out_vav <- hvac_test__commit(con_vav, hvac_test__base_idf(con_vav, ver))
         expect_true(
             out_vav$model$is_valid("final"),
-            info = paste("VAV G1", ver)
+            info = paste("VAV source-fan", ver)
         )
         expect_equal(out_vav$model$object_num(class = "Fan:VariableVolume"), 2L)
 
@@ -882,10 +885,11 @@ test_that("Plan G1 and symmetric VAV fan overrides validate across 9.0.1 to 26.2
         )
     }
 
-    # Deferred vs eager exact parity for Plan G1 single-zone CAV and VAV.
+    # Deferred vs eager exact parity for source AHU fan-power mapping on
+    # single-zone CAV and VAV.
     for (cfg in list(
-        list(label = "sz_g1", con = con_sz),
-        list(label = "vav_g1", con = con_vav)
+        list(label = "sz_src_fan", con = con_sz),
+        list(label = "vav_src_fan", con = con_vav)
     )) {
         ep_eager <- hvac_test__base_idf(cfg$con, "26.2.0")
         ep_defer <- hvac_test__base_idf(cfg$con, "26.2.0")
@@ -1006,8 +1010,8 @@ test_that("Sizing:System aligns cooling 100% OA, analytical fan heat rise, and s
         "No"
     )
 
-    # 2. Effective fan parameters (motor_eff < 1, motor_in_air < 1) and Plan G1
-    #    source fan power drive analytical delta_t_fan.
+    # 2. Effective fan parameters (motor_eff < 1, motor_in_air < 1) and source
+    #    AHU fan-power mapping drive analytical delta_t_fan.
     ep_custom_fan <- hvac_test__commit(
         con_no_econ,
         hvac_test__base_idf(con_no_econ, "26.2.0"),
@@ -1035,22 +1039,23 @@ test_that("Sizing:System aligns cooling 100% OA, analytical fan heat rise, and s
         tolerance = 1e-5
     )
 
-    # Plan G1: 250 W supply fan, 0 W return fan, 600 m3/h = 1/6 m3/s supply flow
-    # -> delta_t_fan = (250 / (1/6)) / (1.204 * 1006) = 1.238417 K -> 12.761583 C.
-    con_g1 <- hvac_test__synthetic_dest(
+    # Source AHU fan-power mapping: 250 W supply fan, 0 W return fan, 600 m3/h
+    # = 1/6 m3/s supply flow -> delta_t_fan = (250 / (1/6)) / (1.204 * 1006)
+    # = 1.238417 K -> 12.761583 C.
+    con_src_fan <- hvac_test__synthetic_dest(
         ac_sys_type = 0L,
         n_rooms = 1L,
         supply_fan_power_kw = 0.25,
         return_fan_power_kw = 0
     )
-    on.exit(DBI::dbDisconnect(con_g1), add = TRUE)
-    ep_g1 <- hvac_test__commit(
-        con_g1,
-        hvac_test__base_idf(con_g1, "26.2.0")
+    on.exit(DBI::dbDisconnect(con_src_fan), add = TRUE)
+    ep_src_fan <- hvac_test__commit(
+        con_src_fan,
+        hvac_test__base_idf(con_src_fan, "26.2.0")
     )$model
     expect_equal(
         as.numeric(
-            ep_g1$to_table(class = "Sizing:System", wide = TRUE)[[
+            ep_src_fan$to_table(class = "Sizing:System", wide = TRUE)[[
                 "Central Cooling Design Supply Air Temperature"
             ]]
         ),

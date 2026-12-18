@@ -337,8 +337,8 @@ hvac__convert <- function(
             rep("target_representation_default", length(item$options)),
             names(item$options)
         )
-        # Stamp Plan G1 source fan-power provenance before user overrides so
-        # explicit overrides still report "user_override".
+        # Stamp source AHU fan-power mapping provenance before user overrides
+        # so explicit overrides still report "user_override".
         source_fan_keys <- intersect(
             hvac__source_fan_power_keys(item$system, item$path),
             names(origins)
