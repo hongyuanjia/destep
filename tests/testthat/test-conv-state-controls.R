@@ -499,3 +499,196 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
     expect_true(all(nchar(prog_names, type = "bytes") <= 100L))
     expect_true(anyDuplicated(prog_names) == 0L)
 })
+
+test_that("coupled target_prediction nighttime gate uses @MIN(P_Heat, TOL_AcMin) without altering globals, daytime, or non-tolerance paths", {
+    facts <- list(
+        hvac = "ideal_loads",
+        location = list(elevation = 43.5, standard_pressure = 100802),
+        zones = data.table::data.table(
+            zone_name = c("ZonePlain", "ZoneCoupled"),
+            volume = c(90, 110)
+        ),
+        ideal_loads = data.table::data.table(
+            zone_name = c("ZonePlain", "ZoneCoupled"),
+            object_name = c(
+                "ZonePlain Ideal Loads",
+                "ZoneCoupled Ideal Loads"
+            ),
+            availability_schedule = c("Sch_AC_Plain", "Sch_AC_Coupled")
+        ),
+        thermostats = data.table::data.table(
+            zone_name = c("ZonePlain", "ZoneCoupled"),
+            heating_schedule = c("Sch_SetMin_Plain", "Sch_SetMin_Coupled"),
+            cooling_schedule = c("Sch_SetMax_Plain", "Sch_SetMax_Coupled"),
+            control_name = c("ZonePlain Thermostat", "ZoneCoupled Thermostat")
+        ),
+        thermostat_tolerance = data.table::data.table(
+            room_id = c(1L, 2L),
+            zone_name = c("ZonePlain", "ZoneCoupled"),
+            ac_schedule = c("Sch_AC_Plain", "Sch_AC_Coupled"),
+            heating_schedule = c("Sch_SetMin_Plain", "Sch_SetMin_Coupled"),
+            cooling_schedule = c("Sch_SetMax_Plain", "Sch_SetMax_Coupled"),
+            ac_t_min_schedule = c("Sch_TolMin_Plain", "Sch_TolMin_Coupled"),
+            ac_t_max_schedule = c("Sch_TolMax_Plain", "Sch_TolMax_Coupled"),
+            tolerance_status = c("skipped_inverted", "active"),
+            tolerance_reason = c("inverted", NA_character_)
+        ),
+        ventilation = data.table::data.table(
+            role = c("base", "range_supplement", "base", "range_supplement"),
+            zone_name = c(
+                "ZonePlain",
+                "ZonePlain",
+                "ZoneCoupled",
+                "ZoneCoupled"
+            ),
+            object_name = c(
+                "ZonePlain Base",
+                "ZonePlain Supp",
+                "ZoneCoupled Base",
+                "ZoneCoupled Supp"
+            ),
+            schedule_name = c(
+                "Sch_Base",
+                "Sch_Bound_Plain",
+                "Sch_Base",
+                "Sch_Bound_Coupled"
+            ),
+            design_flow_rate_calculation_method = rep("AirChanges/Hour", 4L),
+            air_changes_per_hour = c(0.5, 4.0, 0.5, 4.0)
+        )
+    )
+
+    ep_coupled <- suppressMessages(eplusr::empty_idf("26.1"))
+    opts_coupled <- destep_opts(
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction",
+        thermostat_tolerance = "dest_startup"
+    )
+    expect_warning(
+        res_coupled <- state_controls__apply(
+            ep_coupled,
+            opts_coupled,
+            facts = facts,
+            compile = TRUE
+        ),
+        class = "destep_approximate_ventilation_control"
+    )
+    conv__commit_outputs(ep_coupled, res_coupled)
+
+    # Helper to extract ordered Erl program lines for a named EMS Program.
+    program_lines <- function(idf, prog_name) {
+        tab <- idf$to_table(class = "EnergyManagementSystem:Program")
+        obj_id <- tab[index == 1L & value == prog_name]$id
+        expect_length(obj_id, 1L)
+        lines <- tab[id == obj_id & index >= 2L]
+        lines[order(index)]$value
+    }
+
+    # ZoneCoupled is supplement #2 (DeST_Vent_Predict_2) and active tolerance #1
+    # (DeST_AC_Startup_1), verifying distinct prefix substitution.
+    coupled_begin <- program_lines(ep_coupled, "DeST_Vent_Predict_2_Begin")
+    gate_idx <- match(
+        "IF (DeST_Vent_Predict_2_Gate == 1) && (DeST_Vent_Predict_2_A > 0)",
+        coupled_begin
+    )
+    expect_false(is.na(gate_idx))
+    expect_identical(
+        coupled_begin[gate_idx + 1:4],
+        c(
+            "SET DeST_Vent_Predict_2_NightMin = @MIN DeST_Vent_Predict_2_Heat DeST_AC_Startup_1_AcMin",
+            "IF (DeST_Vent_Predict_2_Available <= 0.5) && (DeST_Vent_Predict_2_Tout >= DeST_Vent_Predict_2_NightMin)",
+            "SET DeST_Vent_Predict_2_Flow = DeST_Vent_Predict_2_Limit",
+            "ELSEIF DeST_Vent_Predict_2_Available > 0.5"
+        )
+    )
+    expect_false(any(grepl(
+        "DeST_Vent_Predict_2_Tout >= DeST_AC_Startup_1_AcMin",
+        coupled_begin,
+        fixed = TRUE
+    )))
+
+    # P_NightMin stays a program-local Erl variable (not a GlobalVariable or Init line).
+    global_vals <- ep_coupled$to_table(
+        class = "EnergyManagementSystem:GlobalVariable"
+    )$value
+    expect_false("DeST_Vent_Predict_2_NightMin" %in% global_vals)
+    coupled_init <- program_lines(ep_coupled, "DeST_Vent_Predict_2_Init")
+    expect_false(any(grepl("NightMin", coupled_init, fixed = TRUE)))
+
+    # Daytime eligibility and TOL_AcOn latch logic remain unchanged.
+    expect_true(
+        "IF DeST_AC_Startup_1_AcOn == 0" %in% coupled_begin
+    )
+    expect_true(
+        "SET DeST_Vent_Predict_2_Upper = DeST_AC_Startup_1_AcMax" %in%
+            coupled_begin
+    )
+    expect_true(
+        "ELSEIF (DeST_AC_Startup_1_AcOn == 0) && (DeST_Vent_Predict_2_Plo >= DeST_AC_Startup_1_AcMin) && (DeST_Vent_Predict_2_Plo >= DeST_Vent_Predict_2_Heat) && (DeST_Vent_Predict_2_Phi <= DeST_Vent_Predict_2_Upper)" %in%
+            coupled_begin
+    )
+    tol_begin <- program_lines(ep_coupled, "DeST_AC_Startup_1_Begin")
+    expect_identical(
+        tol_begin,
+        c(
+            "IF DeST_Vent_Predict_2_Available <= 0.5",
+            "SET DeST_AC_Startup_1_AcOn = 0",
+            "ELSEIF (DeST_AC_Startup_1_AcOn == 0) && (DeST_Vent_Predict_2_Ready == 1) && (DeST_Vent_Predict_2_Count >= 3) && (DeST_Vent_Predict_2_A > 0)",
+            "IF (DeST_Vent_Predict_2_Plo < DeST_AC_Startup_1_AcMin) || ((DeST_Vent_Predict_2_Flow <= 0) && (DeST_Vent_Predict_2_Plo > DeST_AC_Startup_1_AcMax))",
+            "SET DeST_AC_Startup_1_AcOn = 1",
+            "ENDIF",
+            "ENDIF",
+            "SET DeST_AC_Startup_1_AvailAct = DeST_AC_Startup_1_AcOn"
+        )
+    )
+
+    # Zero unexpanded placeholders and valid <= 100-byte ASCII Erl identifiers.
+    all_ems_vals <- ep_coupled$to_table()$value
+    expect_false(any(grepl("\\bP_", all_ems_vals)))
+    expect_false(any(grepl("TOL_", all_ems_vals, fixed = TRUE)))
+    expect_false(any(grepl("VENT_", all_ems_vals, fixed = TRUE)))
+
+    erl_ids <- unique(unlist(
+        regmatches(
+            all_ems_vals,
+            gregexpr("DeST_[A-Za-z0-9_]+", all_ems_vals)
+        ),
+        use.names = FALSE
+    ))
+    expect_true("DeST_Vent_Predict_2_NightMin" %in% erl_ids)
+    expect_true(all(grepl("^[A-Za-z0-9_]+$", erl_ids)))
+    expect_true(all(nchar(erl_ids, type = "bytes") <= 100L))
+
+    # Non-tolerance zone (has_tol = FALSE) keeps P_Tout >= P_Heat unchanged.
+    plain_begin <- program_lines(ep_coupled, "DeST_Vent_Predict_1_Begin")
+    expect_true(
+        "IF (DeST_Vent_Predict_1_Available <= 0.5) && (DeST_Vent_Predict_1_Tout >= DeST_Vent_Predict_1_Heat)" %in%
+            plain_begin
+    )
+    expect_false(any(grepl("NightMin", plain_begin, fixed = TRUE)))
+    expect_false(any(grepl("DeST_AC_Startup_", plain_begin, fixed = TRUE)))
+
+    # Standalone target_prediction with thermostat_tolerance = "none" stays unchanged.
+    ep_notol <- suppressMessages(eplusr::empty_idf("26.1"))
+    opts_notol <- destep_opts(
+        ventilation_density = "standard",
+        ventilation_control = "target_prediction",
+        thermostat_tolerance = "none"
+    )
+    expect_warning(
+        res_notol <- state_controls__apply(
+            ep_notol,
+            opts_notol,
+            facts = facts,
+            compile = TRUE
+        ),
+        class = "destep_approximate_ventilation_control"
+    )
+    conv__commit_outputs(ep_notol, res_notol)
+    notol_begin <- program_lines(ep_notol, "DeST_Vent_Predict_2_Begin")
+    expect_true(
+        "IF (DeST_Vent_Predict_2_Available <= 0.5) && (DeST_Vent_Predict_2_Tout >= DeST_Vent_Predict_2_Heat)" %in%
+            notol_begin
+    )
+    expect_false(any(grepl("NightMin", notol_begin, fixed = TRUE)))
+})
