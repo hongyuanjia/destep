@@ -2,10 +2,12 @@
 
 Build a validated target-equipment override object for
 `destep_opts(hvac_options = ...)`. Only explicitly supplied (non-`NULL`)
-parameters override the disclosed EnergyPlus target representation
-defaults; omitted parameters remain at their path-specific defaults.
-Source HVAC topology, coil technologies, water schedules, and plant
-selections cannot be overridden here.
+parameters override the source-derived fan parameters (when DeST
+`AHURES = 0` and `AHU_POWER_OF_SUPPLY_FAN` / `AHU_POWER_OF_RETURN_FAN`
+are present) or the disclosed EnergyPlus target representation defaults;
+omitted parameters remain at their source-mapped or path-specific
+default values. Source HVAC topology, coil technologies, water
+schedules, and plant selections cannot be overridden here.
 
 ## Usage
 
@@ -16,6 +18,11 @@ destep_hvac_opts(
   supply_fan_delta_pressure_pa = NULL,
   supply_fan_motor_efficiency = NULL,
   supply_fan_motor_in_air_fraction = NULL,
+  supply_fan_power_coefficient_1 = NULL,
+  supply_fan_power_coefficient_2 = NULL,
+  supply_fan_power_coefficient_3 = NULL,
+  supply_fan_power_coefficient_4 = NULL,
+  supply_fan_power_coefficient_5 = NULL,
   return_fan_total_efficiency = NULL,
   return_fan_delta_pressure_pa = NULL,
   return_fan_motor_efficiency = NULL,
@@ -45,66 +52,112 @@ print(x, ...)
 - supply_fan_total_efficiency:
 
   \[number or NULL\] Supply fan total efficiency in `(0, 1]` (default
-  `0.7`).
+  `0.7`). When source `AHU_POWER_OF_SUPPLY_FAN` is mapped without an
+  explicit `supply_fan_delta_pressure_pa` override, the derived pressure
+  rise is recalculated with this efficiency so design fan power stays
+  exact.
 
 - supply_fan_delta_pressure_pa:
 
-  \[number or NULL\] Supply fan pressure rise in Pa, `>= 0` (default
-  `600` for CAV, `1000` for VAV).
+  \[number or NULL\] Supply fan pressure rise in Pa, `>= 0` (mapped from
+  `AHU_POWER_OF_SUPPLY_FAN` when `AHURES = 0`; otherwise default `600`
+  for CAV, `1000` for VAV).
 
 - supply_fan_motor_efficiency:
 
-  \[number or NULL\] Supply fan motor efficiency in `(0, 1]` (default
-  `0.9`).
+  \[number or NULL\] Supply fan motor efficiency in `(0, 1]` (mapped to
+  `1` when `AHU_POWER_OF_SUPPLY_FAN` is present with `AHURES = 0`;
+  otherwise default `0.9`).
 
 - supply_fan_motor_in_air_fraction:
 
   \[number or NULL\] Supply fan motor heat fraction in airstream in
-  `[0, 1]` (default `1`).
+  `[0, 1]` (mapped to `0` when `AHU_POWER_OF_SUPPLY_FAN` is present with
+  `AHURES = 0`; otherwise default `1`).
+
+- supply_fan_power_coefficient_1:
+
+  \[number or NULL\] Finite VAV supply fan part-load power coefficient 1
+  (mapped to `1` when `AHU_POWER_OF_SUPPLY_FAN` is present with
+  `AHURES = 0`; otherwise cubic VFD default `0`). Applies only to
+  multizone VAV systems; rejected on CAV-only models.
+
+- supply_fan_power_coefficient_2:
+
+  \[number or NULL\] Finite VAV supply fan part-load power coefficient 2
+  (default `0`). Applies only to multizone VAV systems; rejected on
+  CAV-only models.
+
+- supply_fan_power_coefficient_3:
+
+  \[number or NULL\] Finite VAV supply fan part-load power coefficient 3
+  (default `0`). Applies only to multizone VAV systems; rejected on
+  CAV-only models.
+
+- supply_fan_power_coefficient_4:
+
+  \[number or NULL\] Finite VAV supply fan part-load power coefficient 4
+  (mapped to `0` when `AHU_POWER_OF_SUPPLY_FAN` is present with
+  `AHURES = 0`; otherwise cubic VFD default `1`). Applies only to
+  multizone VAV systems; rejected on CAV-only models.
+
+- supply_fan_power_coefficient_5:
+
+  \[number or NULL\] Finite VAV supply fan part-load power coefficient 5
+  (default `0`). Applies only to multizone VAV systems; rejected on
+  CAV-only models.
 
 - return_fan_total_efficiency:
 
   \[number or NULL\] Return fan total efficiency in `(0, 1]` (default
-  `0.7`).
+  `0.7`). When source `AHU_POWER_OF_RETURN_FAN` is mapped without an
+  explicit `return_fan_delta_pressure_pa` override, the derived pressure
+  rise is recalculated with this efficiency so design fan power stays
+  exact.
 
 - return_fan_delta_pressure_pa:
 
-  \[number or NULL\] Return fan pressure rise in Pa, `>= 0` (default
-  `300` for CAV, `500` for VAV).
+  \[number or NULL\] Return fan pressure rise in Pa, `>= 0` (mapped from
+  `AHU_POWER_OF_RETURN_FAN` when `AHURES = 0`; otherwise default `300`
+  for CAV, `500` for VAV).
 
 - return_fan_motor_efficiency:
 
-  \[number or NULL\] Return fan motor efficiency in `(0, 1]` (default
-  `0.9`).
+  \[number or NULL\] Return fan motor efficiency in `(0, 1]` (mapped to
+  `1` when `AHU_POWER_OF_RETURN_FAN` is present with `AHURES = 0`;
+  otherwise default `0.9`).
 
 - return_fan_motor_in_air_fraction:
 
   \[number or NULL\] Return fan motor heat fraction in airstream in
-  `[0, 1]` (default `1`).
+  `[0, 1]` (mapped to `0` when `AHU_POWER_OF_RETURN_FAN` is present with
+  `AHURES = 0`; otherwise default `1`).
 
 - return_fan_power_coefficient_1:
 
   \[number or NULL\] Finite VAV return fan part-load power coefficient 1
-  (default `0.35071223`). Applies only to multizone VAV systems;
-  rejected on CAV-only models.
+  (mapped to `1` when `AHU_POWER_OF_RETURN_FAN` is present with
+  `AHURES = 0`; otherwise cubic VFD default `0`). Applies only to
+  multizone VAV systems; rejected on CAV-only models.
 
 - return_fan_power_coefficient_2:
 
   \[number or NULL\] Finite VAV return fan part-load power coefficient 2
-  (default `0.30850535`). Applies only to multizone VAV systems;
-  rejected on CAV-only models.
+  (default `0`). Applies only to multizone VAV systems; rejected on
+  CAV-only models.
 
 - return_fan_power_coefficient_3:
 
   \[number or NULL\] Finite VAV return fan part-load power coefficient 3
-  (default `-0.54137364`). Applies only to multizone VAV systems;
-  rejected on CAV-only models.
+  (default `0`). Applies only to multizone VAV systems; rejected on
+  CAV-only models.
 
 - return_fan_power_coefficient_4:
 
   \[number or NULL\] Finite VAV return fan part-load power coefficient 4
-  (default `0.87198823`). Applies only to multizone VAV systems;
-  rejected on CAV-only models.
+  (mapped to `0` when `AHU_POWER_OF_RETURN_FAN` is present with
+  `AHURES = 0`; otherwise cubic VFD default `1`). Applies only to
+  multizone VAV systems; rejected on CAV-only models.
 
 - return_fan_power_coefficient_5:
 

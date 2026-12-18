@@ -120,17 +120,26 @@ print(x, ...)
 
   \[destep_hvac_options, list, or NULL\] Optional target equipment
   overrides, created with [`destep_hvac_opts()`](destep_hvac_opts.md) or
-  supplied as a named list. Empty lists are normalized to `NULL`.
-  Missing fan inputs use EnergyPlus 9.0.1 template defaults: total
-  efficiency 0.7, motor efficiency 0.9, motor-in-air fraction 1; CAV
-  supply/return pressure 600/300 Pa, VAV pressure 1000/500 Pa, and
-  native inlet-vane power coefficients. These are target assumptions,
-  not a conversion of DeST AHU fan-power fields. Accepted names are
-  `supply_fan_total_efficiency`, `supply_fan_delta_pressure_pa`,
-  `supply_fan_motor_efficiency`, `supply_fan_motor_in_air_fraction`, the
+  supplied as a named list. Empty lists are normalized to `NULL`. When
+  `AHU.AHURES = 0` and source `AHU_POWER_OF_SUPPLY_FAN` or
+  `AHU_POWER_OF_RETURN_FAN` extended properties are present, each fan
+  side is mapped independently to its exact EnergyPlus design pressure
+  rise with `motor_efficiency = 1`, `motor_in_air_fraction = 0`, and
+  constant VAV part-load curve `[1, 0, 0, 0, 0]` (recorded with origin
+  `"source_ahu_fan_power"`). When a fan's source power is absent (or
+  guarded against zero return airflow on 100% outdoor-air systems),
+  target representation defaults apply: total efficiency 0.7, motor
+  efficiency 0.9, motor-in-air fraction 1; CAV supply/return pressure
+  600/300 Pa, VAV pressure 1000/500 Pa, and standard cubic VFD part-load
+  coefficients `[0, 0, 0, 1, 0]` for both VAV supply and return fans.
+  Accepted names are `supply_fan_total_efficiency`,
+  `supply_fan_delta_pressure_pa`, `supply_fan_motor_efficiency`,
+  `supply_fan_motor_in_air_fraction`, five VAV-only
+  `supply_fan_power_coefficient_1` through `_5` fields, the
   corresponding four `return_fan_*` fields, five VAV-only
-  `return_fan_power_coefficient_1` through `_5` fields (rejected on
-  CAV-only models), `zone_exhaust_fan_total_efficiency`,
+  `return_fan_power_coefficient_1` through `_5` fields (all ten VAV
+  curve fields are rejected on CAV-only models),
+  `zone_exhaust_fan_total_efficiency`,
   `zone_exhaust_fan_pressure_rise_pa`, and
   `heating_coil_rated_air_water_convection_ratio` (native default 0.5).
   Flow-balancing exhaust and water-loop pumps default to zero pressure
@@ -187,8 +196,16 @@ print(x, ...)
   `storey_multiplier = "expand"`): when at least one exterior window or
   `GlassDoor` exists and every solar-receiving zone is closed and
   convex, conversion selects `"FullInteriorAndExterior"`; otherwise it
-  safely retains `"FullExterior"`. `"full_exterior"` always writes
-  `"FullExterior"`. `"full_interior_and_exterior"` always writes
+  safely retains `"FullExterior"`. `"minimal_shadowing"` explicitly
+  writes `"MinimalShadowing"` (for example, when pairing EnergyPlus
+  runtime settings with DeST `bshell` runs executed without
+  `BShadows.exe`) and emits a
+  `destep_minimal_shadowing_with_exterior_shading` warning carrying the
+  active shading table (`shading`) whenever the final model contains
+  active exterior `Shading:Zone:Detailed` or `Shading:Building:Detailed`
+  surfaces (evaluated after optional `storey_multiplier = "expand"`).
+  `"full_exterior"` always writes `"FullExterior"`.
+  `"full_interior_and_exterior"` always writes
   `"FullInteriorAndExterior"` and emits a
   `destep_nonconvex_solar_distribution` warning when any solar-receiving
   zone fails the convexity or closure check. The effective setting is

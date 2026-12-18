@@ -8,16 +8,20 @@
   [`to_epw()`](../reference/to_epw.md), with unified conversion settings
   in [`destep_opts()`](../reference/destep_opts.md). Retained EnergyPlus
   defaults for terrain and shadow-update settings while adding
-  `solar_distribution = c("auto", "full_exterior", "full_interior_and_exterior")`
+  `solar_distribution = c("auto", "full_exterior", "full_interior_and_exterior", "minimal_shadowing")`
   (default `"auto"`), which automatically upgrades `Building`
   `Solar Distribution` to `"FullInteriorAndExterior"` when at least one
   exterior window or `GlassDoor` exists and all solar-receiving zones
   (including paired interior glazing links and
   `storey_multiplier = "expand"` geometry) pass 3-D convexity,
-  EnergyPlus `CHKBKS`, and shell-closure checks, recording per-zone
-  diagnostics in `destep_audit(idf)$solar$distribution`
+  EnergyPlus `CHKBKS`, and shell-closure checks, emits
+  `destep_minimal_shadowing_with_exterior_shading` when
+  `"minimal_shadowing"` is requested on models with active exterior
+  shading surfaces, and records per-zone diagnostics in
+  `destep_audit(idf)$solar$distribution`
   ([\#42](https://github.com/hongyuanjia/destep/issues/42),
-  [\#78](https://github.com/hongyuanjia/destep/issues/78)).
+  [\#78](https://github.com/hongyuanjia/destep/issues/78),
+  [\#85](https://github.com/hongyuanjia/destep/issues/85)).
 - Added opt-in `storey_multiplier = c("group", "expand")` (default
   `"group"`, matching native DeST `bshell` storey handling, with
   `"expand"` physically stacking representative storeys and rewiring
@@ -28,10 +32,12 @@
   EnergyPlus \>= 26.1) in
   [`destep_opts()`](../reference/destep_opts.md).
 - Generated IDF objects against the supported baseline IDD and
-  transitioned them to the requested EnergyPlus version via `eplusr`,
-  building conversion audit metadata and saved `Version` comments after
-  transition so reported settings match the target version
-  ([\#39](https://github.com/hongyuanjia/destep/issues/39)).
+  transitioned them to the requested EnergyPlus version via `eplusr`
+  (supporting both `eplusr` `$modified` and `$changed` commit-tracking
+  fields), building conversion audit metadata and saved `Version`
+  comments after transition so reported settings match the target
+  version ([\#39](https://github.com/hongyuanjia/destep/issues/39),
+  [\#85](https://github.com/hongyuanjia/destep/issues/85)).
 - Added opt-in state-control options in
   [`destep_opts()`](../reference/destep_opts.md) — standalone occupant
   sensible-gain feedback (`occupant_sensible = "temperature_feedback"`),
@@ -195,15 +201,18 @@
 
 - Converted `ROOM_RELATION` outdoor ventilation to
   `ZoneVentilation:DesignFlowRate` (minimum ACH plus normalized variable
-  supplement under `outdoor_band` or opt-in `target_prediction`
-  control), honoring `VARIANT_VENT = 0` and keeping minimum-only outdoor
-  ventilation for unconditioned rooms (`ROOM_GROUP.IS_AC_ROOM = 0`) with
-  explicit audit diagnostics
+  supplement under `outdoor_band` or opt-in `target_prediction` control,
+  using `min(SET_T_MIN, AC_T_MIN)` for coupled nighttime
+  variable-ventilation gating under
+  `thermostat_tolerance = "dest_startup"`), honoring `VARIANT_VENT = 0`
+  and keeping minimum-only outdoor ventilation for unconditioned rooms
+  (`ROOM_GROUP.IS_AC_ROOM = 0`) with explicit audit diagnostics
   ([\#14](https://github.com/hongyuanjia/destep/issues/14),
   [\#33](https://github.com/hongyuanjia/destep/issues/33),
   [\#37](https://github.com/hongyuanjia/destep/issues/37),
   [\#48](https://github.com/hongyuanjia/destep/issues/48),
-  [\#53](https://github.com/hongyuanjia/destep/issues/53)).
+  [\#53](https://github.com/hongyuanjia/destep/issues/53),
+  [\#85](https://github.com/hongyuanjia/destep/issues/85)).
 - Mapped `ROOM_GROUP` conditioning eligibility (`IS_AC_ROOM`) and
   `ROOM_TYPE_DATA` availability, heating/cooling temperature setpoints,
   and relative-humidity schedules (selected only from effective
@@ -229,12 +238,15 @@
 
 - Added `ROOM_GROUP` ideal-loads conversion
   (`ZoneHVAC:IdealLoadsAirSystem`) using DeST AC availability schedules
-  without artificial supply-humidity limits, while warning
-  (`destep_unconverted_hvac_system`) when `ROOM_GROUP.OF_AC_SYS`
-  references an omitted or incomplete physical DeST system (such as FCU
-  or unitary AC prototypes) under `hvac = "ideal_loads"`
+  without artificial supply-humidity limits and deriving per-zone
+  `Minimum Cooling Supply Air Temperature` psychrometrically across
+  active hours, while warning (`destep_unconverted_hvac_system`) when
+  `ROOM_GROUP.OF_AC_SYS` references an omitted or incomplete physical
+  DeST system (such as FCU or unitary AC prototypes) under
+  `hvac = "ideal_loads"`
   ([\#18](https://github.com/hongyuanjia/destep/issues/18),
-  [\#33](https://github.com/hongyuanjia/destep/issues/33)).
+  [\#33](https://github.com/hongyuanjia/destep/issues/33),
+  [\#85](https://github.com/hongyuanjia/destep/issues/85)).
 - Audited inert radiator-heating template placeholders
   (`HEATING_SYSTEM`, `ROOM.RADIATOR_AREA`, `ROOM.SET_FCU_MAX_COOL/HEAT`)
   in `destep_audit(idf)$heating_system`, emitting
@@ -246,14 +258,20 @@
   (multizone VAV terminal reheat) air loops across multiple systems,
   preserving terminal airflow bounds, `FRESH_AIR_TYPE` 1/5/6 outdoor-air
   and economizer controls, sensible heat recovery without artificial 5
-  °C outlet limits, independent return-fan power overrides, selected
-  equipment capacities, and prescribed water boundaries while stopping
-  explicitly on unsupported `AC_SYS_TYPE` values, duct networks, or
-  divergent supply-temperature trajectories
+  °C outlet limits, source AHU fan-power mapping (with
+  `source_ahu_fan_power` provenance), symmetric supply/return VAV
+  fan-curve options, single-zone CAV `Fan:ConstantVolume` return fans,
+  aligned airside cooling/heating coil autosizing (`11 K` hot-water loop
+  delta-T, `1.25` heating sizing factor, full-OA sizing flags, and
+  fan-heat-adjusted cooling sizing temperature), selected equipment
+  capacities, and prescribed water boundaries while stopping explicitly
+  on unsupported `AC_SYS_TYPE` values, duct networks, or divergent
+  supply-temperature trajectories
   ([\#33](https://github.com/hongyuanjia/destep/issues/33),
   [\#34](https://github.com/hongyuanjia/destep/issues/34),
   [\#38](https://github.com/hongyuanjia/destep/issues/38),
-  [\#41](https://github.com/hongyuanjia/destep/issues/41)).
+  [\#41](https://github.com/hongyuanjia/destep/issues/41),
+  [\#85](https://github.com/hongyuanjia/destep/issues/85)).
 - Added native room humidity upper-bound dehumidification (single-zone
   and multizone CAV) and electric humidification (single-zone CAV with
   linked supply minimum-RH EMS, multizone CAV, and multizone VAV) with
