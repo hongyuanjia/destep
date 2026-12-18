@@ -391,3 +391,171 @@ hvac_test__commit <- function(con, base, options = NULL) {
     conv__commit_outputs(base, res)
     list(model = base, result = res)
 }
+
+# Isolate one conditioned room on a single-zone CAV physical HVAC system inside
+# a disposable copy of the real SQLite fixture (disabling windows/moisture so
+# both modern and 9.0.1 targets are eligible), with optional AHU fan powers.
+hvac_test__physical_fixture <- function(
+    supply_fan_kw = NULL,
+    return_fan_kw = NULL
+) {
+    src <- destep_test__unmultiplied_fixture()
+    DBI::dbExecute(src, "DELETE FROM WINDOW")
+    DBI::dbExecute(
+        src,
+        "UPDATE ROOM_TYPE_DATA SET O_DAMP_PER_PERSON = 0, E_MAX_HUM = 0, E_MIN_HUM = 0"
+    )
+    first_ac <- DBI::dbGetQuery(
+        src,
+        "SELECT R.ID AS ROOM_ID, R.OF_ROOM_GROUP, R.VOLUME FROM ROOM R JOIN ROOM_GROUP G ON R.OF_ROOM_GROUP = G.ROOM_GROUP_ID WHERE G.IS_AC_ROOM <> 0 ORDER BY R.ID LIMIT 1"
+    )
+    stopifnot(nrow(first_ac) == 1L)
+    DBI::dbExecute(src, "UPDATE ROOM_GROUP SET IS_AC_ROOM = 0, OF_AC_SYS = 0")
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_GROUP SET IS_AC_ROOM = 1, OF_AC_SYS = 1 WHERE ROOM_GROUP_ID = %d",
+            first_ac$OF_ROOM_GROUP[[1L]]
+        )
+    )
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM SET NAME = '\u529e\u516c\u5ba41', SET_AIR_FLOWNUM_MAX = 6, SET_TERMINAL_MAX = 0 WHERE ID = %d",
+            first_ac$ROOM_ID[[1L]]
+        )
+    )
+
+    max_sid <- DBI::dbGetQuery(
+        src,
+        "SELECT MAX(SCHEDULE_ID) AS M FROM SCHEDULE_YEAR"
+    )$M[[1L]]
+    new_sids <- as.integer(max_sid + 1:6)
+    sched_vals <- c(14, 32, 7, 60, 0, 1)
+    sched_rows <- data.frame(
+        SCHEDULE_ID = new_sids,
+        NAME = c(
+            "Synth Supply T Min",
+            "Synth Supply T Max",
+            "Synth Cold Water",
+            "Synth Hot Water",
+            "Synth Supply RH Min",
+            "Synth Supply RH Max"
+        ),
+        TYPE = rep(4L, 6L),
+        DATA = I(lapply(sched_vals, function(v) {
+            destep_test_schedule_blob(rep(v, 8760L))
+        }))
+    )
+    DBI::dbWriteTable(src, "SCHEDULE_YEAR", sched_rows, append = TRUE)
+    DBI::dbExecute(
+        src,
+        sprintf(
+            "UPDATE ROOM_TYPE_DATA SET SET_RH_MIN_SCHEDULE = %d, SET_RH_MAX_SCHEDULE = %d",
+            new_sids[[5L]],
+            new_sids[[6L]]
+        )
+    )
+
+    max_pid <- DBI::dbGetQuery(
+        src,
+        "SELECT COALESCE(MAX(PROPERTY_ID), 0) AS M FROM EXT_PROPERTY"
+    )$M[[1L]]
+    p <- as.integer(max_pid + 1:5)
+    ext_rows <- data.frame(
+        PROPERTY_ID = p,
+        NEXT_PROPERTY = c(p[[2L]], p[[3L]], 0L, p[[5L]], 0L),
+        NAME = c(
+            "AHU_WATER_TYPE",
+            "AHU_FOUR_PIPE_COLD_WATER_SCH",
+            "AHU_FOUR_PIPE_HOT_WATER_SCH",
+            "AC_SYS_MINF_SCH",
+            "AC_SYS_MAXF_SCH"
+        ),
+        TYPE = rep(0L, 5L),
+        DATA_LONG = c(
+            2L,
+            new_sids[[3L]],
+            new_sids[[4L]],
+            new_sids[[5L]],
+            new_sids[[6L]]
+        ),
+        DATA_DOUBLE = rep(0, 5L),
+        DATA_STRING = rep(NA_character_, 5L),
+        DATA_BIN = I(vector("list", 5L))
+    )
+    # Chain optional AHU fan-power records onto the tail of the AHU chain (p[3]).
+    fan_names <- character()
+    fan_vals <- numeric()
+    if (!is.null(supply_fan_kw)) {
+        fan_names <- c(fan_names, "AHU_POWER_OF_SUPPLY_FAN")
+        fan_vals <- c(fan_vals, as.numeric(supply_fan_kw))
+    }
+    if (!is.null(return_fan_kw)) {
+        fan_names <- c(fan_names, "AHU_POWER_OF_RETURN_FAN")
+        fan_vals <- c(fan_vals, as.numeric(return_fan_kw))
+    }
+    if (length(fan_names) > 0L) {
+        fan_ids <- as.integer(p[[5L]] + seq_along(fan_names))
+        ext_rows$NEXT_PROPERTY[[3L]] <- fan_ids[[1L]]
+        ext_rows <- rbind(
+            ext_rows,
+            data.frame(
+                PROPERTY_ID = fan_ids,
+                NEXT_PROPERTY = c(fan_ids[-1L], 0L),
+                NAME = fan_names,
+                TYPE = rep(0L, length(fan_ids)),
+                DATA_LONG = rep(0L, length(fan_ids)),
+                DATA_DOUBLE = fan_vals,
+                DATA_STRING = rep(NA_character_, length(fan_ids)),
+                DATA_BIN = I(vector("list", length(fan_ids)))
+            )
+        )
+    }
+    DBI::dbWriteTable(src, "EXT_PROPERTY", ext_rows, append = TRUE)
+
+    DBI::dbExecute(src, "DELETE FROM AC_SYS")
+    DBI::dbExecute(src, "DELETE FROM AHU")
+    supply_m3_h <- first_ac$VOLUME[[1L]] * 6
+    DBI::dbWriteTable(
+        src,
+        "AC_SYS",
+        data.frame(
+            AC_SYS_ID = 1L,
+            NAME = "Synth CAV",
+            SUPPLY_T_MIN = new_sids[[1L]],
+            SUPPLY_T_MAX = new_sids[[2L]],
+            WATER_TYPE = 2L,
+            AC_SYS_TYPE = 0L,
+            FRESH_AIR_TYPE = 1L,
+            MIN_FRESH_AIR_VOLUME = supply_m3_h * 0.2,
+            MAX_FRESH_AIR_VOLUME = supply_m3_h * 0.5,
+            SUPPLY_STATE_FLAG = 0L,
+            EXT_PROPERTY = p[[4L]]
+        ),
+        append = TRUE
+    )
+    DBI::dbWriteTable(
+        src,
+        "AHU",
+        data.frame(
+            AHU_ID = 1L,
+            NAME = "Synth AHU",
+            OF_AC_SYS = 1L,
+            COOLING_COIL = 1L,
+            HEATER = 0L,
+            HUMIDIFIER = 0L,
+            REHEAT_TYPE = 0L,
+            HEAT_RECOVER = 0L,
+            MIN_T_EX_COEF = 0,
+            MAX_T_EX_COEF = 0,
+            MIN_D_EX_COEF = 0,
+            MAX_D_EX_COEF = 0,
+            FAN = 0L,
+            AHURES = 0L,
+            EXT_PROPERTY = p[[1L]]
+        ),
+        append = TRUE
+    )
+    src
+}

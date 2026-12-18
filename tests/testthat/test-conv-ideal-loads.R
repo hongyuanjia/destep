@@ -650,12 +650,71 @@ test_that("batched humidity control names preserve rows and empty tables", {
     expect_identical(names(empty), names(controls))
 })
 
-# Helper constructing an in-memory IdealLoads fixture with decoded
-# SCHEDULE_YEAR.DATA blobs for per-zone cooling supply temperature tests.
-destep_test_ideal_loads_psychro_db <- function(rooms_df, types_df, sched_list) {
-    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+test_that("derives per-zone Minimum Cooling Supply Air Temperature from active-hour psychrometrics and preserves 13 C fallbacks", {
+    ep <- eplusr::empty_idf(23.1)
+    n_hr <- 8760L
+    mk_sched <- function(id, name, type, values) {
+        if (length(values) == 1L) {
+            values <- rep(values, n_hr)
+        }
+        list(id = id, name = name, type = type, values = values)
+    }
 
-    DBI::dbWriteTable(dest, "ROOM", rooms_df)
+    # Dynamic cooling (18 C active dip), seasonal 100%/60% RH, and off-hour dip.
+    t_cool_dyn <- rep(26.0, n_hr)
+    t_cool_dyn[100:200] <- 18.0
+    rh_mixed <- rep(1.0, n_hr)
+    rh_mixed[4000:5000] <- 0.60
+    ac_day <- c(rep(1.0, 4380L), rep(0.0, 4380L))
+    t_cool_off_dip <- c(rep(26.0, 4380L), rep(18.0, 4380L))
+
+    sched_list <- list(
+        mk_sched(1L, "AC_On", 2L, 1.0),
+        mk_sched(2L, "AC_Off", 2L, 0.0),
+        mk_sched(3L, "AC_Day", 2L, ac_day),
+        mk_sched(4L, "T_Heat", 4L, 20.0),
+        mk_sched(5L, "T_Cool_16", 4L, 16.0),
+        mk_sched(6L, "T_Cool_22", 4L, 22.0),
+        mk_sched(7L, "T_Cool_26", 4L, 26.0),
+        mk_sched(8L, "T_Cool_Dyn", 4L, t_cool_dyn),
+        mk_sched(9L, "T_Cool_OffDip", 4L, t_cool_off_dip),
+        mk_sched(10L, "RH_Min_30", 1L, 0.30),
+        mk_sched(11L, "RH_Max_80", 1L, 0.80),
+        mk_sched(12L, "RH_Max_60", 1L, 0.60),
+        mk_sched(13L, "RH_Max_45", 1L, 0.45),
+        mk_sched(14L, "RH_Mixed", 1L, rh_mixed),
+        mk_sched(15L, "RH_100", 1L, 1.0)
+    )
+    # 12 rooms covering active psychrometric derivation (3 K headroom cap,
+    # dew point + 1 K buffer, schedule-tuple dedup, active dip) and all 13 C
+    # fallbacks (low setpoint, dry, no humidity ctrl, always-off, unresolved
+    # T_max, mixed/all 100% RH, inactive-hour dip).
+    room_names <- c(
+        "HighRH",
+        "ModRH_A",
+        "ModRH_B",
+        "DynCool",
+        "LowSetpoint16",
+        "DryLowDewPoint",
+        "NoHumidityCtrl",
+        "AlwaysOff",
+        "UnresolvedTMax",
+        "MixedRH100",
+        "AllRH100",
+        "OffHourDip"
+    )
+    dest <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(dest), add = TRUE)
+    DBI::dbWriteTable(
+        dest,
+        "ROOM",
+        data.frame(
+            ID = seq_along(room_names),
+            NAME = room_names,
+            OF_ROOM_GROUP = rep(10L, length(room_names)),
+            TYPE = c(1L, 2L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L)
+        )
+    )
     DBI::dbWriteTable(
         dest,
         "ROOM_GROUP",
@@ -666,216 +725,82 @@ destep_test_ideal_loads_psychro_db <- function(rooms_df, types_df, sched_list) {
             IS_AC_ROOM = 1L
         )
     )
-    DBI::dbWriteTable(dest, "ROOM_TYPE_DATA", types_df)
-
-    sched_df <- data.frame(
-        SCHEDULE_ID = vapply(sched_list, `[[`, integer(1L), "id"),
-        NAME = vapply(sched_list, `[[`, character(1L), "name"),
-        TYPE = vapply(sched_list, `[[`, integer(1L), "type"),
-        stringsAsFactors = FALSE
+    DBI::dbWriteTable(
+        dest,
+        "ROOM_TYPE_DATA",
+        data.frame(
+            ID = 1:11,
+            NAME = paste0("Type", 1:11),
+            AC_SCHEDULE_ID = replace(rep(1L, 11L), c(7L, 11L), c(2L, 3L)),
+            SET_T_MIN_SCHEDULE = rep(4L, 11L),
+            SET_T_MAX_SCHEDULE = replace(
+                rep(7L, 11L),
+                c(3L, 4L, 5L, 8L, 11L),
+                c(8L, 5L, 6L, 999L, 9L)
+            ),
+            SET_RH_MIN_SCHEDULE = replace(rep(10L, 11L), 6L, 0L),
+            SET_RH_MAX_SCHEDULE = replace(
+                rep(11L, 11L),
+                c(2L, 5L, 6L, 9L, 10L),
+                c(12L, 13L, 0L, 14L, 15L)
+            ),
+            AC_T_MIN_SCHEDULE = rep(0L, 11L),
+            AC_T_MAX_SCHEDULE = rep(0L, 11L),
+            O_MIN_REQUIRE_FRESH_AIR = rep(0, 11L)
+        )
     )
-    sched_df$DATA <- I(lapply(
-        sched_list,
-        function(s) destep_test_schedule_blob(s$values)
-    ))
-    DBI::dbWriteTable(dest, "SCHEDULE_YEAR", sched_df)
-
-    dest
-}
-
-test_that("derives per-zone Minimum Cooling Supply Air Temperature from active-hour psychrometrics", {
-    ep <- eplusr::empty_idf(23.1)
-    n_hr <- 8760L
-
-    # Dynamic cooling schedule: 26 C most of the year, dipping to 18 C during
-    # active hours (hours 100..200).
-    t_cool_dyn <- rep(26.0, n_hr)
-    t_cool_dyn[100:200] <- 18.0
-
-    rooms_df <- data.frame(
-        ID = 1:4,
-        NAME = c("HighRH", "ModRH_A", "ModRH_B", "DynCool"),
-        OF_ROOM_GROUP = rep(10L, 4L),
-        TYPE = c(1L, 2L, 2L, 3L)
-    )
-    types_df <- data.frame(
-        ID = 1:3,
-        NAME = c("TypeHighRH", "TypeModRH", "TypeDynCool"),
-        AC_SCHEDULE_ID = c(1L, 1L, 1L),
-        SET_T_MIN_SCHEDULE = c(2L, 2L, 2L),
-        SET_T_MAX_SCHEDULE = c(3L, 3L, 4L),
-        SET_RH_MIN_SCHEDULE = c(5L, 5L, 5L),
-        SET_RH_MAX_SCHEDULE = c(6L, 7L, 6L),
-        AC_T_MIN_SCHEDULE = c(0L, 0L, 0L),
-        AC_T_MAX_SCHEDULE = c(0L, 0L, 0L),
-        O_MIN_REQUIRE_FRESH_AIR = c(0, 0, 0)
-    )
-    sched_list <- list(
-        list(id = 1L, name = "AC_On", type = 2L, values = rep(1.0, n_hr)),
-        list(id = 2L, name = "T_Heat", type = 4L, values = rep(20.0, n_hr)),
-        list(id = 3L, name = "T_Cool_26", type = 4L, values = rep(26.0, n_hr)),
-        list(id = 4L, name = "T_Cool_Dyn", type = 4L, values = t_cool_dyn),
-        list(id = 5L, name = "RH_Min_30", type = 1L, values = rep(0.30, n_hr)),
-        list(id = 6L, name = "RH_Max_80", type = 1L, values = rep(0.80, n_hr)),
-        list(id = 7L, name = "RH_Max_60", type = 1L, values = rep(0.60, n_hr))
+    DBI::dbWriteTable(
+        dest,
+        "SCHEDULE_YEAR",
+        data.frame(
+            SCHEDULE_ID = vapply(sched_list, `[[`, integer(1L), "id"),
+            NAME = vapply(sched_list, `[[`, character(1L), "name"),
+            TYPE = vapply(sched_list, `[[`, integer(1L), "type"),
+            DATA = I(lapply(sched_list, function(s) {
+                destep_test_schedule_blob(s$values)
+            }))
+        )
     )
 
-    dest <- destep_test_ideal_loads_psychro_db(rooms_df, types_df, sched_list)
-    on.exit(DBI::dbDisconnect(dest), add = TRUE)
-
-    ideal <- ideal_loads__convert(dest, ep)
+    expect_warning(ideal <- ideal_loads__convert(dest, ep), NA)
     val <- ideal$objects$value
-
-    # Extract per-object Minimum Cooling Supply Air Temperature by object name.
-    il_names <- val$value_chr[
-        val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-            val$field_name == "Name"
-    ]
+    il_rows <- val$class_name == "ZoneHVAC:IdealLoadsAirSystem"
     il_tmin <- stats::setNames(
         val$value_num[
-            val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-                val$field_name == "Minimum Cooling Supply Air Temperature"
+            il_rows & val$field_name == "Minimum Cooling Supply Air Temperature"
         ],
-        il_names
+        val$value_chr[il_rows & val$field_name == "Name"]
     )
-
-    # 26 C / 80% RH -> dew point 22.28 C + 1.0 K = 23.28 C, clamped to 26 - 3 = 23.0 C.
-    expect_equal(unname(il_tmin[["HighRH Ideal Loads"]]), 23.0)
-    # 26 C / 60% RH -> dew point 17.64 C + 1.0 K = 18.64 C (ample sensible headroom).
-    expect_equal(unname(il_tmin[["ModRH_A Ideal Loads"]]), 18.64)
-    # Deduplicated room sharing identical (AC, T_max, RH_max) tuple matches exactly.
-    expect_equal(unname(il_tmin[["ModRH_B Ideal Loads"]]), 18.64)
-    # Dynamic cooling dipping to 18 C during active hours -> capped at 18 - 3 = 15.0 C.
-    expect_equal(unname(il_tmin[["DynCool Ideal Loads"]]), 15.0)
-
-    # Full Humidistat authority and low cooling supply humidity ratio stay intact.
+    expected_tmin <- c(23, 18.64, 18.64, 15, 13, 13, 13, 13, 13, 18.64, 23, 23)
     expect_equal(
-        val$value_num[
-            val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-                val$field_name == "Minimum Cooling Supply Air Humidity Ratio"
-        ],
-        rep(0.001, 4L)
+        unname(il_tmin[paste(room_names, "Ideal Loads")]),
+        expected_tmin
     )
-    expect_true(all(
-        val$value_chr[
-            val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-                val$field_name == "Dehumidification Control Type"
-        ] ==
-            "Humidistat"
-    ))
-
-    # Facts diagnostic column records derived scalars while ideal_loads_records
-    # preserves its exact 3-column contract.
     expect_equal(
         ideal$facts$table$MINIMUM_COOLING_SUPPLY_AIR_TEMPERATURE,
-        c(23.0, 18.64, 18.64, 15.0)
+        expected_tmin
     )
     expect_named(
         ideal$facts$ideal_loads_records,
         c("zone_name", "object_name", "availability_schedule")
     )
-})
-
-test_that("retains 13 C fallback on dry, low-setpoint, uncontrolled, always-off, and unresolved-schedule rooms", {
-    ep <- eplusr::empty_idf(23.1)
-    n_hr <- 8760L
-
-    # Seasonal unconstrained RH = 1.0 mixed with 0.60 on summer hours.
-    rh_mixed <- rep(1.0, n_hr)
-    rh_mixed[4000:5000] <- 0.60
-
-    # Cooling dips to 18 C ONLY during inactive hours (AC == 0), while active
-    # hours stay at 26 C.
-    ac_day <- rep(0.0, n_hr)
-    ac_day[1:4380] <- 1.0
-    t_cool_off_dip <- rep(18.0, n_hr)
-    t_cool_off_dip[1:4380] <- 26.0
-
-    rooms_df <- data.frame(
-        ID = 1:8,
-        NAME = c(
-            "LowSetpoint16",
-            "DryLowDewPoint",
-            "NoHumidityCtrl",
-            "AlwaysOff",
-            "UnresolvedTMax",
-            "MixedRH100",
-            "AllRH100",
-            "OffHourDip"
-        ),
-        OF_ROOM_GROUP = rep(10L, 8L),
-        TYPE = 1:8
-    )
-    types_df <- data.frame(
-        ID = 1:8,
-        NAME = paste0("Type", 1:8),
-        AC_SCHEDULE_ID = c(1L, 1L, 1L, 2L, 1L, 1L, 1L, 3L),
-        SET_T_MIN_SCHEDULE = rep(4L, 8L),
-        SET_T_MAX_SCHEDULE = c(5L, 6L, 7L, 7L, 999L, 7L, 7L, 8L),
-        SET_RH_MIN_SCHEDULE = c(9L, 9L, 0L, 9L, 9L, 9L, 9L, 9L),
-        SET_RH_MAX_SCHEDULE = c(10L, 11L, 0L, 10L, 10L, 12L, 13L, 10L),
-        AC_T_MIN_SCHEDULE = rep(0L, 8L),
-        AC_T_MAX_SCHEDULE = rep(0L, 8L),
-        O_MIN_REQUIRE_FRESH_AIR = rep(0, 8L)
-    )
-    sched_list <- list(
-        list(id = 1L, name = "AC_On", type = 2L, values = rep(1.0, n_hr)),
-        list(id = 2L, name = "AC_Off", type = 2L, values = rep(0.0, n_hr)),
-        list(id = 3L, name = "AC_Day", type = 2L, values = ac_day),
-        list(id = 4L, name = "T_Heat", type = 4L, values = rep(20.0, n_hr)),
-        list(id = 5L, name = "T_Cool_16", type = 4L, values = rep(16.0, n_hr)),
-        list(id = 6L, name = "T_Cool_22", type = 4L, values = rep(22.0, n_hr)),
-        list(id = 7L, name = "T_Cool_26", type = 4L, values = rep(26.0, n_hr)),
-        list(
-            id = 8L,
-            name = "T_Cool_OffDip",
-            type = 4L,
-            values = t_cool_off_dip
-        ),
-        list(id = 9L, name = "RH_Min_30", type = 1L, values = rep(0.30, n_hr)),
-        list(id = 10L, name = "RH_Max_80", type = 1L, values = rep(0.80, n_hr)),
-        list(id = 11L, name = "RH_Max_45", type = 1L, values = rep(0.45, n_hr)),
-        list(id = 12L, name = "RH_Mixed", type = 1L, values = rh_mixed),
-        list(id = 13L, name = "RH_100", type = 1L, values = rep(1.0, n_hr))
-    )
-
-    dest <- destep_test_ideal_loads_psychro_db(rooms_df, types_df, sched_list)
-    on.exit(DBI::dbDisconnect(dest), add = TRUE)
-
-    expect_warning(
-        ideal <- ideal_loads__convert(dest, ep),
-        NA
-    )
-    val <- ideal$objects$value
-    il_names <- val$value_chr[
-        val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-            val$field_name == "Name"
-    ]
-    il_tmin <- stats::setNames(
-        val$value_num[
-            val$class_name == "ZoneHVAC:IdealLoadsAirSystem" &
-                val$field_name == "Minimum Cooling Supply Air Temperature"
-        ],
-        il_names
-    )
-
-    # Low setpoint (16 - 3 = 13 <= 13), dry (22 C / 45% RH -> T_dp 9.52 + 1 <= 13),
-    # no humidity control, always-off AC, and unresolved SET_T_MAX_SCHEDULE all keep 13 C.
-    expect_equal(unname(il_tmin[["LowSetpoint16 Ideal Loads"]]), 13.0)
-    expect_equal(unname(il_tmin[["DryLowDewPoint Ideal Loads"]]), 13.0)
-    expect_equal(unname(il_tmin[["NoHumidityCtrl Ideal Loads"]]), 13.0)
-    expect_equal(unname(il_tmin[["AlwaysOff Ideal Loads"]]), 13.0)
-    expect_equal(unname(il_tmin[["UnresolvedTMax Ideal Loads"]]), 13.0)
-
-    # Unconstrained 100% RH hours are excluded when 0 < RH < 1 hours exist;
-    # all-100% RH falls back to RH <= 1 and clamps to T_ceil = 23 C.
-    expect_equal(unname(il_tmin[["MixedRH100 Ideal Loads"]]), 18.64)
-    expect_equal(unname(il_tmin[["AllRH100 Ideal Loads"]]), 23.0)
-    # Inactive-hour cooling dip does not reduce active-hour headroom ceiling.
-    expect_equal(unname(il_tmin[["OffHourDip Ideal Loads"]]), 23.0)
-
     expect_equal(
-        ideal$facts$table$MINIMUM_COOLING_SUPPLY_AIR_TEMPERATURE,
-        c(13.0, 13.0, 13.0, 13.0, 13.0, 18.64, 23.0, 23.0)
+        val$value_num[
+            il_rows &
+                val$field_name == "Minimum Cooling Supply Air Humidity Ratio"
+        ],
+        rep(0.001, length(room_names))
     )
+    # All humidity-controlled rooms keep Humidistat; NoHumidityCtrl keeps None.
+    dehum <- stats::setNames(
+        val$value_chr[
+            il_rows & val$field_name == "Dehumidification Control Type"
+        ],
+        val$value_chr[il_rows & val$field_name == "Name"]
+    )
+    expect_identical(unname(dehum[["NoHumidityCtrl Ideal Loads"]]), "None")
+    expect_true(all(
+        dehum[setdiff(names(dehum), "NoHumidityCtrl Ideal Loads")] ==
+            "Humidistat"
+    ))
 })
