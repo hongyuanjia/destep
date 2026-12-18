@@ -905,3 +905,443 @@ test_that("Plan G1 and symmetric VAV fan overrides validate across 9.0.1 to 26.2
         )
     }
 })
+
+test_that("Sizing:System aligns cooling 100% OA, analytical fan heat rise, and sub-saturated humidity ratio", {
+    # 1. Partial-OA NoEconomizer vs economizer (FRESH_AIR_TYPE 5 and 6) vs
+    #    effectively 100% fixed OA (>= 0.999 * max_supply_flow).
+    con_no_econ <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 120,
+        max_fresh_air_m3_h = 360
+    )
+    on.exit(DBI::dbDisconnect(con_no_econ), add = TRUE)
+    ep_no_econ <- hvac_test__commit(
+        con_no_econ,
+        hvac_test__base_idf(con_no_econ, "26.2.0")
+    )$model
+    ss_no_econ <- ep_no_econ$to_table(class = "Sizing:System", wide = TRUE)
+    expect_identical(ss_no_econ[["100% Outdoor Air in Cooling"]], "No")
+
+    # Default CAV fallback: dp_sup = 600 Pa, dp_ret = 300 Pa, eff = 0.7,
+    # motor_eff = 0.9, motor_in_air = 1 -> f_heat = 1 for both fans;
+    # delta_t_fan = (600/0.7 + 300/0.7) / (1.204 * 1006) = 1.061500 K;
+    # cool_sizing_t = 14 - 1.061500 = 12.938500 C (0.9 * W_sat > 0.008).
+    expect_equal(
+        as.numeric(ss_no_econ[[
+            "Central Cooling Design Supply Air Temperature"
+        ]]),
+        12.938500,
+        tolerance = 1e-5
+    )
+    expect_equal(
+        as.numeric(ss_no_econ[[
+            "Central Cooling Design Supply Air Humidity Ratio"
+        ]]),
+        0.008,
+        tolerance = 1e-6
+    )
+
+    for (fa_type in c(5L, 6L)) {
+        local({
+            con_econ <- hvac_test__synthetic_dest(
+                ac_sys_type = 0L,
+                n_rooms = 1L,
+                fresh_air_type = fa_type,
+                min_fresh_air_m3_h = 120,
+                max_fresh_air_m3_h = 600
+            )
+            on.exit(DBI::dbDisconnect(con_econ), add = TRUE)
+            ep_econ <- hvac_test__commit(
+                con_econ,
+                hvac_test__base_idf(con_econ, "26.2.0")
+            )$model
+            ss_econ <- ep_econ$to_table(class = "Sizing:System", wide = TRUE)
+            expect_identical(
+                ss_econ[["100% Outdoor Air in Cooling"]],
+                "Yes",
+                info = paste("FRESH_AIR_TYPE =", fa_type)
+            )
+        })
+    }
+
+    # Fixed OA at >= 0.999 of max supply flow (599.5 / 600 = 0.99917) -> "Yes";
+    # just below threshold (598 / 600 = 0.9967) -> "No".
+    con_full_oa <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 599.5,
+        max_fresh_air_m3_h = 600
+    )
+    on.exit(DBI::dbDisconnect(con_full_oa), add = TRUE)
+    ep_full_oa <- hvac_test__commit(
+        con_full_oa,
+        hvac_test__base_idf(con_full_oa, "26.2.0")
+    )$model
+    expect_identical(
+        ep_full_oa$to_table(class = "Sizing:System", wide = TRUE)[[
+            "100% Outdoor Air in Cooling"
+        ]],
+        "Yes"
+    )
+
+    con_near_oa <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 598,
+        max_fresh_air_m3_h = 600
+    )
+    on.exit(DBI::dbDisconnect(con_near_oa), add = TRUE)
+    ep_near_oa <- hvac_test__commit(
+        con_near_oa,
+        hvac_test__base_idf(con_near_oa, "26.2.0")
+    )$model
+    expect_identical(
+        ep_near_oa$to_table(class = "Sizing:System", wide = TRUE)[[
+            "100% Outdoor Air in Cooling"
+        ]],
+        "No"
+    )
+
+    # 2. Effective fan parameters (motor_eff < 1, motor_in_air < 1) and Plan G1
+    #    source fan power drive analytical delta_t_fan.
+    ep_custom_fan <- hvac_test__commit(
+        con_no_econ,
+        hvac_test__base_idf(con_no_econ, "26.2.0"),
+        options = destep_hvac_opts(
+            supply_fan_delta_pressure_pa = 1000,
+            supply_fan_total_efficiency = 0.8,
+            supply_fan_motor_efficiency = 0.8,
+            supply_fan_motor_in_air_fraction = 0.5,
+            return_fan_delta_pressure_pa = 400,
+            return_fan_total_efficiency = 0.8,
+            return_fan_motor_efficiency = 0.8,
+            return_fan_motor_in_air_fraction = 0
+        )
+    )$model
+    # f_heat_sup = 0.8 + 0.2 * 0.5 = 0.9; f_heat_ret = 0.8 + 0.2 * 0 = 0.8;
+    # delta_t_fan = (1000 * 0.9 / 0.8 + 400 * 0.8 / 0.8) / (1.204 * 1006)
+    #             = 1525 / 1211.224 = 1.259057 K -> 14 - 1.259057 = 12.740943 C.
+    expect_equal(
+        as.numeric(
+            ep_custom_fan$to_table(class = "Sizing:System", wide = TRUE)[[
+                "Central Cooling Design Supply Air Temperature"
+            ]]
+        ),
+        12.740943,
+        tolerance = 1e-5
+    )
+
+    # Plan G1: 250 W supply fan, 0 W return fan, 600 m3/h = 1/6 m3/s supply flow
+    # -> delta_t_fan = (250 / (1/6)) / (1.204 * 1006) = 1.238417 K -> 12.761583 C.
+    con_g1 <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        supply_fan_power_kw = 0.25,
+        return_fan_power_kw = 0
+    )
+    on.exit(DBI::dbDisconnect(con_g1), add = TRUE)
+    ep_g1 <- hvac_test__commit(
+        con_g1,
+        hvac_test__base_idf(con_g1, "26.2.0")
+    )$model
+    expect_equal(
+        as.numeric(
+            ep_g1$to_table(class = "Sizing:System", wide = TRUE)[[
+                "Central Cooling Design Supply Air Temperature"
+            ]]
+        ),
+        12.761583,
+        tolerance = 1e-5
+    )
+
+    # 3. Chilled-water lower safety clamp (chw_design_t + 1.0 = 8.0 C) and
+    #    sub-saturated humidity ratio cap at 0.9 * W_sat(8.0 C) ~= 0.005989.
+    ep_clamped <- hvac_test__commit(
+        con_no_econ,
+        hvac_test__base_idf(con_no_econ, "26.2.0"),
+        options = destep_hvac_opts(supply_fan_delta_pressure_pa = 10000)
+    )$model
+    ss_clamped <- ep_clamped$to_table(class = "Sizing:System", wide = TRUE)
+    expect_equal(
+        as.numeric(ss_clamped[[
+            "Central Cooling Design Supply Air Temperature"
+        ]]),
+        8.0,
+        tolerance = 1e-6
+    )
+    w_clamped <- as.numeric(ss_clamped[[
+        "Central Cooling Design Supply Air Humidity Ratio"
+    ]])
+    # ASHRAE HOF saturation humidity ratio at 8 C, 101325 Pa is 0.006656 kg/kg;
+    # 0.9 * W_sat(8 C) = 0.005990 kg/kg (strictly below saturation and 0.008).
+    expect_lt(w_clamped, 0.006656)
+    expect_equal(w_clamped, 0.005990, tolerance = 1e-3)
+
+    # 4. Upper guard: if source cool_design_t <= chw_design_t + 1.0 (e.g. 7.5 C),
+    #    sizing temperature must NOT be raised above cool_design_t.
+    con_low_t <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        supply_t_min = 7.5,
+        supply_t_max = 32
+    )
+    on.exit(DBI::dbDisconnect(con_low_t), add = TRUE)
+    ep_low_t <- hvac_test__commit(
+        con_low_t,
+        hvac_test__base_idf(con_low_t, "26.2.0")
+    )$model
+    ss_low_t <- ep_low_t$to_table(class = "Sizing:System", wide = TRUE)
+    expect_equal(
+        as.numeric(ss_low_t[[
+            "Central Cooling Design Supply Air Temperature"
+        ]]),
+        7.5,
+        tolerance = 1e-6
+    )
+    # ASHRAE HOF W_sat(7.5 C, 101325 Pa) = 0.006430 -> 0.9 * W_sat = 0.005787.
+    w_low_t <- as.numeric(ss_low_t[[
+        "Central Cooling Design Supply Air Humidity Ratio"
+    ]])
+    expect_lt(w_low_t, 0.006430)
+    expect_equal(w_low_t, 0.005787, tolerance = 1e-3)
+})
+
+test_that("heating coil ratings, 100% OA in heating, and Sizing:Parameters align with 60/49 C hot-water plant", {
+    # 1. Multizone VAV with 2 rooms (min_supply_flow = 2 * 100 * 2 = 400 m3/h):
+    #    - min_fresh_air = 240 m3/h (400 > 240 * 1.001) -> "No"
+    #    - min_fresh_air = 399.0 m3/h (400 > 399.0 * 1.001 = 399.399) -> "No"
+    #    - min_fresh_air = 399.7 m3/h (400 <= 399.7 * 1.001 = 400.0997) -> "Yes"
+    #    - min_fresh_air = 400.0 m3/h (exact equality) -> "Yes"
+    oa_cases <- list(
+        list(oa = 240, expected = "No"),
+        list(oa = 399.0, expected = "No"),
+        list(oa = 399.7, expected = "Yes"),
+        list(oa = 400.0, expected = "Yes")
+    )
+    for (case in oa_cases) {
+        local({
+            con <- hvac_test__synthetic_dest(
+                ac_sys_type = 1L,
+                n_rooms = 2L,
+                fresh_air_type = 1L,
+                min_fresh_air_m3_h = case$oa,
+                max_fresh_air_m3_h = 720
+            )
+            on.exit(DBI::dbDisconnect(con), add = TRUE)
+            ep <- hvac_test__commit(
+                con,
+                hvac_test__base_idf(con, "26.2.0")
+            )$model
+            ss <- ep$to_table(class = "Sizing:System", wide = TRUE)
+            expect_identical(
+                ss[["100% Outdoor Air in Heating"]],
+                case$expected,
+                info = paste("VAV min_fresh_air_m3_h =", case$oa)
+            )
+        })
+    }
+
+    # 2. CAV with 100% OA vs partial OA, plus 60/49 C Coil:Heating:Water,
+    #    11 K Sizing:Plant heating delta-T, and Sizing:Parameters 1.25 / 1.
+    con_cav_oa <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 600,
+        max_fresh_air_m3_h = 600
+    )
+    on.exit(DBI::dbDisconnect(con_cav_oa), add = TRUE)
+    ep_cav_oa <- hvac_test__commit(
+        con_cav_oa,
+        hvac_test__base_idf(con_cav_oa, "26.2.0")
+    )$model
+    expect_identical(
+        ep_cav_oa$to_table(class = "Sizing:System", wide = TRUE)[[
+            "100% Outdoor Air in Heating"
+        ]],
+        "Yes"
+    )
+
+    con_cav_part <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 120,
+        max_fresh_air_m3_h = 360
+    )
+    on.exit(DBI::dbDisconnect(con_cav_part), add = TRUE)
+    ep_cav_part <- hvac_test__commit(
+        con_cav_part,
+        hvac_test__base_idf(con_cav_part, "26.2.0")
+    )$model
+    expect_identical(
+        ep_cav_part$to_table(class = "Sizing:System", wide = TRUE)[[
+            "100% Outdoor Air in Heating"
+        ]],
+        "No"
+    )
+
+    hw_coil <- ep_cav_part$to_table(class = "Coil:Heating:Water", wide = TRUE)
+    expect_equal(as.numeric(hw_coil[["Rated Inlet Water Temperature"]]), 60)
+    expect_equal(as.numeric(hw_coil[["Rated Outlet Water Temperature"]]), 49)
+
+    plant_sz <- ep_cav_part$to_table(class = "Sizing:Plant", wide = TRUE)
+    hw_plant <- plant_sz[plant_sz[["Loop Type"]] == "Heating", ]
+    expect_equal(as.numeric(hw_plant[["Design Loop Exit Temperature"]]), 60)
+    expect_equal(
+        as.numeric(hw_plant[["Loop Design Temperature Difference"]]),
+        11
+    )
+    expect_equal(
+        as.numeric(hw_coil[["Rated Inlet Water Temperature"]]) -
+            as.numeric(hw_coil[["Rated Outlet Water Temperature"]]),
+        as.numeric(hw_plant[["Loop Design Temperature Difference"]])
+    )
+
+    sz_params <- ep_cav_part$to_table(class = "Sizing:Parameters", wide = TRUE)
+    expect_equal(as.numeric(sz_params[["Heating Sizing Factor"]]), 1.25)
+    expect_equal(as.numeric(sz_params[["Cooling Sizing Factor"]]), 1)
+})
+
+test_that("airside coil autosizing validates across 9.0.1 to 26.2.0 with deferred parity", {
+    versions <- c("9.0.1", "9.1.0", "9.2.0", "23.1.0", "26.2.0")
+
+    con_econ_cav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        fresh_air_type = 5L,
+        min_fresh_air_m3_h = 120,
+        max_fresh_air_m3_h = 600,
+        supply_fan_power_kw = 0.25,
+        return_fan_power_kw = 0
+    )
+    on.exit(DBI::dbDisconnect(con_econ_cav), add = TRUE)
+
+    con_vav_oa <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        fresh_air_type = 1L,
+        min_fresh_air_m3_h = 400,
+        max_fresh_air_m3_h = 720
+    )
+    on.exit(DBI::dbDisconnect(con_vav_oa), add = TRUE)
+
+    for (ver in versions) {
+        ep_cav <- hvac_test__commit(
+            con_econ_cav,
+            hvac_test__base_idf(con_econ_cav, ver)
+        )$model
+        expect_true(
+            ep_cav$is_valid("final"),
+            info = paste("CAV autosizing", ver)
+        )
+        ss_cav <- ep_cav$to_table(class = "Sizing:System", wide = TRUE)
+        expect_identical(ss_cav[["100% Outdoor Air in Cooling"]], "Yes")
+        expect_identical(ss_cav[["100% Outdoor Air in Heating"]], "No")
+        expect_equal(
+            as.numeric(ss_cav[[
+                "Central Cooling Design Supply Air Temperature"
+            ]]),
+            12.761583,
+            tolerance = 1e-5
+        )
+        hw_cav <- ep_cav$to_table(class = "Coil:Heating:Water", wide = TRUE)
+        expect_equal(as.numeric(hw_cav[["Rated Inlet Water Temperature"]]), 60)
+        expect_equal(as.numeric(hw_cav[["Rated Outlet Water Temperature"]]), 49)
+        sp_cav <- ep_cav$to_table(class = "Sizing:Parameters", wide = TRUE)
+        expect_equal(as.numeric(sp_cav[["Heating Sizing Factor"]]), 1.25)
+        expect_equal(as.numeric(sp_cav[["Cooling Sizing Factor"]]), 1)
+
+        # Clamped high-delta-P cooling sizing stays valid and sub-saturated.
+        ep_clamp <- hvac_test__commit(
+            con_econ_cav,
+            hvac_test__base_idf(con_econ_cav, ver),
+            options = destep_hvac_opts(supply_fan_delta_pressure_pa = 10000)
+        )$model
+        expect_true(ep_clamp$is_valid("final"), info = paste("CAV clamp", ver))
+        ss_clamp <- ep_clamp$to_table(class = "Sizing:System", wide = TRUE)
+        expect_equal(
+            as.numeric(ss_clamp[[
+                "Central Cooling Design Supply Air Temperature"
+            ]]),
+            8.0,
+            tolerance = 1e-6
+        )
+        expect_lt(
+            as.numeric(ss_clamp[[
+                "Central Cooling Design Supply Air Humidity Ratio"
+            ]]),
+            0.006656
+        )
+
+        # Multizone VAV with 100% OA in heating and fallback fans (dp = 1000/500,
+        # eff = 0.7 -> delta_t_fan = 1.769167 K -> cool_sizing_t = 12.230833 C,
+        # 0.9 * W_sat(12.230833 C) ~= 0.007979 < 0.008).
+        ep_vav <- hvac_test__commit(
+            con_vav_oa,
+            hvac_test__base_idf(con_vav_oa, ver)
+        )$model
+        expect_true(
+            ep_vav$is_valid("final"),
+            info = paste("VAV autosizing", ver)
+        )
+        ss_vav <- ep_vav$to_table(class = "Sizing:System", wide = TRUE)
+        expect_identical(ss_vav[["100% Outdoor Air in Cooling"]], "No")
+        expect_identical(ss_vav[["100% Outdoor Air in Heating"]], "Yes")
+        expect_equal(
+            as.numeric(ss_vav[[
+                "Central Cooling Design Supply Air Temperature"
+            ]]),
+            12.230833,
+            tolerance = 1e-5
+        )
+        w_vav <- as.numeric(ss_vav[[
+            "Central Cooling Design Supply Air Humidity Ratio"
+        ]])
+        expect_lt(w_vav, 0.008)
+        expect_equal(w_vav, 0.007979, tolerance = 1e-3)
+    }
+
+    # Deferred (compile = FALSE) vs eager (compile = TRUE) exact parity across
+    # economizer CAV, clamped CAV, and 100%-OA-in-heating VAV.
+    for (cfg in list(
+        list(label = "cav_econ", con = con_econ_cav, options = NULL),
+        list(
+            label = "cav_clamp",
+            con = con_econ_cav,
+            options = destep_hvac_opts(supply_fan_delta_pressure_pa = 10000)
+        ),
+        list(label = "vav_oa_heat", con = con_vav_oa, options = NULL)
+    )) {
+        ep_eager <- hvac_test__base_idf(cfg$con, "26.2.0")
+        ep_defer <- hvac_test__base_idf(cfg$con, "26.2.0")
+        conv__commit_outputs(
+            ep_eager,
+            hvac__convert(
+                cfg$con,
+                ep_eager,
+                options = cfg$options,
+                compile = TRUE
+            )
+        )
+        conv__commit_outputs(
+            ep_defer,
+            hvac__convert(
+                cfg$con,
+                ep_defer,
+                options = cfg$options,
+                compile = FALSE
+            )
+        )
+        expect_true(ep_eager$is_valid("final"), info = cfg$label)
+        expect_identical(
+            ep_defer$to_table(),
+            ep_eager$to_table(),
+            info = cfg$label
+        )
+    }
+})
