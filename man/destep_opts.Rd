@@ -98,16 +98,24 @@ versions. 9.0.1 lacks that calling point and rejects nonzero sources.}
 \item{hvac_options}{[destep_hvac_options, list, or NULL] Optional target
 equipment overrides, created with \code{\link[=destep_hvac_opts]{destep_hvac_opts()}} or supplied as a
 named list. Empty lists are normalized to \code{NULL}.
-Missing fan inputs use EnergyPlus 9.0.1 template defaults: total
-efficiency 0.7, motor efficiency 0.9, motor-in-air fraction 1;
-CAV supply/return pressure 600/300 Pa, VAV pressure 1000/500 Pa, and
-native inlet-vane power coefficients. These are target assumptions,
-not a conversion of DeST AHU fan-power fields. Accepted names are
-\code{supply_fan_total_efficiency}, \code{supply_fan_delta_pressure_pa},
-\code{supply_fan_motor_efficiency}, \code{supply_fan_motor_in_air_fraction},
-the corresponding four \verb{return_fan_*} fields, five VAV-only
-\code{return_fan_power_coefficient_1} through \verb{_5} fields (rejected on
-CAV-only models),
+When \code{AHU.AHURES = 0} and source \code{AHU_POWER_OF_SUPPLY_FAN} or
+\code{AHU_POWER_OF_RETURN_FAN} extended properties are present, each fan
+side is mapped independently to its exact EnergyPlus design pressure
+rise with \code{motor_efficiency = 1}, \code{motor_in_air_fraction = 0}, and
+constant VAV part-load curve \verb{[1, 0, 0, 0, 0]} (recorded with origin
+\code{"source_ahu_fan_power"}). When a fan's source power is absent (or
+guarded against zero return airflow on 100\% outdoor-air systems),
+target representation defaults apply: total efficiency 0.7, motor
+efficiency 0.9, motor-in-air fraction 1; CAV supply/return pressure
+600/300 Pa, VAV pressure 1000/500 Pa, and standard cubic VFD part-load
+coefficients \verb{[0, 0, 0, 1, 0]} for both VAV supply and return fans.
+Accepted names are \code{supply_fan_total_efficiency},
+\code{supply_fan_delta_pressure_pa}, \code{supply_fan_motor_efficiency},
+\code{supply_fan_motor_in_air_fraction}, five VAV-only
+\code{supply_fan_power_coefficient_1} through \verb{_5} fields, the
+corresponding four \verb{return_fan_*} fields, five VAV-only
+\code{return_fan_power_coefficient_1} through \verb{_5} fields (all ten VAV
+curve fields are rejected on CAV-only models),
 \code{zone_exhaust_fan_total_efficiency}, \code{zone_exhaust_fan_pressure_rise_pa},
 and \code{heating_coil_rated_air_water_convection_ratio} (native default 0.5).
 Flow-balancing exhaust and water-loop pumps default to zero pressure
@@ -158,8 +166,16 @@ interior windows or \code{GlassDoor}s, evaluated on the final expanded
 geometry when \code{storey_multiplier = "expand"}): when at least one
 exterior window or \code{GlassDoor} exists and every solar-receiving zone
 is closed and convex, conversion selects \code{"FullInteriorAndExterior"};
-otherwise it safely retains \code{"FullExterior"}. \code{"full_exterior"} always
-writes \code{"FullExterior"}. \code{"full_interior_and_exterior"} always writes
+otherwise it safely retains \code{"FullExterior"}. \code{"minimal_shadowing"}
+explicitly writes \code{"MinimalShadowing"} (for example, when pairing
+EnergyPlus runtime settings with DeST \code{bshell} runs executed without
+\code{BShadows.exe}) and emits a
+\code{destep_minimal_shadowing_with_exterior_shading} warning carrying the
+active shading table (\code{shading}) whenever the final model contains
+active exterior \code{Shading:Zone:Detailed} or \code{Shading:Building:Detailed}
+surfaces (evaluated after optional \code{storey_multiplier = "expand"}).
+\code{"full_exterior"} always writes \code{"FullExterior"}.
+\code{"full_interior_and_exterior"} always writes
 \code{"FullInteriorAndExterior"} and emits a
 \code{destep_nonconvex_solar_distribution} warning when any solar-receiving
 zone fails the convexity or closure check. The effective setting is

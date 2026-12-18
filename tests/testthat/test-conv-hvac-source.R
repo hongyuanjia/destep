@@ -430,3 +430,57 @@ test_that("hvac__source_component_counts batches present tables and handles miss
     again <- hvac__source_component_counts(con)
     expect_identical(again[TABLE == "CHILLER", ROW_COUNT], 2L)
 })
+
+test_that("airside source plans forward AHU duct-network state and fan powers symmetrically", {
+    # Single-zone CAV with both supply and return fan powers (including 0 W return fan).
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        supply_fan_power_kw = 0.25,
+        return_fan_power_kw = 0
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+    sz_sys <- hvac__plan_airside_systems(con_sz)[[1L]]$system
+    expect_identical(sz_sys$source_ahu_has_duct_network, FALSE)
+    expect_equal(sz_sys$source_supply_fan_power_w, 250)
+    expect_equal(sz_sys$source_return_fan_power_w, 0)
+
+    # Multizone CAV with supply fan power only; absent return fan power stays NA_real_.
+    con_cav <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 2L,
+        supply_fan_power_kw = 0.6
+    )
+    on.exit(DBI::dbDisconnect(con_cav), add = TRUE)
+    cav_sys <- hvac__plan_airside_systems(con_cav)[[1L]]$system
+    expect_identical(cav_sys$source_ahu_has_duct_network, FALSE)
+    expect_equal(cav_sys$source_supply_fan_power_w, 600)
+    expect_true(is.na(cav_sys$source_return_fan_power_w))
+    expect_identical(typeof(cav_sys$source_return_fan_power_w), "double")
+
+    # Multizone VAV without AHU fan powers keeps NA_real_ on both sides and
+    # matches single-zone/multizone CAV column names and storage types identically.
+    con_vav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
+    vav_sys <- hvac__plan_airside_systems(con_vav)[[1L]]$system
+    expect_identical(vav_sys$source_ahu_has_duct_network, FALSE)
+    expect_true(is.na(vav_sys$source_supply_fan_power_w))
+    expect_true(is.na(vav_sys$source_return_fan_power_w))
+    expect_identical(names(sz_sys), names(cav_sys))
+    expect_identical(names(sz_sys), names(vav_sys))
+    expect_identical(
+        vapply(sz_sys, typeof, character(1L)),
+        vapply(vav_sys, typeof, character(1L))
+    )
+
+    # When AHURES > 0 on a direct airside reader call, source_ahu_has_duct_network
+    # is TRUE and source AHU fan-power mapping inputs stay NA_real_.
+    DBI::dbExecute(con_sz, "UPDATE AHU SET AHURES = 77")
+    sz_net <- hvac__single_zone_cav_source(con_sz, 1L)$system
+    expect_identical(sz_net$source_ahu_has_duct_network, TRUE)
+    expect_true(is.na(sz_net$source_supply_fan_power_w))
+    expect_true(is.na(sz_net$source_return_fan_power_w))
+})

@@ -687,6 +687,24 @@ conv__load <- function(ep, ..., .env = parent.frame()) {
     )
 }
 
+# Extract newly added object IDs from an eplusr::add_idf_object() result across
+# both legacy eplusr ($changed) and eplusr 0.18.0.9001+ ($modified). Uses
+# explicit is.null() checks to stay compatible with R versions earlier than 4.4.
+conv__added_object_ids <- function(add) {
+    if (is.null(add)) {
+        return(integer())
+    }
+    ids <- if (!is.null(add$changed)) {
+        add$changed
+    } else {
+        add$modified
+    }
+    if (is.null(ids)) {
+        return(integer())
+    }
+    ids
+}
+
 # Commit combined object/value tables into an in-memory Idf through the single
 # eplusr private-environment seam, updating internal order, UUID, and unsaved
 # state atomically. Accepts expanded list(object, value) pairs as well as
@@ -713,8 +731,9 @@ conv__commit_outputs <- function(ep, combined) {
         empty = TRUE,
         level = "draft"
     )
-    if (length(add$changed)) {
-        private$log_new_order(add$changed)
+    changed <- conv__added_object_ids(add)
+    if (length(changed) > 0L) {
+        private$log_new_order(changed)
         private$log_unsaved()
         private$log_new_uuid()
         private$update_idf_env(add)

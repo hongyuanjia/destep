@@ -175,6 +175,27 @@ test_that("solar__audit attaches target Building solar distribution resolution a
         fixed = TRUE
     )))
 
+    # Explicit minimal_shadowing propagates cleanly into target label and comments.
+    dist_min <- solar__distribution_record(
+        requested = "minimal_shadowing",
+        effective = "MinimalShadowing",
+        selection = "explicit_option",
+        n_solar_zones = 2L,
+        n_nonconvex_zones = 1L,
+        zones = dist_res$zones
+    )
+    audit_min <- solar__audit(db, distribution = dist_min)
+    expect_identical(
+        audit_min$target,
+        "EnergyPlus building-level solar algorithm (MinimalShadowing)"
+    )
+    expect_identical(audit_min$distribution, dist_min)
+    expect_true(any(grepl(
+        "destep solar distribution: requested=minimal_shadowing; effective=MinimalShadowing; selection=explicit_option; solar_zones=2; nonconvex_zones=1.",
+        solar__comments(audit_min),
+        fixed = TRUE
+    )))
+
     # Unevaluated distribution defaults to typed NAs and emits no summary line.
     uneval <- solar__coerce_distribution(NULL)
     expect_identical(uneval$requested, NA_character_)

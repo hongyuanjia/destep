@@ -62,6 +62,11 @@ hvac__descriptor_zones <- function(descriptor) {
     descriptor$zones
 }
 
+# Shared hot-water plant loop design temperature difference [K], consumed by
+# both Sizing:Plant and Coil:Heating:Water so coil UA autosizing matches the
+# prescribed 60 / 49 C hot-water boundary loop.
+HVAC_DIRECT_HOT_WATER_DESIGN_DELTA_T <- 11
+
 # Constant schedule names shared by native direct HVAC objects.
 hvac_direct__schedule_names <- function() {
     list(
@@ -381,10 +386,14 @@ hvac_direct__common_records <- function(
     }
 
     if (!"Sizing:Parameters" %in% existing_classes) {
+        # Apply a 1.25 heating sizing factor (standard EnergyPlus safety margin
+        # against cold-weather and morning pick-up coil under-sizing) while
+        # keeping cooling_sizing_factor = 1 so source design airflows and
+        # cooling capacities are preserved without artificial oversizing.
         push_spec(
             "Sizing:Parameters",
             list(
-                heating_sizing_factor = 1,
+                heating_sizing_factor = 1.25,
                 cooling_sizing_factor = 1,
                 timesteps_in_averaging_window = 12L
             )
@@ -1029,10 +1038,10 @@ hvac_direct__air_system_context <- function(descriptor, zone_nodes) {
         components = list(
             ret_fan_name = hvac__component_name(system_name, "Return Fan"),
             sup_fan_name = hvac__component_name(system_name, "Supply Fan"),
-            ret_fan_type = if (is_multi_cav) {
-                "Fan:ConstantVolume"
-            } else {
+            ret_fan_type = if (is_vav) {
                 "Fan:VariableVolume"
+            } else {
+                "Fan:ConstantVolume"
             },
             sup_fan_type = if (is_vav) {
                 "Fan:VariableVolume"
@@ -1094,15 +1103,13 @@ hvac_direct__air_fan_specs <- function(ctx) {
         air_outlet_node_name = nodes$sup_fan_out
     )
     if (comp$sup_fan_type == "Fan:VariableVolume") {
-        # Preserve native InletVaneDampers part-load curve independently of
-        # return-fan curve overrides.
         sup_fan_fields$fan_power_minimum_flow_rate_input_method <- "FixedFlowRate"
         sup_fan_fields$fan_power_minimum_air_flow_rate <- ctx$min_supply_flow
-        sup_fan_fields$fan_power_coefficient_1 <- 0.35071223
-        sup_fan_fields$fan_power_coefficient_2 <- 0.30850535
-        sup_fan_fields$fan_power_coefficient_3 <- -0.54137364
-        sup_fan_fields$fan_power_coefficient_4 <- 0.87198823
-        sup_fan_fields$fan_power_coefficient_5 <- 0
+        sup_fan_fields$fan_power_coefficient_1 <- options$supply_fan_power_coefficient_1
+        sup_fan_fields$fan_power_coefficient_2 <- options$supply_fan_power_coefficient_2
+        sup_fan_fields$fan_power_coefficient_3 <- options$supply_fan_power_coefficient_3
+        sup_fan_fields$fan_power_coefficient_4 <- options$supply_fan_power_coefficient_4
+        sup_fan_fields$fan_power_coefficient_5 <- options$supply_fan_power_coefficient_5
     }
 
     list(
@@ -1479,9 +1486,10 @@ hvac_direct__main_branch_and_coil_specs <- function(ctx, two_pipe, sched) {
             air_inlet_node_name = nodes$heat_air_in,
             air_outlet_node_name = nodes$heat_out,
             performance_input_method = "UFactorTimesAreaAndDesignWaterFlowRate",
-            rated_inlet_water_temperature = 82.2,
+            rated_inlet_water_temperature = options$hot_water_design_setpoint_c,
             rated_inlet_air_temperature = 16.6,
-            rated_outlet_water_temperature = 71.1,
+            rated_outlet_water_temperature = options$hot_water_design_setpoint_c -
+                HVAC_DIRECT_HOT_WATER_DESIGN_DELTA_T,
             rated_outlet_air_temperature = 32.2,
             rated_ratio_for_air_and_water_convection = options$heating_coil_rated_air_water_convection_ratio
         )
@@ -1610,6 +1618,51 @@ hvac_direct__main_branch_and_coil_specs <- function(ctx, two_pipe, sched) {
     )
 }
 
+# Compute saturation humidity ratio [kg_w/kg_da] at dry-bulb temperature
+# `temp_c` [C] and standard barometric pressure `pressure_pa` [Pa].
+hvac_direct__sat_humidity_ratio <- function(temp_c, pressure_pa = 101325) {
+    p_ws <- 611.2 * exp(17.67 * temp_c / (temp_c + 243.5))
+    0.621945 * p_ws / max(pressure_pa - p_ws, 1e-6)
+}
+
+# Derive Sizing:System cooling leaving-coil design air temperature [C] and
+# sub-saturated humidity ratio [kg_w/kg_da] by subtracting analytical
+# draw-through fan heat gain from `cool_design_t`, bounded safely above the
+# chilled-water design temperature (+1 K) without exceeding `cool_design_t`.
+hvac_direct__cooling_sizing_air_state <- function(cool_design_t, options) {
+    f_heat_sup <- options$supply_fan_motor_efficiency +
+        (1 - options$supply_fan_motor_efficiency) *
+            options$supply_fan_motor_in_air_fraction
+    f_heat_ret <- options$return_fan_motor_efficiency +
+        (1 - options$return_fan_motor_efficiency) *
+            options$return_fan_motor_in_air_fraction
+    # Divide total airstream fan work per unit airflow [Pa = J/m3] by standard
+    # dry-air volumetric heat capacity rho * c_p = 1.204 kg/m3 * 1006 J/(kg*K)
+    # at 20 C / 101325 Pa to obtain the draw-through temperature rise [K].
+    delta_t_fan <- ((options$supply_fan_delta_pressure_pa *
+        f_heat_sup /
+        options$supply_fan_total_efficiency) +
+        (options$return_fan_delta_pressure_pa *
+            f_heat_ret /
+            options$return_fan_total_efficiency)) /
+        (1.204 * 1006)
+    cool_sizing_t <- min(
+        cool_design_t,
+        max(
+            cool_design_t - delta_t_fan,
+            options$chilled_water_design_setpoint_c + 1.0
+        )
+    )
+    # Cap cooling design supply humidity at the 0.008 kg_w/kg_da EnergyPlus
+    # reference and at 0.9 * W_sat(cool_sizing_t) to guarantee a sub-saturated
+    # coil leaving state when fan-heat adjustment lowers cool_sizing_t.
+    cool_sizing_w <- min(
+        0.008,
+        0.9 * hvac_direct__sat_humidity_ratio(cool_sizing_t)
+    )
+    list(temperature_c = cool_sizing_t, humidity_ratio = cool_sizing_w)
+}
+
 # Build Sizing:System, Mixed Air NodeList, SetpointManager:MixedAir, and
 # path-specific supply temperature setpoint manager specs for one air system.
 hvac_direct__temp_setpoint_specs <- function(ctx) {
@@ -1624,7 +1677,17 @@ hvac_direct__temp_setpoint_specs <- function(ctx) {
     } else {
         1
     }
+    oa_flow <- system$outdoor_air_flow_m3_s[[1L]]
     cool_design_t <- system$cooling_design_supply_temperature_c[[1L]]
+    cool_sizing <- hvac_direct__cooling_sizing_air_state(cool_design_t, options)
+    # Size cooling coils for 100% outdoor air whenever an economizer can admit
+    # full outdoor air or fixed design OA reaches >= 99.9% of maximum supply
+    # flow (0.1% tolerance for unit-converted 100% OA systems).
+    full_oa_cooling <- system$economizer_type[[1L]] != "NoEconomizer" ||
+        oa_flow >= ctx$max_supply_flow * 0.999
+    # Size heating coils for 100% outdoor air when minimum supply flow is at or
+    # below minimum OA flow within a 0.1% floating-point boundary tolerance.
+    full_oa_heating <- ctx$min_supply_flow <= oa_flow * 1.001
     heat_design_t <- if (ctx$is_single_cav) {
         options$heating_coil_design_setpoint_c
     } else {
@@ -1697,12 +1760,12 @@ hvac_direct__temp_setpoint_specs <- function(ctx) {
             preheat_design_humidity_ratio = 0.008,
             precool_design_temperature = 11,
             precool_design_humidity_ratio = 0.008,
-            central_cooling_design_supply_air_temperature = cool_design_t,
+            central_cooling_design_supply_air_temperature = cool_sizing$temperature_c,
             central_heating_design_supply_air_temperature = heat_design_t,
             type_of_zone_sum_to_use = "NonCoincident",
-            `100_outdoor_air_in_cooling` = "No",
-            `100_outdoor_air_in_heating` = "No",
-            central_cooling_design_supply_air_humidity_ratio = 0.008,
+            `100_outdoor_air_in_cooling` = if (full_oa_cooling) "Yes" else "No",
+            `100_outdoor_air_in_heating` = if (full_oa_heating) "Yes" else "No",
+            central_cooling_design_supply_air_humidity_ratio = cool_sizing$humidity_ratio,
             central_heating_design_supply_air_humidity_ratio = 0.008,
             cooling_supply_air_flow_rate_method = "Flow/System",
             cooling_supply_air_flow_rate = ctx$max_supply_flow,
@@ -2345,7 +2408,11 @@ hvac_direct__plant_loop_records <- function(
                     } else {
                         design_options$hot_water_design_setpoint_c
                     },
-                    loop_design_temperature_difference = if (cold) 6.67 else 11
+                    loop_design_temperature_difference = if (cold) {
+                        6.67
+                    } else {
+                        HVAC_DIRECT_HOT_WATER_DESIGN_DELTA_T
+                    }
                 )
             ),
             c(

@@ -53,10 +53,16 @@ ideal_loads__convert <- function(dest, ep, compile = TRUE) {
         )
     }
 
-    converted <- ideal[ideal$CAN_CONVERT]
-    if (nrow(converted) == 0L) {
+    if (!any(ideal$CAN_CONVERT)) {
         return(NULL)
     }
+    data.table::set(
+        ideal,
+        NULL,
+        "MINIMUM_COOLING_SUPPLY_AIR_TEMPERATURE",
+        ideal_loads__min_cooling_supply_temp(dest, ideal)
+    )
+    converted <- ideal[ideal$CAN_CONVERT]
     # Handle optional equipment-list fields using the selected target IDD.
     use_sequential_fraction <-
         ideal_loads__supports_sequential_fraction(ep)
@@ -219,6 +225,133 @@ ideal_loads__has_humidity_setpoints <- function(ideal) {
         ideal$SET_RH_MAX_SCHEDULE != 0L
 }
 
+# Derive each humidity-controlled zone's static Minimum Cooling Supply Air
+# Temperature (C) from active-hour cooling setpoint and upper RH dew point so
+# sensible cooling does not incidentally over-dehumidify rooms with relaxed RH
+# bounds. Clamps to [13.0, min(T_cool_active) - 3.0] C to guarantee at least
+# 3 K sensible supply delta-T headroom while safely falling back to 13.0 C on
+# dry, non-humidity-controlled, low-setpoint, always-off, or BLOB-less fixtures.
+ideal_loads__min_cooling_supply_temp <- function(dest, ideal) {
+    base_temp <- 13.0
+    headroom_k <- 3.0
+    delta_buf <- 1.0
+    magnus_a <- 17.625
+    magnus_b <- 243.04
+
+    n <- if (is.null(ideal)) 0L else nrow(ideal)
+    if (n == 0L) {
+        return(numeric())
+    }
+    out <- rep(base_temp, n)
+
+    if (
+        is.null(dest) ||
+            !"SCHEDULE_YEAR" %in% db_list_tables(dest) ||
+            !db_has_fields(dest, "SCHEDULE_YEAR", c("SCHEDULE_ID", "DATA"))
+    ) {
+        return(out)
+    }
+
+    can_convert <- if ("CAN_CONVERT" %in% names(ideal)) {
+        !is.na(ideal$CAN_CONVERT) & ideal$CAN_CONVERT
+    } else {
+        rep(TRUE, n)
+    }
+    has_hum <- !is.na(ideal$HUMIDITY_CONTROL) & ideal$HUMIDITY_CONTROL
+    ac_id <- as.integer(ideal$AC_SCHEDULE_ID)
+    t_max_id <- as.integer(ideal$SET_T_MAX_SCHEDULE)
+    rh_max_id <- as.integer(ideal$SET_RH_MAX_SCHEDULE)
+
+    avail_ids <- schedule_store__index(dest)$SCHEDULE_ID
+    eligible <- can_convert &
+        has_hum &
+        !is.na(ac_id) &
+        ac_id > 0L &
+        !is.na(t_max_id) &
+        t_max_id > 0L &
+        !is.na(rh_max_id) &
+        rh_max_id > 0L &
+        !is.na(collapse::fmatch(ac_id, avail_ids)) &
+        !is.na(collapse::fmatch(t_max_id, avail_ids)) &
+        !is.na(collapse::fmatch(rh_max_id, avail_ids))
+
+    eligible_idx <- collapse::whichv(eligible, TRUE)
+    if (length(eligible_idx) == 0L) {
+        return(out)
+    }
+
+    # Deduplicate eligible rooms by (AC_SCHEDULE_ID, SET_T_MAX_SCHEDULE,
+    # SET_RH_MAX_SCHEDULE) so each unique tuple is evaluated once and each
+    # schedule ID is decoded once via the per-conversion schedule cache.
+    grp <- collapse::GRP(
+        list(
+            ac_id[eligible_idx],
+            t_max_id[eligible_idx],
+            rh_max_id[eligible_idx]
+        ),
+        sort = FALSE,
+        return.groups = TRUE,
+        return.order = FALSE
+    )
+    tuple_ac <- grp$groups[[1L]]
+    tuple_tmax <- grp$groups[[2L]]
+    tuple_rhmax <- grp$groups[[3L]]
+    n_tuples <- grp$N.groups
+
+    needed_ids <- schedule_store__clean_ids(tuple_ac, tuple_tmax, tuple_rhmax)
+    value_map <- schedule_store__read_values(
+        dest,
+        needed_ids,
+        context = "IdealLoads cooling supply temperature"
+    )
+
+    tuple_temp <- rep(base_temp, n_tuples)
+    for (i in seq_len(n_tuples)) {
+        ac <- value_map[[as.character(tuple_ac[[i]])]]
+        t_cool <- value_map[[as.character(tuple_tmax[[i]])]]
+        rh_max <- value_map[[as.character(tuple_rhmax[[i]])]]
+        if (is.null(ac) || is.null(t_cool) || is.null(rh_max)) {
+            next
+        }
+
+        on <- ac > 0
+        if (!any(on)) {
+            next
+        }
+        t_ceil <- collapse::fmin(t_cool[on], na.rm = FALSE) - headroom_k
+        if (!is.finite(t_ceil) || t_ceil <= base_temp) {
+            next
+        }
+
+        # Prefer strictly dehumidification-bounded active hours (0 < RH < 1)
+        # so unconstrained 100% RH off-season hours do not inflate the target;
+        # fall back to 0 < RH <= 1 when every active hour is at 100% RH.
+        sub <- on & (rh_max > 0) & (rh_max < 1)
+        if (!any(sub)) {
+            sub <- on & (rh_max > 0) & (rh_max <= 1)
+            if (!any(sub)) {
+                next
+            }
+        }
+
+        t_sub <- t_cool[sub]
+        gamma <- log(rh_max[sub]) + magnus_a * t_sub / (magnus_b + t_sub)
+        t_dp <- magnus_b * gamma / (magnus_a - gamma)
+        max_dp <- collapse::fmax(t_dp, na.rm = TRUE)
+        if (!is.finite(max_dp)) {
+            next
+        }
+
+        tuple_temp[[i]] <- round(
+            min(max(max_dp + delta_buf, base_temp), t_ceil),
+            2L
+        )
+    }
+
+    out[eligible_idx] <- tuple_temp[grp$group.id]
+    out
+}
+
 # Generate stable, per-room node and object names required by the EnergyPlus
 # zone equipment loop objects.
 ideal_loads__add_names <- function(ideal) {
@@ -318,6 +451,16 @@ ideal_loads__objects <- function(ep, ideal, compile = TRUE) {
         "Humidistat",
         "None"
     )
+    min_cool_temp <- if (
+        "MINIMUM_COOLING_SUPPLY_AIR_TEMPERATURE" %in% names(ideal)
+    ) {
+        data.table::fcoalesce(
+            as.numeric(ideal$MINIMUM_COOLING_SUPPLY_AIR_TEMPERATURE),
+            13.0
+        )
+    } else {
+        13.0
+    }
 
     conv__spec_records(
         ep,
@@ -329,7 +472,7 @@ ideal_loads__objects <- function(ep, ideal, compile = TRUE) {
             zone_exhaust_air_node_name = ideal$ZONE_EXHAUST_AIR_NODE_NAME,
             system_inlet_air_node_name = NULL,
             maximum_heating_supply_air_temperature = 50,
-            minimum_cooling_supply_air_temperature = 13,
+            minimum_cooling_supply_air_temperature = min_cool_temp,
             maximum_heating_supply_air_humidity_ratio = 0.0156,
             minimum_cooling_supply_air_humidity_ratio = 0.001,
             heating_limit = "NoLimit",

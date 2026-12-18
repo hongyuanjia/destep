@@ -1336,3 +1336,95 @@ test_that("storey_multiplier = 'expand' preserves IdealLoads availability, ZoneC
     act_tbl <- idf$to_table(class = "EnergyManagementSystem:Actuator")
     expect_true(all(tol$availability_schedule %in% act_tbl[index == 2L]$value))
 })
+
+test_that("storey_multiplier = 'expand' preserves per-zone derived IdealLoads Minimum Cooling Supply Air Temperature across ::L clones", {
+    con <- storey_expand_test__build_db(
+        multiples = c(1L, 3L, 1L),
+        include_window = FALSE,
+        include_shading = FALSE,
+        include_moisture = FALSE,
+        include_mixing = FALSE
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    # Add lower/upper RH schedules (30%, 80%, 60%) so Room A types derive
+    # 23.0 C (26 C / 80% RH, 3 K headroom cap) and Room B types derive
+    # 18.64 C (26 C / 60% RH, dew point + 1 K buffer).
+    DBI::dbExecute(
+        con,
+        "INSERT INTO SCHEDULE_YEAR (SCHEDULE_ID, NAME, TYPE, DATA) VALUES (6, 'Sch_RH_Min', 1, ?)",
+        params = list(list(destep_test_schedule_blob(rep(0.30, 8760L))))
+    )
+    DBI::dbExecute(
+        con,
+        "INSERT INTO SCHEDULE_YEAR (SCHEDULE_ID, NAME, TYPE, DATA) VALUES (7, 'Sch_RH_Max80', 1, ?)",
+        params = list(list(destep_test_schedule_blob(rep(0.80, 8760L))))
+    )
+    DBI::dbExecute(
+        con,
+        "INSERT INTO SCHEDULE_YEAR (SCHEDULE_ID, NAME, TYPE, DATA) VALUES (8, 'Sch_RH_Max60', 1, ?)",
+        params = list(list(destep_test_schedule_blob(rep(0.60, 8760L))))
+    )
+    DBI::dbExecute(
+        con,
+        "UPDATE ROOM_TYPE_DATA SET SET_RH_MIN_SCHEDULE = 6, SET_RH_MAX_SCHEDULE = 7 WHERE ID = 1"
+    )
+    rtd2 <- DBI::dbGetQuery(con, "SELECT * FROM ROOM_TYPE_DATA WHERE ID = 1")
+    rtd2$ID <- 2L
+    rtd2$NAME <- "OfficeModRH"
+    rtd2$SET_RH_MAX_SCHEDULE <- 8L
+    DBI::dbAppendTable(con, "ROOM_TYPE_DATA", rtd2)
+    DBI::dbExecute(con, "UPDATE ROOM SET TYPE = 2 WHERE ID IN (2, 4, 6)")
+
+    idf <- suppressWarnings(to_idf(
+        con,
+        "26.1",
+        options = destep_opts(
+            run_period = c(1L, 1L),
+            hvac = "ideal_loads",
+            storey_multiplier = "expand"
+        )
+    ))
+
+    expect_true(idf$is_valid())
+    il_tbl <- idf$to_table(class = "ZoneHVAC:IdealLoadsAirSystem")
+    il_name_by_id <- stats::setNames(
+        il_tbl[field == "Name"]$value,
+        as.character(il_tbl[field == "Name"]$id)
+    )
+    tmin_rows <- il_tbl[field == "Minimum Cooling Supply Air Temperature"]
+    tmin_by_obj <- stats::setNames(
+        as.numeric(tmin_rows$value),
+        unname(il_name_by_id[as.character(tmin_rows$id)])
+    )
+
+    high_rh_objs <- c(
+        "R1A Ideal Loads",
+        "R2A Ideal Loads::L1",
+        "R2A Ideal Loads::L2",
+        "R2A Ideal Loads::L3",
+        "R3A Ideal Loads"
+    )
+    mod_rh_objs <- c(
+        "R1B Ideal Loads",
+        "R2B Ideal Loads::L1",
+        "R2B Ideal Loads::L2",
+        "R2B Ideal Loads::L3",
+        "R3B Ideal Loads"
+    )
+    expect_setequal(names(tmin_by_obj), c(high_rh_objs, mod_rh_objs))
+    expect_equal(unname(tmin_by_obj[high_rh_objs]), rep(23.0, 5L))
+    expect_equal(unname(tmin_by_obj[mod_rh_objs]), rep(18.64, 5L))
+
+    expect_true(all(
+        as.numeric(
+            il_tbl[
+                field == "Minimum Cooling Supply Air Humidity Ratio"
+            ]$value
+        ) ==
+            0.001
+    ))
+    expect_true(all(
+        il_tbl[field == "Dehumidification Control Type"]$value == "Humidistat"
+    ))
+})

@@ -14,7 +14,11 @@ hvac_test__synthetic_dest <- function(
     supply_rh_min = 0,
     supply_rh_max = 1,
     supply_t_min = 14,
-    supply_t_max = if (ac_sys_type == 0L && n_rooms == 1L) 32 else 14
+    supply_t_max = if (ac_sys_type == 0L && n_rooms == 1L) 32 else 14,
+    min_fresh_air_m3_h = 120 * n_rooms,
+    max_fresh_air_m3_h = 360 * n_rooms,
+    supply_fan_power_kw = NULL,
+    return_fan_power_kw = NULL
 ) {
     con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
     room_ids <- seq_len(n_rooms)
@@ -66,8 +70,8 @@ hvac_test__synthetic_dest <- function(
             AC_SYS_TYPE = as.integer(ac_sys_type),
             WATER_TYPE = 0L,
             FRESH_AIR_TYPE = as.integer(fresh_air_type),
-            MIN_FRESH_AIR_VOLUME = 120 * n_rooms,
-            MAX_FRESH_AIR_VOLUME = 360 * n_rooms,
+            MIN_FRESH_AIR_VOLUME = min_fresh_air_m3_h,
+            MAX_FRESH_AIR_VOLUME = max_fresh_air_m3_h,
             SUPPLY_T_MIN = 6L,
             SUPPLY_T_MAX = 7L,
             SUPPLY_STATE_FLAG = 0L,
@@ -94,25 +98,50 @@ hvac_test__synthetic_dest <- function(
             EXT_PROPERTY = 200L
         )
     )
-    DBI::dbWriteTable(
-        con,
-        "EXT_PROPERTY",
-        data.frame(
-            PROPERTY_ID = c(100L, 101L, 200L, 201L, 202L, 203L),
-            NEXT_PROPERTY = c(101L, 0L, 201L, 202L, 203L, 0L),
-            NAME = c(
-                "AC_SYS_MINF_SCH",
-                "AC_SYS_MAXF_SCH",
-                "AHU_WATER_TYPE",
-                "AHU_TWO_PIPE_WATER_SCH",
-                "AHU_FOUR_PIPE_COLD_WATER_SCH",
-                "AHU_FOUR_PIPE_HOT_WATER_SCH"
-            ),
-            TYPE = rep(0L, 6L),
-            DATA_LONG = c(11L, 12L, as.integer(water_type), 8L, 9L, 10L),
-            DATA_DOUBLE = rep(0, 6L)
-        )
+    ext_props <- data.frame(
+        PROPERTY_ID = c(100L, 101L, 200L, 201L, 202L, 203L),
+        NEXT_PROPERTY = c(101L, 0L, 201L, 202L, 203L, 0L),
+        NAME = c(
+            "AC_SYS_MINF_SCH",
+            "AC_SYS_MAXF_SCH",
+            "AHU_WATER_TYPE",
+            "AHU_TWO_PIPE_WATER_SCH",
+            "AHU_FOUR_PIPE_COLD_WATER_SCH",
+            "AHU_FOUR_PIPE_HOT_WATER_SCH"
+        ),
+        TYPE = rep(0L, 6L),
+        DATA_LONG = c(11L, 12L, as.integer(water_type), 8L, 9L, 10L),
+        DATA_DOUBLE = rep(0, 6L)
     )
+    extra_ids <- integer()
+    extra_names <- character()
+    extra_vals <- numeric()
+    if (!is.null(supply_fan_power_kw)) {
+        extra_ids <- c(extra_ids, 204L)
+        extra_names <- c(extra_names, "AHU_POWER_OF_SUPPLY_FAN")
+        extra_vals <- c(extra_vals, as.numeric(supply_fan_power_kw))
+    }
+    if (!is.null(return_fan_power_kw)) {
+        extra_ids <- c(extra_ids, 205L)
+        extra_names <- c(extra_names, "AHU_POWER_OF_RETURN_FAN")
+        extra_vals <- c(extra_vals, as.numeric(return_fan_power_kw))
+    }
+    if (length(extra_ids) > 0L) {
+        ext_props$NEXT_PROPERTY[[nrow(ext_props)]] <- extra_ids[[1L]]
+        next_ids <- c(extra_ids[-1L], 0L)
+        ext_props <- rbind(
+            ext_props,
+            data.frame(
+                PROPERTY_ID = extra_ids,
+                NEXT_PROPERTY = next_ids,
+                NAME = extra_names,
+                TYPE = rep(0L, length(extra_ids)),
+                DATA_LONG = rep(0L, length(extra_ids)),
+                DATA_DOUBLE = extra_vals
+            )
+        )
+    }
+    DBI::dbWriteTable(con, "EXT_PROPERTY", ext_props)
     two_pipe_values <- rep(c(rep(7, 4380L), rep(60, 4380L)), length.out = 8760L)
     schedule_specs <- list(
         list(id = 1L, name = "AC Avail", values = rep(1, 8760L)),
