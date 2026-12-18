@@ -205,6 +205,9 @@ test_that("destep_opts eagerly validates hvac_options overrides at construction 
         list(return_fan_motor_efficiency = 0),
         list(return_fan_motor_in_air_fraction = -0.1),
         list(return_fan_delta_pressure_pa = -10),
+        list(supply_fan_power_coefficient_1 = "0.2"),
+        list(supply_fan_power_coefficient_3 = NA_real_),
+        list(supply_fan_power_coefficient_5 = Inf),
         list(return_fan_power_coefficient_1 = "0.2"),
         list(return_fan_power_coefficient_3 = NA_real_),
         list(return_fan_power_coefficient_5 = Inf),
@@ -231,12 +234,17 @@ test_that("destep_opts eagerly validates hvac_options overrides at construction 
         )
     }
 
-    # Valid overrides across all 17 accepted keys succeed, including exact boundaries.
+    # Valid overrides across all 22 accepted keys succeed, including exact boundaries.
     valid <- list(
         supply_fan_total_efficiency = 1,
         supply_fan_delta_pressure_pa = 0,
         supply_fan_motor_efficiency = 0.85,
         supply_fan_motor_in_air_fraction = 0,
+        supply_fan_power_coefficient_1 = 0,
+        supply_fan_power_coefficient_2 = 0,
+        supply_fan_power_coefficient_3 = 0,
+        supply_fan_power_coefficient_4 = 1,
+        supply_fan_power_coefficient_5 = 0,
         return_fan_total_efficiency = 0.75,
         return_fan_delta_pressure_pa = 0,
         return_fan_motor_efficiency = 1,

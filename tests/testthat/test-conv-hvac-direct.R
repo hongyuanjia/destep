@@ -321,7 +321,7 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
     expect_identical(
         sz_branch$object_type,
         c(
-            "Fan:VariableVolume",
+            "Fan:ConstantVolume",
             "AirLoopHVAC:OutdoorAirSystem",
             "Coil:Heating:Water",
             "Coil:Cooling:Water",
@@ -520,7 +520,13 @@ test_that("native direct HVAC preserves Main Branch topology, controller order, 
         as.numeric(vav_fans[["Fan Power Coefficient 1"]][
             grepl("Supply Fan$", vav_fans$Name)
         ]),
-        0.35071223
+        0
+    )
+    expect_equal(
+        as.numeric(vav_fans[["Fan Power Coefficient 4"]][
+            grepl("Supply Fan$", vav_fans$Name)
+        ]),
+        1
     )
 
     # 4. Multi-system shared 4-pipe water loops preserve per-system coil ordering
@@ -795,6 +801,106 @@ test_that("hvac_direct__build performs zero in-place SimulationControl mutation 
         expect_identical(
             eplusr::get_priv_env(ep_defer)$idf_env()$object$comment,
             eplusr::get_priv_env(ep_eager)$idf_env()$object$comment,
+            info = cfg$label
+        )
+    }
+})
+
+test_that("Plan G1 and symmetric VAV fan overrides validate across 9.0.1 to 26.2.0 with deferred parity", {
+    versions <- c("9.0.1", "9.1.0", "9.2.0", "23.1.0", "26.2.0")
+
+    con_sz <- hvac_test__synthetic_dest(
+        ac_sys_type = 0L,
+        n_rooms = 1L,
+        supply_fan_power_kw = 0.25,
+        return_fan_power_kw = 0
+    )
+    on.exit(DBI::dbDisconnect(con_sz), add = TRUE)
+
+    con_vav <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L,
+        supply_fan_power_kw = 0.6,
+        return_fan_power_kw = 0.2
+    )
+    on.exit(DBI::dbDisconnect(con_vav), add = TRUE)
+
+    con_vav_fallback <- hvac_test__synthetic_dest(
+        ac_sys_type = 1L,
+        n_rooms = 2L
+    )
+    on.exit(DBI::dbDisconnect(con_vav_fallback), add = TRUE)
+
+    for (ver in versions) {
+        out_sz <- hvac_test__commit(con_sz, hvac_test__base_idf(con_sz, ver))
+        expect_true(out_sz$model$is_valid("final"), info = paste("SZ G1", ver))
+        expect_equal(out_sz$model$object_num(class = "Fan:ConstantVolume"), 2L)
+        expect_equal(out_sz$model$object_num(class = "Fan:VariableVolume"), 0L)
+
+        out_vav <- hvac_test__commit(con_vav, hvac_test__base_idf(con_vav, ver))
+        expect_true(
+            out_vav$model$is_valid("final"),
+            info = paste("VAV G1", ver)
+        )
+        expect_equal(out_vav$model$object_num(class = "Fan:VariableVolume"), 2L)
+
+        out_fb <- hvac_test__commit(
+            con_vav_fallback,
+            hvac_test__base_idf(con_vav_fallback, ver),
+            options = destep_hvac_opts(
+                supply_fan_power_coefficient_1 = 0.1,
+                supply_fan_power_coefficient_4 = 0.9
+            )
+        )
+        expect_true(
+            out_fb$model$is_valid("final"),
+            info = paste("VAV fallback+override", ver)
+        )
+        fb_fans <- out_fb$model$to_table(
+            class = "Fan:VariableVolume",
+            wide = TRUE
+        )
+        sup_row <- which(grepl("Supply Fan$", fb_fans$Name))
+        ret_row <- which(grepl("Return Fan$", fb_fans$Name))
+        expect_equal(
+            as.numeric(unlist(fb_fans[
+                sup_row,
+                paste("Fan Power Coefficient", 1:5),
+                with = FALSE
+            ])),
+            c(0.1, 0, 0, 0.9, 0),
+            info = ver
+        )
+        expect_equal(
+            as.numeric(unlist(fb_fans[
+                ret_row,
+                paste("Fan Power Coefficient", 1:5),
+                with = FALSE
+            ])),
+            c(0, 0, 0, 1, 0),
+            info = ver
+        )
+    }
+
+    # Deferred vs eager exact parity for Plan G1 single-zone CAV and VAV.
+    for (cfg in list(
+        list(label = "sz_g1", con = con_sz),
+        list(label = "vav_g1", con = con_vav)
+    )) {
+        ep_eager <- hvac_test__base_idf(cfg$con, "26.2.0")
+        ep_defer <- hvac_test__base_idf(cfg$con, "26.2.0")
+        conv__commit_outputs(
+            ep_eager,
+            hvac__convert(cfg$con, ep_eager, compile = TRUE)
+        )
+        conv__commit_outputs(
+            ep_defer,
+            hvac__convert(cfg$con, ep_defer, compile = FALSE)
+        )
+        expect_true(ep_eager$is_valid("final"), info = cfg$label)
+        expect_identical(
+            ep_defer$to_table(),
+            ep_eager$to_table(),
             info = cfg$label
         )
     }
