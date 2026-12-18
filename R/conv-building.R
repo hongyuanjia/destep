@@ -214,12 +214,15 @@ building__solar_receiving_zones <- function(
 }
 
 # Resolve target EnergyPlus Building Solar Distribution from the requested
-# destep_opts(solar_distribution = ...) setting and final zone geometry.
+# destep_opts(solar_distribution = ...) setting, final zone geometry, and
+# active exterior shading provenance (evaluated after optional storey
+# expansion so MinimalShadowing warns on the exact final shading set).
 building__resolve_solar_distribution <- function(
     requested,
     surface_table,
     window_table,
     door_table = NULL,
+    shading_table = NULL,
     profile = eplus_geom__profile()
 ) {
     requested <- match.arg(requested, DEST_SOLAR_DISTRIBUTION_MODES)
@@ -268,6 +271,42 @@ building__resolve_solar_distribution <- function(
         } else {
             effective <- "FullExterior"
             selection <- "auto_nonconvex_fallback"
+        }
+    } else if (identical(requested, "minimal_shadowing")) {
+        effective <- "MinimalShadowing"
+        selection <- "explicit_option"
+        # MinimalShadowing disables exterior attached/detached shading polygons
+        # in EnergyPlus; warn explicitly whenever active exterior shading exists.
+        if (!is.null(shading_table) && nrow(shading_table) > 0L) {
+            n_shading <- nrow(shading_table)
+            shading_names <- if ("SHADING_NAME" %in% names(shading_table)) {
+                paste0(
+                    " (",
+                    paste(
+                        utils::head(shading_table$SHADING_NAME, 10L),
+                        collapse = ", "
+                    ),
+                    if (n_shading > 10L) ", ..." else "",
+                    ")"
+                )
+            } else {
+                ""
+            }
+            warn(
+                sprintf(
+                    paste(
+                        "solar_distribution = 'minimal_shadowing' was",
+                        "explicitly requested, but the model contains %d",
+                        "active exterior shading surface(s)",
+                        "(Shading:Zone:Detailed / Shading:Building:Detailed)%s",
+                        "that EnergyPlus MinimalShadowing will ignore."
+                    ),
+                    n_shading,
+                    shading_names
+                ),
+                class = "destep_minimal_shadowing_with_exterior_shading",
+                shading = data.table::copy(shading_table)
+            )
         }
     } else if (identical(requested, "full_exterior")) {
         effective <- "FullExterior"
@@ -318,7 +357,7 @@ building__convert <- function(
     if (!is.null(solar_distribution)) {
         checkmate::assert_choice(
             solar_distribution,
-            c("FullExterior", "FullInteriorAndExterior")
+            c("MinimalShadowing", "FullExterior", "FullInteriorAndExterior")
         )
     }
     bld <- DBI::dbGetQuery(dest, "SELECT BUILDING_ID AS ID, NAME FROM BUILDING")

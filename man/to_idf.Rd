@@ -154,8 +154,11 @@ Terrain and shading-update settings retain EnergyPlus defaults. Building
 \code{\link[=destep_opts]{destep_opts()}}, automatically selecting \code{"FullInteriorAndExterior"} when
 at least one exterior window or \code{GlassDoor} exists and every solar-receiving
 zone is closed and 3-D convex, or safely retaining \code{"FullExterior"}
-otherwise. Edit the returned \link[eplusr:Idf]{eplusr::Idf} to customize other target
-simulation settings.
+otherwise. Passing \code{solar_distribution = "minimal_shadowing"} explicitly
+writes \code{"MinimalShadowing"} and emits a
+\code{destep_minimal_shadowing_with_exterior_shading} warning if the final model
+contains active exterior shading surfaces. Edit the returned \link[eplusr:Idf]{eplusr::Idf}
+to customize other target simulation settings.
 }
 
 \examples{

@@ -162,6 +162,7 @@ EP_HEAT_TRANSFER_SURFACE_TYPES <- c("Wall", "Floor", "Ceiling", "Roof")
 # Supported values for destep_opts(solar_distribution = ...).
 DEST_SOLAR_DISTRIBUTION_MODES <- c(
     "auto",
+    "minimal_shadowing",
     "full_exterior",
     "full_interior_and_exterior"
 )
