@@ -1847,3 +1847,73 @@ test_that("bounded sliver omission, rejection guards, and notch cleanup behave c
         tolerance = 1e-4
     )
 })
+
+test_that("KIND = 4 ground enclosures map vertical walls to Wall and earth-covered ceilings to Roof", {
+    con <- DBI::dbConnect(RSQLite::SQLite(), ":memory:")
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    w <- function(nm, df) DBI::dbWriteTable(con, nm, df)
+    w("STOREY", data.frame(ID = 1L, NAME = "B1", MULTIPLE = 1L))
+    w("ROOM", data.frame(ID = 1:2, NAME = c("Basement", "R2"), OF_STOREY = 1L))
+    w("OUTSIDE", data.frame(OUTSIDE_ID = 1L, NAME = "OUTSIDE"))
+    w("GROUND", data.frame(GROUND_ID = 2L, NAME = "GROUND"))
+    w("SHADING", data.frame(ID = integer(), NAME = character()))
+    for (tbl in c(
+        "SYS_OUTWALL",
+        "SYS_INWALL",
+        "SYS_ROOF",
+        "SYS_MIDDLEFLOOR",
+        "SYS_AIRFLOOR"
+    )) {
+        w(tbl, data.frame(STRUCT_ID = integer(), CNAME = character()))
+    }
+    w("SYS_GROUNDFLOOR", data.frame(STRUCT_ID = 1L, CNAME = "ConcreteGround"))
+    w("PLANE", data.frame(PLANE_ID = 1L, GEOMETRY = 1L))
+    w("GEOMETRY", data.frame(GEOMETRY_ID = 1L, BOUNDARY_LOOP_ID = 1L))
+    w(
+        "POINT",
+        data.frame(POINT_ID = 1:4, X = c(0, 4, 4, 0), Y = c(0, 0, 4, 4), Z = 0)
+    )
+    w(
+        "LOOP_POINT",
+        data.frame(OF_GEOMETRY = 1L, LOOP_ID = 1L, POINT = 1:4, POINT_NO = 0:3)
+    )
+    w(
+        "MAIN_ENCLOSURE",
+        data.frame(
+            ID = 1:3,
+            SIDE1 = c(11L, 21L, 31L),
+            SIDE2 = c(12L, 22L, 32L),
+            KIND = 4L,
+            CONSTRUCTION = 1L,
+            MIDDLE_PLANE = 1L
+        )
+    )
+    w(
+        "SURFACE",
+        data.frame(
+            SURFACE_ID = c(11L, 12L, 21L, 22L, 31L, 32L),
+            NAME = ".",
+            TYPE = c(4L, 2L, 0L, 2L, 5L, 2L),
+            OF_ROOM = c(1L, 2L, 1L, 2L, 1L, 2L),
+            AZIMUTH = c(999, -999, 270, 90, -999, 999),
+            TILT = c(0, 0, 90, 90, 0, 0),
+            ABSORB_COEF = 0.55,
+            BLACKNESS = 0.85,
+            VENTILATION_COEF = 3.5
+        )
+    )
+
+    conv__update_names(con, tables = "SURFACE")
+    src <- surface__source_table(con, eplus_geom__profile())
+    rm_faces <- unique(src[
+        !TYPE_SURFACE %in% DEST_SURFACE_TYPE$exterior_exposed,
+        .(ID, NAME, TYPE, BOUNDARY)
+    ])[order(ID)]
+    expect_identical(
+        rm_faces$NAME,
+        c("Basement Floor", "Basement Wall", "Basement Roof")
+    )
+    expect_identical(rm_faces$TYPE, c("Floor", "Wall", "Roof"))
+    expect_true(all(rm_faces$BOUNDARY == "Ground"))
+})

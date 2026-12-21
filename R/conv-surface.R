@@ -318,13 +318,17 @@ surface__source_table <- function(dest, geometry_profile) {
             S.NAME                                         AS NAME,
             E.KIND                                         AS KIND_ENCLOSURE,
             S.TYPE                                         AS TYPE_SURFACE,
-            -- KIND describes the construction role, but KIND 5 is a shared
-            -- floor/ceiling construction whose room-side role depends on its
-            -- DeST direction sentinel. KIND 6 is an exposed floor and must not
-            -- be treated as a roof, otherwise its normal is forced upward.
+            -- KIND describes the construction role, but KIND 4 (SYS_GROUNDFLOOR)
+            -- is also used by DeST for underground basement walls (TILT = 90)
+            -- and earth-covered ceilings (AZIMUTH = -999), while KIND 5 is a
+            -- shared floor/ceiling construction whose room-side role depends on
+            -- its DeST direction sentinel. KIND 6 is an exposed floor and must
+            -- not be treated as a roof, otherwise its normal is forced upward.
             CASE
                 WHEN E.KIND = %d OR E.KIND = %d THEN 'Wall'
                 WHEN E.KIND = %d                THEN 'Roof'
+                WHEN E.KIND = %d AND S.AZIMUTH = %g THEN 'Roof'
+                WHEN E.KIND = %d AND S.TILT >= 45 AND S.TILT <= 135 THEN 'Wall'
                 WHEN E.KIND = %d                THEN 'Floor'
                 WHEN E.KIND = %d AND S.AZIMUTH = %g THEN 'Floor'
                 WHEN E.KIND = %d                THEN 'Ceiling'
@@ -403,6 +407,9 @@ surface__source_table <- function(dest, geometry_profile) {
             DEST_ENCLOSURE_KIND$outwall,
             DEST_ENCLOSURE_KIND$inwall,
             DEST_ENCLOSURE_KIND$roof,
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_AZIMUTH_SENTINEL$roof_up,
+            DEST_ENCLOSURE_KIND$floor,
             DEST_ENCLOSURE_KIND$floor,
             DEST_ENCLOSURE_KIND$ground_floor,
             DEST_AZIMUTH_SENTINEL$floor_down,

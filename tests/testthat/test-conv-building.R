@@ -313,11 +313,25 @@ test_that("building__resolve_solar_distribution handles convex, glazing, paired 
     )
     DBI::dbWriteTable(dest, "ENVIRONMENT", data.frame(SOUTH_DIRECTION = 270))
     sd_idx <- ep$definition("Building")$field_index("Solar Distribution")
+    min_wd_idx <- ep$definition("Building")$field_index(
+        "Minimum Number of Warmup Days"
+    )
+    max_wd_idx <- ep$definition("Building")$field_index(
+        "Maximum Number of Warmup Days"
+    )
     for (sd_mode in c("FullInteriorAndExterior", "MinimalShadowing")) {
         bld <- building__convert(dest, ep, solar_distribution = sd_mode)
         expect_identical(
             bld$objects$value[field_index == sd_idx, value_chr],
             sd_mode
+        )
+        expect_identical(
+            bld$objects$value[field_index == min_wd_idx, value_num],
+            6
+        )
+        expect_identical(
+            bld$objects$value[field_index == max_wd_idx, value_num],
+            50
         )
     }
 })
