@@ -117,14 +117,166 @@ storey_expand__first_field_index <- function(ep, class, candidates) {
     as.integer(schema$field_index[[found[[1L]]]])
 }
 
+# Aggregate audited horizontal geometry repair deltas (omitted sub-cm slivers
+# and simplified sub-cm notches) by (room, side_role) so prismatic balance
+# validation restores exact source areas before checking |raw_fl - raw_cl|.
+storey_expand__horizontal_repair_deltas <- function(dest, geometry_repairs) {
+    empty_dt <- data.table::data.table(
+        room = character(),
+        side_role = character(),
+        signed_delta = numeric(),
+        abs_delta = numeric()
+    )
+    if (is.null(geometry_repairs) || !is.list(geometry_repairs)) {
+        return(empty_dt)
+    }
+    os <- geometry_repairs$omitted_slivers
+    sn <- geometry_repairs$simplified_notches
+    has_os <- data.table::is.data.table(os) && nrow(os) > 0L
+    has_sn <- data.table::is.data.table(sn) && nrow(sn) > 0L
+    if (!has_os && !has_sn) {
+        return(empty_dt)
+    }
+
+    plane_chunks <- vector("list", as.integer(has_os) + as.integer(has_sn))
+    ci <- 0L
+    if (has_os) {
+        ci <- ci + 1L
+        plane_chunks[[ci]] <- data.table::data.table(
+            source_plane = as.integer(os$source_plane),
+            signed_delta = as.numeric(os$raw_area),
+            abs_delta = abs(as.numeric(os$raw_area))
+        )
+    }
+    if (has_sn) {
+        ci <- ci + 1L
+        sd <- as.numeric(sn$raw_area) - as.numeric(sn$kept_area)
+        plane_chunks[[ci]] <- data.table::data.table(
+            source_plane = as.integer(sn$source_plane),
+            signed_delta = sd,
+            abs_delta = abs(sd)
+        )
+    }
+    plane_all <- data.table::rbindlist(plane_chunks)
+    valid_p <- which(
+        !is.na(plane_all$source_plane) &
+            is.finite(plane_all$signed_delta) &
+            is.finite(plane_all$abs_delta)
+    )
+    if (length(valid_p) == 0L) {
+        return(empty_dt)
+    }
+    plane_all <- collapse::ss(plane_all, valid_p)
+    g_p <- collapse::GRP(plane_all$source_plane, sort = FALSE)
+    plane_dt <- data.table::data.table(
+        plane = g_p$groups[[1L]],
+        signed_delta = collapse::fsum(
+            plane_all$signed_delta,
+            g_p,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        ),
+        abs_delta = collapse::fsum(
+            plane_all$abs_delta,
+            g_p,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+    )
+
+    in_list <- paste(plane_dt$plane, collapse = ", ")
+    horiz_kinds <- paste(
+        c(
+            DEST_ENCLOSURE_KIND$roof,
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_ENCLOSURE_KIND$ground_floor,
+            DEST_ENCLOSURE_KIND$air_floor
+        ),
+        collapse = ", "
+    )
+    ext_types <- paste(DEST_SURFACE_TYPE$exterior_exposed, collapse = ", ")
+    map_df <- DBI::dbGetQuery(
+        dest,
+        sprintf(
+            "
+            SELECT DISTINCT
+                ROOM.NAME AS room,
+                E.PLANE AS plane,
+                CASE
+                    WHEN E.KIND = %d THEN 'Ceiling'
+                    WHEN E.KIND = %d OR E.KIND = %d THEN 'Floor'
+                    WHEN E.KIND = %d AND S.AZIMUTH = %g THEN 'Floor'
+                    WHEN E.KIND = %d THEN 'Ceiling'
+                END AS side_role
+            FROM (
+                SELECT SIDE1 AS SURFACE_ID, KIND, MIDDLE_PLANE AS PLANE
+                FROM MAIN_ENCLOSURE
+                WHERE MIDDLE_PLANE IN (%s)
+                UNION ALL
+                SELECT SIDE2 AS SURFACE_ID, KIND, MIDDLE_PLANE AS PLANE
+                FROM MAIN_ENCLOSURE
+                WHERE MIDDLE_PLANE IN (%s)
+            ) E
+            INNER JOIN SURFACE S
+                ON E.SURFACE_ID = S.SURFACE_ID
+            INNER JOIN ROOM
+                ON S.OF_ROOM = ROOM.ID
+            WHERE S.TYPE NOT IN (%s)
+                AND E.KIND IN (%s)
+            ",
+            DEST_ENCLOSURE_KIND$roof,
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_ENCLOSURE_KIND$air_floor,
+            DEST_ENCLOSURE_KIND$ground_floor,
+            DEST_AZIMUTH_SENTINEL$floor_down,
+            DEST_ENCLOSURE_KIND$ground_floor,
+            in_list,
+            in_list,
+            ext_types,
+            horiz_kinds
+        )
+    )
+    if (nrow(map_df) == 0L) {
+        return(empty_dt)
+    }
+    p_idx <- collapse::fmatch(as.integer(map_df$plane), plane_dt$plane)
+    keep_m <- collapse::whichNA(p_idx, invert = TRUE)
+    if (length(keep_m) == 0L) {
+        return(empty_dt)
+    }
+    rm_vec <- as.character(map_df$room[keep_m])
+    sr_vec <- as.character(map_df$side_role[keep_m])
+    sd_vec <- plane_dt$signed_delta[p_idx[keep_m]]
+    ad_vec <- plane_dt$abs_delta[p_idx[keep_m]]
+    g_rs <- collapse::GRP(list(room = rm_vec, side_role = sr_vec), sort = FALSE)
+    data.table::data.table(
+        room = g_rs$groups$room,
+        side_role = g_rs$groups$side_role,
+        signed_delta = collapse::fsum(
+            sd_vec,
+            g_rs,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        ),
+        abs_delta = collapse::fsum(
+            ad_vec,
+            g_rs,
+            na.rm = FALSE,
+            use.g.names = FALSE
+        )
+    )
+}
+
 # Validate STOREY records, sort storeys by surf_z_min ascending anchored at z = 0,
 # compute DeltaZ_base(i), and fail closed on physical HVAC, multi-storey voids,
-# repeated ground contact, or non-prismatic rooms (|fl_area - cl_area| > 0.01 m2).
+# repeated ground contact, or non-prismatic rooms (|fl_area - cl_area| > 0.01 m2
+# after restoring bounded audited horizontal geometry repairs).
 storey_expand__validate_and_plan <- function(
     dest,
     zone_table,
     surface_table,
-    hvac_mode
+    hvac_mode,
+    geometry_repairs = NULL
 ) {
     storey_dt <- data.table::copy(db__read_table_cached(dest, "STOREY"))
     if (is.null(storey_dt) || nrow(storey_dt) == 0L) {
@@ -489,7 +641,9 @@ storey_expand__validate_and_plan <- function(
         }
 
         # 4) Check per-room prismatic floor/ceiling area balance and flatness on
-        #    every M > 1 storey (|fl_area - cl_area| <= 0.01 m2).
+        #    every M > 1 storey (|fl_area - cl_area| <= 0.01 m2, or balanced
+        #    within 0.01 m2 after restoring bounded audited sub-cm horizontal
+        #    geometry repairs).
         multi_meta <- surf_meta[surf_meta$storey_id %in% multi_sids]
         multi_rooms <- unique(multi_meta[,
             c("room", "storey_id"),
@@ -498,9 +652,52 @@ storey_expand__validate_and_plan <- function(
         n_mr <- nrow(multi_rooms)
         fl_areas <- numeric(n_mr)
         cl_areas <- numeric(n_mr)
+        fl_repair_signed <- numeric(n_mr)
+        cl_repair_signed <- numeric(n_mr)
+        fl_repair_abs <- numeric(n_mr)
+        cl_repair_abs <- numeric(n_mr)
         topo_kind <- character(n_mr)
         bad_msgs <- character(n_mr)
         n_bad <- 0L
+
+        repair_dt <- storey_expand__horizontal_repair_deltas(
+            dest,
+            geometry_repairs
+        )
+        if (nrow(repair_dt) > 0L) {
+            fl_r_idx <- which(repair_dt$side_role == "Floor")
+            if (length(fl_r_idx) > 0L) {
+                m_fl <- collapse::fmatch(
+                    repair_dt$room[fl_r_idx],
+                    multi_rooms$room
+                )
+                hit <- collapse::whichNA(m_fl, invert = TRUE)
+                if (length(hit) > 0L) {
+                    fl_repair_signed[m_fl[hit]] <- repair_dt$signed_delta[
+                        fl_r_idx[hit]
+                    ]
+                    fl_repair_abs[m_fl[hit]] <- repair_dt$abs_delta[
+                        fl_r_idx[hit]
+                    ]
+                }
+            }
+            cl_r_idx <- which(repair_dt$side_role == "Ceiling")
+            if (length(cl_r_idx) > 0L) {
+                m_cl <- collapse::fmatch(
+                    repair_dt$room[cl_r_idx],
+                    multi_rooms$room
+                )
+                hit <- collapse::whichNA(m_cl, invert = TRUE)
+                if (length(hit) > 0L) {
+                    cl_repair_signed[m_cl[hit]] <- repair_dt$signed_delta[
+                        cl_r_idx[hit]
+                    ]
+                    cl_repair_abs[m_cl[hit]] <- repair_dt$abs_delta[
+                        cl_r_idx[hit]
+                    ]
+                }
+            }
+        }
 
         rm_idx_mm <- collapse::fmatch(multi_meta$room, multi_rooms$room)
         fl_mask <- multi_meta$type == "Floor"
@@ -530,6 +727,16 @@ storey_expand__validate_and_plan <- function(
             fa <- fl_areas[[i]]
             ca <- cl_areas[[i]]
             diff_a <- abs(fa - ca)
+            raw_fa <- fa + fl_repair_signed[[i]]
+            raw_ca <- ca + cl_repair_signed[[i]]
+            raw_diff <- abs(raw_fa - raw_ca)
+            room_repair_abs <- fl_repair_abs[[i]] + cl_repair_abs[[i]]
+            room_ref_area <- max(raw_fa, raw_ca)
+            repair_within_cap <- room_repair_abs <= 0.10 &&
+                room_ref_area > 0 &&
+                (room_repair_abs / room_ref_area) <= 0.005
+            area_balanced <- diff_a <= 0.01 ||
+                (raw_diff <= 0.01 && repair_within_cap)
             r_rows <- collapse::whichv(multi_meta$room, rname)
             r_fl <- r_rows[multi_meta$type[r_rows] == "Floor"]
             r_cl <- r_rows[multi_meta$type[r_rows] %in% c("Ceiling", "Roof")]
@@ -544,7 +751,7 @@ storey_expand__validate_and_plan <- function(
                 all(abs(multi_meta$zmin[r_cl] - s_zmax) <= 0.01) &&
                 all(abs(multi_meta$zmax[r_cl] - s_zmax) <= 0.01)
 
-            if (fa <= 0 || ca <= 0 || diff_a > 0.01 || !fl_flat || !cl_flat) {
+            if (fa <= 0 || ca <= 0 || !area_balanced || !fl_flat || !cl_flat) {
                 n_bad <- n_bad + 1L
                 bad_msgs[[n_bad]] <- sprintf(
                     "storey %d room '%s' (fl=%.4f m2, cl=%.4f m2, |diff|=%.4f m2)",
@@ -567,7 +774,12 @@ storey_expand__validate_and_plan <- function(
                 any(multi_meta$boundary[c(r_fl, r_cl)] != "Surface")
             if (has_ext_horiz) {
                 topo_kind[[i]] <- "C"
-            } else if (length(r_fl) == 1L && length(r_cl) == 1L) {
+            } else if (
+                length(r_fl) == 1L &&
+                    length(r_cl) == 1L &&
+                    fl_repair_abs[[i]] == 0 &&
+                    cl_repair_abs[[i]] == 0
+            ) {
                 topo_kind[[i]] <- "A"
             } else {
                 topo_kind[[i]] <- "B"
@@ -594,12 +806,24 @@ storey_expand__validate_and_plan <- function(
             }
             data.table::set(s_plan, idx, "topology", st_topo)
         }
+        room_repairs <- data.table::data.table(
+            room = multi_rooms$room,
+            fl_repair_abs = fl_repair_abs,
+            cl_repair_abs = cl_repair_abs
+        )
+    } else {
+        room_repairs <- data.table::data.table(
+            room = character(),
+            fl_repair_abs = numeric(),
+            cl_repair_abs = numeric()
+        )
     }
 
     list(
         has_multi = has_multi,
         storeys = s_plan,
-        surf_meta = surf_meta
+        surf_meta = surf_meta,
+        room_repairs = room_repairs
     )
 }
 
@@ -621,8 +845,13 @@ storey_expand__middlefloor_spec <- function(surface_table, storey_id) {
     ref_cl <- if (nrow(cl_rows) > 0L) cl_rows[1L] else pool[1L]
     ref_fl <- if (nrow(fl_rows) > 0L) fl_rows[1L] else pool[1L]
 
+    rev_suf <- EP_SURFACE_PROP$reverse_suffix
     strip_rev <- function(nm) {
-        sub(paste0(EP_SURFACE_PROP$reverse_suffix, "$"), "", nm)
+        if (endsWith(nm, rev_suf)) {
+            substr(nm, 1L, nchar(nm) - nchar(rev_suf))
+        } else {
+            nm
+        }
     }
     base_name <- if ("BASE_CONSTRUCTION" %in% names(ref_cl)) {
         strip_rev(ref_cl$BASE_CONSTRUCTION[[1L]])
@@ -940,12 +1169,73 @@ storey_expand__surfaces <- function(
             rname <- rooms_in_s[[r_i]]
             r_fl <- fl_m[surf_meta$room[fl_m] == rname]
             r_cl <- cl_m[surf_meta$room[cl_m] == rname]
+            rr_idx <- if (
+                !is.null(plan$room_repairs) && nrow(plan$room_repairs) > 0L
+            ) {
+                collapse::fmatch(rname, plan$room_repairs$room)
+            } else {
+                NA_integer_
+            }
+            room_fl_rep <- if (!is.na(rr_idx)) {
+                plan$room_repairs$fl_repair_abs[[rr_idx]]
+            } else {
+                0
+            }
+            room_cl_rep <- if (!is.na(rr_idx)) {
+                plan$room_repairs$cl_repair_abs[[rr_idx]]
+            } else {
+                0
+            }
             is_topo_a <- length(r_fl) == 1L &&
                 length(r_cl) == 1L &&
                 surf_meta$boundary[r_fl] == "Surface" &&
                 surf_meta$boundary[r_cl] == "Surface" &&
                 surf_meta$kind[r_fl] == DEST_ENCLOSURE_KIND$ground_floor &&
-                surf_meta$kind[r_cl] == DEST_ENCLOSURE_KIND$ground_floor
+                surf_meta$kind[r_cl] == DEST_ENCLOSURE_KIND$ground_floor &&
+                room_fl_rep == 0 &&
+                room_cl_rep == 0
+            if (is_topo_a) {
+                # EnergyPlus requires paired Surface boundaries to have matching
+                # vertex counts and reversed XY vertices; fall back to Topology B
+                # synthesis if floor and ceiling carry different T-junction nodes.
+                fl_pts <- oid_rows[[collapse::fmatch(
+                    surf_meta$output_id[r_fl],
+                    oid_names
+                )]]
+                cl_pts <- oid_rows[[collapse::fmatch(
+                    surf_meta$output_id[r_cl],
+                    oid_names
+                )]]
+                n_v <- length(fl_pts)
+                if (n_v != length(cl_pts) || n_v < 3L) {
+                    is_topo_a <- FALSE
+                } else {
+                    fx <- surface_table$POINT_X[fl_pts]
+                    fy <- surface_table$POINT_Y[fl_pts]
+                    cx <- surface_table$POINT_X[cl_pts]
+                    cy <- surface_table$POINT_Y[cl_pts]
+                    rev_fx <- rev(fx)
+                    rev_fy <- rev(fy)
+                    starts <- which(
+                        abs(rev_fx - cx[[1L]]) <= 0.01 &
+                            abs(rev_fy - cy[[1L]]) <= 0.01
+                    )
+                    matched <- FALSE
+                    for (st_i in starts) {
+                        idx_cyc <- ((seq_len(n_v) - 1L + st_i - 1L) %% n_v) + 1L
+                        if (
+                            all(abs(rev_fx[idx_cyc] - cx) <= 0.01) &&
+                                all(abs(rev_fy[idx_cyc] - cy) <= 0.01)
+                        ) {
+                            matched <- TRUE
+                            break
+                        }
+                    }
+                    if (!matched) {
+                        is_topo_a <- FALSE
+                    }
+                }
+            }
 
             if (is_topo_a) {
                 fl_name <- surf_meta$name[r_fl]
@@ -991,7 +1281,14 @@ storey_expand__surfaces <- function(
 
             n_cl_planes <- length(unique(surf_meta$plane[r_cl]))
             n_fl_planes <- length(unique(surf_meta$plane[r_fl]))
-            use_ceiling_template <- if (n_cl_planes == 1L && n_fl_planes > 1L) {
+            # Prefer the side with smaller audited horizontal geometry repair so
+            # omitted slivers or simplified notches are not replicated across
+            # the M - 1 synthesized internal storey interfaces.
+            use_ceiling_template <- if (room_cl_rep < room_fl_rep) {
+                TRUE
+            } else if (room_fl_rep < room_cl_rep) {
+                FALSE
+            } else if (n_cl_planes == 1L && n_fl_planes > 1L) {
                 TRUE
             } else if (n_fl_planes == 1L && n_cl_planes > 1L) {
                 FALSE
@@ -2917,7 +3214,10 @@ storey_expand__apply <- function(
         dest = dest,
         zone_table = zone_table,
         surface_table = surface_table,
-        hvac_mode = hvac
+        hvac_mode = hvac,
+        geometry_repairs = if (!is.null(surface)) {
+            surface$audit$geometry_repairs
+        }
     )
 
     # Record original surface ID -> (STOREY_ID, TYPE) before expansion rewrites.
