@@ -479,18 +479,34 @@ conv__prefix_surface_names <- function(dest, input) {
         MAP_ID_NAME$SHADING[["id"]]
     ))
 
+    has_orient <- all(
+        c("AZIMUTH", "TILT") %in% DBI::dbListFields(dest, "SURFACE")
+    )
+    ground_kind_sql <- if (has_orient) {
+        sprintf(
+            "WHEN E.KIND = %d AND S.AZIMUTH = %g THEN 'Roof'
+            WHEN E.KIND = %d AND S.TILT >= 45 AND S.TILT <= 135 THEN 'Wall'
+            WHEN E.KIND = %d THEN 'Floor'",
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_AZIMUTH_SENTINEL$roof_up,
+            DEST_ENCLOSURE_KIND$floor,
+            DEST_ENCLOSURE_KIND$floor
+        )
+    } else {
+        sprintf("WHEN E.KIND = %d THEN 'Floor'", DEST_ENCLOSURE_KIND$floor)
+    }
     kind_case <- sprintf(
         "CASE
             WHEN E.KIND = %d OR E.KIND = %d THEN 'Wall'
             WHEN E.KIND = %d OR E.KIND = %d THEN 'Roof'
-            WHEN E.KIND = %d THEN 'Floor'
+            %s
             WHEN E.KIND = %d THEN 'Ceiling'
         END",
         DEST_ENCLOSURE_KIND$outwall,
         DEST_ENCLOSURE_KIND$inwall,
         DEST_ENCLOSURE_KIND$roof,
         DEST_ENCLOSURE_KIND$air_floor,
-        DEST_ENCLOSURE_KIND$floor,
+        ground_kind_sql,
         DEST_ENCLOSURE_KIND$ground_floor
     )
     owner_joins <- sprintf(

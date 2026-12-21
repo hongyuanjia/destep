@@ -417,8 +417,11 @@ building__convert <- function(
         name = bld$NAME,
         north_axis = north_axis,
         # Keep the maintained 9.0.1 generation baseline's six-day warmup
-        # minimum when selected features require a newer generation IDD.
-        minimum_number_of_warmup_days = 6L
+        # minimum and raise the upper cap from EnergyPlus's 25-day default so
+        # ground-contact zones coupled to DeST's 1200 mm automatic soil layer
+        # reach strict warmup convergence without loosening tolerances.
+        minimum_number_of_warmup_days = 6L,
+        maximum_number_of_warmup_days = 50L
     )
     if (!is.null(solar_distribution)) {
         spec$solar_distribution <- solar_distribution
