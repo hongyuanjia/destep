@@ -1492,3 +1492,182 @@ test_that("storey_multiplier = 'expand' preserves minimal_shadowing warning beha
         3L
     )
 })
+
+test_that("storey_multiplier = 'expand' offsets bounded audited horizontal geometry repairs and prefers unrepaired templates", {
+    # Build a closed 3-storey model (M = 1, 3, 1), then shrink R2A's converted
+    # ceiling x-extent by 0.0075 m (-0.03 m2, 0.15% of 20 m2) to simulate an
+    # audited sub-cm repair on F2_Clg_A.
+    con <- storey_expand_test__build_db(
+        multiples = c(1L, 3L, 1L),
+        include_window = FALSE,
+        include_shading = FALSE,
+        include_moisture = FALSE
+    )
+    on.exit(DBI::dbDisconnect(con), add = TRUE)
+
+    ep <- eplusr::empty_idf(26.1)
+    geom_prof <- eplus_geom__profile(ep$version())
+    zones <- zone__convert(con, ep)
+    const__convert(con, ep)
+    surfs <- surface__convert(
+        con,
+        ep,
+        geometry_profile = geom_prof,
+        surface_convection = "dest",
+        compile = FALSE,
+        expand_storeys = TRUE
+    )
+    st <- data.table::copy(surfs$facts$table)
+    cl_rows <- which(st$ROOM == "R2A" & st$TYPE == "Ceiling" & st$POINT_X > 4)
+    data.table::set(st, cl_rows, "POINT_X", st$POINT_X[cl_rows] - 0.0075)
+    cl_plane <- unique(st$PLANE[st$ROOM == "R2A" & st$TYPE == "Ceiling"])
+    expect_length(cl_plane, 1L)
+
+    # Without audited geometry repairs, the 0.03 m2 mismatch still fails closed.
+    expect_error(
+        storey_expand__validate_and_plan(
+            dest = con,
+            zone_table = zones$facts$table,
+            surface_table = st,
+            hvac_mode = "ideal_loads",
+            geometry_repairs = NULL
+        ),
+        class = "destep_storey_expand_unsupported"
+    )
+
+    # With a matching bounded simplified_notches repair (0.03 m2), validation
+    # restores the exact 20.0 m2 source balance and selects the unrepaired
+    # floor (20.0 m2) as the internal k <-> k+1 interface template.
+    repairs_ok <- audit__empty_surface_geometry_repairs()
+    repairs_ok$simplified_notches <- data.table::data.table(
+        source_plane = as.integer(cl_plane),
+        raw_area = 20.0,
+        kept_area = 19.97,
+        area_delta = 0.03,
+        relative_delta = 0.0015
+    )
+    plan <- storey_expand__validate_and_plan(
+        dest = con,
+        zone_table = zones$facts$table,
+        surface_table = st,
+        hvac_mode = "ideal_loads",
+        geometry_repairs = repairs_ok
+    )
+    expect_true(plan$has_multi)
+    expect_identical(plan$storeys$topology[plan$storeys$storey_id == 2L], "B")
+    r2a_rep <- plan$room_repairs[room == "R2A"]
+    expect_equal(r2a_rep$fl_repair_abs, 0)
+    expect_equal(r2a_rep$cl_repair_abs, 0.03, tolerance = 1e-6)
+
+    exp_res <- storey_expand__surfaces(
+        dest = con,
+        ep = ep,
+        surface_table = st,
+        plan = plan,
+        geometry_profile = geom_prof,
+        surface_convection = "dest"
+    )
+    ic_rows <- exp_res$surface_table[NAME == "R2A::L1::IC1"]
+    expect_gt(nrow(ic_rows), 0L)
+    ic_area <- geom__newell_by_group(
+        ic_rows$POINT_X,
+        ic_rows$POINT_Y,
+        ic_rows$POINT_Z,
+        collapse::GRP(ic_rows$OUTPUT_ID, sort = FALSE)
+    )$area
+    expect_equal(ic_area, 20.0, tolerance = 1e-6)
+
+    # Oversized repairs (> 0.5% or > 0.10 m2) still fail closed.
+    st_big <- data.table::copy(surfs$facts$table)
+    cl_rows_big <- which(
+        st_big$ROOM == "R2A" & st_big$TYPE == "Ceiling" & st_big$POINT_X > 4
+    )
+    data.table::set(
+        st_big,
+        cl_rows_big,
+        "POINT_X",
+        st_big$POINT_X[cl_rows_big] - 0.05
+    )
+    repairs_big <- audit__empty_surface_geometry_repairs()
+    repairs_big$omitted_slivers <- data.table::data.table(
+        source_plane = as.integer(cl_plane),
+        enclosure_ids = "1",
+        rooms = "R2A",
+        kind_enclosure = 5L,
+        part_index = 1L,
+        raw_area = 0.20,
+        sliver_width = 0.005,
+        reason = "sub_cm_sliver_collapsed"
+    )
+    expect_error(
+        storey_expand__validate_and_plan(
+            dest = con,
+            zone_table = zones$facts$table,
+            surface_table = st_big,
+            hvac_mode = "ideal_loads",
+            geometry_repairs = repairs_big
+        ),
+        class = "destep_storey_expand_unsupported"
+    )
+
+    # Literal " [Reverse]" suffix must never double-append in middlefloor_spec.
+    rev_st <- data.table::data.table(
+        STOREY_ID = c(2L, 2L),
+        KIND_ENCLOSURE = c(5L, 5L),
+        TYPE = c("Ceiling", "Floor"),
+        BASE_CONSTRUCTION = c("Slab200 [Reverse]", "Slab200"),
+        CONSTRUCTION = c("Slab200 [Reverse]", "Slab200"),
+        SIDE = c(1L, 2L),
+        INSIDE_SOLAR_ABSORPTANCE = c(0.7, 0.7),
+        INSIDE_THERMAL_ABSORPTANCE = c(0.9, 0.9),
+        INSIDE_CONVECTION_COEFFICIENT = c(3.5, 3.5)
+    )
+    ms <- storey_expand__middlefloor_spec(rev_st, 2L)
+    expect_identical(ms$ceiling_base_const, "Slab200 [Reverse]")
+    expect_identical(ms$floor_base_const, "Slab200")
+
+    # Topology A must fall back to Topology B synthesis when floor and ceiling
+    # have identical area but different vertex counts (e.g. T-junction node).
+    st_vtx <- data.table::copy(surfs$facts$table)
+    r2a_cl_rows <- which(st_vtx$ROOM == "R2A" & st_vtx$TYPE == "Ceiling")
+    extra_pt <- data.table::copy(st_vtx[r2a_cl_rows[[1L]]])
+    data.table::set(
+        extra_pt,
+        1L,
+        "POINT_X",
+        0.5 *
+            (st_vtx$POINT_X[r2a_cl_rows[[1L]]] +
+                st_vtx$POINT_X[r2a_cl_rows[[2L]]])
+    )
+    data.table::set(
+        extra_pt,
+        1L,
+        "POINT_Y",
+        0.5 *
+            (st_vtx$POINT_Y[r2a_cl_rows[[1L]]] +
+                st_vtx$POINT_Y[r2a_cl_rows[[2L]]])
+    )
+    st_vtx <- data.table::rbindlist(list(
+        st_vtx[seq_len(r2a_cl_rows[[1L]])],
+        extra_pt,
+        st_vtx[seq.int(r2a_cl_rows[[2L]], nrow(st_vtx))]
+    ))
+    plan_vtx <- storey_expand__validate_and_plan(
+        dest = con,
+        zone_table = zones$facts$table,
+        surface_table = st_vtx,
+        hvac_mode = "ideal_loads"
+    )
+    exp_vtx <- storey_expand__surfaces(
+        dest = con,
+        ep = ep,
+        surface_table = st_vtx,
+        plan = plan_vtx,
+        geometry_profile = geom_prof,
+        surface_convection = "dest"
+    )
+    ic_vtx <- exp_vtx$surface_table[NAME == "R2A::L1::IC1"]
+    if_vtx <- exp_vtx$surface_table[NAME == "R2A::L2::IF1"]
+    expect_gt(nrow(ic_vtx), 0L)
+    expect_identical(nrow(ic_vtx), nrow(if_vtx))
+})

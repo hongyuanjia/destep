@@ -686,9 +686,15 @@ state_controls__ventilation <- function(
                 ),
                 "SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3",
                 "SET P_Target = (3 * P_Heat + P_Cool) / 4",
+                # Keep the startup latch enabled during EnergyPlus warmup whenever
+                # AC is scheduled available so repeated Jan 1 warmup days cannot
+                # oscillate 0 <-> 1; all simulated run-period hours (WarmupFlag == 0)
+                # preserve the full hysteresis rule.
                 "IF P_Available <= 0.5",
                 "SET P_Active = 0",
                 "SET TOL_AcOn = 0",
+                "ELSEIF WarmupFlag > 0.5",
+                "SET TOL_AcOn = 1",
                 "ENDIF",
                 "SET P_Gate = 0",
                 "SET P_A = 0",
@@ -1239,6 +1245,8 @@ state_controls__ac_startup <- function(
                     lines = sub(vsub(c(
                         "IF VENT_Available <= 0.5",
                         "SET P_AcOn = 0",
+                        "ELSEIF WarmupFlag > 0.5",
+                        "SET P_AcOn = 1",
                         "ELSEIF (P_AcOn == 0) && (VENT_Ready == 1) && (VENT_Count >= 3) && (VENT_A > 0)",
                         "IF (VENT_Plo < P_AcMin) || ((VENT_Flow <= 0) && (VENT_Plo > P_AcMax))",
                         "SET P_AcOn = 1",
@@ -1402,8 +1410,13 @@ state_controls__ac_startup <- function(
                     volume
                 ),
                 "SET P_History = 3 * P_T1 - 1.5 * P_T2 + P_T3 / 3",
+                # Hold P_AcOn = 1 during warmup when AC is scheduled available
+                # to prevent period-2 limit cycles across repeated Jan 1 warmup
+                # days without altering run-period startup hysteresis.
                 "IF P_Available <= 0.5",
                 "SET P_AcOn = 0",
+                "ELSEIF WarmupFlag > 0.5",
+                "SET P_AcOn = 1",
                 "ELSEIF (P_AcOn == 0) && (P_Ready == 1) && (P_Count >= 3)",
                 "SET P_A = 11 * P_C / 6 + P_K + P_Cv * P_Base",
                 "SET P_B = P_C * P_History + P_S + P_Cv * P_Base * P_Tout",

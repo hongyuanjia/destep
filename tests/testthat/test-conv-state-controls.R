@@ -550,4 +550,47 @@ test_that("state_controls__apply generates valid EMS for standalone, coupled ven
     # EMS program names and object names stay valid ASCII <= 100 chars even for long non-ASCII zones
     expect_true(all(nchar(prog_names, type = "bytes") <= 100L))
     expect_true(anyDuplicated(prog_names) == 0L)
+
+    # WarmupFlag guard holds P_AcOn = 1 during EnergyPlus warmup whenever AC is
+    # scheduled available (after the Available <= 0.5 off branch) in coupled
+    # ventilation, coupled startup, and standalone startup programs.
+    expect_identical(
+        coupled_begin[
+            match("IF DeST_Vent_Predict_1_Available <= 0.5", coupled_begin) +
+                0:5
+        ],
+        c(
+            "IF DeST_Vent_Predict_1_Available <= 0.5",
+            "SET DeST_Vent_Predict_1_Active = 0",
+            "SET DeST_AC_Startup_1_AcOn = 0",
+            "ELSEIF WarmupFlag > 0.5",
+            "SET DeST_AC_Startup_1_AcOn = 1",
+            "ENDIF"
+        )
+    )
+    coupled_tol_begin <- prog_lines("DeST_AC_Startup_1_Begin")
+    expect_identical(
+        coupled_tol_begin[1:4],
+        c(
+            "IF DeST_Vent_Predict_1_Available <= 0.5",
+            "SET DeST_AC_Startup_1_AcOn = 0",
+            "ELSEIF WarmupFlag > 0.5",
+            "SET DeST_AC_Startup_1_AcOn = 1"
+        )
+    )
+    standalone_tol_begin <- prog_lines("DeST_AC_Startup_2_Begin")
+    sa_avail_idx <- match(
+        "IF DeST_AC_Startup_2_Available <= 0.5",
+        standalone_tol_begin
+    )
+    expect_false(is.na(sa_avail_idx))
+    expect_identical(
+        standalone_tol_begin[sa_avail_idx + 0:3],
+        c(
+            "IF DeST_AC_Startup_2_Available <= 0.5",
+            "SET DeST_AC_Startup_2_AcOn = 0",
+            "ELSEIF WarmupFlag > 0.5",
+            "SET DeST_AC_Startup_2_AcOn = 1"
+        )
+    )
 })
